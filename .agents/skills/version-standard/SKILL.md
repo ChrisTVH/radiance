@@ -25,7 +25,8 @@ bash tools/utils/release-version.sh --commit <ref>  # version of another commit 
 - Build releases with `bash tools/build-release.sh` from a clean checkout.
   The tool builds the selected commit and embeds the computed version in
   `radiance --version` and the default HTTP `User-Agent`.
-- An ordinary Cargo build without an embedded release version reports
-  `Radiance dev` and sends `Radiance/dev` by default. Never use it as a
-  release version. With no commit, the calculator refuses to guess.
+- An ordinary Cargo build from a checkout with commits embeds the
+  reproducible version for HEAD. `RADIANCE_BUILD_VERSION` takes precedence
+  when supplied. Without a checkout or a first commit, the build reports
+  `Radiance dev` and sends `Radiance/dev` by default, never as a release version.
 - Calculating a version does not create a tag or publish a release.
