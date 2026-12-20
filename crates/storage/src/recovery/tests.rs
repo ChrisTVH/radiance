@@ -471,6 +471,37 @@ fn recognizes_link_after_crash_and_cleans_up_only_the_matching_partial() {
 }
 
 #[test]
+fn reconciliation_and_confirmed_removal_accept_the_published_file_permissions() {
+    for remove in [false, true] {
+        let scratch = Scratch::new();
+        let destination = scratch.destination();
+        let journal = scratch.journal();
+        let mut transfer = scratch.enroll(3);
+        transfer.write_all(b"abc").unwrap();
+        transfer.save(true).unwrap();
+        let temporary = transfer.record.temporary.clone();
+        fs::hard_link(&temporary, &destination).unwrap();
+        drop(transfer);
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o640)).unwrap();
+
+        if remove {
+            let confirmed = ConfirmedFile::capture(&destination).unwrap().unwrap();
+            assert!(
+                discard_confirmed_checkpoint(&journal, &destination, Some(&confirmed)).unwrap()
+            );
+            assert!(!destination.exists() && !journal.exists());
+        } else {
+            assert!(matches!(
+                RecoverablePartial::open(&journal).unwrap(),
+                Recovery::Published { total: 3, .. }
+            ));
+            assert_eq!(fs::read(&destination).unwrap(), b"abc");
+        }
+        assert!(!temporary.exists());
+    }
+}
+
+#[test]
 fn publication_requires_complete_bytes_and_preserves_collisions() {
     let scratch = Scratch::new();
     let mut transfer = scratch.enroll(4);

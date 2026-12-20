@@ -126,16 +126,17 @@ fn discard(
             "download is already published",
         ));
     }
-    let transfer = match open_regular(&record.temporary, false) {
-        Ok(file) => Some(file),
-        Err(error) if error.kind() == ErrorKind::NotFound && published_file => {
-            // A published file need not retain the private mode of a partial.
-            // Its recorded identity, length and deletion policy are checked separately.
-            Some(fs::File::open(&record.destination)?)
+    let transfer = if published_file {
+        // Both names may still refer to the published inode after an
+        // interrupted cleanup. Its mode can have changed after publication.
+        Some(open_published_file(&record.destination, &record)?)
+    } else {
+        match open_regular(&record.temporary, false) {
+            Ok(file) => Some(file),
+            // A missing partial with no final file leaves only the locked journal.
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
         }
-        // A missing partial with no final file leaves only the locked journal.
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
     };
     if let Some(file) = &transfer {
         file.try_lock()?;
@@ -155,7 +156,7 @@ fn discard(
     let remove_temporary = match fs::symlink_metadata(&record.temporary) {
         Ok(metadata)
             if transfer.is_some()
-                && private_regular(&metadata)
+                && (private_regular(&metadata) || (published_file && metadata.is_file()))
                 && Identity::from_metadata(&metadata) == record.identity =>
         {
             true
@@ -442,8 +443,24 @@ fn reconcile_published(record: &Record) -> io::Result<Option<Recovery>> {
     Ok(done)
 }
 
+fn open_published_file(path: &Path, record: &Record) -> io::Result<fs::File> {
+    let matches = |metadata: &fs::Metadata| {
+        metadata.is_file()
+            && Identity::from_metadata(metadata) == record.identity
+            && metadata.len() == record.total
+    };
+    if !matches(&fs::symlink_metadata(path)?) {
+        return Err(invalid("published file changed"));
+    }
+    let file = fs::File::open(path)?;
+    if !matches(&file.metadata()?) {
+        return Err(invalid("published file changed"));
+    }
+    Ok(file)
+}
+
 fn cleanup_published_partial(record: &Record) {
-    let Ok(file) = open_regular(&record.temporary, true) else {
+    let Ok(file) = open_published_file(&record.temporary, record) else {
         return;
     };
     // If another instance is still publishing, it owns cleanup.
