@@ -19,9 +19,14 @@ fn filename(profile: &Profile, id: DownloadId) -> PathBuf {
 }
 
 pub(crate) fn valid_url(url: &str) -> bool {
-    url.len() <= MAX_SOURCE
-        && !url.bytes().any(|byte| byte.is_ascii_control())
-        && radiance_http::suggested_filename(url).is_ok()
+    source_name(url).is_some()
+}
+
+pub(crate) fn source_name(url: &str) -> Option<String> {
+    if url.len() > MAX_SOURCE || url.bytes().any(|byte| byte.is_ascii_control()) {
+        return None;
+    }
+    radiance_http::suggested_filename(url).ok()
 }
 
 fn invalid_entry() -> io::Error {

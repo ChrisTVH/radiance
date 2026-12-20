@@ -205,6 +205,7 @@ fn a_real_transfer_emits_destination_and_known_size_before_it_finishes() {
             reported = Some(path.to_owned());
         }
         TransferUpdate::RetainedPartial(_) => panic!("no journal was supplied"),
+        TransferUpdate::QuotaWarning(_) => panic!("quota was not configured"),
         TransferUpdate::Recoverable
         | TransferUpdate::Restarted
         | TransferUpdate::VerifiedNewLink

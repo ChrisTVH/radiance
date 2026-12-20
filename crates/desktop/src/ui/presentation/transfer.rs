@@ -58,11 +58,23 @@ fn diagnostic_text(diagnostic: Diagnostic, language: Language) -> String {
             "La respuesta del servidor no era válida",
         )
         .into(),
+        value @ (Diagnostic::QuotaWarning | Diagnostic::QuotaReached) => {
+            quota_label(value, language).unwrap_or_default().into()
+        }
         Diagnostic::Storage => label(
             "Could not write the download",
             "No se pudo escribir la descarga",
         )
         .into(),
+    }
+}
+
+pub(in crate::ui) fn quota_label(value: Diagnostic, language: Language) -> Option<&'static str> {
+    let catalog = language.catalog();
+    match value {
+        Diagnostic::QuotaWarning => Some(catalog.connection_quota_near),
+        Diagnostic::QuotaReached => Some(catalog.connection_quota_reached),
+        _ => None,
     }
 }
 
@@ -107,6 +119,11 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
     } else {
         status_label(state, app.language.catalog())
     };
+    let connections = entry.telemetry.display_connections();
+    let transfer_diagnostic = entry.telemetry.diagnostic.filter(|diagnostic| {
+        *diagnostic != Diagnostic::QuotaWarning || app.quota_warning_applies()
+    });
+    let quota_notice = transfer_diagnostic.and_then(|value| quota_label(value, app.language));
     Snapshot {
         name: &entry.name,
         status,
@@ -118,13 +135,12 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
         remaining,
         diagnostic: if let Some(warning) = app.completed_file_warning(entry) {
             Some(warning.into())
+        } else if let Some(quota) = quota_notice {
+            Some(quota.into())
         } else if let Some(feedback) = transfer_feedback(app, entry, checking) {
             Some(feedback)
         } else {
-            let diagnostic = entry
-                .telemetry
-                .diagnostic
-                .map(|value| diagnostic_text(value, app.language));
+            let diagnostic = transfer_diagnostic.map(|value| diagnostic_text(value, app.language));
             if entry.telemetry.restarted {
                 let label = if app.language == Language::Spanish {
                     "Reiniciada desde cero"
@@ -136,9 +152,11 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
                 diagnostic
             }
         },
+        diagnostic_is_warning: quota_notice.is_some(),
         show_details: app.show_progress_details,
-        connections: entry.telemetry.display_connections(),
-        lanes: entry.telemetry.display_lanes(),
+        connections,
+        lanes: (app.show_progress_details && connections > 1)
+            .then(|| entry.telemetry.display_lanes()),
         mode,
         can_pause: app.can_pause(),
         can_resume: app.can_resume(),

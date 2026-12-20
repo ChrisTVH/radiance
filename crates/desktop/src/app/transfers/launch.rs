@@ -15,6 +15,7 @@ impl App {
             .after_failures(self.retries.get(&id).copied().unwrap_or(0));
         let options = radiance_desktop::TransferOptions {
             limit,
+            connection: self.connection.clone(),
             user_agent: radiance_http::UserAgent::parse(&self.preferences.user_agent)
                 .unwrap_or_default(),
         };
@@ -63,16 +64,36 @@ impl App {
                     }
                 }
                 let mut batcher = NoticeBatcher::default();
+                let mut quota = crate::profile::quota::Writer::new(profile.as_ref());
+                let mut sent_terminal = false;
                 engine.run(request, attempt, &stop, &options, |notice| {
                     if matches!(&notice, Notice::Restarted | Notice::VerifiedNewLink)
                         && let (Some(profile), Some(url)) = (&profile, &source)
                     {
                         let _ = crate::profile::sources::save(profile, id, url);
                     }
-                    if let Some(batch) = batcher.push(notice, Instant::now()) {
+                    let now = Instant::now();
+                    let terminal = matches!(
+                        notice,
+                        Notice::QuotaReached
+                            | Notice::Paused
+                            | Notice::Event(
+                                Event::Published(_) | Event::Failed { .. } | Event::Interrupted(_)
+                            )
+                    );
+                    quota.update(
+                        &options.connection,
+                        now,
+                        terminal || matches!(notice, Notice::QuotaWarning),
+                    );
+                    sent_terminal |= terminal;
+                    if let Some(batch) = batcher.push(notice, now) {
                         let _ = send.unbounded_send(batch);
                     }
                 });
+                if !sent_terminal {
+                    quota.update(&options.connection, Instant::now(), true);
+                }
                 if let Some(batch) = batcher.flush(Instant::now()) {
                     let _ = send.unbounded_send(batch);
                 }

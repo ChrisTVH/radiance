@@ -5,10 +5,11 @@ mod prefix;
 pub(crate) use prefix::PrefixRanges;
 
 use super::{
-    ConnectionPhase, ConnectionProgress, MAX_CONNECTIONS, TransferOptions, TransferUpdate,
-    resume::{CHECKPOINT_BYTES, StopRead, check_stop, checked_response, copy_checkpointed},
+    ConnectionControl, ConnectionPhase, ConnectionProgress, MAX_CONNECTIONS, MeteredResponse,
+    TransferOptions, TransferUpdate, emit_quota_warning, is_quota_error,
+    resume::{CHECKPOINT_BYTES, check_stop, checked_response, copy_checkpointed},
 };
-use radiance_http::{Error as HttpError, RangeClient, Response};
+use radiance_http::{Error as HttpError, RangeClient};
 use radiance_storage::RecoverablePartial;
 use std::{
     collections::BTreeMap,
@@ -126,7 +127,7 @@ impl Telemetry {
 }
 
 pub(crate) fn copy_eligible(
-    initial: Response,
+    initial: MeteredResponse<'_>,
     mut part: RecoverablePartial,
     stop: &AtomicBool,
     options: &TransferOptions,
@@ -138,13 +139,16 @@ pub(crate) fn copy_eligible(
     // connection when fewer independent ranges remain than the ceiling.
     let remaining_ranges = (total - start).div_ceil(CHECKPOINT_BYTES).saturating_sub(1);
     let ceiling = remaining_ranges.min(u64::from(options.limit.get())) as usize;
-    if ceiling < 2 {
-        return copy_checkpointed(initial, part, stop, notify);
+    if ceiling < 2 || !options.connection.can_cover(total - start) {
+        // A single stream can checkpoint precisely at the remaining quota,
+        // including a prefix shorter than the first complete range.
+        return copy_checkpointed(initial, part, stop, options, notify);
     }
     let mut window = Window::new(ceiling);
     let url = part.url().to_owned();
     let etag = part.etag().to_owned();
     let context = RangeContext {
+        control: &options.connection,
         url: &url,
         etag: &etag,
         total,
@@ -155,7 +159,7 @@ pub(crate) fn copy_eligible(
     // origin that ultimately supports only the original stream.
     let client = match RangeClient::with_user_agent(&options.user_agent) {
         Ok(client) => client,
-        Err(_) => return copy_checkpointed(initial, part, stop, notify),
+        Err(_) => return copy_checkpointed(initial, part, stop, options, notify),
     };
 
     notify(TransferUpdate::Progress {
@@ -165,10 +169,12 @@ pub(crate) fn copy_eligible(
     // Prove that an exact bounded range works before opening several requests.
     // Keep the original validated stream for origins that do not support this.
     let probe = Span::next(start, total);
-    let first = match context.fetch(&client, probe, |_| {}) {
+    let first = context.fetch(&client, probe, |_| emit_quota_warning(options, notify));
+    emit_quota_warning(options, notify);
+    let first = match first {
         Ok(bytes) => bytes,
         Err(error) if probe_can_fall_back(&error, stop) => {
-            return copy_checkpointed(initial, part, stop, notify);
+            return copy_checkpointed(initial, part, stop, options, notify);
         }
         Err(error) => return Err(error),
     };
@@ -251,12 +257,14 @@ pub(crate) fn copy_eligible(
                 .map_err(|_| io::Error::other("range workers stopped"))?
             {
                 RangeEvent::Sample(id, span, count) => {
+                    emit_quota_warning(options, notify);
                     telemetry.report(id, span, count, ConnectionPhase::Receiving, notify);
                     continue;
                 }
                 RangeEvent::Done(id, span, count, result) => (id, span, count, result),
             };
             workers[id].0 = false;
+            emit_quota_warning(options, notify);
             match result {
                 Ok(bytes) => {
                     telemetry.report(id, span, count, ConnectionPhase::Buffered, notify);
@@ -304,6 +312,7 @@ struct RangeContext<'a> {
     etag: &'a str,
     total: u64,
     stop: &'a AtomicBool,
+    control: &'a ConnectionControl,
 }
 
 impl RangeContext<'_> {
@@ -314,6 +323,7 @@ impl RangeContext<'_> {
         sample: impl FnMut(u64),
     ) -> io::Result<Vec<u8>> {
         check_stop(self.stop)?;
+        self.control.check_quota()?;
         let response = checked_response(
             client
                 .get_bounded(self.url, span.start, span.end - 1, self.etag, self.total)
@@ -326,10 +336,7 @@ impl RangeContext<'_> {
         let mut buffer = Vec::with_capacity(span.len() as usize);
         // Read through EOF; an overrun or any malformed range cannot be written.
         radiance_core::engine::copy_observed(
-            StopRead {
-                input: response,
-                stop: self.stop,
-            },
+            MeteredResponse::new(response, self.stop, self.control),
             &mut buffer,
             Some(span.len()),
             sample,
@@ -392,6 +399,10 @@ fn probe_can_fall_back(error: &io::Error, stop: &AtomicBool) -> bool {
 }
 
 fn priority(error: &io::Error) -> u8 {
+    if is_quota_error(error) {
+        // This is a user constraint, not a remote failure eligible for retry.
+        return 4;
+    }
     // A throttle or explicit denial in any parallel response must override a
     // simultaneous connection error that would otherwise trigger an auto-retry.
     match http_error(error) {

@@ -53,6 +53,123 @@ fn add_and_replacement_require_a_persistable_source_before_launching() {
 }
 
 #[test]
+fn add_url_reads_one_link_and_uses_the_same_category_as_manual_input() {
+    let mut app = App::with_profile(Engine::Real, None);
+    let folder = std::env::temp_dir();
+    app.preferences.rule_mut(Category::Archive).folder = folder.to_str().unwrap().into();
+    let task = app.update(Message::ShowAdd);
+    let request = app.draft.as_ref().unwrap().clipboard_request.unwrap();
+    assert_eq!(task.units(), 2); // Focus the form and read the standard clipboard once.
+    let url = "https://example.test/file.zip?sig=a%2Bb";
+    let response = Message::ClipboardUrlRead(request, Some(format!(" \n{url}\n")));
+    assert_eq!(format!("{response:?}"), "ClipboardUrlRead");
+    let _ = app.update(response);
+    let draft = app.draft.as_ref().unwrap();
+    assert_eq!(draft.url, url);
+    assert_eq!(Path::new(&draft.destination), folder);
+    assert!(draft.can_submit());
+    assert!(app.entries.is_empty() && !app.active());
+    assert!(draft.clipboard_request.is_none());
+}
+
+#[test]
+fn clipboard_ignores_nonlinks_and_never_overwrites_a_user_edit_or_new_dialog() {
+    let mut app = App::with_profile(Engine::Real, None);
+    for value in [
+        None,
+        Some(" "),
+        Some("copy https://example.test/a"),
+        Some("https://example.test/a https://example.test/b"),
+        Some("https://example.test/a\nhttps://example.test/b"),
+        Some("file:///tmp/example"),
+        Some("https://user:password@example.test/a"),
+        Some("https:example.test/a"),
+    ] {
+        let _ = app.update(Message::ShowAdd);
+        let request = app.draft.as_ref().unwrap().clipboard_request.unwrap();
+        let _ = app.update(Message::ClipboardUrlRead(request, value.map(str::to_owned)));
+        assert!(app.draft.as_ref().unwrap().url.is_empty());
+        let _ = app.update(Message::CloseAdd);
+    }
+
+    let _ = app.update(Message::ShowAdd);
+    let stale = app.draft.as_ref().unwrap().clipboard_request.unwrap();
+    let _ = app.update(Message::CloseAdd);
+    let _ = app.update(Message::ShowAdd);
+    let current = app.draft.as_ref().unwrap().clipboard_request.unwrap();
+    let late_url = Some("https://example.test/late.zip".to_owned());
+    let _ = app.update(Message::ClipboardUrlRead(stale, late_url.clone()));
+    assert_eq!(app.draft.as_ref().unwrap().clipboard_request, Some(current));
+    let _ = app.update(Message::UrlChanged(
+        "https://example.test/manual.zip".into(),
+    ));
+    let _ = app.update(Message::UrlChanged(String::new()));
+    let _ = app.update(Message::ClipboardUrlRead(current, late_url));
+    assert!(app.draft.as_ref().unwrap().url.is_empty());
+}
+
+#[test]
+fn late_clipboard_does_not_take_over_after_destination_edit() {
+    let mut app = App::with_profile(Engine::Real, None);
+    let _ = app.update(Message::ShowAdd);
+    let request = app.draft.as_ref().unwrap().clipboard_request.unwrap();
+    let _ = app.update(Message::DestinationChanged("/tmp/manual.zip".into()));
+    let _ = app.update(Message::ClipboardUrlRead(
+        request,
+        Some("https://example.test/late.zip".into()),
+    ));
+    let draft = app.draft.as_ref().unwrap();
+    assert!(draft.url.is_empty());
+    assert_eq!(draft.destination, "/tmp/manual.zip");
+}
+
+#[test]
+fn missing_configured_folder_cannot_be_used_as_an_implicit_file() {
+    let folder = std::env::temp_dir().join(format!(
+        "radiance-missing-configured-folder-{}",
+        std::process::id(),
+    ));
+    std::fs::create_dir(&folder).unwrap();
+    let mut app = App::with_profile(Engine::Real, None);
+    app.preferences.rule_mut(Category::Archive).folder = folder.to_str().unwrap().into();
+    let _ = app.update(Message::ShowAdd);
+    let _ = app.update(Message::UrlChanged("https://example.test/file.zip".into()));
+    let draft = app.draft.as_ref().unwrap();
+    assert!(draft.configured_destination);
+    assert!(draft.destination().unwrap().explicit_file().is_none());
+    std::fs::remove_dir(&folder).unwrap();
+    assert!(app.draft.as_ref().unwrap().destination().is_none());
+    let _ = app.update(Message::Start);
+    assert!(app.entries.is_empty() && app.picker.is_some());
+}
+
+#[test]
+fn clipboard_setting_applies_immediately_and_is_persisted() {
+    let root = std::env::temp_dir().join(format!(
+        "radiance-settings-clipboard-{}",
+        std::process::id()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+    assert!(app.preferences.clipboard_autofill);
+    let _ = app.update(Message::Preferences);
+    let _ = app.update(Message::SettingsPage(SettingsPage::Downloads));
+    let _ = app.update(Message::SettingsClipboardAutofill(false));
+    assert!(!Preferences::load(&profile).unwrap().clipboard_autofill);
+    let _ = app.update(Message::CloseAdd);
+    assert_eq!(app.update(Message::ShowAdd).units(), 1); // Focus only.
+    assert!(app.draft.as_ref().unwrap().clipboard_request.is_none());
+    let _ = app.update(Message::CloseAdd);
+    let _ = app.update(Message::Preferences);
+    let _ = app.update(Message::SettingsClipboardAutofill(true));
+    assert!(Preferences::load(&profile).unwrap().clipboard_autofill);
+    let _ = app.update(Message::CloseAdd);
+    assert_eq!(app.update(Message::ShowAdd).units(), 2);
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn history_actions_do_not_target_a_filtered_out_download() {
     let mut app = App::with_profile(Engine::Real, None);
     let id = DownloadId(42);
@@ -218,6 +335,74 @@ fn pause_without_checkpoint_restarts_the_same_row_from_zero() {
     assert_eq!(app.entries[0].transfer.progress().received(), 0);
     assert!(app.entries[0].telemetry.restarted);
     assert!(app.active());
+}
+
+#[test]
+fn quota_warning_does_not_stop_and_reaching_it_keeps_the_checkpoint() {
+    let mut app = App::with_profile(Engine::Real, None);
+    app.preferences.quota_enabled = true;
+    app.preferences.quota_warn = true;
+    let id = DownloadId(655);
+    let now = SystemTime::UNIX_EPOCH;
+    let mut transfer = Download::new(id);
+    transfer.command(Command::Start, now).unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    transfer
+        .event(
+            Event::Progress {
+                attempt,
+                received: 45,
+                total: Some(100),
+            },
+            now,
+        )
+        .unwrap();
+    app.entries.push(test_entry(transfer, None));
+    app.selected = Some(id);
+    let _ = app.update(Message::Transfer(id, attempt, Notice::Recoverable));
+    let _ = app.update(Message::Transfer(id, attempt, Notice::Checkpoint(45)));
+    app.connection
+        .restore_quota(Some(radiance_desktop::QuotaSnapshot {
+            started_at: SystemTime::now(),
+            bytes: 180_000_000,
+            warned: true,
+        }));
+    let _ = app.update(Message::Transfer(id, attempt, Notice::QuotaWarning));
+    assert!(app.active());
+    assert_eq!(
+        app.entries[0].telemetry.diagnostic,
+        Some(Diagnostic::QuotaWarning)
+    );
+
+    // A queued warning may be older than the configured limit.
+    app.preferences.quota_mb = 300;
+    app.configure_connection();
+    let _ = app.update(Message::Transfer(id, attempt, Notice::QuotaWarning));
+    assert_ne!(
+        app.entries[0].telemetry.diagnostic,
+        Some(Diagnostic::QuotaWarning)
+    );
+    app.preferences.quota_mb = 200;
+    app.configure_connection();
+
+    let _ = app.update(Message::Transfer(id, attempt, Notice::QuotaReached));
+    assert_eq!(
+        app.entries[0].transfer.state(),
+        State::Paused(PauseReason::User)
+    );
+    assert_eq!(
+        app.entries[0].telemetry.diagnostic,
+        Some(Diagnostic::QuotaReached)
+    );
+    assert_eq!(app.entries[0].telemetry.checkpoint, Some(45));
+    assert!(app.retry_at.is_none() && app.retry_request.is_none());
+    assert!(app.can_resume());
+
+    let _ = app.update(Message::Transfer(id, attempt, Notice::QuotaWarning));
+    assert_eq!(
+        app.entries[0].telemetry.diagnostic,
+        Some(Diagnostic::QuotaReached)
+    );
 }
 
 #[test]

@@ -1,7 +1,143 @@
 use super::*;
+use std::sync::atomic::AtomicU64;
+
+static NEXT_DESTINATION_PROBE: AtomicU64 = AtomicU64::new(1);
+
+pub(super) struct DestinationProbe {
+    epoch: u64,
+    path: PathBuf,
+    is_dir: Option<bool>,
+}
+
+pub(crate) struct DraftPreview<'a> {
+    pub category: Category,
+    pub destination: Option<DraftDestination<'a>>,
+    pub can_submit: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DraftDestination<'a> {
+    Folder,
+    File(&'a Path),
+}
+
+impl<'a> DraftDestination<'a> {
+    pub(crate) fn is_folder(self) -> bool {
+        matches!(self, Self::Folder)
+    }
+
+    pub(crate) fn explicit_file(self) -> Option<&'a Path> {
+        match self {
+            Self::File(path) => Some(path),
+            Self::Folder => None,
+        }
+    }
+}
+
+fn absolute_destination(text: &str) -> Option<&Path> {
+    let path = Path::new(text);
+    (path.is_absolute() && !text.contains('\0')).then_some(path)
+}
+
+impl Draft {
+    pub(crate) fn preview(
+        &self,
+        preferences: &Preferences,
+        fallback: Option<Category>,
+    ) -> DraftPreview<'_> {
+        let name = crate::profile::sources::source_name(self.url.trim());
+        let destination = name.as_ref().and_then(|_| {
+            let path = absolute_destination(&self.destination)?;
+            let is_dir = self.destination_probe.as_ref().and_then(|probe| {
+                // Compare spelling, not Path equality (which ignores a trailing slash).
+                (probe.path.as_os_str() == path.as_os_str())
+                    .then_some(probe.is_dir)
+                    .flatten()
+            });
+            if self.configured_destination || is_dir == Some(true) {
+                Some(DraftDestination::Folder)
+            } else {
+                let last = self.destination.rsplit('/').next()?;
+                (!matches!(last, "" | "." | "..") && path.file_name().is_some())
+                    .then_some(DraftDestination::File(path))
+            }
+        });
+        let category = self
+            .category
+            .or_else(|| {
+                let path = match destination {
+                    Some(DraftDestination::File(path)) => Some(path),
+                    _ => name.as_deref().map(Path::new),
+                }?;
+                Some(preferences.classify(path))
+            })
+            .or(fallback)
+            .unwrap_or(preferences.default);
+        DraftPreview {
+            category,
+            destination,
+            can_submit: name.is_some()
+                && self.valid_description()
+                && (self.destination.is_empty() || destination.is_some()),
+        }
+    }
+}
 
 impl App {
+    pub(super) fn refresh_draft_destination_preview(&mut self) -> Task<Message> {
+        let Some(draft) = &mut self.draft else {
+            return Task::none();
+        };
+        let Some(path) = absolute_destination(&draft.destination).filter(|_| draft.valid_url())
+        else {
+            return Task::none();
+        };
+        // At most one in-flight stat per draft. While it runs, edits collapse to
+        // the latest path instead of scheduling work for every keystroke.
+        if draft.destination_probe.as_ref().is_some_and(|probe| {
+            probe.is_dir.is_none() || probe.path.as_os_str() == path.as_os_str()
+        }) {
+            return Task::none();
+        }
+        let path = path.to_owned();
+        let epoch = NEXT_DESTINATION_PROBE.fetch_add(1, Ordering::Relaxed);
+        draft.destination_probe = Some(DestinationProbe {
+            epoch,
+            path: path.clone(),
+            is_dir: None,
+        });
+        let (sender, receiver) = iced::futures::channel::oneshot::channel();
+        let _ = std::thread::Builder::new()
+            .name("radiance-destination-preview".into())
+            .spawn(move || {
+                let _ = sender.send(path.is_dir());
+            });
+        Task::perform(receiver, move |result| {
+            Message::DraftDestinationProbed(epoch, result.unwrap_or(false))
+        })
+    }
+
+    pub(super) fn finish_draft_destination_probe(
+        &mut self,
+        epoch: u64,
+        is_dir: bool,
+    ) -> Task<Message> {
+        let Some(probe) = self
+            .draft
+            .as_mut()
+            .and_then(|draft| draft.destination_probe.as_mut())
+            .filter(|probe| probe.epoch == epoch && probe.is_dir.is_none())
+        else {
+            return Task::none();
+        };
+        probe.is_dir = Some(is_dir);
+        self.refresh_draft_destination_preview()
+    }
+
     pub(super) fn open_picker(&mut self, purpose: Purpose) -> Task<Message> {
+        if let Some(draft) = &mut self.draft {
+            draft.clipboard_request = None;
+        }
         let home = std::env::home_dir()
             .filter(|path| path.is_absolute())
             .unwrap_or_else(|| PathBuf::from("/"));
@@ -25,7 +161,13 @@ impl App {
         } else {
             self.draft
                 .as_ref()
-                .and_then(|draft| picker_destination_folder(&draft.destination))
+                .and_then(|draft| {
+                    if draft.configured_destination {
+                        let folder = Path::new(&draft.destination);
+                        return folder.is_dir().then_some(folder);
+                    }
+                    picker_destination_folder(&draft.destination)
+                })
                 .or_else(|| self.preferences.remembered_folder())
         };
         let (picker, task) =
@@ -73,6 +215,7 @@ impl App {
             }
             Purpose::Destination | Purpose::Save { .. } => {
                 if let Some(draft) = &mut self.draft {
+                    draft.configured_destination = false;
                     draft.destination = path;
                     draft.destination_user_set = true;
                     self.remember_destination(&folder, true, None);
@@ -82,7 +225,7 @@ impl App {
                 }
             }
         }
-        Task::none()
+        self.refresh_draft_destination_preview()
     }
 
     pub(super) fn note_folder(&mut self, folder: PathBuf) {
@@ -153,5 +296,49 @@ pub(super) fn refresh_draft_folder(
                 .map(|name| preferences.classify(Path::new(&name)))
         });
         draft.destination = preferences.target(inferred.or(fallback));
+        draft.configured_destination = !draft.destination.is_empty();
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn preview_uses_the_matching_probe_and_keeps_submit_authoritative() {
+        let mut draft = Draft {
+            url: "https://example.test/object.zip".into(),
+            destination: "/tmp/".into(),
+            ..Draft::default()
+        };
+        let preferences = Preferences::default();
+        // No metadata lookup in the view: unknown directory syntax stays pending.
+        assert!(!draft.preview(&preferences, None).can_submit);
+        assert!(draft.can_submit());
+        draft.destination_probe = Some(DestinationProbe {
+            epoch: 1,
+            path: draft.destination.clone().into(),
+            is_dir: Some(true),
+        });
+        let preview = draft.preview(&preferences, None);
+        assert!(preview.can_submit);
+        assert_eq!(preview.destination, Some(DraftDestination::Folder));
+        draft.description = String::from("A description does not invalidate the destination");
+        assert_eq!(
+            draft.preview(&preferences, None).destination,
+            Some(DraftDestination::Folder)
+        );
+        draft.destination = "/tmp".into();
+        assert_eq!(
+            draft.preview(&preferences, None).destination,
+            Some(DraftDestination::File(Path::new("/tmp")))
+        );
+        draft.destination = "/tmp/saved.mp3".into();
+        assert_eq!(
+            draft.preview(&preferences, None).destination,
+            Some(DraftDestination::File(Path::new("/tmp/saved.mp3")))
+        );
+        draft.url = "ftp://example.test/file.zip".into();
+        assert!(!draft.preview(&preferences, None).can_submit);
     }
 }

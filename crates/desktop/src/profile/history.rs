@@ -276,6 +276,8 @@ fn encode_diagnostic(diagnostic: Diagnostic) -> String {
         Diagnostic::SourceChanged => "source-changed".into(),
         Diagnostic::InvalidResponse => "invalid-response".into(),
         Diagnostic::Storage => "storage".into(),
+        Diagnostic::QuotaWarning => "-".into(),
+        Diagnostic::QuotaReached => "quota-reached".into(),
     }
 }
 
@@ -287,6 +289,7 @@ fn decode_diagnostic(raw: &str) -> Option<Diagnostic> {
         "source-changed" => Diagnostic::SourceChanged,
         "invalid-response" => Diagnostic::InvalidResponse,
         "storage" => Diagnostic::Storage,
+        "quota-reached" => Diagnostic::QuotaReached,
         http => Diagnostic::HttpStatus(
             http.strip_prefix("http:")?
                 .parse::<u16>()

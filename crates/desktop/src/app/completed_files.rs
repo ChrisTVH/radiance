@@ -1,8 +1,9 @@
-use super::{App, DownloadId, Engine, Entry, HashMap, Message, Path, PathBuf, State, Task};
-use iced::futures::channel::oneshot;
+use super::{App, DownloadId, Engine, Entry, HashMap, Message, Path, PathBuf, State};
+use iced::Subscription;
+use iced::futures::{StreamExt, channel::oneshot, stream};
 use std::{fs, io::ErrorKind};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Availability {
     Present,
     Missing,
@@ -28,49 +29,70 @@ fn completed_path(entry: &Entry) -> Option<&Path> {
         .filter(|path| path.is_absolute())
 }
 
-impl App {
-    pub(super) fn has_completed_paths(&self) -> bool {
-        self.engine == Engine::Real
-            && self
-                .entries
-                .iter()
-                .any(|entry| completed_path(entry).is_some())
-    }
+#[derive(Clone, Debug, Hash)]
+struct CompletedWatch {
+    /// Opening a completed download also requests a fresh check.
+    opened: Option<DownloadId>,
+    paths: Vec<(DownloadId, PathBuf, Availability)>,
+}
 
-    pub(crate) fn check_completed_files(&mut self) -> Task<Message> {
-        if self.checking_completed_files || !self.has_completed_paths() {
-            return Task::none();
+fn revised_availability(paths: &[(DownloadId, PathBuf, Availability)]) -> CheckResults {
+    paths
+        .iter()
+        .filter_map(|(id, path, previous)| {
+            let actual = inspect(path);
+            (actual != *previous).then(|| (*id, path.clone(), actual))
+        })
+        .collect()
+}
+
+async fn scan(watch: CompletedWatch) -> Option<Message> {
+    let (sender, receiver) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("radiance-check-completed".into())
+        .spawn(move || {
+            let _ = sender.send(revised_availability(&watch.paths));
+        })
+        .ok()?;
+    let changes = receiver.await.ok()?;
+    (!changes.is_empty()).then_some(Message::CompletedFilesChecked(Some(changes)))
+}
+
+impl App {
+    pub(super) fn completed_file_monitor(&self) -> Subscription<Message> {
+        if self.engine != Engine::Real {
+            return Subscription::none();
         }
-        let paths: Vec<_> = self
+        let paths = self
             .entries
             .iter()
-            .filter_map(|entry| Some((entry.transfer.id(), completed_path(entry)?.to_owned())))
-            .collect();
-        let (sender, receiver) = oneshot::channel();
-        self.checking_completed_files = std::thread::Builder::new()
-            .name("radiance-check-completed".into())
-            .spawn(move || {
-                let results = paths
-                    .into_iter()
-                    .map(|(id, path)| {
-                        let status = inspect(&path);
-                        (id, path, status)
-                    })
-                    .collect();
-                let _ = sender.send(results);
+            .filter_map(|entry| {
+                let id = entry.transfer.id();
+                let path = completed_path(entry)?;
+                let previous = self
+                    .completed_files
+                    .get(&id)
+                    .filter(|(previous, _)| previous == path)
+                    .map_or(Availability::Present, |(_, status)| *status);
+                Some((id, path.to_owned(), previous))
             })
-            .is_ok();
-        if !self.checking_completed_files {
-            return Task::none();
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            return Subscription::none();
         }
-        Task::perform(
-            async move { receiver.await.ok() },
-            Message::CompletedFilesChecked,
-        )
+
+        let opened = self
+            .showing_progress
+            .filter(|id| paths.iter().any(|(item, _, _)| item == id));
+        Subscription::run_with(CompletedWatch { opened, paths }, |watch| {
+            let watch = watch.clone();
+            stream::once(async {})
+                .chain(super::message::clock_ticks(std::time::Duration::from_secs(5)).map(|_| ()))
+                .filter_map(move |_| scan(watch.clone()))
+        })
     }
 
     pub(super) fn completed_files_checked(&mut self, results: Option<CheckResults>) {
-        self.checking_completed_files = false;
         let Some(results) = results else { return };
         let current: HashMap<_, _> = self
             .entries
@@ -135,12 +157,18 @@ mod tests {
         });
 
         fs::write(&target, b"0123456789").unwrap();
+        assert!(revised_availability(&[(id, target.clone(), Availability::Present)]).is_empty());
         app.completed_files_checked(Some(vec![(id, target.clone(), inspect(&target))]));
         assert_eq!(app.completed_file_warning(&app.entries[0]), None);
         assert_eq!(inspect(&target.join("child")), Availability::Unavailable);
 
         let moved = folder.join("moved.zip");
         fs::rename(&target, &moved).unwrap();
+        assert_eq!(
+            revised_availability(&[(id, target.clone(), Availability::Present)]),
+            vec![(id, target.clone(), Availability::Missing)]
+        );
+        assert!(revised_availability(&[(id, target.clone(), Availability::Missing)]).is_empty());
         app.completed_files_checked(Some(vec![(id, target.clone(), inspect(&target))]));
         let missing = Some("Archivo no encontrado (movido o eliminado)");
         assert_eq!(app.completed_file_warning(&app.entries[0]), missing);

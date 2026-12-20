@@ -53,7 +53,7 @@ pub enum Notice {
     Recoverable,
     Connections(u8),
     ConnectionProgress(ConnectionProgress),
-    NetworkProgress(u64),
+    NetworkProgress { received: u64, sampled_at: Instant },
     VerifiedNewLink,
     VerifyingPrefix { matched: u64, total: u64 },
     Restarted,
@@ -62,6 +62,8 @@ pub enum Notice {
     Diagnostic(Diagnostic),
     RetainedPartial(PathBuf),
     Paused,
+    QuotaWarning,
+    QuotaReached,
     Event(Event),
 }
 
@@ -79,7 +81,25 @@ impl NoticeBatcher {
 
     pub fn push(&mut self, notice: Notice, now: Instant) -> Option<Vec<Notice>> {
         let sampled = is_visual_sample(&notice);
-        self.pending.push(notice);
+        // A prefix percentage is display-only. Retain the last sample of a
+        // contiguous run for the same total, without crossing control notices.
+        if let (
+            Some(Notice::VerifyingPrefix {
+                matched: old,
+                total,
+            }),
+            Notice::VerifyingPrefix {
+                matched,
+                total: next_total,
+            },
+        ) = (self.pending.last_mut(), &notice)
+            && total == next_total
+            && *old <= *matched
+        {
+            *old = *matched;
+        } else {
+            self.pending.push(notice);
+        }
         if !sampled
             || self.pending.len() >= Self::MAX_PENDING
             || self
@@ -107,7 +127,7 @@ fn is_visual_sample(notice: &Notice) -> bool {
     matches!(
         notice,
         Notice::ConnectionProgress(_)
-            | Notice::NetworkProgress(_)
+            | Notice::NetworkProgress { .. }
             | Notice::Checkpoint(_)
             | Notice::Event(Event::Progress { .. })
             | Notice::VerifyingPrefix { .. }
@@ -138,6 +158,7 @@ impl Engine {
                 notify(match update {
                     TransferUpdate::Destination(path) => Notice::Destination(path.to_owned()),
                     TransferUpdate::Recoverable => Notice::Recoverable,
+                    TransferUpdate::QuotaWarning(_) => Notice::QuotaWarning,
                     TransferUpdate::Restarted => Notice::Restarted,
                     TransferUpdate::VerifiedNewLink => Notice::VerifiedNewLink,
                     TransferUpdate::VerifyingPrefix { matched, total } => {
@@ -147,7 +168,10 @@ impl Engine {
                     TransferUpdate::ConnectionProgress(progress) => {
                         Notice::ConnectionProgress(progress)
                     }
-                    TransferUpdate::NetworkProgress(received) => Notice::NetworkProgress(received),
+                    TransferUpdate::NetworkProgress(received) => Notice::NetworkProgress {
+                        received,
+                        sampled_at: Instant::now(),
+                    },
                     TransferUpdate::DurableOffset { received, total } => {
                         Notice::DurableOffset { received, total }
                     }
@@ -219,6 +243,10 @@ impl Engine {
                 if error.kind() == io::ErrorKind::ConnectionAborted && stop.load(Ordering::Relaxed)
                 {
                     notify(Notice::Paused);
+                    return;
+                }
+                if radiance_desktop::is_quota_error(&error) {
+                    notify(Notice::QuotaReached);
                     return;
                 }
                 let reason = failure(&error);
@@ -350,20 +378,18 @@ mod tests {
     fn batching_keeps_visual_samples_in_order_and_never_delays_control_notices() {
         let mut batcher = NoticeBatcher::default();
         let start = Instant::now();
+        let network = |received| Notice::NetworkProgress {
+            received,
+            sampled_at: start + Duration::from_millis(received),
+        };
         assert!(matches!(
-            batcher
-                .push(Notice::NetworkProgress(1), start)
-                .unwrap()
-                .as_slice(),
-            [Notice::NetworkProgress(1)]
+            batcher.push(network(1), start).unwrap().as_slice(),
+            [Notice::NetworkProgress { received: 1, .. }]
         ));
         for bytes in 2..=16 {
             assert!(
                 batcher
-                    .push(
-                        Notice::NetworkProgress(bytes),
-                        start + Duration::from_millis(bytes)
-                    )
+                    .push(network(bytes), start + Duration::from_millis(bytes))
                     .is_none()
             );
         }
@@ -372,16 +398,49 @@ mod tests {
             .unwrap();
         assert_eq!(update.len(), 16);
         for (notice, bytes) in update.iter().take(15).zip(2..=16) {
-            assert!(matches!(notice, Notice::NetworkProgress(value) if *value == bytes));
+            assert!(
+                matches!(notice, Notice::NetworkProgress { received, sampled_at }
+                if *received == bytes && *sampled_at == start + Duration::from_millis(bytes))
+            );
         }
         assert!(matches!(update.last(), Some(Notice::Checkpoint(16))));
         let now = start + NoticeBatcher::INTERVAL;
-        assert!(batcher.push(Notice::NetworkProgress(17), now).is_none());
+        assert!(batcher.push(network(17), now).is_none());
         assert!(matches!(
             batcher.push(Notice::Paused, now).unwrap().as_slice(),
-            [Notice::NetworkProgress(17), Notice::Paused]
+            [Notice::NetworkProgress { received: 17, .. }, Notice::Paused]
         ));
         assert!(batcher.flush(now).is_none());
+    }
+
+    #[test]
+    fn prefix_batches_keep_only_the_latest_adjacent_sample_without_delaying_control() {
+        let mut batcher = NoticeBatcher::default();
+        let start = Instant::now();
+        let prefix = |matched, total| Notice::VerifyingPrefix { matched, total };
+        assert!(batcher.push(prefix(1, 200), start).is_some());
+        let tick = start + Duration::from_millis(10);
+        for matched in [2, 3, 10] {
+            assert!(batcher.push(prefix(matched, 200), tick).is_none());
+        }
+        assert!(batcher.push(prefix(11, 300), tick).is_none());
+        assert!(matches!(
+            batcher
+                .push(Notice::VerifiedNewLink, tick)
+                .unwrap()
+                .as_slice(),
+            [
+                Notice::VerifyingPrefix {
+                    matched: 10,
+                    total: 200
+                },
+                Notice::VerifyingPrefix {
+                    matched: 11,
+                    total: 300
+                },
+                Notice::VerifiedNewLink,
+            ]
+        ));
     }
 
     #[test]

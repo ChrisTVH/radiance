@@ -9,6 +9,7 @@ impl App {
         // block an independent edit or persist an invalid setting.
         let mut updated = self.preferences.clone();
         change(&mut editor.values, editor.active);
+        editor.refresh_validation();
         change(&mut updated, editor.active);
         if !updated.valid() {
             return;
@@ -52,5 +53,6 @@ impl App {
         if editor.values == self.preferences {
             editor.write_error = false;
         }
+        self.configure_connection();
     }
 }

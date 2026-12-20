@@ -1,6 +1,7 @@
 mod actions;
 pub(crate) mod completed_files;
 mod destination;
+mod history_projection;
 mod message;
 mod restore;
 mod settings;
@@ -27,13 +28,14 @@ use radiance_core::download::{
     AttemptId, Command, Download, DownloadId, Event, Failure, PauseReason, State,
 };
 use radiance_desktop::{
-    ConnectionLimit, Destination,
+    ConnectionControl, ConnectionLimit, ConnectionLimits, Destination,
     i18n::{ByteUnits, Language},
     resolve_destination,
     resume::Profile,
     theme::Appearance,
 };
 use std::{
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fmt,
     path::{Path, PathBuf},
@@ -85,26 +87,6 @@ impl SortColumn {
         Some(Self::LastAttempt),
         Some(Self::Description),
     ];
-
-    pub fn compare(self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
-        let cmp_text = |a: &str, b: &str| a.to_lowercase().cmp(&b.to_lowercase());
-        match self {
-            Self::Name => cmp_text(&a.name, &b.name),
-            Self::Type => {
-                let order = |category| Category::ALL.iter().position(|value| *value == category);
-                order(a.category).cmp(&order(b.category))
-            }
-            Self::Size => a
-                .transfer
-                .progress()
-                .total()
-                .cmp(&b.transfer.progress().total()),
-            Self::Status => status_rank(a.transfer.state()).cmp(&status_rank(b.transfer.state())),
-            Self::LastAttempt => a.transfer.last_attempt().cmp(&b.transfer.last_attempt()),
-            Self::Description => cmp_text(&a.description, &b.description),
-        }
-        .then_with(|| a.transfer.id().0.cmp(&b.transfer.id().0))
-    }
 }
 
 fn status_rank(state: State) -> u8 {
@@ -137,34 +119,23 @@ pub struct Draft {
     pub category: Option<Category>,
     pub destination_user_set: bool,
     pub remember_category_folder: bool,
+    destination_probe: Option<destination::DestinationProbe>,
+    clipboard_request: Option<u64>,
+    configured_destination: bool,
 }
 
 impl Draft {
     pub fn destination(&self) -> Option<Destination> {
+        // Paths taken from category/remembered-folder settings are always
+        // directory choices, even if they vanish before the user clicks Start.
+        if self.configured_destination && !self.destination.ends_with('/') {
+            return resolve_destination(&self.url, &format!("{}/", self.destination));
+        }
         resolve_destination(&self.url, &self.destination)
     }
 
     pub fn valid_url(&self) -> bool {
         crate::profile::sources::valid_url(self.url.trim())
-    }
-
-    pub fn preview_category(
-        &self,
-        preferences: &Preferences,
-        fallback: Option<Category>,
-    ) -> Category {
-        self.category
-            .or_else(|| {
-                self.destination()
-                    .map(|choice| preferences.classify(&choice.preview()))
-            })
-            .or_else(|| {
-                radiance_http::suggested_filename(self.url.trim())
-                    .ok()
-                    .map(|name| preferences.classify(Path::new(&name)))
-            })
-            .or(fallback)
-            .unwrap_or(preferences.default)
     }
 
     pub fn valid_description(&self) -> bool {
@@ -174,7 +145,9 @@ impl Draft {
     pub fn can_submit(&self) -> bool {
         self.valid_description()
             && self.valid_url()
-            && (self.destination.is_empty() || self.destination().is_some())
+            && (self.destination.is_empty()
+                || self.configured_destination
+                || self.destination().is_some())
     }
 }
 
@@ -218,8 +191,11 @@ pub struct App {
     pub picker: Option<Picker>,
     chosen_folders: Vec<PathBuf>,
     pub preferences: Preferences,
+    connection: ConnectionControl,
     pub query: String,
-    pub history_scroll_y: f32,
+    pub history_scroll_y: Cell<f32>,
+    history_projection: RefCell<history_projection::HistoryProjection>,
+    pub(crate) history_labels: RefCell<crate::ui::views::HistoryLabels>,
     pub sort: SortColumn,
     pub descending: bool,
     profile: Option<Profile>,
@@ -233,7 +209,6 @@ pub struct App {
     resuming_attempt: Option<DownloadId>,
     sources: HashMap<DownloadId, String>,
     completed_files: HashMap<DownloadId, (PathBuf, completed_files::Availability)>,
-    checking_completed_files: bool,
     next_id: u64,
 }
 
@@ -298,22 +273,16 @@ impl App {
                 || entry.description.to_lowercase().contains(query))
     }
 
+    pub(crate) fn history_order(&self) -> Arc<[usize]> {
+        self.history_projection.borrow_mut().order(self)
+    }
+
+    #[cfg(test)]
     pub fn visible_entries(&self) -> Vec<&Entry> {
-        let query = self.query.trim().to_lowercase();
-        let mut rows: Vec<_> = self
-            .entries
+        self.history_order()
             .iter()
-            .filter(|entry| self.matches_history(entry, &query))
-            .collect();
-        rows.sort_by(|a, b| {
-            let order = self.sort.compare(a, b);
-            if self.descending {
-                order.reverse()
-            } else {
-                order
-            }
-        });
-        rows
+            .map(|&index| &self.entries[index])
+            .collect()
     }
 
     pub fn can_pause(&self) -> bool {
@@ -338,6 +307,39 @@ impl App {
         self.requested_stop == Some((id, PauseReason::Cancelled))
     }
 
+    pub(crate) fn connection_notice(&self) -> Option<Diagnostic> {
+        let entry = self
+            .worker
+            .as_ref()
+            .and_then(|(id, _)| self.entries.iter().find(|entry| entry.transfer.id() == *id))
+            .or_else(|| self.selected_entry())?;
+        entry.telemetry.diagnostic.filter(|&diagnostic| {
+            diagnostic != Diagnostic::QuotaWarning || self.quota_warning_applies()
+        })
+    }
+
+    pub(crate) fn quota_warning_applies(&self) -> bool {
+        let limits = connection_limits(&self.preferences);
+        limits.warn
+            && limits.quota_bytes.is_some_and(|limit| {
+                self.connection
+                    .quota_snapshot()
+                    .is_some_and(|quota| quota.bytes >= limit - limit / 10)
+            })
+    }
+
+    fn configure_connection(&mut self) {
+        self.connection
+            .configure(connection_limits(&self.preferences));
+        if !self.quota_warning_applies() {
+            for entry in &mut self.entries {
+                if entry.telemetry.diagnostic == Some(Diagnostic::QuotaWarning) {
+                    entry.telemetry.diagnostic = None;
+                }
+            }
+        }
+    }
+
     pub fn has_checkpoint(&self, id: DownloadId) -> bool {
         self.recoverable.contains(&id)
     }
@@ -356,6 +358,19 @@ impl App {
             && self
                 .selected_entry()
                 .is_some_and(|entry| is_manually_resumable(entry.transfer.state()))
+    }
+}
+
+fn connection_limits(preferences: &Preferences) -> ConnectionLimits {
+    ConnectionLimits {
+        bytes_per_second: preferences
+            .speed_limit_enabled
+            .then(|| u64::from(preferences.speed_limit_kbps) * 1_000),
+        quota_bytes: preferences
+            .quota_enabled
+            .then(|| u64::from(preferences.quota_mb) * 1_000_000),
+        quota_period: Duration::from_secs(u64::from(preferences.quota_hours) * 3_600),
+        warn: preferences.quota_warn,
     }
 }
 

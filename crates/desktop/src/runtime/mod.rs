@@ -12,4 +12,6 @@ pub enum Diagnostic {
     SourceChanged,
     InvalidResponse,
     Storage,
+    QuotaWarning,
+    QuotaReached,
 }

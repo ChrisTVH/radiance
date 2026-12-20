@@ -16,6 +16,11 @@ impl App {
             .as_ref()
             .and_then(Preferences::load)
             .unwrap_or_default();
+        let connection = ConnectionControl::default();
+        connection.configure(connection_limits(&preferences));
+        if let Some(profile) = &profile {
+            connection.restore_quota(crate::profile::quota::load(profile));
+        }
         let mut recoverable = HashSet::new();
         let mut entries = Vec::new();
         let mut records: HashMap<_, _> = profile
@@ -160,8 +165,11 @@ impl App {
             picker: None,
             chosen_folders: Vec::new(),
             preferences,
+            connection,
             query: String::new(),
-            history_scroll_y: 0.0,
+            history_scroll_y: Cell::default(),
+            history_projection: RefCell::default(),
+            history_labels: RefCell::default(),
             sort: SortColumn::default(),
             descending: true,
             profile,
@@ -175,7 +183,6 @@ impl App {
             resuming_attempt: None,
             sources: HashMap::new(),
             completed_files: HashMap::new(),
-            checking_completed_files: false,
             next_id,
         }
     }

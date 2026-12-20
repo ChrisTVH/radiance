@@ -75,19 +75,19 @@ impl Telemetry {
     }
 
     pub(crate) fn display_lanes(&self) -> [Option<LaneSample>; MAX_CONNECTIONS] {
-        std::array::from_fn(|slot| {
-            let current = self
-                .lanes
-                .iter()
-                .find(|lane| usize::from(lane.index) == slot + 1);
-            current
-                .copied()
-                .or(self.previous_lanes[slot])
-                .map(|progress| LaneSample {
-                    progress,
-                    previous_attempt: current.is_none(),
-                })
-        })
+        let mut shown = self.previous_lanes.map(|sample| {
+            sample.map(|progress| LaneSample {
+                progress,
+                previous_attempt: true,
+            })
+        });
+        for &progress in &self.lanes {
+            shown[usize::from(progress.index - 1)] = Some(LaneSample {
+                progress,
+                previous_attempt: false,
+            });
+        }
+        shown
     }
 
     pub fn note_lane(&mut self, next: ConnectionProgress) {
@@ -131,6 +131,11 @@ impl Telemetry {
             || self.network_received.is_some_and(|old| received <= old)
         {
             return;
+        }
+        if self.network_received.is_none() {
+            // Written-byte fallback samples are timestamped on the UI thread.
+            // Start a fresh estimate on the producer's network timeline.
+            self.samples.clear();
         }
         self.network_received = Some(received);
         self.sample(now, received);
@@ -179,6 +184,11 @@ impl Telemetry {
         u64::try_from(u128::from(delta) * 1_000_000_000 / elapsed.as_nanos())
             .ok()
             .filter(|&value| value > 0)
+    }
+
+    pub(crate) fn speed_expires_at(&self, now: Instant) -> Option<Instant> {
+        self.speed(now)?;
+        self.samples.back()?.0.checked_add(WINDOW)
     }
 
     pub fn estimates(
@@ -328,6 +338,22 @@ mod tests {
         assert_eq!(telemetry.display_received(12, false), 12);
         telemetry.start_attempt();
         assert_eq!(telemetry.display_received(10, true), 10);
+    }
+
+    #[test]
+    fn producer_samples_replace_the_written_byte_estimate() {
+        let start = Instant::now();
+        let second = start + Duration::from_millis(500);
+        let delivery = start + Duration::from_secs(1);
+        let mut metrics = Telemetry::restored(Some(10), None);
+        metrics.sample(delivery, 10);
+
+        metrics.note_network(start, 14, Some(25));
+        metrics.note_network(second, 18, Some(25));
+        assert_eq!(metrics.speed(delivery), Some(8));
+        assert_eq!(metrics.speed_expires_at(delivery), Some(second + WINDOW));
+        assert_eq!(metrics.speed_expires_at(second + WINDOW), None);
+        assert_eq!(metrics.checkpoint, Some(10));
     }
 
     #[test]

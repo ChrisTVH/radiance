@@ -1,18 +1,22 @@
 mod history;
-pub(crate) use history::{HISTORY_SCROLL, cells};
+pub(crate) use history::{HISTORY_SCROLL, HistoryLabels, cells};
 
 use crate::{
     app::{App, Message, StatusFilter},
     color,
     profile::formats::Category,
     ui::components::{animation_frames, hatched_rule},
-    ui::{dialogs, presentation::transfer::progress_snapshot},
+    ui::{
+        dialogs,
+        presentation::transfer::{progress_snapshot, quota_label},
+    },
 };
 use iced::{
     Alignment, Element, Font, Length, Pixels, Theme,
     font::Weight,
     widget::{
-        Button, Space, Text, button, column, container, opaque, row, rule, scrollable, stack, text,
+        Button, Space, Text, button, column, container, opaque, responsive, row, rule, scrollable,
+        stack, text,
     },
 };
 use radiance_desktop::{
@@ -105,18 +109,32 @@ pub fn view(app: &App) -> Element<'_, Message> {
     stack([content, animation_frames(app.appearance.animating())]).into()
 }
 
-fn download_view<'a>(
+fn download_toolbar<'a>(
     app: &'a App,
     catalog: &'static Catalog,
     colors: Colors,
+    compact: bool,
 ) -> Element<'a, Message> {
-    let toolbar = row![
+    let brand = row![
         text("Radiance")
             .font(HEADING)
             .size(42)
             .line_height(Pixels(52.0))
             .color(color(colors.text)),
-        Space::new().width(Length::Fill),
+        container(
+            text(radiance_http::BUILD_VERSION)
+                .size(13)
+                .line_height(Pixels(16.0))
+                .color(color(colors.muted)),
+        )
+        .padding(iced::Padding {
+            bottom: 7.0,
+            ..iced::Padding::ZERO
+        }),
+    ]
+    .spacing(9)
+    .align_y(Alignment::End);
+    let actions = [
         action(catalog.pause, colors, false)
             .on_press_maybe(app.can_pause().then_some(Message::Pause)),
         action(catalog.resume, colors, false)
@@ -128,31 +146,60 @@ fn download_view<'a>(
                 "Delete"
             },
             colors,
-            false
+            false,
         )
         .on_press_maybe(app.can_delete().then_some(Message::ShowDelete)),
         action(catalog.properties, colors, false).on_press_maybe(
-            (!app.has_modal() && app.selected_entry().is_some()).then_some(Message::ShowProperties)
+            (!app.has_modal() && app.selected_entry().is_some()).then_some(Message::ShowProperties),
         ),
         action(catalog.add_url, colors, true)
             .on_press_maybe((!app.active() && !app.has_modal()).then_some(Message::ShowAdd)),
     ]
-    .spacing(16)
-    .align_y(Alignment::Center);
+    .map(Element::from);
+    if compact {
+        column![brand, row(actions).spacing(4).wrap().vertical_spacing(2)]
+            .spacing(3)
+            .into()
+    } else {
+        row![brand, Space::new().width(Length::Fill)]
+            .extend(actions)
+            .spacing(16)
+            .align_y(Alignment::Center)
+            .into()
+    }
+}
 
+fn download_view<'a>(
+    app: &'a App,
+    catalog: &'static Catalog,
+    colors: Colors,
+) -> Element<'a, Message> {
+    // Keep the full version and each action clickable in narrow windows.
+    let toolbar =
+        responsive(move |size| download_toolbar(app, catalog, colors, size.width < 780.0))
+            .height(Length::Shrink);
     let content = column![toolbar, hatched_rule(colors)].spacing(16);
 
+    let quota_notice = app
+        .connection_notice()
+        .and_then(|value| quota_label(value, app.language));
     let footer = row![
-        text(if app.engine != crate::runtime::worker::Engine::Real {
-            catalog.demo_session
-        } else if app.history_is_local() {
-            catalog.local_history
-        } else {
-            catalog.session
-        })
+        text(quota_notice.unwrap_or_else(|| {
+            if app.engine != crate::runtime::worker::Engine::Real {
+                catalog.demo_session
+            } else if app.history_is_local() {
+                catalog.local_history
+            } else {
+                catalog.session
+            }
+        }))
         .size(13)
-        .color(color(colors.muted)),
-        Space::new().width(Length::Fill),
+        .width(Length::Fill)
+        .color(color(if quota_notice.is_some() {
+            colors.warning
+        } else {
+            colors.muted
+        })),
         action(catalog.settings, colors, false)
             .on_press_maybe((!app.has_modal()).then_some(Message::Preferences)),
     ]
@@ -312,6 +359,44 @@ mod tests {
     use std::time::SystemTime;
 
     #[test]
+    fn compact_download_toolbar_keeps_all_actions_at_their_clickable_width() {
+        use iced::{
+            Renderer, Size,
+            advanced::{layout, renderer::Headless, widget::Tree},
+            futures::FutureExt,
+        };
+        let app = App::with_profile(
+            crate::runtime::worker::Engine::Demo(crate::runtime::worker::Demo::Complete),
+            None,
+        );
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        let catalog = Language::Spanish.catalog();
+        for width in [380.0, 588.0] {
+            let mut toolbar = download_toolbar(&app, catalog, app.appearance.palette(), true);
+            let mut tree = Tree::new(toolbar.as_widget());
+            let geometry = toolbar.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 300.0)),
+            );
+            let actions = &geometry.children()[1];
+            assert_eq!(actions.children().len(), 5);
+            for button in actions.children() {
+                assert!(button.size().width >= 48.0, "{:?}", button.bounds());
+                assert!(
+                    button.bounds().x + button.size().width <= width,
+                    "{:?}",
+                    button.bounds()
+                );
+                assert!(button.bounds().y + button.size().height <= actions.size().height);
+            }
+        }
+    }
+
+    #[test]
     fn completed_history_row_opens_and_reopens_final_progress_on_one_click() {
         use crate::runtime::worker::{Demo, Engine};
         use crate::ui::dialogs::progress::Mode;
@@ -390,23 +475,45 @@ mod tests {
                 },
             ),
         ));
-        let _ = app.update(Message::Transfer(
+        let end = std::time::Instant::now();
+        let _ = app.update(Message::TransferBatch(
             id,
             attempt,
-            crate::runtime::worker::Notice::NetworkProgress(18),
+            vec![
+                crate::runtime::worker::Notice::NetworkProgress {
+                    received: 14,
+                    sampled_at: end - std::time::Duration::from_millis(500),
+                },
+                crate::runtime::worker::Notice::NetworkProgress {
+                    received: 18,
+                    sampled_at: end,
+                },
+            ],
         ));
+        let collapsed = progress_snapshot(&app, &app.entries[0]);
+        assert!(collapsed.lanes.is_none());
+        assert_eq!(collapsed.speed, Some(8));
+
+        app.show_progress_details = true;
         let live = progress_snapshot(&app, &app.entries[0]);
         assert_eq!(live.received, 18);
         assert_eq!(live.checkpoint, Some(12));
         assert_eq!(live.connections, 4);
-        assert!(live.lanes[0].is_none() && live.lanes[1].is_none() && live.lanes[3].is_none());
-        assert_eq!(live.lanes[2].unwrap().progress.received, 6);
+        let lanes = live.lanes.unwrap();
+        assert!(lanes[0].is_none() && lanes[1].is_none() && lanes[3].is_none());
+        assert_eq!(lanes[2].unwrap().progress.received, 6);
         let _ = app.update(Message::Transfer(
             id,
             attempt,
             crate::runtime::worker::Notice::Connections(2),
         ));
         assert_eq!(progress_snapshot(&app, &app.entries[0]).connections, 2);
+        let _ = app.update(Message::Transfer(
+            id,
+            attempt,
+            crate::runtime::worker::Notice::Connections(1),
+        ));
+        assert!(progress_snapshot(&app, &app.entries[0]).lanes.is_none());
         let _ = app.update(Message::Transfer(
             id,
             attempt,

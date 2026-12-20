@@ -37,12 +37,13 @@ pub(crate) struct Snapshot<'a> {
     pub received: u64,
     pub units: ByteUnits,
     pub connections: u8,
-    pub lanes: [Option<LaneSample>; MAX_CONNECTIONS],
+    pub lanes: Option<[Option<LaneSample>; MAX_CONNECTIONS]>,
     pub total: Option<u64>,
     pub checkpoint: Option<u64>,
     pub speed: Option<u64>,
     pub remaining: Option<Duration>,
     pub diagnostic: Option<String>,
+    pub diagnostic_is_warning: bool,
     pub mode: Mode,
     pub show_details: bool,
     pub can_pause: bool,
@@ -87,7 +88,9 @@ pub(crate) fn view<'a>(
         Mode::Receiving => colors.action,
         Mode::Waiting => colors.warning,
         Mode::Completed => colors.success,
-        Mode::Stopped if snapshot.diagnostic.is_some() => colors.error,
+        Mode::Stopped if snapshot.diagnostic.is_some() && !snapshot.diagnostic_is_warning => {
+            colors.error
+        }
         Mode::Stopped => colors.muted,
     };
 
@@ -138,7 +141,8 @@ pub(crate) fn view<'a>(
     .spacing(8);
 
     if let Some(diagnostic) = snapshot.diagnostic {
-        let diagnostic_color = if snapshot.mode == Mode::Completed {
+        let diagnostic_color = if snapshot.diagnostic_is_warning || snapshot.mode == Mode::Completed
+        {
             colors.warning
         } else {
             status_color
@@ -226,9 +230,11 @@ pub(crate) fn view<'a>(
                 .color(color(colors.muted)),
             );
         }
-        if let Some(count) = visible_lane_count(snapshot.connections) {
+        if let (Some(lanes), Some(count)) =
+            (snapshot.lanes, visible_lane_count(snapshot.connections))
+        {
             detail_content = detail_content.push(lanes_view(
-                snapshot.lanes,
+                lanes,
                 count,
                 snapshot.mode,
                 language,
@@ -368,12 +374,14 @@ mod tests {
                 received: 1_000_000,
                 units: ByteUnits::Si,
                 connections,
-                lanes: [None; MAX_CONNECTIONS],
+                lanes: (show_details && visible_lane_count(connections).is_some())
+                    .then_some([None; MAX_CONNECTIONS]),
                 total: Some(2_000_000),
                 checkpoint: None,
                 speed: Some(500_000),
                 remaining: Some(Duration::from_secs(2)),
                 diagnostic: None,
+                diagnostic_is_warning: false,
                 mode: Mode::Receiving,
                 show_details,
                 can_pause: true,

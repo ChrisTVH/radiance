@@ -1,6 +1,10 @@
+mod control;
 mod parallel;
 mod profile;
 pub mod resume;
+
+use control::MeteredResponse;
+pub use control::{ConnectionControl, ConnectionLimits, QuotaEvent, QuotaSnapshot, is_quota_error};
 
 use std::{
     io,
@@ -115,6 +119,7 @@ impl std::fmt::Display for ConnectionLimit {
 pub struct TransferOptions {
     pub limit: ConnectionLimit,
     pub user_agent: radiance_http::UserAgent,
+    pub connection: ConnectionControl,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,6 +147,7 @@ pub enum TransferUpdate<'a> {
     Connections(u8),
     ConnectionProgress(ConnectionProgress),
     NetworkProgress(u64),
+    QuotaWarning(QuotaEvent),
     /// The explicitly supplied URL now backs this verified checkpoint.
     VerifiedNewLink,
     VerifyingPrefix {
@@ -232,7 +238,7 @@ pub fn download_with_options(
     options: &TransferOptions,
     mut notify: impl FnMut(TransferUpdate<'_>),
 ) -> (PathBuf, io::Result<u64>) {
-    if let Err(error) = resume::check_stop(stop) {
+    if let Err(error) = resume::check_stop(stop).and_then(|()| options.connection.check_quota()) {
         return (destination.preview(), Err(error));
     }
     let (path, source) = match destination.0 {
@@ -262,6 +268,7 @@ pub fn download_with_options(
     };
     notify(TransferUpdate::Destination(&path));
     let result = source.and_then(|(response, partial)| {
+        let response = MeteredResponse::new(response, stop, &options.connection);
         copy_response(url, response, partial, journal, stop, options, &mut notify)
     });
     (path, result)
@@ -321,11 +328,14 @@ pub fn restart_with_options(
     mut notify: impl FnMut(TransferUpdate<'_>),
 ) -> io::Result<u64> {
     resume::check_stop(stop)?;
-    let mut response = resume::checked_response(
+    options.connection.check_quota()?;
+    let response = resume::checked_response(
         radiance_http::get_with_user_agent(url, &options.user_agent),
         stop,
     )?;
+    let mut response = MeteredResponse::new(response, stop, &options.connection);
     let started = response.verify_body_start();
+    emit_quota_warning(options, &mut notify);
     resume::check_stop(stop)?;
     started.map_err(|error| {
         if error.kind() == io::ErrorKind::InvalidData {
@@ -336,6 +346,11 @@ pub fn restart_with_options(
     })?;
     let partial = radiance_storage::PartialFile::create(path)?;
     resume::check_stop(stop)?;
+    // Preserve existing partial data if reading the new body is already
+    // prohibited. A fully prefetched one-byte (or empty) body needs no budget.
+    if !response.is_at_framed_end() {
+        options.connection.check_quota()?;
+    }
     discard_previous()?;
     notify(TransferUpdate::Restarted);
     notify(TransferUpdate::Destination(path));
@@ -344,7 +359,7 @@ pub fn restart_with_options(
 
 fn copy_response(
     url: &str,
-    response: radiance_http::Response,
+    response: MeteredResponse<'_>,
     mut partial: radiance_storage::PartialFile,
     journal: Option<&Path>,
     stop: &AtomicBool,
@@ -361,20 +376,14 @@ fn copy_response(
     notify(TransferUpdate::Connections(1));
     notify(TransferUpdate::Progress { received: 0, total });
     let mut last = std::time::Instant::now();
-    let copy = radiance_core::engine::copy_observed(
-        resume::StopRead {
-            input: response,
-            stop,
-        },
-        &mut partial,
-        total,
-        |received| {
-            if last.elapsed() >= std::time::Duration::from_millis(150) {
-                notify(TransferUpdate::Progress { received, total });
-                last = std::time::Instant::now();
-            }
-        },
-    );
+    let copy = radiance_core::engine::copy_observed(response, &mut partial, total, |received| {
+        emit_quota_warning(options, notify);
+        if last.elapsed() >= std::time::Duration::from_millis(150) {
+            notify(TransferUpdate::Progress { received, total });
+            last = std::time::Instant::now();
+        }
+    });
+    emit_quota_warning(options, notify);
     let received = match copy.and_then(|received| {
         resume::check_stop(stop)?;
         Ok(received)
@@ -391,6 +400,12 @@ fn copy_response(
     };
     partial.publish()?;
     Ok(received)
+}
+
+fn emit_quota_warning(options: &TransferOptions, notify: &mut impl FnMut(TransferUpdate<'_>)) {
+    if let Some(event) = options.connection.take_warning() {
+        notify(TransferUpdate::QuotaWarning(event));
+    }
 }
 
 fn source_error(error: radiance_http::Error) -> io::Error {

@@ -106,7 +106,7 @@ impl App {
         let remaining = when.saturating_duration_since(Instant::now());
         Some((
             *self.retries.get(&id)?,
-            remaining.as_millis().div_ceil(1000) as u64,
+            remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0),
         ))
     }
 

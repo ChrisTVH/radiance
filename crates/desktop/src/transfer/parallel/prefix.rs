@@ -2,9 +2,9 @@
 
 use super::{
     CHECKPOINT_BYTES, RangeClient, RangeContext, Span, TransferOptions, Window, check_stop,
-    priority, probe_can_fall_back,
+    emit_quota_warning, priority, probe_can_fall_back,
 };
-use crate::transfer::source_error;
+use crate::transfer::{TransferUpdate, source_error};
 use std::{
     io::{self, Cursor, Read},
     sync::atomic::AtomicBool,
@@ -28,21 +28,23 @@ impl<'a> PrefixRanges<'a> {
         total: u64,
         offset: u64,
         stop: &'a AtomicBool,
-        options: &TransferOptions,
+        options: &'a TransferOptions,
+        notify: &mut impl FnMut(TransferUpdate<'_>),
     ) -> io::Result<Option<Self>> {
         let capacity = usize::from(options.limit.get());
-        if capacity < 2 || offset <= 2 * CHECKPOINT_BYTES {
+        if capacity < 2 || offset <= 2 * CHECKPOINT_BYTES || !options.connection.can_cover(total) {
             return Ok(None);
         }
         let client = RangeClient::with_user_agent(&options.user_agent).map_err(source_error)?;
         let context = RangeContext {
+            control: &options.connection,
             url,
             etag,
             total,
             stop,
         };
         let first = Span::next(0, offset);
-        let bytes = match context.fetch(&client, first, |_| {}) {
+        let bytes = match context.fetch(&client, first, |_| emit_quota_warning(options, notify)) {
             Ok(bytes) => bytes,
             Err(error) if probe_can_fall_back(&error, stop) => return Ok(None),
             Err(error) => return Err(error),

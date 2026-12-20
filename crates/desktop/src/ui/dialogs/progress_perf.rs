@@ -44,7 +44,7 @@ fn progress_dialog_cpu() {
             received: total * 59 / 100,
             units: ByteUnits::Iec,
             connections,
-            lanes: std::array::from_fn(|index| {
+            lanes: Some(std::array::from_fn(|index| {
                 (index < usize::from(connections)).then(|| {
                     let start = index as u64 * lane_bytes;
                     LaneSample {
@@ -58,12 +58,13 @@ fn progress_dialog_cpu() {
                         previous_attempt: false,
                     }
                 })
-            }),
+            })),
             total: Some(total),
             checkpoint: Some(total * 55 / 100),
             speed: Some(18_000_000),
             remaining: Some(Duration::from_secs(91)),
             diagnostic: None,
+            diagnostic_is_warning: false,
             mode: Mode::Receiving,
             show_details: true,
             can_pause: true,

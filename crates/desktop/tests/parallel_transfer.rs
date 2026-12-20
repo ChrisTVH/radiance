@@ -297,6 +297,7 @@ fn choosing_two_overlaps_two_requests_and_never_opens_a_third_lane() {
         &TransferOptions {
             limit: ConnectionLimit::new(2).unwrap(),
             user_agent: radiance_http::UserAgent::parse(AGENT).unwrap(),
+            ..TransferOptions::default()
         },
         |notice| match notice {
             TransferUpdate::Connections(count) => capacity.push(count),

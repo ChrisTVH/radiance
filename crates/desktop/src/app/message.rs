@@ -1,7 +1,24 @@
 use super::destination::refresh_draft_folder;
 use super::*;
+use crate::ui::dialogs::settings::ConnectionField;
+use std::sync::atomic::AtomicU64;
+
+#[path = "visual_clock.rs"]
+mod visual_clock;
+
+pub(super) fn clock_ticks(
+    duration: Duration,
+) -> iced::futures::stream::BoxStream<'static, Instant> {
+    use iced::advanced::subscription::into_recipes;
+
+    into_recipes(iced::time::every(duration))
+        .pop()
+        .expect("Iced time::every always supplies one timer")
+        .stream(stream::empty().boxed())
+}
 
 const GRAPHICS_NOTICE_TIME: Duration = Duration::from_secs(5);
+static NEXT_CLIPBOARD_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub enum Message {
@@ -14,8 +31,10 @@ pub enum Message {
     PickerScanLost(u64),
     MoveFormFocus(bool),
     UrlChanged(String),
+    ClipboardUrlRead(u64, Option<String>),
     DestinationChanged(String),
     DescriptionChanged(String),
+    DraftDestinationProbed(u64, bool),
     DraftCategory(Option<Category>),
     RememberDraftCategoryFolder,
     Start,
@@ -40,15 +59,19 @@ pub enum Message {
     ToggleProgressDetails,
     ProgressRefresh,
     HistoryScrolled(f32),
-    CheckCompletedFiles,
     CompletedFilesChecked(Option<super::completed_files::CheckResults>),
     Preferences,
     SettingsPage(SettingsPage),
     SettingsLanguage(Option<Language>),
     SettingsAppearance(Appearance),
     SettingsConnections(ConnectionLimit),
+    SettingsConnectionNumber(ConnectionField, String),
+    SettingsSpeedLimitEnabled(bool),
+    SettingsQuotaEnabled(bool),
+    SettingsQuotaWarning(bool),
     SettingsUnits(ByteUnits),
     SettingsUserAgent(String),
+    SettingsClipboardAutofill(bool),
     SettingsGraphics(crate::graphics::Backend),
     GraphicsNoticeExpired(Instant),
     EditCategory(Category),
@@ -73,8 +96,10 @@ impl fmt::Debug for Message {
             Self::PickerScanLost(_) => "PickerScanLost",
             Self::MoveFormFocus(_) => "MoveFormFocus",
             Self::UrlChanged(_) => "UrlChanged",
+            Self::ClipboardUrlRead(..) => "ClipboardUrlRead",
             Self::DestinationChanged(_) => "DestinationChanged",
             Self::DescriptionChanged(_) => "DescriptionChanged",
+            Self::DraftDestinationProbed(..) => "DraftDestinationProbed",
             Self::DraftCategory(_) => "DraftCategory",
             Self::RememberDraftCategoryFolder => "RememberDraftCategoryFolder",
             Self::Start => "Start",
@@ -99,15 +124,19 @@ impl fmt::Debug for Message {
             Self::ToggleProgressDetails => "ToggleProgressDetails",
             Self::ProgressRefresh => "ProgressRefresh",
             Self::HistoryScrolled(_) => "HistoryScrolled",
-            Self::CheckCompletedFiles => "CheckCompletedFiles",
             Self::CompletedFilesChecked(_) => "CompletedFilesChecked",
             Self::Preferences => "Preferences",
             Self::SettingsPage(_) => "SettingsPage",
             Self::SettingsLanguage(_) => "SettingsLanguage",
             Self::SettingsAppearance(_) => "SettingsAppearance",
             Self::SettingsConnections(_) => "SettingsConnections",
+            Self::SettingsConnectionNumber(..) => "SettingsConnectionNumber",
+            Self::SettingsSpeedLimitEnabled(_) => "SettingsSpeedLimitEnabled",
+            Self::SettingsQuotaEnabled(_) => "SettingsQuotaEnabled",
+            Self::SettingsQuotaWarning(_) => "SettingsQuotaWarning",
             Self::SettingsUnits(_) => "SettingsUnits",
             Self::SettingsUserAgent(_) => "SettingsUserAgent",
+            Self::SettingsClipboardAutofill(_) => "SettingsClipboardAutofill",
             Self::SettingsGraphics(_) => "SettingsGraphics",
             Self::GraphicsNoticeExpired(_) => "GraphicsNoticeExpired",
             Self::EditCategory(_) => "EditCategory",
@@ -121,15 +150,51 @@ impl fmt::Debug for Message {
     }
 }
 
+fn clipboard_url(value: &str) -> Option<&str> {
+    let url = value.trim();
+    let (scheme, _) = url.split_once("://")?;
+    // Treat the entire clipboard as one URL, not a selection of URLs or
+    // a sentence. Do not normalize the spelling of signed download URLs.
+    ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !url.chars().any(char::is_whitespace)
+        && crate::profile::sources::valid_url(url))
+    .then_some(url)
+}
+
 impl App {
+    fn set_draft_url(&mut self, value: String) -> Task<Message> {
+        let Some(draft) = &mut self.draft else {
+            return Task::none();
+        };
+        draft.clipboard_request = None;
+        draft.url = value;
+        refresh_draft_folder(draft, &self.preferences, self.category);
+        self.refresh_draft_destination_preview()
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ShowAdd if !self.has_modal() && !self.active() => {
+                let clipboard_request = self
+                    .preferences
+                    .clipboard_autofill
+                    .then(|| NEXT_CLIPBOARD_REQUEST.fetch_add(1, Ordering::Relaxed));
+                let destination = self.preferences.target(self.category);
                 self.draft = Some(Draft {
-                    destination: self.preferences.target(self.category),
+                    configured_destination: !destination.is_empty(),
+                    destination,
+                    clipboard_request,
                     ..Draft::default()
                 });
-                return iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD);
+                let focus = iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD);
+                return match clipboard_request {
+                    Some(request) => Task::batch([
+                        focus,
+                        iced::clipboard::read()
+                            .map(move |value| Message::ClipboardUrlRead(request, value)),
+                    ]),
+                    None => focus,
+                };
             }
             Message::ShowAdd => {}
             Message::CloseAdd => {
@@ -172,17 +237,31 @@ impl App {
                 };
             }
             Message::MoveFormFocus(_) => {}
-            Message::UrlChanged(value) => {
-                if let Some(draft) = &mut self.draft {
-                    draft.url = value;
-                    refresh_draft_folder(draft, &self.preferences, self.category);
+            Message::UrlChanged(value) => return self.set_draft_url(value),
+            Message::ClipboardUrlRead(request, value) => {
+                if let Some(draft) = self.draft.as_mut()
+                    && draft.clipboard_request == Some(request)
+                {
+                    draft.clipboard_request = None;
+                    if self.picker.is_none()
+                        && draft.url.is_empty()
+                        && let Some(url) = value.as_deref().and_then(clipboard_url)
+                    {
+                        return self.set_draft_url(url.to_owned());
+                    }
                 }
             }
             Message::DestinationChanged(value) => {
                 if let Some(draft) = &mut self.draft {
+                    draft.clipboard_request = None;
+                    draft.configured_destination = false;
                     draft.destination = value;
                     draft.destination_user_set = !draft.destination.is_empty();
+                    return self.refresh_draft_destination_preview();
                 }
+            }
+            Message::DraftDestinationProbed(epoch, is_dir) => {
+                return self.finish_draft_destination_probe(epoch, is_dir);
             }
             Message::DescriptionChanged(value) => {
                 if let Some(draft) = &mut self.draft {
@@ -193,6 +272,7 @@ impl App {
                 if let Some(draft) = &mut self.draft {
                     draft.category = category;
                     refresh_draft_folder(draft, &self.preferences, self.category);
+                    return self.refresh_draft_destination_preview();
                 }
             }
             Message::RememberDraftCategoryFolder if self.picker.is_none() => {
@@ -204,11 +284,10 @@ impl App {
             Message::Start
                 if self.picker.is_none() && self.draft.as_ref().is_some_and(Draft::can_submit) =>
             {
-                if self
-                    .draft
-                    .as_ref()
-                    .is_some_and(|draft| draft.destination.is_empty() && draft.valid_url())
-                {
+                if self.draft.as_ref().is_some_and(|draft| {
+                    draft.destination.is_empty()
+                        || (draft.configured_destination && draft.destination().is_none())
+                }) {
                     return self.open_picker(Purpose::Save { start_after: true });
                 }
                 return self.start();
@@ -268,15 +347,12 @@ impl App {
                 }
             }
             Message::Preferences if !self.has_modal() => {
-                self.history_scroll_y = 0.0;
-                self.settings = Some(Editor {
-                    values: self.preferences.clone(),
-                    graphics: self.graphics,
-                    graphics_notice: None,
-                    page: SettingsPage::General,
-                    active: self.category.unwrap_or(self.preferences.default),
-                    write_error: false,
-                });
+                self.history_scroll_y.set(0.0);
+                self.settings = Some(Editor::new(
+                    self.preferences.clone(),
+                    self.graphics,
+                    self.category.unwrap_or(self.preferences.default),
+                ));
             }
             Message::SettingsPage(page) => {
                 if self.picker.is_none()
@@ -298,8 +374,28 @@ impl App {
             Message::SettingsConnections(value) => {
                 self.edit_preferences(|prefs, _| prefs.max_connections = value);
             }
+            Message::SettingsConnectionNumber(field, draft) => {
+                if self.picker.is_none()
+                    && let Some(editor) = &mut self.settings
+                    && let Some(value) = editor.edit_connection_number(field, draft)
+                {
+                    self.edit_preferences(|prefs, _| field.apply(prefs, value));
+                }
+            }
+            Message::SettingsSpeedLimitEnabled(enabled) => {
+                self.edit_preferences(|prefs, _| prefs.speed_limit_enabled = enabled);
+            }
+            Message::SettingsQuotaEnabled(enabled) => {
+                self.edit_preferences(|prefs, _| prefs.quota_enabled = enabled);
+            }
+            Message::SettingsQuotaWarning(enabled) => {
+                self.edit_preferences(|prefs, _| prefs.quota_warn = enabled);
+            }
             Message::SettingsUnits(value) => {
                 self.edit_preferences(|prefs, _| prefs.units = value);
+            }
+            Message::SettingsClipboardAutofill(value) => {
+                self.edit_preferences(|prefs, _| prefs.clipboard_autofill = value);
             }
             Message::SettingsUserAgent(value) => {
                 self.edit_preferences(|prefs, _| prefs.user_agent.clone_from(&value));
@@ -381,7 +477,6 @@ impl App {
                 return Task::batch(tasks);
             }
 
-            Message::CheckCompletedFiles => return self.check_completed_files(),
             Message::CompletedFilesChecked(results) => self.completed_files_checked(results),
             Message::Select(id) if !self.has_modal() => {
                 if let Some(state) = self
@@ -402,9 +497,6 @@ impl App {
                             || matches!(state, State::Downloading | State::WaitingToRetry)
                         {
                             self.showing_progress = Some(id);
-                        }
-                        if completed {
-                            return self.check_completed_files();
                         }
                     }
                 }
@@ -497,7 +589,7 @@ impl App {
                 }
             }
             Message::Retry(id, attempt) => return self.retry(id, attempt),
-            Message::HistoryScrolled(offset) => self.history_scroll_y = offset.max(0.0),
+            Message::HistoryScrolled(offset) => self.history_scroll_y.set(offset.max(0.0)),
             Message::Search(value) if !self.has_modal() => {
                 self.query = value;
                 return self.reset_history_scroll();
@@ -534,7 +626,7 @@ impl App {
     }
 
     fn reset_history_scroll(&mut self) -> Task<Message> {
-        self.history_scroll_y = 0.0;
+        self.history_scroll_y.set(0.0);
         if self.selected.is_some() && self.selected_entry().is_none() {
             self.selected = None;
             self.selected_by_click = false;
@@ -551,21 +643,8 @@ impl App {
         } else {
             Subscription::none()
         };
-        let progress = if self.entries.iter().any(|entry| {
-            matches!(
-                entry.transfer.state(),
-                State::Downloading | State::WaitingToRetry
-            )
-        }) {
-            iced::time::every(Duration::from_millis(450)).map(|_| Message::ProgressRefresh)
-        } else {
-            Subscription::none()
-        };
-        let completed_files = if self.has_completed_paths() {
-            iced::time::every(Duration::from_secs(5)).map(|_| Message::CheckCompletedFiles)
-        } else {
-            Subscription::none()
-        };
+        let progress = self.visual_clock(Instant::now());
+        let completed_files = self.completed_file_monitor();
         if !self.has_modal() {
             return Subscription::batch([animation, progress, completed_files]);
         }

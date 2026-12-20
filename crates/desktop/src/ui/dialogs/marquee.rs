@@ -12,6 +12,7 @@ use iced::{
     widget::text_input,
 };
 use radiance_desktop::theme::Colors;
+use std::sync::Arc;
 
 const SPEED: f32 = 42.0;
 const END_PAUSE: f32 = 2.0;
@@ -37,11 +38,15 @@ pub(super) fn destination_input<'a>(
 pub(crate) const HISTORY_CELL_HEIGHT: f32 = 18.0;
 const CELL_TEXT_SIZE: f32 = 13.0;
 
-pub(crate) fn history_cell(value: String) -> Element<'static, Message> {
-    Element::new(HistoryCell(single_line(value)))
+pub(crate) fn history_cell(value: Arc<str>) -> Element<'static, Message> {
+    Element::new(HistoryCell(value))
 }
 
-struct HistoryCell(String);
+pub(crate) fn history_cell_text(value: &str) -> Arc<str> {
+    Arc::from(single_line(value.to_owned()))
+}
+
+struct HistoryCell(Arc<str>);
 
 fn single_line(value: String) -> String {
     const BREAKS: [char; 7] = [

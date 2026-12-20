@@ -215,7 +215,12 @@ impl RangeClient {
             total,
             length,
         )?;
-        Ok(Response::range(inner, remaining, etag.to_owned()))
+        Ok(Response::range(
+            inner,
+            remaining,
+            etag.to_owned(),
+            length.is_some(),
+        ))
     }
 }
 

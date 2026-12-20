@@ -11,7 +11,10 @@ use std::{
 };
 
 pub use super::profile::{Profile, RecoveredRow};
-use super::{ConnectionLimit, TransferOptions, TransferUpdate, source_error};
+use super::{
+    ConnectionLimit, MeteredResponse, TransferOptions, TransferUpdate, emit_quota_warning,
+    source_error,
+};
 
 pub const CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -123,6 +126,7 @@ fn continue_from(
         part.publish()?;
         return Ok(total);
     }
+    options.connection.check_quota()?;
     // An explicitly re-entered identical URL can use the same strong validator
     // as an ordinary resume. Never apply that shortcut to any other URL.
     if let Some(url) = replacement {
@@ -140,6 +144,7 @@ fn continue_from(
             match ranged {
                 Ok(response) => {
                     notify(TransferUpdate::VerifiedNewLink);
+                    let response = MeteredResponse::new(response, stop, &options.connection);
                     return super::parallel::copy_eligible(
                         response,
                         part,
@@ -152,7 +157,8 @@ fn continue_from(
                 Err(error) => return Err(error),
             }
         }
-        let mut response = checked_response(
+        options.connection.check_quota()?;
+        let response = checked_response(
             radiance_http::get_with_user_agent(url, &options.user_agent),
             stop,
         )?;
@@ -161,12 +167,29 @@ fn continue_from(
             .filter(|_| response.total() == Some(total))
             .ok_or_else(|| source_error(radiance_http::Error::RepresentationChanged))?
             .to_owned();
-        if let Some(mut prefix) =
-            super::parallel::PrefixRanges::probe(url, &etag, total, offset, stop, options)?
-        {
+        let prefix = super::parallel::PrefixRanges::probe(
+            url,
+            &etag,
+            total,
+            offset,
+            stop,
+            options,
+            &mut notify,
+        );
+        emit_quota_warning(options, &mut notify);
+        if let Some(mut prefix) = prefix? {
             drop(response);
-            verify_replacement(&mut part, url, &etag, &mut prefix, stop, &mut notify)?;
+            verify_replacement(
+                &mut part,
+                url,
+                &etag,
+                &mut prefix,
+                stop,
+                options,
+                &mut notify,
+            )?;
             notify(TransferUpdate::VerifiedNewLink);
+            options.connection.check_quota()?;
             let remainder = checked_response(
                 radiance_http::get_range_with_user_agent(
                     url,
@@ -177,11 +200,21 @@ fn continue_from(
                 ),
                 stop,
             )?;
+            let remainder = MeteredResponse::new(remainder, stop, &options.connection);
             return super::parallel::copy_eligible(remainder, part, stop, options, &mut notify);
         }
-        verify_replacement(&mut part, url, &etag, &mut response, stop, &mut notify)?;
+        let mut response = MeteredResponse::new(response, stop, &options.connection);
+        verify_replacement(
+            &mut part,
+            url,
+            &etag,
+            &mut response,
+            stop,
+            options,
+            &mut notify,
+        )?;
         notify(TransferUpdate::VerifiedNewLink);
-        return copy_checkpointed(response, part, stop, &mut notify);
+        return copy_checkpointed(response, part, stop, options, &mut notify);
     }
     let response = if offset == 0 {
         let response = checked_response(
@@ -214,6 +247,7 @@ fn continue_from(
             stop,
         )?
     };
+    let response = MeteredResponse::new(response, stop, &options.connection);
     super::parallel::copy_eligible(response, part, stop, options, &mut notify)
 }
 
@@ -223,6 +257,7 @@ fn verify_replacement(
     etag: &str,
     response: &mut impl Read,
     stop: &AtomicBool,
+    options: &TransferOptions,
     notify: &mut impl FnMut(TransferUpdate<'_>),
 ) -> io::Result<()> {
     let offset = part.offset();
@@ -231,7 +266,7 @@ fn verify_replacement(
         total: offset,
     });
     let mut last = Instant::now();
-    part.verify_and_replace_source_observed(
+    let result = part.verify_and_replace_source_observed(
         url,
         etag,
         &mut StopRead {
@@ -240,6 +275,7 @@ fn verify_replacement(
         },
         stop,
         |matched| {
+            emit_quota_warning(options, notify);
             if matched == offset || last.elapsed() >= Duration::from_millis(150) {
                 notify(TransferUpdate::VerifyingPrefix {
                     matched,
@@ -248,8 +284,9 @@ fn verify_replacement(
                 last = Instant::now();
             }
         },
-    )
-    .map_err(|error| {
+    );
+    emit_quota_warning(options, notify);
+    result.map_err(|error| {
         if error
             .get_ref()
             .is_some_and(|source| source.is::<radiance_storage::SourceMismatch>())
@@ -261,10 +298,11 @@ fn verify_replacement(
     })
 }
 
-pub(crate) fn copy_checkpointed(
-    response: radiance_http::Response,
+pub(super) fn copy_checkpointed(
+    response: MeteredResponse<'_>,
     mut part: RecoverablePartial,
     stop: &AtomicBool,
+    options: &TransferOptions,
     notify: &mut impl FnMut(TransferUpdate<'_>),
 ) -> io::Result<u64> {
     let offset = part.offset();
@@ -282,13 +320,11 @@ pub(crate) fn copy_checkpointed(
     };
     let mut last = Instant::now();
     let result = radiance_core::engine::copy_observed(
-        StopRead {
-            input: response,
-            stop,
-        },
+        response,
         &mut writer,
         Some(total - offset),
         |received| {
+            emit_quota_warning(options, notify);
             let committed = checkpoint.take();
             if committed.is_some() || last.elapsed() >= Duration::from_millis(150) {
                 notify(TransferUpdate::Progress {
@@ -302,6 +338,7 @@ pub(crate) fn copy_checkpointed(
             }
         },
     );
+    emit_quota_warning(options, notify);
     // A short write can be followed by an error before the copy observer runs.
     if let Some(received) = checkpoint.take() {
         notify(TransferUpdate::Checkpoint { received });

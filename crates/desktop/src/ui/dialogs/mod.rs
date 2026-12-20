@@ -57,7 +57,8 @@ pub fn add<'a>(
             en
         }
     };
-    let category = draft.preview_category(preferences, fallback);
+    let preview = draft.preview(preferences, fallback);
+    let category = preview.category;
     let title = |category: Category| {
         let custom = &preferences.rule(category).name;
         if custom.is_empty() {
@@ -91,13 +92,13 @@ pub fn add<'a>(
     .text_size(15)
     .style(move |_, status| picker::list_style(colors, status))
     .menu_style(move |_| picker::menu_style(colors));
-    let destination = draft.destination();
-    let submit_message = draft.can_submit().then_some(Message::Start);
+    let destination = preview.destination;
+    let submit_message = preview.can_submit.then_some(Message::Start);
     let submit = dialog_button(text_for("Start download", "Iniciar descarga"), colors)
         .on_press_maybe(submit_message.clone());
     let cancel = dialog_button(catalog.close, colors).on_press(Message::CloseAdd);
     let hint = match destination.as_ref() {
-        Some(choice) if choice.explicit_file().is_none() => catalog.automatic_filename,
+        Some(choice) if choice.is_folder() => catalog.automatic_filename,
         Some(_) => text_for(
             "The path includes an explicit file name.",
             "La ruta incluye un nombre de archivo explícito.",
@@ -106,7 +107,6 @@ pub fn add<'a>(
         None => catalog.valid_destination,
     };
     let name = destination
-        .as_ref()
         .and_then(|choice| choice.explicit_file())
         .and_then(std::path::Path::file_name)
         .map_or_else(

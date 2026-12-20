@@ -15,6 +15,12 @@ use std::{
 
 const MAX_RECORD: u64 = 65_536;
 static SERIAL: AtomicU64 = AtomicU64::new(0);
+pub(crate) const MAX_SPEED_LIMIT_KBPS: u32 = 1_000_000;
+pub(crate) const MAX_QUOTA_MB: u32 = 1_000_000;
+pub(crate) const MAX_QUOTA_HOURS: u16 = 8_760;
+const DEFAULT_SPEED_LIMIT_KBPS: u32 = 1_024;
+const DEFAULT_QUOTA_MB: u32 = 200;
+const DEFAULT_QUOTA_HOURS: u16 = 5;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Rule {
@@ -35,6 +41,13 @@ pub struct Preferences {
     pub units: ByteUnits,
     pub graphics: Backend,
     pub user_agent: String,
+    pub clipboard_autofill: bool,
+    pub speed_limit_enabled: bool,
+    pub speed_limit_kbps: u32,
+    pub quota_enabled: bool,
+    pub quota_mb: u32,
+    pub quota_hours: u16,
+    pub quota_warn: bool,
 }
 
 impl Default for Preferences {
@@ -50,6 +63,13 @@ impl Default for Preferences {
             units: ByteUnits::default(),
             graphics: Backend::default(),
             user_agent: String::new(),
+            clipboard_autofill: true,
+            speed_limit_enabled: false,
+            speed_limit_kbps: DEFAULT_SPEED_LIMIT_KBPS,
+            quota_enabled: false,
+            quota_mb: DEFAULT_QUOTA_MB,
+            quota_hours: DEFAULT_QUOTA_HOURS,
+            quota_warn: true,
         }
     }
 }
@@ -74,7 +94,7 @@ impl Preferences {
                 ConnectionLimit::default(),
                 ByteUnits::default(),
             ),
-            "2" | "3" | "4" | "5" => {
+            "2" | "3" | "4" | "5" | "6" | "7" => {
                 let theme = match v.next()? {
                     "dark" => Appearance::Dark,
                     "light" => Appearance::Light,
@@ -100,12 +120,12 @@ impl Preferences {
             }
             _ => return None,
         };
-        let graphics = if matches!(version, "4" | "5") {
+        let graphics = if matches!(version, "4" | "5" | "6" | "7") {
             Backend::parse(v.next()?).unwrap_or_default()
         } else {
             Backend::default()
         };
-        let user_agent = if version == "5" {
+        let user_agent = if matches!(version, "5" | "6" | "7") {
             let stored = v.next()?;
             if radiance_http::UserAgent::parse(stored).is_some() {
                 stored.to_owned()
@@ -114,6 +134,15 @@ impl Preferences {
             }
         } else {
             String::new()
+        };
+        let clipboard_autofill = if matches!(version, "6" | "7") {
+            match v.next()? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            }
+        } else {
+            true
         };
         let default = *Category::ALL.get(v.next()?.parse::<usize>().ok()?)?;
         let remember = match v.next()? {
@@ -128,6 +157,32 @@ impl Preferences {
             rule.extensions = v.next()?.to_owned();
             rule.folder = v.next()?.to_owned();
         }
+        let (
+            speed_limit_enabled,
+            speed_limit_kbps,
+            quota_enabled,
+            quota_mb,
+            quota_hours,
+            quota_warn,
+        ) = if version == "7" {
+            (
+                parse_flag(v.next()?)?,
+                v.next()?.parse().ok()?,
+                parse_flag(v.next()?)?,
+                v.next()?.parse().ok()?,
+                v.next()?.parse().ok()?,
+                parse_flag(v.next()?)?,
+            )
+        } else {
+            (
+                false,
+                DEFAULT_SPEED_LIMIT_KBPS,
+                false,
+                DEFAULT_QUOTA_MB,
+                DEFAULT_QUOTA_HOURS,
+                true,
+            )
+        };
         if v.next().is_some() {
             return None;
         }
@@ -142,6 +197,13 @@ impl Preferences {
             units,
             graphics,
             user_agent,
+            clipboard_autofill,
+            speed_limit_enabled,
+            speed_limit_kbps,
+            quota_enabled,
+            quota_mb,
+            quota_hours,
+            quota_warn,
         };
         prefs.valid().then_some(prefs)
     }
@@ -155,7 +217,11 @@ impl Preferences {
     }
 
     pub fn valid(&self) -> bool {
-        self.valid_categories() && self.valid_user_agent()
+        self.valid_categories()
+            && self.valid_user_agent()
+            && (1..=MAX_SPEED_LIMIT_KBPS).contains(&self.speed_limit_kbps)
+            && (1..=MAX_QUOTA_MB).contains(&self.quota_mb)
+            && (1..=MAX_QUOTA_HOURS).contains(&self.quota_hours)
     }
 
     pub fn valid_user_agent(&self) -> bool {
@@ -233,7 +299,7 @@ impl Preferences {
         if !self.valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "invalid category preferences",
+                "invalid preferences",
             ));
         }
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -248,7 +314,7 @@ impl Preferences {
         let result = (|| {
             writeln!(
                 temp,
-                "5\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                "7\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 match self.theme {
                     Appearance::Dark => "dark",
                     Appearance::Light => "light",
@@ -265,6 +331,7 @@ impl Preferences {
                 },
                 self.graphics.id(),
                 self.user_agent,
+                u8::from(self.clipboard_autofill),
                 self.default.index(),
                 u8::from(self.remember),
                 self.last_folder
@@ -272,6 +339,16 @@ impl Preferences {
             for rule in &self.rules {
                 writeln!(temp, "{}\n{}\n{}", rule.name, rule.extensions, rule.folder)?;
             }
+            writeln!(
+                temp,
+                "{}\n{}\n{}\n{}\n{}\n{}",
+                u8::from(self.speed_limit_enabled),
+                self.speed_limit_kbps,
+                u8::from(self.quota_enabled),
+                self.quota_mb,
+                self.quota_hours,
+                u8::from(self.quota_warn),
+            )?;
             temp.sync_all()?;
             fs::rename(&path, profile.directory().join("categories"))?;
             File::open(profile.directory())?.sync_all()
@@ -280,6 +357,14 @@ impl Preferences {
             let _ = fs::remove_file(path);
         }
         result
+    }
+}
+
+fn parse_flag(value: &str) -> Option<bool> {
+    match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
     }
 }
 
@@ -392,6 +477,72 @@ mod tests {
             assert_eq!(prefs.max_connections.get(), 8);
             assert_eq!(prefs.last_folder, "/var/tmp");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_v5_profile_uses_clipboard_autofill_by_default() {
+        let root =
+            std::env::temp_dir().join(format!("radiance-settings-v5-{}", std::process::id()));
+        let profile = Profile::open(&root).unwrap();
+        let mut raw = format!(
+            "5\nlight\nes\n16\nsi\nopengl\nExample/1\n{}\n1\n/var/tmp\n",
+            Category::Archive.index(),
+        );
+        raw.push_str(&"\n\n\n".repeat(Category::ALL.len()));
+        fs::write(profile.directory().join("categories"), raw).unwrap();
+        let prefs = Preferences::load(&profile).unwrap();
+        assert!(prefs.clipboard_autofill);
+        assert_eq!(prefs.user_agent, "Example/1");
+        assert_eq!(prefs.graphics, Backend::OpenGl);
+        assert_eq!(prefs.last_folder, "/var/tmp");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v6_keeps_clipboard_and_connection_preferences_and_migrates_to_v7() {
+        let root =
+            std::env::temp_dir().join(format!("radiance-settings-v6-{}", std::process::id()));
+        let profile = Profile::open(&root).unwrap();
+        let path = profile.directory().join("categories");
+        let mut raw = format!(
+            "6\nlight\nes\n16\nsi\nopengl\nExample/1\n0\n{}\n1\n/var/tmp\n",
+            Category::Archive.index(),
+        );
+        raw.push_str(&"\n\n\n".repeat(Category::ALL.len()));
+        fs::write(&path, raw).unwrap();
+        let mut prefs = Preferences::load(&profile).unwrap();
+        assert!(!prefs.clipboard_autofill);
+        assert_eq!(prefs.max_connections.get(), 16);
+        assert_eq!(prefs.user_agent, "Example/1");
+        assert!(!prefs.speed_limit_enabled);
+        assert_eq!(prefs.speed_limit_kbps, 1_024);
+        assert!(!prefs.quota_enabled);
+        assert_eq!(prefs.quota_mb, 200);
+        assert_eq!(prefs.quota_hours, 5);
+        assert!(prefs.quota_warn);
+
+        prefs.speed_limit_enabled = true;
+        prefs.speed_limit_kbps = MAX_SPEED_LIMIT_KBPS;
+        prefs.quota_enabled = true;
+        prefs.quota_mb = 275;
+        prefs.quota_hours = 10;
+        prefs.quota_warn = false;
+        prefs.save(&profile).unwrap();
+        let valid = fs::read_to_string(&path).unwrap();
+        assert!(valid.starts_with("7\n"));
+        assert!(Preferences::load(&profile).unwrap() == prefs);
+
+        prefs.quota_hours = 0;
+        assert_eq!(
+            prefs.save(&profile).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), valid);
+
+        let malformed = format!("{}\n2\n", valid.strip_suffix("\n0\n").unwrap());
+        fs::write(&path, malformed).unwrap();
+        assert!(Preferences::load(&profile).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

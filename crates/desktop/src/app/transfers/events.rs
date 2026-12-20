@@ -7,6 +7,8 @@ impl App {
         attempt: AttemptId,
         notice: Notice,
     ) -> Task<Message> {
+        let show_quota_warning =
+            matches!(notice, Notice::QuotaWarning) && self.quota_warning_applies();
         let Some(entry) = self
             .entries
             .iter_mut()
@@ -72,9 +74,12 @@ impl App {
                     entry.telemetry.note_lane(lane);
                 }
             }
-            Notice::NetworkProgress(received) => {
+            Notice::NetworkProgress {
+                received,
+                sampled_at,
+            } => {
                 entry.telemetry.note_network(
-                    Instant::now(),
+                    sampled_at,
                     received,
                     entry.transfer.progress().total(),
                 );
@@ -121,7 +126,15 @@ impl App {
                 }
                 return Task::none();
             }
-            Notice::Paused => {
+            Notice::QuotaWarning => {
+                if show_quota_warning {
+                    entry.telemetry.diagnostic = Some(Diagnostic::QuotaWarning);
+                }
+            }
+            Notice::Paused | Notice::QuotaReached => {
+                if matches!(notice, Notice::QuotaReached) && self.requested_stop.is_none() {
+                    entry.telemetry.diagnostic = Some(Diagnostic::QuotaReached);
+                }
                 self.worker = None;
                 self.retry_at = None;
                 self.retry_request = None;
@@ -214,6 +227,9 @@ impl App {
             }
             Notice::Event(event) => {
                 if entry.transfer.event(event, now).is_err() {
+                    if let Some((_, stop)) = self.worker.as_ref() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
                     let _ = entry.transfer.event(
                         Event::Failed {
                             attempt,
@@ -230,6 +246,9 @@ impl App {
                 }
                 if entry.transfer.active_attempt().is_none() {
                     if entry.transfer.state() == State::Completed {
+                        if entry.telemetry.diagnostic == Some(Diagnostic::QuotaWarning) {
+                            entry.telemetry.diagnostic = None;
+                        }
                         entry.telemetry.checkpoint = Some(entry.transfer.progress().received());
                         if self
                             .replacement_attempt

@@ -10,13 +10,22 @@ use crate::{
     },
 };
 use iced::{
-    Element, Length, Pixels,
+    Element, Length, Pixels, Rectangle, Renderer, Size, Theme,
+    advanced::{
+        Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
+        widget::{self, Tree},
+    },
     widget::{Row, Space, button, column, container, keyed_column, responsive, scrollable, text},
 };
 use radiance_core::download::{DownloadId, Failure, State};
 use radiance_desktop::{
     i18n::{ByteUnits, Catalog, Language},
     theme::Colors,
+};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
 };
 
 pub(crate) const HISTORY_SCROLL: &str = "downloads-history";
@@ -57,9 +66,7 @@ pub(super) fn view<'a>(
     colors: Colors,
 ) -> Element<'a, Message> {
     let header = table_header(app, catalog, colors);
-    // Sort and filter once per view; build and measure widgets only for the
-    // viewport plus a few adjacent rows, not for every saved download.
-    let visible = app.visible_entries();
+    let visible = app.history_order();
     let list = responsive(move |viewport| {
         history_viewport(app, &visible, catalog, colors, viewport.height)
     });
@@ -88,7 +95,7 @@ pub(super) fn view<'a>(
 
 fn history_viewport<'a>(
     app: &'a App,
-    visible: &[&Entry],
+    visible: &[usize],
     catalog: &'static Catalog,
     colors: Colors,
     height: f32,
@@ -102,7 +109,7 @@ fn history_viewport<'a>(
     // the widget without publishing viewport messages to the application.
     let virtualized = visible.len() > VIRTUALIZE_AFTER;
     let window = if virtualized {
-        window_for(visible.len(), app.history_scroll_y, height)
+        window_for(visible.len(), app.history_scroll_y.get(), height)
     } else {
         0..visible.len()
     };
@@ -112,22 +119,17 @@ fn history_viewport<'a>(
             column![Space::new().height(window.start as f32 * ROW_STRIDE)],
         );
     }
-    let now = std::time::Instant::now();
-    for entry in &visible[window.clone()] {
+    let now = Instant::now();
+    let mut labels = app.history_labels.borrow_mut();
+    labels.generation = labels.generation.wrapping_add(1);
+    let generation = labels.generation;
+    for &index in &visible[window.clone()] {
+        let entry = &app.entries[index];
         let id = entry.transfer.id();
         let selected = app.selected == Some(id);
-        let (_, remaining) = transfer_estimates(app, entry, now);
-        let mut values = history_cells(entry, app.language, app.preferences.units, remaining);
-        if let Some(warning) = app.completed_file_warning(entry) {
-            values[3] = warning.into();
-        } else if app.cancel_in_progress(id) {
-            values[3] = if app.language == Language::Spanish {
-                "Deteniendo para eliminar…"
-            } else {
-                "Stopping to delete…"
-            }
-            .into();
-        }
+        let cached = labels.rows.entry(id).or_default();
+        cached.generation = generation;
+        let values = cached.labels(app, entry, now);
         let row = button(table_row(values))
             .width(Length::Fill)
             .padding(0)
@@ -135,6 +137,7 @@ fn history_viewport<'a>(
             .on_press_maybe((!app.has_modal()).then_some(Message::Select(id)));
         rows = rows.push(RowKey::Entry(id), column![row, line(colors)]);
     }
+    labels.rows.retain(|_, row| row.generation == generation);
     let remaining = visible.len() - window.end;
     if remaining != 0 {
         rows = rows.push(
@@ -159,12 +162,166 @@ fn history_viewport<'a>(
         .id(HISTORY_SCROLL)
         .height(Length::Fill)
         .style(flat_scrollbar(colors));
-    if virtualized {
+    let child = if virtualized {
         content
             .on_scroll(|viewport| Message::HistoryScrolled(viewport.absolute_offset().y))
             .into()
     } else {
         content.into()
+    };
+    Element::new(VirtualScroll {
+        child,
+        offset: &app.history_scroll_y,
+        count: visible.len(),
+        window: virtualized.then_some(window),
+    })
+}
+
+// The scrollable itself still handles every wheel/drag step. Only a change
+// in the mounted rows needs to reach App::update and rebuild the view.
+struct VirtualScroll<'a> {
+    child: Element<'a, Message>,
+    offset: &'a std::cell::Cell<f32>,
+    count: usize,
+    window: Option<std::ops::Range<usize>>,
+}
+
+impl Widget<Message, Theme, Renderer> for VirtualScroll<'_> {
+    fn size(&self) -> Size<Length> {
+        self.child.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(self.child.as_widget())]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.child));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.child
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        self.child
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let Some(window) = &self.window else {
+            self.child.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            return;
+        };
+        let mut messages = Vec::new();
+        {
+            let mut local = Shell::new(&mut messages);
+            if shell.is_event_captured() {
+                local.capture_event();
+            }
+            self.child.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                &mut local,
+                viewport,
+            );
+            if local.is_event_captured() {
+                shell.capture_event();
+            }
+            shell.request_redraw_at(local.redraw_request());
+            shell.request_input_method(local.input_method());
+            if local.is_layout_invalid() {
+                shell.invalidate_layout();
+            }
+            if local.are_widgets_invalid() {
+                shell.invalidate_widgets();
+            }
+        }
+        for message in messages {
+            if let Message::HistoryScrolled(offset) = message {
+                let offset = offset.max(0.0);
+                self.offset.set(offset);
+                if &window_for(self.count, offset, layout.bounds().height) == window {
+                    continue;
+                }
+            }
+            shell.publish(message);
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.child.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.child.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
     }
 }
 
@@ -220,7 +377,7 @@ pub(super) fn history_row_style(
     }
 }
 
-fn table_row(values: [String; 7]) -> Element<'static, Message> {
+fn table_row(values: RowLabels) -> Element<'static, Message> {
     let mut row = Row::new().spacing(10).width(Length::Fill);
     for (value, portions) in values.into_iter().zip([4, 2, 2, 3, 2, 3, 3]) {
         row = row.push(
@@ -236,6 +393,180 @@ fn table_row(values: [String; 7]) -> Element<'static, Message> {
         .into()
 }
 
+#[derive(Default)]
+pub(crate) struct HistoryLabels {
+    generation: u64,
+    rows: HashMap<DownloadId, CachedRow>,
+}
+
+#[derive(Default)]
+struct CachedRow {
+    generation: u64,
+    name: CellLabel<String>,
+    description: CellLabel<String>,
+    category: CellLabel<&'static str>,
+    size: CellLabel<(Language, ByteUnits, Option<u64>)>,
+    date: CellLabel<(Language, Option<SystemTime>)>,
+    status: CellLabel<(Language, ByteUnits, &'static str, StatusDetail)>,
+    eta: CellLabel<(Language, Option<u64>)>,
+}
+
+type RowLabels = [Arc<str>; 7];
+
+struct CellLabel<Key> {
+    key: Option<Key>,
+    text: Arc<str>,
+}
+
+impl<Key> Default for CellLabel<Key> {
+    fn default() -> Self {
+        Self {
+            key: None,
+            text: Arc::from(""),
+        }
+    }
+}
+
+impl<Key: Eq> CellLabel<Key> {
+    fn label(&mut self, key: Key, format: impl FnOnce(&Key) -> String) -> Arc<str> {
+        if self.key.as_ref() != Some(&key) {
+            self.text = Arc::from(format(&key));
+            self.key = Some(key);
+        }
+        Arc::clone(&self.text)
+    }
+}
+
+impl CellLabel<String> {
+    fn text_label(&mut self, raw: &str) -> Arc<str> {
+        if self.key.as_deref() != Some(raw) {
+            self.text = dialogs::marquee::history_cell_text(raw);
+            self.key = Some(raw.to_owned());
+        }
+        Arc::clone(&self.text)
+    }
+}
+
+fn compact_eta(duration: Duration) -> u64 {
+    let seconds = duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() > 0));
+    // The compact formatter shows only the top two magnitudes. Do not
+    // reformat due to changes below the smallest printed magnitude.
+    let precision = if seconds >= 86_400 {
+        3_600
+    } else if seconds >= 3_600 {
+        60
+    } else {
+        1
+    };
+    seconds / precision * precision
+}
+
+impl CachedRow {
+    fn labels(&mut self, app: &App, entry: &Entry, now: Instant) -> RowLabels {
+        let language = app.language;
+        let units = app.preferences.units;
+        let total = entry.transfer.progress().total();
+        let last = entry.transfer.last_attempt();
+        let eta = transfer_estimates(app, entry, now).1.map(compact_eta);
+        let (status, detail) = if let Some(warning) = app.completed_file_warning(entry) {
+            (warning, StatusDetail::None)
+        } else if app.cancel_in_progress(entry.transfer.id()) {
+            (
+                if language == Language::Spanish {
+                    "Deteniendo para eliminar…"
+                } else {
+                    "Stopping to delete…"
+                },
+                StatusDetail::None,
+            )
+        } else {
+            status_parts(entry, language)
+        };
+        [
+            self.name.text_label(&entry.name),
+            self.category
+                .label(category_label(entry, language), |label| (*label).to_owned()),
+            self.size
+                .label((language, units, total), |&(language, units, total)| {
+                    total.map_or_else(no_history_value, |size| {
+                        language.format_byte_size(size, units)
+                    })
+                }),
+            self.status.label(
+                (language, units, status, detail),
+                |&(language, units, status, detail)| detail.format(status, language, units),
+            ),
+            self.eta.label((language, eta), |&(language, eta)| {
+                eta.map_or_else(no_history_value, |seconds| {
+                    language.format_history_duration(Duration::from_secs(seconds))
+                })
+            }),
+            self.date.label((language, last), |&(language, last)| {
+                last.and_then(|time| language.format_history_date(time))
+                    .unwrap_or_else(no_history_value)
+            }),
+            self.description.text_label(&entry.description),
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusDetail {
+    None,
+    Percent(u64),
+    Bytes(u64),
+}
+
+impl StatusDetail {
+    fn format(self, status: &str, language: Language, units: ByteUnits) -> String {
+        match self {
+            Self::None => status.to_owned(),
+            Self::Percent(percent) => format!("{status} · {}%", language.format_number(percent)),
+            Self::Bytes(bytes) => format!("{status} · {}", language.format_byte_size(bytes, units)),
+        }
+    }
+}
+
+fn status_parts(entry: &Entry, language: Language) -> (&'static str, StatusDetail) {
+    let state = entry.transfer.state();
+    let progress = entry.transfer.progress();
+    let received = entry
+        .telemetry
+        .display_received(progress.received(), state == State::Downloading);
+    let detail = if matches!(
+        state,
+        State::Downloading
+            | State::WaitingToRetry
+            | State::Paused(_)
+            | State::Failed(Failure::TransientNetwork | Failure::SourceUnavailable)
+    ) && received > 0
+    {
+        if let Some(total) = progress.total().filter(|&total| total > 0) {
+            StatusDetail::Percent((u128::from(received) * 100 / u128::from(total)) as u64)
+        } else {
+            StatusDetail::Bytes(received)
+        }
+    } else {
+        StatusDetail::None
+    };
+    (status_label(state, language.catalog()), detail)
+}
+
+fn category_label(entry: &Entry, language: Language) -> &'static str {
+    let category = Category::ALL
+        .iter()
+        .position(|category| *category == entry.category)
+        .map_or(6, |index| index + 1);
+    language.catalog().categories[category]
+}
+
+fn no_history_value() -> String {
+    "—".into()
+}
+
+#[cfg(test)]
 pub(super) fn history_cells(
     entry: &Entry,
     language: Language,
@@ -257,53 +588,24 @@ pub(super) fn history_cells(
 }
 
 pub(crate) fn cells(entry: &Entry, language: Language, units: ByteUnits) -> [String; 7] {
-    let catalog = language.catalog();
-    let value_or_unknown = |value: Option<String>| value.unwrap_or_else(|| "—".into());
-    let state = entry.transfer.state();
-    let progress = entry.transfer.progress();
-    let received = entry
-        .telemetry
-        .display_received(progress.received(), state == State::Downloading);
-    let status = status_label(state, catalog);
-    let category = Category::ALL
-        .iter()
-        .position(|category| *category == entry.category)
-        .map_or(6, |index| index + 1);
-    let date = entry
-        .transfer
-        .last_attempt()
-        .and_then(|time| language.format_date(time));
+    let (status, detail) = status_parts(entry, language);
     [
         entry.name.clone(),
-        catalog.categories[category].to_owned(),
-        value_or_unknown(
-            entry
-                .transfer
-                .progress()
-                .total()
-                .map(|size| language.format_byte_size(size, units)),
-        ),
-        if matches!(
-            state,
-            State::Downloading
-                | State::WaitingToRetry
-                | State::Paused(_)
-                | State::Failed(Failure::TransientNetwork | Failure::SourceUnavailable)
-        ) && received > 0
-        {
-            let detail = match progress.total() {
-                Some(total) if total > 0 => {
-                    let percent = u128::from(received) * 100 / u128::from(total);
-                    format!("{}%", language.format_number(percent as u64))
-                }
-                _ => language.format_byte_size(received, units),
-            };
-            format!("{status} · {detail}")
-        } else {
-            status.to_owned()
-        },
-        "—".to_owned(),
-        value_or_unknown(date),
+        category_label(entry, language).to_owned(),
+        entry
+            .transfer
+            .progress()
+            .total()
+            .map_or_else(no_history_value, |size| {
+                language.format_byte_size(size, units)
+            }),
+        detail.format(status, language, units),
+        no_history_value(),
+        entry
+            .transfer
+            .last_attempt()
+            .and_then(|time| language.format_date(time))
+            .unwrap_or_else(no_history_value),
         entry.description.clone(),
     ]
 }
@@ -311,6 +613,66 @@ pub(crate) fn cells(entry: &Entry, language: Language, units: ByteUnits) -> [Str
 #[cfg(test)]
 mod viewport_tests {
     use super::*;
+
+    #[test]
+    fn history_labels_keep_stable_cells_when_visible_progress_changes() {
+        use crate::runtime::worker::Engine;
+        use radiance_core::download::{Download, PauseReason};
+        let app = App::with_profile(Engine::Real, None);
+        let now = Instant::now();
+        let mut entry = Entry {
+            transfer: Download::restore_history(
+                DownloadId(1),
+                400,
+                Some(1000),
+                Some(SystemTime::UNIX_EPOCH),
+                State::Paused(PauseReason::Shutdown),
+            )
+            .unwrap(),
+            name: "file\nname.zip".into(),
+            description: "example".into(),
+            category: Category::Archive,
+            category_override: None,
+            path: None,
+            retained: None,
+            telemetry: Default::default(),
+        };
+        let mut cached = CachedRow::default();
+        let first = cached.labels(&app, &entry, now);
+        assert_eq!(&*first[0], "file name.zip");
+        let update = |bytes| {
+            Download::restore_history(
+                DownloadId(1),
+                bytes,
+                Some(1000),
+                Some(SystemTime::UNIX_EPOCH),
+                State::Paused(PauseReason::Shutdown),
+            )
+            .unwrap()
+        };
+        entry.transfer = update(401);
+        let unchanged = cached.labels(&app, &entry, now);
+        assert!(first.iter().zip(unchanged).all(|(a, b)| Arc::ptr_eq(a, &b)));
+        entry.transfer = update(410);
+        let changed = cached.labels(&app, &entry, now);
+        for (index, (before, after)) in first.iter().zip(changed).enumerate() {
+            assert_eq!(Arc::ptr_eq(before, &after), index != 3);
+        }
+    }
+
+    #[test]
+    fn compact_eta_does_not_change_the_reported_duration() {
+        let language = Language::Spanish;
+        for millis in [
+            0, 999, 60_000, 3_599_999, 3_600_001, 12_344_567, 86_399_999, 86_420_919,
+        ] {
+            let duration = Duration::from_millis(millis);
+            assert_eq!(
+                language.format_history_duration(duration),
+                language.format_history_duration(Duration::from_secs(compact_eta(duration))),
+            );
+        }
+    }
 
     #[test]
     fn window_covers_the_viewport_and_bounds_work_independently_of_history_size() {
@@ -405,7 +767,7 @@ mod viewport_tests {
             }
             let _ = app.update(Message::Filter(StatusFilter::Unfinished));
             assert!(app.visible_entries().is_empty());
-            assert_eq!(app.history_scroll_y, 0.0);
+            assert_eq!(app.history_scroll_y.get(), 0.0);
             render(&app);
 
             app.entries[0].transfer = Download::restore_history(
@@ -478,7 +840,7 @@ mod viewport_tests {
         let size = Size::new(850.0, 517.0);
         let mut messages = Vec::new();
         let mut tree = {
-            let visible = app.visible_entries();
+            let visible = app.history_order();
             let mut element = history_viewport(
                 &app,
                 &visible,
@@ -494,6 +856,41 @@ mod viewport_tests {
                 geometry.children()[0].size().height,
                 count as f32 * ROW_STRIDE
             );
+            let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0 },
+            });
+            let mut shell = Shell::new(&mut messages);
+            shell.capture_event();
+            widget.update(
+                &mut tree,
+                &wheel,
+                Layout::new(&geometry),
+                mouse::Cursor::Available(Point::new(80.0, 150.0)),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(size),
+            );
+            assert!(shell.is_empty());
+            assert_eq!(app.history_scroll_y.get(), 0.0);
+
+            let mut shell = Shell::new(&mut messages);
+            widget.update(
+                &mut tree,
+                &wheel,
+                Layout::new(&geometry),
+                mouse::Cursor::Available(Point::new(80.0, 150.0)),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(size),
+            );
+            assert!(shell.is_empty(), "same window must not reach App::update");
+            assert_eq!(
+                shell.redraw_request(),
+                iced::window::RedrawRequest::NextFrame
+            );
+            assert_eq!(app.history_scroll_y.get(), 1.0);
             widget.update(
                 &mut tree,
                 &Event::Mouse(mouse::Event::WheelScrolled {
@@ -508,12 +905,13 @@ mod viewport_tests {
             );
             tree
         };
+        assert_eq!(messages.len(), 1);
         for message in messages {
             let _ = app.update(message);
         }
-        assert!(app.history_scroll_y > 500.0);
-        assert!(window_for(count as usize, app.history_scroll_y, size.height).start > 0);
-        let visible = app.visible_entries();
+        assert!(app.history_scroll_y.get() > 500.0);
+        assert!(window_for(count as usize, app.history_scroll_y.get(), size.height).start > 0);
+        let visible = app.history_order();
         let mut element = history_viewport(
             &app,
             &visible,
