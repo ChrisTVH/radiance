@@ -1,0 +1,744 @@
+#![forbid(unsafe_code)]
+
+use radiance_desktop::{
+    TransferUpdate, download_recoverable, resolve_destination, restart_download,
+    resume::{Profile, continue_transfer, continue_with_link},
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+const BODY: &[u8] = b"first bytes; second bytes\n";
+const CUT: usize = 12;
+const ID: u64 = 123;
+
+// The subprocess test can briefly inherit flock descriptors between fork and exec.
+// Run the recovery fixtures separately so that lock is never from an unrelated test.
+static FIXTURES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn read_headers(stream: &mut TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        request.extend(byte);
+        assert!(request.len() < 16_384);
+    }
+    String::from_utf8(request).unwrap().to_ascii_lowercase()
+}
+
+fn accept(listener: &TcpListener) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => return stream,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5))
+            }
+            Err(error) => panic!("accept fixture: {error}"),
+        }
+    }
+}
+
+fn checkpoint_offset(journal: &std::path::Path) -> u64 {
+    use radiance_storage::{RecoverablePartial, Recovery};
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match RecoverablePartial::open(journal) {
+            Ok(Recovery::Partial(part)) => return part.offset(),
+            Ok(Recovery::Published { .. }) => panic!("fixture published an incomplete transfer"),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("could not inspect durable checkpoint: {error}"),
+        }
+    }
+}
+
+#[test]
+fn recovery_child() {
+    let Some(phase) = std::env::var_os("RADIANCE_TEST_RECOVERY_PHASE") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os("RADIANCE_TEST_RECOVERY_ROOT").unwrap());
+    let url = std::env::var("RADIANCE_TEST_RECOVERY_URL").unwrap();
+    let profile = Profile::open(&root.join("state")).unwrap();
+    let journal = profile.journal(ID);
+    let file = root.join("result.bin");
+    let stop = AtomicBool::new(false);
+    if phase == "start" {
+        let choice = resolve_destination(&url, file.to_str().unwrap()).unwrap();
+        let (_, result) = download_recoverable(&url, choice, Some(&journal), &stop, |_| {});
+        assert!(result.is_err());
+        assert!(!file.exists());
+    } else if phase == "resume" {
+        let rows = profile.recover().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].received, CUT as u64);
+        assert!(!rows[0].completed);
+        assert_eq!(
+            continue_transfer(&journal, &stop, |_| {}).unwrap(),
+            BODY.len() as u64
+        );
+        assert_eq!(fs::read(file).unwrap(), BODY);
+    } else {
+        let rows = profile.recover().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].completed);
+        assert_eq!(rows[0].received, BODY.len() as u64);
+    }
+}
+
+#[test]
+fn a_new_process_requests_the_checkpoint_and_publishes_identical_bytes() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|poison| poison.into_inner());
+    let root = std::env::temp_dir().join(format!("radiance-recovery-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut first = accept(&listener);
+        let request = read_headers(&mut first);
+        assert!(!request.contains("\r\nrange:"));
+        write!(
+            first,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            BODY.len()
+        )
+        .unwrap();
+        first.write_all(&BODY[..CUT]).unwrap();
+        drop(first);
+        let mut second = accept(&listener);
+        let request = read_headers(&mut second);
+        assert!(
+            request.contains(&format!("\r\nrange: bytes={CUT}-\r\n")),
+            "{request}"
+        );
+        assert!(request.contains("\r\nif-range: \"v1\"\r\n"), "{request}");
+        write!(second, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {CUT}-{}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n", BODY.len() - CUT, BODY.len() - 1, BODY.len()).unwrap();
+        second.write_all(&BODY[CUT..]).unwrap();
+    });
+    for phase in ["start", "resume", "reconcile"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recovery_child", "--nocapture"])
+            .env("RADIANCE_TEST_RECOVERY_PHASE", phase)
+            .env("RADIANCE_TEST_RECOVERY_ROOT", &root)
+            .env("RADIANCE_TEST_RECOVERY_URL", &url)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{phase}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn reopening_a_paused_empty_download_revalidates_and_publishes() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|poison| poison.into_inner());
+    let root = std::env::temp_dir().join(format!("radiance-empty-recovery-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/empty", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let mut stream = accept(&listener);
+            assert!(!read_headers(&mut stream).contains("\r\nrange:"));
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"empty\"\r\nConnection: close\r\n\r\n").unwrap();
+        }
+    });
+    let profile = Profile::open(&root.join("state")).unwrap();
+    let journal = profile.journal(ID);
+    let file = root.join("empty");
+    let choice = resolve_destination(&url, file.to_str().unwrap()).unwrap();
+    let stop = AtomicBool::new(false);
+    let (_, first) = download_recoverable(&url, choice, Some(&journal), &stop, |update| {
+        if matches!(update, TransferUpdate::Recoverable) {
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
+    assert_eq!(
+        first.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionAborted
+    );
+    assert!(!file.exists());
+    let mut offsets = Vec::new();
+    let result = continue_transfer(&journal, &AtomicBool::new(false), |update| {
+        if let TransferUpdate::DurableOffset { received, total } = update {
+            offsets.push((received, total));
+        }
+    });
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(offsets, [(0, 0)]);
+    assert_eq!(fs::metadata(file).unwrap().len(), 0);
+    server.join().unwrap();
+}
+
+#[test]
+fn interrupted_resume_keeps_the_offset_across_unavailable_responses() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|poison| poison.into_inner());
+    use std::io::ErrorKind;
+    const NEXT: usize = CUT + 4;
+    let root = std::env::temp_dir().join(format!(
+        "radiance-interrupted-resume-{}",
+        std::process::id()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut first = accept(&listener);
+        assert!(!read_headers(&mut first).contains("\r\nrange:"));
+        write!(
+            first,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            BODY.len()
+        )
+        .unwrap();
+        first.write_all(&BODY[..CUT]).unwrap();
+        drop(first);
+
+        let mut interrupted = accept(&listener);
+        let request = read_headers(&mut interrupted);
+        assert!(request.contains(&format!("\r\nrange: bytes={CUT}-\r\n")));
+        assert!(request.contains("\r\nif-range: \"v1\"\r\n"));
+        write!(interrupted, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {CUT}-{}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n", BODY.len() - CUT, BODY.len() - 1, BODY.len()).unwrap();
+        interrupted.write_all(&BODY[CUT..NEXT]).unwrap();
+        drop(interrupted);
+
+        for response in [
+            &b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            &b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            &b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+            &b"HTTP/1.1 403 Forbidden\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad"[..],
+        ] {
+            let mut stream = accept(&listener);
+            let request = read_headers(&mut stream);
+            assert!(request.contains(&format!("\r\nrange: bytes={NEXT}-\r\n")));
+            assert!(request.contains("\r\nif-range: \"v1\"\r\n"));
+            stream.write_all(response).unwrap();
+        }
+
+        let mut final_response = accept(&listener);
+        let request = read_headers(&mut final_response);
+        assert!(request.contains(&format!("\r\nrange: bytes={NEXT}-\r\n")));
+        assert!(request.contains("\r\nif-range: \"v1\"\r\n"));
+        write!(final_response, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {NEXT}-{}/{}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n", BODY.len() - NEXT, BODY.len() - 1, BODY.len()).unwrap();
+        final_response.write_all(&BODY[NEXT..]).unwrap();
+    });
+
+    let profile = Profile::open(&root.join("state")).unwrap();
+    let journal = profile.journal(ID);
+    let dest = root.join("result.bin");
+    let target = resolve_destination(&url, dest.to_str().unwrap()).unwrap();
+    let stop = AtomicBool::new(false);
+    let (_, initial) = download_recoverable(&url, target, Some(&journal), &stop, |_| {});
+    assert_eq!(initial.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(checkpoint_offset(&journal), CUT as u64);
+    assert_eq!(
+        continue_transfer(&journal, &stop, |_| {})
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UnexpectedEof
+    );
+    assert_eq!(checkpoint_offset(&journal), NEXT as u64);
+
+    for expected in [
+        ErrorKind::ConnectionReset,
+        ErrorKind::NotConnected,
+        ErrorKind::NotConnected,
+        ErrorKind::InvalidData,
+    ] {
+        let err = continue_transfer(&journal, &stop, |_| {}).unwrap_err();
+        assert_eq!(err.kind(), expected);
+        assert_eq!(checkpoint_offset(&journal), NEXT as u64);
+        assert!(!dest.exists());
+    }
+    assert_eq!(
+        continue_transfer(&journal, &stop, |_| {}).unwrap(),
+        BODY.len() as u64
+    );
+    assert_eq!(fs::read(dest).unwrap(), BODY);
+    server.join().unwrap();
+}
+
+#[test]
+fn periodic_and_cleanup_notices_match_the_durable_offset_after_pausing() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|poison| poison.into_inner());
+    const MIB: usize = 1024 * 1024;
+    let root =
+        std::env::temp_dir().join(format!("radiance-checkpoint-notice-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        read_headers(&mut stream);
+        stream
+            .set_write_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"notice-test\"\r\nConnection: close\r\n\r\n", 3 * MIB).unwrap();
+        let block = [0x41; 32 * 1024];
+        for _ in 0..(3 * MIB / block.len()) {
+            if let Err(error) = stream.write_all(&block) {
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ));
+                break;
+            }
+        }
+    });
+    let profile = Profile::open(&root.join("state")).unwrap();
+    let journal = profile.journal(ID);
+    let file = root.join("result.bin");
+    let choice = resolve_destination(&url, file.to_str().unwrap()).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut saved_and_reported = Vec::new();
+    let mut progress = 0;
+    let (_, result) =
+        download_recoverable(&url, choice, Some(&journal), &stop, |update| match update {
+            TransferUpdate::Progress { received, .. } => progress = received,
+            TransferUpdate::Checkpoint { received } => {
+                assert!(received <= progress);
+                saved_and_reported.push(received);
+                stop.store(true, Ordering::Relaxed);
+            }
+            _ => {}
+        });
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionAborted
+    );
+    assert!(!file.exists());
+    let [periodic, cleanup] = saved_and_reported.as_slice() else {
+        panic!("expected periodic and cleanup checkpoints: {saved_and_reported:?}");
+    };
+    assert!(*periodic >= 2 * MIB as u64);
+    assert_eq!(cleanup, periodic);
+    assert_eq!(profile.recover().unwrap()[0].received, *cleanup);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
+    let _fixture = FIXTURES.lock().unwrap_or_else(|poison| poison.into_inner());
+    const NEXT: usize = CUT + 3;
+    let root = std::env::temp_dir().join(format!("radiance-new-link-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let old_url = format!("http://{address}/old");
+    let wrong_url = format!("http://{address}/wrong");
+    let fresh_url = format!("http://{address}/fresh");
+    let server = thread::spawn(move || {
+        let mut first = accept(&listener);
+        assert!(read_headers(&mut first).starts_with("get /old "));
+        write!(
+            first,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            BODY.len()
+        )
+        .unwrap();
+        first.write_all(&BODY[..CUT]).unwrap();
+        drop(first);
+
+        let mut wrong = accept(&listener);
+        let headers = read_headers(&mut wrong);
+        assert!(headers.starts_with("get /wrong "));
+        assert!(!headers.contains("\r\nrange:"));
+        write!(
+            wrong,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            BODY.len()
+        )
+        .unwrap();
+        wrong.write_all(&[b'x'; BODY.len()]).unwrap();
+        drop(wrong);
+
+        let mut fresh = accept(&listener);
+        let headers = read_headers(&mut fresh);
+        assert!(headers.starts_with("get /fresh "));
+        assert!(!headers.contains("\r\nrange:"));
+        write!(
+            fresh,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n",
+            BODY.len()
+        )
+        .unwrap();
+        fresh.write_all(&BODY[..NEXT]).unwrap();
+        drop(fresh);
+
+        let mut again = accept(&listener);
+        let headers = read_headers(&mut again);
+        assert!(headers.starts_with("get /fresh "));
+        assert!(headers.contains(&format!("\r\nrange: bytes={NEXT}-\r\n")));
+        assert!(headers.contains("\r\nif-range: \"v2\"\r\n"));
+        write!(again, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {NEXT}-{}/{}\r\nContent-Length: {}\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n", BODY.len() - 1, BODY.len(), BODY.len() - NEXT).unwrap();
+        again.write_all(&BODY[NEXT..]).unwrap();
+    });
+
+    let profile = Profile::open(&root.join("state")).unwrap();
+    let journal = profile.journal(ID);
+    let target = root.join("result.bin");
+    let choice = resolve_destination(&old_url, target.to_str().unwrap()).unwrap();
+    let stop = AtomicBool::new(false);
+    let (_, initial) = download_recoverable(&old_url, choice, Some(&journal), &stop, |_| {});
+    assert_eq!(
+        initial.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+
+    let original = fs::read(&journal).unwrap();
+    let failure = continue_with_link(&journal, &wrong_url, &stop, |notice| {
+        assert!(!matches!(notice, TransferUpdate::VerifiedNewLink));
+    })
+    .unwrap_err();
+    assert!(matches!(
+        failure
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<radiance_http::Error>()),
+        Some(radiance_http::Error::RepresentationChanged),
+    ));
+    assert_eq!(fs::read(&journal).unwrap(), original);
+    assert_eq!(profile.recover().unwrap()[0].received, CUT as u64);
+    assert!(!target.exists());
+
+    let mut notified = false;
+    let mut verified_prefix = Vec::new();
+    let failure = continue_with_link(&journal, &fresh_url, &stop, |notice| match notice {
+        TransferUpdate::VerifyingPrefix { matched, total } => {
+            assert!(!notified);
+            assert!(matched <= total);
+            verified_prefix.push((matched, total));
+        }
+        TransferUpdate::VerifiedNewLink => {
+            assert_eq!(verified_prefix.last(), Some(&(CUT as u64, CUT as u64)));
+            notified = true;
+        }
+        _ => {}
+    })
+    .unwrap_err();
+    assert_eq!(failure.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert!(notified);
+    assert_eq!(verified_prefix.first(), Some(&(0, CUT as u64)));
+    assert_eq!(profile.recover().unwrap()[0].received, NEXT as u64);
+    assert_eq!(profile.restart_source(ID).unwrap().unwrap().0, fresh_url);
+    assert!(!target.exists());
+    assert_eq!(
+        continue_transfer(&journal, &stop, |_| {}).unwrap(),
+        BODY.len() as u64
+    );
+    assert_eq!(fs::read(target).unwrap(), BODY);
+    server.join().unwrap();
+}
+
+#[test]
+fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
+    use radiance_desktop::{
+        TransferOptions,
+        resume::{CHECKPOINT_BYTES, continue_link_with_options},
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let _fixture = FIXTURES.lock().unwrap_or_else(|poison| poison.into_inner());
+    let offset = (4 * CHECKPOINT_BYTES) as usize;
+    let body: Vec<u8> = (0..offset + 8192).map(|n| (n % 251) as u8).collect();
+    for mode in ["same", "valid", "corrupt"] {
+        let root = std::env::temp_dir().join(format!("rd-link-{mode}-{}", std::process::id()));
+        let profile = Profile::open(&root.join("state")).unwrap();
+        let journal = profile.journal(ID);
+        let target = root.join("file.bin");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let original_url = format!("{base}/old");
+        let candidate = if mode == "same" {
+            original_url.clone()
+        } else {
+            format!("{base}/new")
+        };
+        let mut partial = radiance_storage::PartialFile::create(&target)
+            .unwrap()
+            .enroll(&journal, &original_url, "\"shared\"", body.len() as u64)
+            .unwrap();
+        partial.write_all(&body[..offset]).unwrap();
+        partial.checkpoint().unwrap();
+        drop(partial);
+        let saved = fs::read(&journal).unwrap();
+        let mut remote = body.clone();
+        if mode == "corrupt" {
+            remote[offset - 1] ^= 1;
+        }
+        let stop_server = AtomicBool::new(false);
+        let active = AtomicUsize::new(0);
+        let max_active = AtomicUsize::new(0);
+        let missing_prefix = AtomicUsize::new(0);
+        let sent_full = AtomicBool::new(false);
+        let (result, verified) = thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                thread::scope(|requests| {
+                    while !stop_server.load(Ordering::Relaxed) {
+                        match listener.accept() {
+                            Ok((mut socket, _)) => {
+                                let remote = &remote;
+                                let (active, max_active, missing_prefix, sent_full) =
+                                    (&active, &max_active, &missing_prefix, &sent_full);
+                                requests.spawn(move || {
+                                    let headers = read_headers(&mut socket);
+                                    assert!(headers.contains("\r\nuser-agent: radiance recovery fixture/1.0\r\n"));
+                                    let Some((start, end)) = headers.lines().find_map(|line| {
+                                        line.strip_prefix("range: bytes=")?.split_once('-')
+                                    }) else {
+                                        sent_full.store(true, Ordering::Relaxed);
+                                        // The full response stays available as a fallback but no
+                                        // verification bytes should be read from it here.
+                                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"shared\"\r\nConnection: close\r\n\r\n", remote.len()).unwrap();
+                                        return;
+                                    };
+                                    assert!(headers.contains("\r\nif-range: \"shared\"\r\n"));
+                                    let start = start.parse::<usize>().unwrap();
+                                    let end = end.parse::<usize>().unwrap_or(remote.len() - 1);
+                                    if end < offset {
+                                        missing_prefix.fetch_add(end - start + 1, Ordering::Relaxed);
+                                    }
+                                    let simultaneous = active.fetch_add(1, Ordering::Relaxed) + 1;
+                                    max_active.fetch_max(simultaneous, Ordering::Relaxed);
+                                    thread::sleep(Duration::from_millis(25));
+                                    write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: \"shared\"\r\nConnection: close\r\n\r\n", end - start + 1, remote.len()).unwrap();
+                                    socket.write_all(&remote[start..=end]).unwrap();
+                                    active.fetch_sub(1, Ordering::Relaxed);
+                                });
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(1)),
+                            Err(error) => panic!("accept fixture: {error}"),
+                        }
+                    }
+                });
+            });
+            let mut verified = false;
+            let result = continue_link_with_options(
+                &journal,
+                &candidate,
+                &AtomicBool::new(false),
+                &TransferOptions {
+                    user_agent: radiance_http::UserAgent::parse("Radiance Recovery Fixture/1.0")
+                        .unwrap(),
+                    ..TransferOptions::default()
+                },
+                |event| {
+                    if matches!(event, TransferUpdate::VerifiedNewLink) {
+                        verified = true;
+                    }
+                },
+            );
+            stop_server.store(true, Ordering::Relaxed);
+            server.join().unwrap();
+            (result, verified)
+        });
+        if mode != "same" {
+            assert!(max_active.load(Ordering::Relaxed) >= 2);
+            assert_eq!(missing_prefix.load(Ordering::Relaxed), offset);
+            assert!(sent_full.load(Ordering::Relaxed));
+        } else {
+            assert!(!sent_full.load(Ordering::Relaxed));
+            assert_eq!(missing_prefix.load(Ordering::Relaxed), 0);
+        }
+        if mode == "corrupt" {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<radiance_http::Error>()),
+                Some(&radiance_http::Error::RepresentationChanged)
+            );
+            assert!(!verified);
+            assert_eq!(fs::read(&journal).unwrap(), saved);
+            assert_eq!(checkpoint_offset(&journal), offset as u64);
+            assert!(!target.exists());
+        } else {
+            assert_eq!(result.unwrap(), body.len() as u64);
+            assert!(verified);
+            assert_eq!(fs::read(&target).unwrap(), body);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_full_get_preserves_the_checkpoint_and_a_valid_full_get_restarts_it() {
+    use radiance_storage::{PartialFile, discard_checkpoint};
+    let _fixture = FIXTURES.lock().unwrap_or_else(|poison| poison.into_inner());
+    const NEW_BODY: &[u8] = b"a completely different file";
+    let root = std::env::temp_dir().join(format!("radiance-restart-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/file", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut ranged = accept(&listener);
+        assert!(read_headers(&mut ranged).contains(&format!("\r\nrange: bytes={CUT}-\r\n")));
+        ranged.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        drop(ranged);
+
+        let mut broken = accept(&listener);
+        assert!(!read_headers(&mut broken).contains("\r\nrange:"));
+        broken
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        drop(broken);
+
+        let mut truncated = accept(&listener);
+        assert!(!read_headers(&mut truncated).contains("\r\nrange:"));
+        truncated
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        drop(truncated);
+
+        let mut full = accept(&listener);
+        assert!(!read_headers(&mut full).contains("\r\nrange:"));
+        write!(
+            full,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n",
+            NEW_BODY.len()
+        )
+        .unwrap();
+        full.write_all(NEW_BODY).unwrap();
+    });
+
+    let profile = Profile::open(&root.join("state")).unwrap();
+    let journal = profile.journal(ID);
+    let destination = root.join("result.bin");
+    let mut part = PartialFile::create(&destination)
+        .unwrap()
+        .enroll(&journal, &url, "\"v1\"", BODY.len() as u64)
+        .unwrap();
+    part.write_all(&BODY[..CUT]).unwrap();
+    assert_eq!(part.checkpoint().unwrap(), CUT as u64);
+    drop(part);
+    let stop = AtomicBool::new(false);
+    let error = continue_transfer(&journal, &stop, |_| {}).unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<radiance_http::Error>(),
+        Some(&radiance_http::Error::RepresentationChanged)
+    );
+    let error = restart_download(
+        &url,
+        &destination,
+        Some(&journal),
+        &stop,
+        || panic!("the checkpoint must survive a missing full URL"),
+        |_| panic!("must not announce a restart"),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<radiance_http::Error>(),
+        Some(&radiance_http::Error::UnexpectedStatus(404))
+    );
+    assert_eq!(checkpoint_offset(&journal), CUT as u64);
+    assert!(!destination.exists());
+    assert!(
+        restart_download(
+            &url,
+            &destination,
+            Some(&journal),
+            &stop,
+            || panic!("headers are not enough to discard a partial"),
+            |_| panic!("must not announce a restart with an empty truncated body")
+        )
+        .is_err()
+    );
+    assert_eq!(checkpoint_offset(&journal), CUT as u64);
+    let mut restarted = false;
+    let size = restart_download(
+        &url,
+        &destination,
+        Some(&journal),
+        &stop,
+        || {
+            assert!(discard_checkpoint(&journal, &destination, false)?);
+            Ok(())
+        },
+        |update| match update {
+            TransferUpdate::Restarted => restarted = true,
+            TransferUpdate::Progress { .. } => assert!(restarted),
+            _ => {}
+        },
+    )
+    .unwrap();
+    assert!(restarted);
+    assert_eq!(size, NEW_BODY.len() as u64);
+    assert_eq!(fs::read(&destination).unwrap(), NEW_BODY);
+    server.join().unwrap();
+}

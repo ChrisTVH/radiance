@@ -1,0 +1,6 @@
+[package]
+name = "radiance-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Download state and transfer engine for Radiance"

@@ -1,0 +1,234 @@
+use super::*;
+use crate::runtime::files::discard_data;
+
+impl App {
+    pub(super) fn remember_source(&mut self, id: DownloadId, url: &str) {
+        let url = url.trim();
+        self.sources.insert(id, url.to_owned());
+    }
+
+    pub(super) fn source_for(&self, id: DownloadId) -> Option<String> {
+        // The journal is authoritative if replacement validation committed before
+        // the process could also update the private source record.
+        if self.recoverable.contains(&id)
+            && let Some((url, _)) = self
+                .profile
+                .as_ref()
+                .and_then(|profile| profile.restart_source(id.0).ok().flatten())
+        {
+            return Some(url);
+        }
+        self.sources.get(&id).cloned().or_else(|| {
+            crate::profile::sources::load(self.profile.as_ref()?, id)
+                .ok()
+                .flatten()
+        })
+    }
+
+    pub(super) fn offer_replacement_after_failure(&mut self, id: DownloadId) -> Task<Message> {
+        if self
+            .replacement_attempt
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == id)
+        {
+            self.replacement_attempt = None;
+        }
+        self.open_replacement(id)
+    }
+
+    pub(super) fn open_replacement(&mut self, id: DownloadId) -> Task<Message> {
+        if let Some(entry) = self.entries.iter().find(|entry| entry.transfer.id() == id) {
+            self.selected = Some(id);
+            self.selected_by_click = false;
+            self.replacement = Some(ReplacementPrompt {
+                id,
+                name: entry.name.clone(),
+                url: String::new(),
+                invalid: false,
+                connection_problem: entry.transfer.state()
+                    == State::Failed(Failure::TransientNetwork),
+                restart_required: false,
+            });
+            return iced::widget::operation::focus(
+                crate::ui::dialogs::management::REPLACEMENT_FIELD,
+            );
+        }
+        Task::none()
+    }
+
+    pub(super) fn submit_replacement(&mut self) -> Task<Message> {
+        if self.active() {
+            return Task::none();
+        }
+        let Some(prompt) = &mut self.replacement else {
+            return Task::none();
+        };
+        if !crate::profile::sources::valid_url(prompt.url.trim()) {
+            prompt.invalid = true;
+            return Task::none();
+        }
+        let (id, url, confirmed_restart) = (
+            prompt.id,
+            prompt.url.trim().to_owned(),
+            prompt.restart_required,
+        );
+        self.replacement = None;
+        self.selected = Some(id);
+        self.selected_by_click = false;
+        self.showing_progress = Some(id);
+        self.showing_properties = false;
+        self.retries.remove(&id);
+        if confirmed_restart {
+            self.restart_from_zero(id, url)
+        } else if self.recoverable.contains(&id) {
+            self.replacement_attempt = Some((id, url));
+            self.resume(id)
+        } else {
+            self.confirm_restart_from_zero(id, url)
+        }
+    }
+
+    pub(super) fn confirm_restart_from_zero(
+        &mut self,
+        id: DownloadId,
+        url: String,
+    ) -> Task<Message> {
+        let Some(entry) = self.entries.iter().find(|entry| entry.transfer.id() == id) else {
+            return Task::none();
+        };
+        if self.engine != Engine::Real || entry.transfer.progress().received() == 0 {
+            return self.restart_from_zero(id, url);
+        }
+        self.selected = Some(id);
+        self.selected_by_click = false;
+        self.replacement = Some(ReplacementPrompt {
+            id,
+            name: entry.name.clone(),
+            url,
+            invalid: false,
+            connection_problem: false,
+            restart_required: true,
+        });
+        Task::none()
+    }
+
+    pub(super) fn restart_from_zero(&mut self, id: DownloadId, url: String) -> Task<Message> {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.transfer.id() == id)
+        else {
+            return Task::none();
+        };
+        if !is_manually_resumable(entry.transfer.state()) {
+            return Task::none();
+        }
+        let Some(path) = &entry.path else {
+            return Task::none();
+        };
+        let Some(destination) = path
+            .to_str()
+            .and_then(|path| resolve_destination(&url, path))
+            .filter(|choice| choice.explicit_file().is_some())
+        else {
+            return Task::none();
+        };
+        let journal = self.profile.as_ref().map(|profile| profile.journal(id.0));
+        let real = self.engine == Engine::Real;
+        let command = if real {
+            Command::Resume
+        } else {
+            Command::Restart
+        };
+        if entry.transfer.command(command, SystemTime::now()).is_err() {
+            return Task::none();
+        }
+        let Some(attempt) = entry.transfer.active_attempt() else {
+            return Task::none();
+        };
+        let request = if real {
+            // Keep the old source, partial, and progress until the worker can get
+            // a full response and safely replace the matching partial.
+            self.replacement_attempt = Some((id, url.clone()));
+            Request::Restart {
+                url,
+                path: path.clone(),
+                retained: entry.retained.clone(),
+                journal,
+            }
+        } else {
+            entry.telemetry.restart();
+            Request::New {
+                url,
+                destination,
+                journal,
+            }
+        };
+        self.launch(id, attempt, request)
+    }
+
+    pub(super) fn finish_delete_if_ready(&mut self) -> Task<Message> {
+        let Some(prompt) = &mut self.delete_prompt else {
+            return Task::none();
+        };
+        if !prompt.busy {
+            return Task::none();
+        }
+        let id = prompt.id;
+        let Some(entry) = self.entries.iter().find(|entry| entry.transfer.id() == id) else {
+            self.delete_prompt = None;
+            return Task::none();
+        };
+        if entry.transfer.active_attempt().is_some() {
+            return Task::none();
+        }
+        let journal = self.profile.as_ref().map(|profile| profile.journal(id.0));
+        let result = (|| -> std::io::Result<()> {
+            if self.engine == Engine::Real {
+                if entry.path != prompt.path {
+                    return Err(std::io::Error::other("download path changed"));
+                }
+                if let Some(path) = &entry.path {
+                    discard_data(
+                        journal.as_deref(),
+                        path,
+                        entry.retained.as_deref(),
+                        entry.transfer.state() == State::Completed,
+                        prompt.final_file.take(),
+                    )?;
+                }
+            }
+            if let Some(profile) = &self.profile {
+                crate::profile::sources::remove(profile, id)?;
+                crate::profile::history::hide(profile, id)?;
+                crate::profile::history::purge(profile, id)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            prompt.error = true;
+            prompt.busy = false;
+            return Task::none();
+        }
+        self.delete_prompt = None;
+        self.replacement = self.replacement.take().filter(|new| new.id != id);
+        self.showing_progress = self.showing_progress.filter(|&open| open != id);
+        if self.selected == Some(id) {
+            self.selected = None;
+            self.selected_by_click = false;
+        }
+        self.entries.retain(|entry| entry.transfer.id() != id);
+        self.recoverable.remove(&id);
+        self.completed_files.remove(&id);
+        self.retries.remove(&id);
+        self.sources.remove(&id);
+        if self
+            .replacement_attempt
+            .as_ref()
+            .is_some_and(|(pending, _)| *pending == id)
+        {
+            self.replacement_attempt = None;
+        }
+        Task::none()
+    }
+}

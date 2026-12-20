@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Radiance</title>
+  <rect width="128" height="128" rx="16" fill="#1E181C"/>
+  <path fill="#8BB0C0" fill-rule="evenodd" d="M32 25H64C82 25 93 35 93 49C93 61 86 69 75 72L98 103H80L57 73H47V103H32Z M47 38V60H63C73 60 78 56 78 49C78 42 73 38 63 38Z"/>
+  <path fill="#1E181C" d="M76 84L81 84L73 94L70 91Z M84 90H89L80 101L77 98Z M91 96H96L91 103H85Z"/>
+</svg>

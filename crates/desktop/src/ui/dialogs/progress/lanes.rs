@@ -1,0 +1,255 @@
+use super::{Mode, localized, track::LaneTrack};
+use crate::{
+    app::Message,
+    color,
+    ui::{
+        telemetry::LaneSample,
+        views::{HEADING, flat_scrollbar},
+    },
+};
+use iced::{
+    Color, Element, Length, Pixels,
+    widget::{column, container, row, rule, scrollable, text},
+};
+use radiance_desktop::{
+    ConnectionPhase, ConnectionProgress, MAX_CONNECTIONS,
+    i18n::{ByteUnits, Language},
+    theme::Colors,
+};
+
+pub(super) fn connection_count(language: Language, count: u8) -> String {
+    match count {
+        0 => "—".to_owned(),
+        1 => localized(language, "Single stream", "Flujo único").to_owned(),
+        count => format!(
+            "{} {}",
+            language.format_number(u64::from(count)),
+            localized(language, "parallel connections", "conexiones en paralelo")
+        ),
+    }
+}
+
+pub(super) fn visible_lane_count(capacity: u8) -> Option<usize> {
+    let count = usize::from(capacity);
+    (2..=MAX_CONNECTIONS).contains(&count).then_some(count)
+}
+
+const LANE_ROW_HEIGHT: f32 = 20.0;
+const LANE_ROW_GAP: f32 = 6.0;
+const VISIBLE_LANE_ROWS: usize = 4;
+
+pub(super) fn lane_viewport_height(count: usize) -> f32 {
+    let visible = count.min(VISIBLE_LANE_ROWS);
+    LANE_ROW_HEIGHT * visible as f32 + LANE_ROW_GAP * visible.saturating_sub(1) as f32
+}
+
+pub(super) fn lanes_view(
+    lanes: [Option<LaneSample>; MAX_CONNECTIONS],
+    count: usize,
+    mode: Mode,
+    language: Language,
+    units: ByteUnits,
+    colors: Colors,
+) -> Element<'static, Message> {
+    let label = |en, es| localized(language, en, es);
+    let mut content = column![
+        text(label("Progress per connection", "Progreso por conexión"))
+            .font(HEADING)
+            .size(17),
+        Element::new(LaneTrack {
+            lanes,
+            count,
+            colors
+        }),
+        lane_row(
+            [
+                label("Connection", "Conexión").to_owned(),
+                label("Byte range", "Rango de bytes").to_owned(),
+                label("Received", "Recibido").to_owned(),
+                label("Status", "Estado").to_owned(),
+            ],
+            None,
+            colors,
+        ),
+        rule::horizontal(1).style(move |theme| rule::Style {
+            color: color(colors.rule),
+            snap: true,
+            ..rule::default(theme)
+        }),
+    ]
+    .spacing(6);
+    let mut rows = column![].spacing(LANE_ROW_GAP);
+    for (index, sample) in lanes.into_iter().take(count).enumerate() {
+        let (range, received, phase, status_color) = match sample {
+            Some(sample) => {
+                let lane = sample.progress;
+                let (phase, ink) = if sample.previous_attempt {
+                    (label("Last sample", "Último registro"), color(colors.muted))
+                } else {
+                    lane_phase(lane.phase, mode, language, colors)
+                };
+                (
+                    lane_range(&lane, language),
+                    language.format_byte_size(lane.received, units),
+                    phase,
+                    ink,
+                )
+            }
+            None => (
+                "—".to_owned(),
+                "—".to_owned(),
+                label("No sample", "Sin registro"),
+                color(colors.muted),
+            ),
+        };
+        rows = rows.push(lane_row(
+            [
+                format!("#{}", language.format_number(index as u64 + 1)),
+                range,
+                received,
+                phase.to_owned(),
+            ],
+            Some(status_color),
+            colors,
+        ));
+    }
+    content = if count > VISIBLE_LANE_ROWS {
+        content.push(
+            scrollable(rows)
+                .height(lane_viewport_height(count))
+                .style(flat_scrollbar(colors)),
+        )
+    } else {
+        content.push(rows)
+    };
+    content.into()
+}
+
+fn lane_row(
+    [index, range, received, status]: [String; 4],
+    status_color: Option<Color>,
+    colors: Colors,
+) -> Element<'static, Message> {
+    let base = if status_color.is_some() {
+        color(colors.text)
+    } else {
+        color(colors.muted)
+    };
+    let cell = |value, weight, ink| {
+        container(
+            text(value)
+                .size(13)
+                .line_height(Pixels(18.0))
+                .wrapping(text::Wrapping::None)
+                .color(ink),
+        )
+        .clip(true)
+        .height(LANE_ROW_HEIGHT)
+        .width(Length::FillPortion(weight))
+    };
+    row![
+        cell(index, 2, base),
+        cell(range, 5, base),
+        cell(received, 2, base),
+        cell(status, 4, status_color.unwrap_or(base)),
+    ]
+    .spacing(9)
+    .into()
+}
+
+fn lane_range(lane: &ConnectionProgress, language: Language) -> String {
+    if lane.end <= lane.start {
+        return "—".to_owned();
+    }
+    // The table shows inclusive byte offsets. HTTP ranges use the same convention.
+    format!(
+        "{}–{}",
+        language.format_number(lane.start),
+        language.format_number(lane.end - 1),
+    )
+}
+
+fn lane_phase(
+    phase: ConnectionPhase,
+    mode: Mode,
+    language: Language,
+    colors: Colors,
+) -> (&'static str, Color) {
+    let label = |en, es| localized(language, en, es);
+    match phase {
+        ConnectionPhase::Receiving if mode == Mode::Receiving => {
+            (label("Receiving", "Recibiendo"), color(colors.action))
+        }
+        ConnectionPhase::Receiving => (label("Inactive", "Sin actividad"), color(colors.muted)),
+        ConnectionPhase::Buffered => (label("Not yet saved", "Sin guardar"), color(colors.warning)),
+        ConnectionPhase::Saved => (label("Saved", "Guardado"), color(colors.action)),
+        ConnectionPhase::Failed => (label("Failed", "Falló"), color(colors.error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localizes_only_the_reported_number_of_connections() {
+        assert_eq!(connection_count(Language::Spanish, 0), "—");
+        assert_eq!(connection_count(Language::Spanish, 1), "Flujo único");
+        assert_eq!(
+            connection_count(Language::Spanish, 4),
+            "4 conexiones en paralelo"
+        );
+        assert_eq!(
+            connection_count(Language::English, 2),
+            "2 parallel connections"
+        );
+    }
+
+    #[test]
+    fn only_confirmed_parallel_capacity_has_a_table_and_large_pools_are_scrollable() {
+        assert_eq!(visible_lane_count(0), None);
+        assert_eq!(visible_lane_count(1), None);
+        for count in [2, 3, 4, 5, 6] {
+            assert_eq!(visible_lane_count(count), Some(usize::from(count)));
+        }
+        assert_eq!(
+            visible_lane_count(MAX_CONNECTIONS as u8),
+            Some(MAX_CONNECTIONS)
+        );
+        assert_eq!(visible_lane_count(MAX_CONNECTIONS as u8 + 1), None);
+        assert_eq!(lane_viewport_height(2), 46.0);
+        assert_eq!(
+            lane_viewport_height(8),
+            lane_viewport_height(MAX_CONNECTIONS)
+        );
+        assert!(lane_viewport_height(MAX_CONNECTIONS) < 160.0);
+    }
+
+    #[test]
+    fn byte_ranges_use_inclusive_end_and_inactive_lanes_do_not_claim_receiving() {
+        let colors = *radiance_desktop::theme::Appearance::Dark.colors();
+        let lane = ConnectionProgress {
+            index: 1,
+            start: 1_003,
+            end: 2_001,
+            received: 4,
+            phase: ConnectionPhase::Receiving,
+        };
+        assert_eq!(lane_range(&lane, Language::Spanish), "1.003–2.000");
+        let malformed = ConnectionProgress {
+            end: lane.start,
+            ..lane
+        };
+        assert_eq!(lane_range(&malformed, Language::Spanish), "—");
+        for mode in [Mode::Waiting, Mode::Stopped, Mode::Completed] {
+            assert_eq!(
+                lane_phase(lane.phase, mode, Language::Spanish, colors).0,
+                "Sin actividad",
+            );
+        }
+        assert_eq!(
+            lane_phase(lane.phase, Mode::Receiving, Language::Spanish, colors).0,
+            "Recibiendo"
+        );
+    }
+}

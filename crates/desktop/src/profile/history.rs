@@ -1,0 +1,389 @@
+use crate::{profile::formats::Category, runtime::Diagnostic};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use radiance_core::download::{Download, DownloadId, Failure, PauseReason, State};
+use radiance_desktop::resume::Profile;
+
+const MAX_RECORD: u64 = 128 * 1024;
+// Leave space for the destination, retained path, and history metadata.
+pub(crate) const MAX_DESCRIPTION_BYTES: usize = 64 * 1024;
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Details {
+    pub category_override: Option<Category>,
+    pub diagnostic: Option<Diagnostic>,
+}
+
+pub struct Record {
+    pub name: String,
+    pub description: String,
+    pub received: u64,
+    pub total: Option<u64>,
+    pub last_attempt: Option<SystemTime>,
+    pub state: State,
+    pub destination: Option<PathBuf>,
+    pub retained: Option<PathBuf>,
+    pub details: Details,
+}
+
+fn removal_marker(profile: &Profile, id: DownloadId) -> std::path::PathBuf {
+    profile.directory().join(format!("{}.hidden", id.0))
+}
+
+pub fn is_hidden(profile: &Profile, id: DownloadId) -> bool {
+    removal_marker(profile, id).is_file()
+}
+
+/// Hide the row without deleting a destination or a checkpoint.
+pub fn hide(profile: &Profile, id: DownloadId) -> io::Result<()> {
+    let marker = removal_marker(profile, id);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&marker)
+    {
+        Ok(file) => {
+            file.sync_all()?;
+            File::open(profile.directory())?.sync_all()
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && marker.is_file() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn purge(profile: &Profile, id: DownloadId) -> io::Result<()> {
+    match fs::remove_file(filename(profile, id)) {
+        Ok(()) => File::open(profile.directory())?.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn read_all(profile: &Profile) -> Vec<(DownloadId, Record)> {
+    let Ok(entries) = fs::read_dir(profile.directory()) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "history" || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let id = path.file_stem()?.to_str()?.parse::<u64>().ok()?;
+            if path != filename(profile, DownloadId(id)) {
+                return None;
+            }
+            let mut raw = String::new();
+            File::open(path)
+                .ok()?
+                .take(MAX_RECORD + 1)
+                .read_to_string(&mut raw)
+                .ok()?;
+            if raw.len() as u64 > MAX_RECORD {
+                return None;
+            }
+            Some((DownloadId(id), decode(&raw)?))
+        })
+        .collect()
+}
+
+pub fn save(
+    profile: &Profile,
+    transfer: &Download,
+    name: &str,
+    description: &str,
+    retained: Option<&Path>,
+    destination: Option<&Path>,
+    details: Details,
+) -> io::Result<()> {
+    let data = encode_for_save(transfer, name, description, retained, destination, details);
+    write_encoded(profile, transfer.id(), &data)
+}
+
+// Capture the owned record on the UI thread without any filesystem I/O.
+pub fn encode_for_save(
+    transfer: &Download,
+    name: &str,
+    description: &str,
+    retained: Option<&Path>,
+    destination: Option<&Path>,
+    details: Details,
+) -> String {
+    let progress = transfer.progress();
+    let time = transfer
+        .last_attempt()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+    let state = match transfer.state() {
+        State::Completed => "done",
+        State::Paused(PauseReason::User) => "paused",
+        State::Paused(PauseReason::Shutdown) => "stopped",
+        State::Paused(PauseReason::Cancelled) => "cancelled",
+        State::Failed(reason) => encode_failure(reason),
+        _ => "pending",
+    };
+    // Store a length prefix so newlines and arbitrary user text round-trip.
+    let retained = retained.map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+    let destination =
+        destination.map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+    let category = details
+        .category_override
+        .map_or_else(|| "-".to_owned(), |category| category.index().to_string());
+    let diagnostic = details
+        .diagnostic
+        .map_or_else(|| "-".to_owned(), encode_diagnostic);
+    format!(
+        "4\n{state}\n{}\n{}\n{}\n{}\n{}\n{}\n{category}\n{diagnostic}\n{name}{retained}{destination}{description}",
+        progress.received(),
+        progress
+            .total()
+            .map_or_else(|| "-".into(), |number| number.to_string()),
+        time.map_or_else(|| "-".into(), |time| time.as_secs().to_string()),
+        name.len(),
+        retained.len(),
+        destination.len(),
+    )
+}
+
+pub fn write_encoded(profile: &Profile, id: DownloadId, data: &str) -> io::Result<()> {
+    if data.len() as u64 > MAX_RECORD {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "history record exceeds size limit",
+        ));
+    }
+    let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let temp_path = profile
+        .directory()
+        .join(format!(".history-{}-{seq}", std::process::id()));
+    let mut temp = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp_path)?;
+    let result = (|| {
+        temp.write_all(data.as_bytes())?;
+        temp.sync_all()?;
+        fs::rename(&temp_path, filename(profile, id))?;
+        File::open(profile.directory())?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp_path);
+    }
+    result
+}
+
+fn filename(profile: &Profile, id: DownloadId) -> std::path::PathBuf {
+    profile.directory().join(format!("{}.history", id.0))
+}
+
+fn decode(raw: &str) -> Option<Record> {
+    let version = match raw.split_once('\n')?.0 {
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        "4" => 4,
+        _ => return None,
+    };
+    let mut parts = raw.splitn(if version == 4 { 11 } else { version + 6 }, '\n');
+    parts.next()?;
+    let state = match parts.next()? {
+        "done" => State::Completed,
+        "paused" if version >= 3 => State::Paused(PauseReason::User),
+        "stopped" if version >= 3 => State::Paused(PauseReason::Shutdown),
+        "cancelled" if version >= 3 => State::Paused(PauseReason::Cancelled),
+        "pending" => State::Pending,
+        value => State::Failed(decode_failure(value)?),
+    };
+    let received = parts.next()?.parse::<u64>().ok()?;
+    let total = optional_number::<u64>(parts.next()?)?;
+    if total.is_some_and(|total| received > total)
+        || (state == State::Completed && total != Some(received))
+    {
+        return None;
+    }
+    let last_attempt = optional_number::<u64>(parts.next()?)?
+        .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
+    let length = parts.next()?.parse::<usize>().ok()?;
+    let partial_len = if version >= 2 {
+        parts.next()?.parse::<usize>().ok()?
+    } else {
+        0
+    };
+    let path_len = if version >= 3 {
+        parts.next()?.parse::<usize>().ok()?
+    } else {
+        0
+    };
+    let details = if version == 4 {
+        let category_override = match optional_number::<usize>(parts.next()?)? {
+            Some(index) => Some(*Category::ALL.get(index)?),
+            None => None,
+        };
+        let diagnostic = match parts.next()? {
+            "-" => None,
+            value => Some(decode_diagnostic(value)?),
+        };
+        Details {
+            category_override,
+            diagnostic,
+        }
+    } else {
+        Details::default()
+    };
+    let (name, rest) = parts.next()?.split_at_checked(length)?;
+    let (retained, rest) = rest.split_at_checked(partial_len)?;
+    let (destination, description) = rest.split_at_checked(path_len)?;
+    let destination = (!destination.is_empty()).then(|| PathBuf::from(destination));
+    let retained = (!retained.is_empty()).then(|| std::path::PathBuf::from(retained));
+    Some(Record {
+        name: name.into(),
+        description: description.into(),
+        received,
+        total,
+        last_attempt,
+        state,
+        destination,
+        retained,
+        details,
+    })
+}
+
+fn optional_number<N: FromStr>(text: &str) -> Option<Option<N>> {
+    if text == "-" {
+        Some(None)
+    } else {
+        text.parse().ok().map(Some)
+    }
+}
+
+fn encode_diagnostic(diagnostic: Diagnostic) -> String {
+    match diagnostic {
+        Diagnostic::HttpStatus(code) => format!("http:{code}"),
+        Diagnostic::Timeout => "timeout".into(),
+        Diagnostic::ConnectionInterrupted => "interrupted".into(),
+        Diagnostic::RequestFailed => "request-failed".into(),
+        Diagnostic::SourceChanged => "source-changed".into(),
+        Diagnostic::InvalidResponse => "invalid-response".into(),
+        Diagnostic::Storage => "storage".into(),
+    }
+}
+
+fn decode_diagnostic(raw: &str) -> Option<Diagnostic> {
+    Some(match raw {
+        "timeout" => Diagnostic::Timeout,
+        "interrupted" => Diagnostic::ConnectionInterrupted,
+        "request-failed" => Diagnostic::RequestFailed,
+        "source-changed" => Diagnostic::SourceChanged,
+        "invalid-response" => Diagnostic::InvalidResponse,
+        "storage" => Diagnostic::Storage,
+        http => Diagnostic::HttpStatus(
+            http.strip_prefix("http:")?
+                .parse::<u16>()
+                .ok()
+                .filter(|code| (100..=599).contains(code))?,
+        ),
+    })
+}
+
+fn encode_failure(reason: Failure) -> &'static str {
+    match reason {
+        Failure::TransientNetwork => "network",
+        Failure::SourceUnavailable => "unavailable",
+        Failure::SourceChanged => "changed",
+        Failure::InvalidResponse => "response",
+        Failure::DestinationExists => "occupied",
+        Failure::Storage => "storage",
+    }
+}
+
+fn decode_failure(text: &str) -> Option<Failure> {
+    Some(match text {
+        "network" => Failure::TransientNetwork,
+        "unavailable" => Failure::SourceUnavailable,
+        "changed" => Failure::SourceChanged,
+        "response" => Failure::InvalidResponse,
+        "occupied" => Failure::DestinationExists,
+        "storage" => Failure::Storage,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hiding_a_completed_row_leaves_the_download_untouched() {
+        let root = std::env::temp_dir().join(format!("radiance-history-{}", std::process::id()));
+        let profile = Profile::open(&root).unwrap();
+        let file = root.join("untouched.bin");
+        fs::write(&file, b"keep").unwrap();
+        let id = DownloadId(8);
+        let transfer = Download::restore(id, 4, 4, Some(UNIX_EPOCH), true).unwrap();
+        save(
+            &profile,
+            &transfer,
+            "untouched.bin",
+            "note",
+            None,
+            Some(&file),
+            Details {
+                category_override: Some(Category::Archive),
+                diagnostic: Some(Diagnostic::HttpStatus(503)),
+            },
+        )
+        .unwrap();
+        let records = read_all(&profile);
+        assert_eq!(records[0].1.description, "note");
+        assert_eq!(
+            records[0].1.details,
+            Details {
+                category_override: Some(Category::Archive),
+                diagnostic: Some(Diagnostic::HttpStatus(503)),
+            }
+        );
+        assert_eq!(records[0].1.destination.as_deref(), Some(file.as_path()));
+        hide(&profile, id).unwrap();
+        assert!(is_hidden(&profile, id));
+        assert_eq!(fs::read(file).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn previous_history_has_no_destination_and_paused_history_keeps_its_reason() {
+        let old = decode("2\npending\n0\n-\n-\n1\n0\nxnote").unwrap();
+        assert_eq!(old.name, "x");
+        assert_eq!(old.description, "note");
+        assert!(old.destination.is_none());
+        let path = "/tmp/download.dat";
+        let raw = format!("3\npaused\n1\n2\n10\n1\n0\n{}\nx{path}note", path.len());
+        let record = decode(&raw).unwrap();
+        assert_eq!(record.state, State::Paused(PauseReason::User));
+        assert_eq!(record.destination, Some(PathBuf::from(path)));
+        assert_eq!(record.description, "note");
+    }
+
+    #[test]
+    fn names_and_multiline_descriptions_round_trip_without_reparsing_payload() {
+        let raw = "1\ndone\n20\n20\n1700000000\n8\ncafé.txtdesc\nsegunda línea";
+        let name_size = "café.txt".len();
+        let raw = raw.replacen("\n8\n", &format!("\n{name_size}\n"), 1);
+        let record = decode(&raw).unwrap();
+        assert_eq!(record.name, "café.txt");
+        assert_eq!(record.description, "desc\nsegunda línea");
+        assert_eq!(record.state, State::Completed);
+        assert_eq!(record.total, Some(20));
+        assert!(decode("1\ndone\n10\n20\n-\n0\n").is_none());
+    }
+}

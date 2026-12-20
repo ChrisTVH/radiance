@@ -1,0 +1,5 @@
+!/*/Cargo.toml
+!/*/src/**/*.rs
+!/*/tests/**/*.rs
+
+/*/target/

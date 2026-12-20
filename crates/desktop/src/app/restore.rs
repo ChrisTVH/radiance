@@ -1,0 +1,182 @@
+use super::*;
+
+impl App {
+    pub fn new(engine: Engine) -> Self {
+        let profile = (engine == Engine::Real)
+            .then(Profile::system)
+            .and_then(Result::ok);
+        Self::with_profile(engine, profile)
+    }
+
+    pub(crate) fn with_profile(engine: Engine, profile: Option<Profile>) -> Self {
+        let mut next_id = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos() as u64);
+        let preferences = profile
+            .as_ref()
+            .and_then(Preferences::load)
+            .unwrap_or_default();
+        let mut recoverable = HashSet::new();
+        let mut entries = Vec::new();
+        let mut records: HashMap<_, _> = profile
+            .as_ref()
+            .map(crate::profile::history::read_all)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if let Some(rows) = profile.as_ref().and_then(|profile| profile.recover().ok()) {
+            for row in rows {
+                let id = DownloadId(row.id);
+                let record = records.remove(&id);
+                if profile
+                    .as_ref()
+                    .is_some_and(|profile| crate::profile::history::is_hidden(profile, id))
+                {
+                    continue;
+                }
+                let terminal_reason = record.as_ref().and_then(|record| match record.state {
+                    State::Failed(
+                        Failure::SourceChanged
+                        | Failure::InvalidResponse
+                        | Failure::SourceUnavailable
+                        | Failure::TransientNetwork,
+                    ) => Some(record.state),
+                    _ => None,
+                });
+                let last_attempt = record
+                    .as_ref()
+                    .and_then(|record| record.last_attempt)
+                    .or(row.timestamp);
+                let pause = match record.as_ref().map(|record| record.state) {
+                    Some(State::Paused(reason)) => reason,
+                    _ => PauseReason::Shutdown,
+                };
+                let transfer = if !row.completed
+                    && let Some(state) = terminal_reason
+                {
+                    Download::restore_history(
+                        id,
+                        row.received,
+                        Some(row.total),
+                        last_attempt,
+                        state,
+                    )
+                } else {
+                    Download::restore_checkpoint(
+                        id,
+                        row.received,
+                        row.total,
+                        last_attempt,
+                        row.completed,
+                        pause,
+                    )
+                };
+                let Ok(transfer) = transfer else { continue };
+                next_id = next_id.max(row.id.saturating_add(1));
+                if !row.completed {
+                    recoverable.insert(id);
+                }
+                entries.push(Entry {
+                    transfer,
+                    name: filename(&row.destination),
+                    category: record
+                        .as_ref()
+                        .and_then(|record| record.details.category_override)
+                        .unwrap_or_else(|| preferences.classify(&row.destination)),
+                    category_override: record
+                        .as_ref()
+                        .and_then(|record| record.details.category_override),
+                    telemetry: Telemetry::restored(
+                        Some(row.received),
+                        record.as_ref().and_then(|record| record.details.diagnostic),
+                    ),
+                    path: Some(row.destination),
+                    retained: record.as_ref().and_then(|record| record.retained.clone()),
+                    description: record.map_or_else(String::new, |record| record.description),
+                });
+            }
+        }
+        for (id, record) in records {
+            if profile
+                .as_ref()
+                .is_some_and(|profile| crate::profile::history::is_hidden(profile, id))
+            {
+                continue;
+            }
+            let state = if record.state == State::Pending {
+                State::Paused(PauseReason::Shutdown)
+            } else {
+                record.state
+            };
+            let Ok(transfer) = Download::restore_history(
+                id,
+                record.received,
+                record.total,
+                record.last_attempt,
+                state,
+            ) else {
+                continue;
+            };
+            next_id = next_id.max(id.0.saturating_add(1));
+            entries.push(Entry {
+                transfer,
+                category: record.details.category_override.unwrap_or_else(|| {
+                    preferences.classify(
+                        record
+                            .destination
+                            .as_deref()
+                            .unwrap_or_else(|| Path::new(&record.name)),
+                    )
+                }),
+                category_override: record.details.category_override,
+                telemetry: Telemetry::restored(
+                    (state == State::Completed).then_some(record.received),
+                    record.details.diagnostic,
+                ),
+                name: record.name,
+                description: record.description,
+                path: record.destination,
+                retained: record.retained,
+            });
+        }
+        entries.sort_unstable_by_key(|entry| entry.transfer.id().0);
+        Self {
+            engine,
+            graphics: crate::graphics::Backend::Software,
+            language: preferences.language.unwrap_or_else(Language::system),
+            appearance: AppearanceState::new(preferences.theme),
+            filter: StatusFilter::All,
+            category: None,
+            draft: None,
+            entries,
+            selected: None,
+            selected_by_click: false,
+            showing_properties: false,
+            showing_progress: None,
+            show_progress_details: false,
+            delete_prompt: None,
+            replacement: None,
+            settings: None,
+            picker: None,
+            chosen_folders: Vec::new(),
+            preferences,
+            query: String::new(),
+            history_scroll_y: 0.0,
+            sort: SortColumn::default(),
+            descending: true,
+            profile,
+            recoverable,
+            retries: HashMap::new(),
+            worker: None,
+            retry_request: None,
+            retry_at: None,
+            requested_stop: None,
+            replacement_attempt: None,
+            resuming_attempt: None,
+            sources: HashMap::new(),
+            completed_files: HashMap::new(),
+            checking_completed_files: false,
+            next_id,
+        }
+    }
+}

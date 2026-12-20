@@ -1,0 +1,417 @@
+mod actions;
+pub(crate) mod completed_files;
+mod destination;
+mod message;
+mod restore;
+mod settings;
+#[cfg(test)]
+mod tests;
+mod transfers;
+
+pub use message::Message;
+
+use crate::profile::formats::Category;
+use crate::profile::preferences::Preferences;
+use crate::runtime::{
+    Diagnostic,
+    worker::{Engine, Notice, NoticeBatcher, Request},
+};
+use crate::ui::appearance::AppearanceState;
+use crate::ui::dialogs::settings::Editor;
+use crate::ui::dialogs::settings::Page as SettingsPage;
+use crate::ui::picker::{Action as PickerAction, Picker, Purpose, Scan};
+use crate::ui::telemetry::Telemetry;
+use iced::futures::{StreamExt, channel::mpsc, stream};
+use iced::{Subscription, Task, keyboard};
+use radiance_core::download::{
+    AttemptId, Command, Download, DownloadId, Event, Failure, PauseReason, State,
+};
+use radiance_desktop::{
+    ConnectionLimit, Destination,
+    i18n::{ByteUnits, Language},
+    resolve_destination,
+    resume::Profile,
+    theme::Appearance,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Unfinished,
+    Finished,
+}
+
+impl StatusFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Unfinished, Self::Finished];
+
+    pub fn matches(self, state: State) -> bool {
+        match self {
+            Self::All => true,
+            Self::Unfinished => state != State::Completed,
+            Self::Finished => state == State::Completed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SortColumn {
+    Name,
+    Type,
+    Size,
+    Status,
+    #[default]
+    LastAttempt,
+    Description,
+}
+
+impl SortColumn {
+    pub const BY_HEADER: [Option<Self>; 7] = [
+        Some(Self::Name),
+        Some(Self::Type),
+        Some(Self::Size),
+        Some(Self::Status),
+        None,
+        Some(Self::LastAttempt),
+        Some(Self::Description),
+    ];
+
+    pub fn compare(self, a: &Entry, b: &Entry) -> std::cmp::Ordering {
+        let cmp_text = |a: &str, b: &str| a.to_lowercase().cmp(&b.to_lowercase());
+        match self {
+            Self::Name => cmp_text(&a.name, &b.name),
+            Self::Type => {
+                let order = |category| Category::ALL.iter().position(|value| *value == category);
+                order(a.category).cmp(&order(b.category))
+            }
+            Self::Size => a
+                .transfer
+                .progress()
+                .total()
+                .cmp(&b.transfer.progress().total()),
+            Self::Status => status_rank(a.transfer.state()).cmp(&status_rank(b.transfer.state())),
+            Self::LastAttempt => a.transfer.last_attempt().cmp(&b.transfer.last_attempt()),
+            Self::Description => cmp_text(&a.description, &b.description),
+        }
+        .then_with(|| a.transfer.id().0.cmp(&b.transfer.id().0))
+    }
+}
+
+fn status_rank(state: State) -> u8 {
+    match state {
+        State::Pending => 0,
+        State::Downloading => 1,
+        State::WaitingToRetry => 2,
+        State::Paused(_) => 3,
+        State::Failed(_) => 4,
+        State::Completed => 5,
+    }
+}
+
+pub struct Entry {
+    pub transfer: Download,
+    pub name: String,
+    pub category: Category,
+    pub description: String,
+    pub path: Option<std::path::PathBuf>,
+    pub retained: Option<std::path::PathBuf>,
+    pub telemetry: Telemetry,
+    pub category_override: Option<Category>,
+}
+
+#[derive(Default)]
+pub struct Draft {
+    pub url: String,
+    pub destination: String,
+    pub description: String,
+    pub category: Option<Category>,
+    pub destination_user_set: bool,
+    pub remember_category_folder: bool,
+}
+
+impl Draft {
+    pub fn destination(&self) -> Option<Destination> {
+        resolve_destination(&self.url, &self.destination)
+    }
+
+    pub fn valid_url(&self) -> bool {
+        crate::profile::sources::valid_url(self.url.trim())
+    }
+
+    pub fn preview_category(
+        &self,
+        preferences: &Preferences,
+        fallback: Option<Category>,
+    ) -> Category {
+        self.category
+            .or_else(|| {
+                self.destination()
+                    .map(|choice| preferences.classify(&choice.preview()))
+            })
+            .or_else(|| {
+                radiance_http::suggested_filename(self.url.trim())
+                    .ok()
+                    .map(|name| preferences.classify(Path::new(&name)))
+            })
+            .or(fallback)
+            .unwrap_or(preferences.default)
+    }
+
+    pub fn valid_description(&self) -> bool {
+        self.description.len() <= crate::profile::history::MAX_DESCRIPTION_BYTES
+    }
+
+    pub fn can_submit(&self) -> bool {
+        self.valid_description()
+            && self.valid_url()
+            && (self.destination.is_empty() || self.destination().is_some())
+    }
+}
+
+pub struct DeletePrompt {
+    id: DownloadId,
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub error: bool,
+    pub busy: bool,
+    final_file: Option<radiance_storage::ConfirmedFile>,
+}
+
+pub struct ReplacementPrompt {
+    id: DownloadId,
+    pub name: String,
+    pub url: String,
+    pub invalid: bool,
+    pub connection_problem: bool,
+    pub restart_required: bool,
+}
+
+pub(crate) const MAX_AUTO_RETRIES: u8 = 3;
+
+pub struct App {
+    pub engine: Engine,
+    pub(crate) graphics: crate::graphics::Backend,
+    pub language: Language,
+    pub appearance: AppearanceState,
+    pub filter: StatusFilter,
+    pub category: Option<Category>,
+    pub draft: Option<Draft>,
+    pub entries: Vec<Entry>,
+    pub selected: Option<DownloadId>,
+    selected_by_click: bool,
+    pub showing_properties: bool,
+    pub showing_progress: Option<DownloadId>,
+    pub show_progress_details: bool,
+    pub delete_prompt: Option<DeletePrompt>,
+    pub replacement: Option<ReplacementPrompt>,
+    pub settings: Option<Editor>,
+    pub picker: Option<Picker>,
+    chosen_folders: Vec<PathBuf>,
+    pub preferences: Preferences,
+    pub query: String,
+    pub history_scroll_y: f32,
+    pub sort: SortColumn,
+    pub descending: bool,
+    profile: Option<Profile>,
+    recoverable: HashSet<DownloadId>,
+    retries: HashMap<DownloadId, u8>,
+    worker: Option<(DownloadId, Arc<AtomicBool>)>,
+    retry_request: Option<(DownloadId, Request)>,
+    retry_at: Option<(DownloadId, Instant)>,
+    requested_stop: Option<(DownloadId, PauseReason)>,
+    replacement_attempt: Option<(DownloadId, String)>,
+    resuming_attempt: Option<DownloadId>,
+    sources: HashMap<DownloadId, String>,
+    completed_files: HashMap<DownloadId, (PathBuf, completed_files::Availability)>,
+    checking_completed_files: bool,
+    next_id: u64,
+}
+
+impl App {
+    pub fn history_is_local(&self) -> bool {
+        self.profile.is_some()
+    }
+
+    pub fn has_modal(&self) -> bool {
+        self.showing_progress.is_some() || self.other_modal()
+    }
+
+    fn other_modal(&self) -> bool {
+        self.draft.is_some()
+            || self.showing_properties
+            || self.settings.is_some()
+            || self.picker.is_some()
+            || self.delete_prompt.is_some()
+            || self.replacement.is_some()
+    }
+
+    pub fn selected_entry(&self) -> Option<&Entry> {
+        let id = self.selected?;
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.transfer.id() == id)?;
+        (self.has_modal() || self.matches_history(entry, &self.query.trim().to_lowercase()))
+            .then_some(entry)
+    }
+
+    pub fn progress_entry(&self) -> Option<&Entry> {
+        let id = self.showing_progress?;
+        self.entries.iter().find(|entry| entry.transfer.id() == id)
+    }
+
+    pub fn verifying_replacement(&self, id: DownloadId) -> bool {
+        self.replacement_attempt
+            .as_ref()
+            .is_some_and(|(current, _)| *current == id)
+            && self.entries.iter().any(|entry| {
+                entry.transfer.id() == id && entry.transfer.state() == State::Downloading
+            })
+    }
+
+    pub fn active(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            matches!(
+                entry.transfer.state(),
+                State::Downloading | State::WaitingToRetry
+            )
+        })
+    }
+
+    fn matches_history(&self, entry: &Entry, query: &str) -> bool {
+        self.filter.matches(entry.transfer.state())
+            && self
+                .category
+                .is_none_or(|category| category == entry.category)
+            && (query.is_empty()
+                || entry.name.to_lowercase().contains(query)
+                || entry.description.to_lowercase().contains(query))
+    }
+
+    pub fn visible_entries(&self) -> Vec<&Entry> {
+        let query = self.query.trim().to_lowercase();
+        let mut rows: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| self.matches_history(entry, &query))
+            .collect();
+        rows.sort_by(|a, b| {
+            let order = self.sort.compare(a, b);
+            if self.descending {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+        rows
+    }
+
+    pub fn can_pause(&self) -> bool {
+        !self.other_modal()
+            && (self.showing_progress.is_none() || self.showing_progress == self.selected)
+            && self.requested_stop.is_none()
+            && self.selected_entry().is_some_and(|entry| {
+                matches!(
+                    entry.transfer.state(),
+                    State::Downloading | State::WaitingToRetry
+                )
+            })
+    }
+
+    pub fn can_delete(&self) -> bool {
+        !self.other_modal()
+            && (self.showing_progress.is_none() || self.showing_progress == self.selected)
+            && self.selected_entry().is_some()
+    }
+
+    pub fn cancel_in_progress(&self, id: DownloadId) -> bool {
+        self.requested_stop == Some((id, PauseReason::Cancelled))
+    }
+
+    pub fn has_checkpoint(&self, id: DownloadId) -> bool {
+        self.recoverable.contains(&id)
+    }
+
+    pub fn can_offer_replacement(&self) -> bool {
+        self.engine == Engine::Real
+            && !self.other_modal()
+            && !self.active()
+            && self.progress_entry().is_some_and(should_offer_replacement)
+    }
+
+    pub fn can_resume(&self) -> bool {
+        !self.other_modal()
+            && (self.showing_progress.is_none() || self.showing_progress == self.selected)
+            && !self.active()
+            && self
+                .selected_entry()
+                .is_some_and(|entry| is_manually_resumable(entry.transfer.state()))
+    }
+}
+
+fn stop_command(reason: PauseReason) -> Command {
+    match reason {
+        PauseReason::User => Command::Pause,
+        PauseReason::Shutdown => Command::Shutdown,
+        PauseReason::Cancelled => Command::Cancel,
+    }
+}
+
+fn should_offer_replacement(entry: &Entry) -> bool {
+    match entry.transfer.state() {
+        State::Failed(Failure::TransientNetwork) => true,
+        State::Failed(Failure::SourceUnavailable) => match entry.telemetry.diagnostic {
+            Some(Diagnostic::RequestFailed | Diagnostic::InvalidResponse) => true,
+            Some(Diagnostic::HttpStatus(code)) => !matches!(code, 429 | 503),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_manually_resumable(state: State) -> bool {
+    matches!(
+        state,
+        State::Paused(_)
+            | State::Failed(
+                Failure::SourceUnavailable
+                    | Failure::TransientNetwork
+                    | Failure::SourceChanged
+                    | Failure::InvalidResponse
+            )
+    )
+}
+
+fn persist_entry(profile: Option<&Profile>, entry: &Entry) {
+    if let Some(profile) = profile {
+        let _ = crate::profile::history::save(
+            profile,
+            &entry.transfer,
+            &entry.name,
+            &entry.description,
+            entry.retained.as_deref(),
+            entry.path.as_deref(),
+            crate::profile::history::Details {
+                category_override: entry.category_override,
+                diagnostic: entry.telemetry.diagnostic,
+            },
+        );
+    }
+}
+
+fn filename(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}

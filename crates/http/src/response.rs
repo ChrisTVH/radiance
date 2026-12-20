@@ -1,0 +1,182 @@
+use std::{fmt, io};
+
+use reqwest::blocking::Response as HttpResponse;
+
+/// An uncompressed HTTP representation or one validated range. The transport's errors are
+/// intentionally stripped of request details, which can include private URLs.
+pub struct Response {
+    inner: HttpResponse,
+    total: Option<u64>,
+    filename: Option<String>,
+    strong_etag: Option<String>,
+    range_remaining: Option<u64>,
+    first_byte: Option<u8>,
+}
+
+impl Response {
+    pub(crate) fn full(
+        inner: HttpResponse,
+        total: Option<u64>,
+        filename: Option<String>,
+        strong_etag: Option<String>,
+    ) -> Self {
+        Self {
+            inner,
+            total,
+            filename,
+            strong_etag,
+            range_remaining: None,
+            first_byte: None,
+        }
+    }
+
+    pub(crate) fn range(inner: HttpResponse, remaining: u64, etag: String) -> Self {
+        Self {
+            inner,
+            total: Some(remaining),
+            filename: None,
+            strong_etag: Some(etag),
+            range_remaining: Some(remaining),
+            first_byte: None,
+        }
+    }
+
+    /// Body length, not the complete representation length for a range.
+    pub fn total(&self) -> Option<u64> {
+        self.total
+    }
+
+    pub fn filename(&self) -> Option<&str> {
+        self.filename.as_deref()
+    }
+
+    /// Confirm that a nonempty full body has started, without consuming its
+    /// first byte from the caller's perspective. An empty body is also valid.
+    pub fn verify_body_start(&mut self) -> io::Result<()> {
+        use std::io::Read;
+
+        if self.first_byte.is_some() {
+            return Ok(());
+        }
+        let mut byte = [0];
+        if self.read(&mut byte)? == 1 {
+            self.first_byte = Some(byte[0]);
+        } else if self.total.is_some_and(|total| total > 0) && self.range_remaining.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "HTTP response body ended before its first byte",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A strong validator for the exact URL requested without redirects.
+    pub fn strong_etag(&self) -> Option<&str> {
+        self.strong_etag.as_deref()
+    }
+}
+
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("total", &self.total)
+            .finish_non_exhaustive()
+    }
+}
+
+impl io::Read for Response {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(byte) = self.first_byte.take() {
+            buf[0] = byte;
+            return Ok(1);
+        }
+        let Some(remaining) = self.range_remaining else {
+            return self.inner.read(buf).map_err(body_read_error);
+        };
+        if remaining == 0 {
+            return match self.inner.read(&mut [0]).map_err(body_read_error)? {
+                0 => Ok(0),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP range exceeded its declared length",
+                )),
+            };
+        }
+        let limit = remaining.min(buf.len() as u64) as usize;
+        let count = self
+            .inner
+            .read(&mut buf[..limit])
+            .map_err(body_read_error)?;
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "HTTP range ended early",
+            ));
+        }
+        self.range_remaining = Some(remaining - count as u64);
+        Ok(count)
+    }
+}
+
+// The blocking client wraps transport failures in io::ErrorKind::Other. Recover
+// the meaningful category without propagating its request URL or inner error.
+fn body_read_error(error: io::Error) -> io::Error {
+    use std::error::Error as StdError;
+
+    let mut kind = error.kind();
+    let mut source = error.get_ref().map(|inner| inner as &dyn StdError);
+    while let Some(cause) = source {
+        if cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+        {
+            kind = io::ErrorKind::TimedOut;
+            break;
+        }
+        if let Some(inner) = cause.downcast_ref::<io::Error>() {
+            if inner.kind() != io::ErrorKind::Other {
+                kind = inner.kind();
+                break;
+            }
+            // io::Error::source may skip the wrapped error itself. Inspect
+            // the payload so nested transport errors retain their category.
+            source = inner.get_ref().map(|error| error as &dyn StdError);
+        } else {
+            source = cause.source();
+        }
+    }
+    if kind == io::ErrorKind::Other {
+        // This is a response body read, not a local destination write error.
+        kind = io::ErrorKind::InvalidData;
+    }
+    io::Error::new(kind, "HTTP response body read failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_errors_preserve_categories_but_not_transport_details() {
+        for kind in [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let nested = io::Error::other(io::Error::other(io::Error::new(
+                kind,
+                "private response details",
+            )));
+            let sanitized = body_read_error(nested);
+            assert_eq!(sanitized.kind(), kind);
+            assert_eq!(sanitized.to_string(), "HTTP response body read failed");
+        }
+        assert_eq!(
+            body_read_error(io::Error::other("body error")).kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}

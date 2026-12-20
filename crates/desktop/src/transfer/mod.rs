@@ -1,0 +1,470 @@
+mod parallel;
+mod profile;
+pub mod resume;
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Destination(DestinationKind);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DestinationKind {
+    File(PathBuf),
+    Folder { path: PathBuf, fallback: String },
+}
+
+impl Destination {
+    pub fn preview(&self) -> PathBuf {
+        match &self.0 {
+            DestinationKind::File(path) => path.clone(),
+            DestinationKind::Folder { path, fallback } => path.join(fallback),
+        }
+    }
+
+    pub fn explicit_file(&self) -> Option<&Path> {
+        match &self.0 {
+            DestinationKind::File(path) => Some(path),
+            DestinationKind::Folder { .. } => None,
+        }
+    }
+}
+
+/// An existing directory uses an automatic name; an explicit path takes precedence.
+pub fn resolve_destination(url: &str, destination: &str) -> Option<Destination> {
+    let fallback = radiance_http::suggested_filename(url.trim()).ok()?;
+    let path = Path::new(destination);
+    if !path.is_absolute() || destination.contains('\0') {
+        return None;
+    }
+    if path.is_dir() {
+        return Some(Destination(DestinationKind::Folder {
+            path: path.to_owned(),
+            fallback,
+        }));
+    }
+    let last = destination.rsplit('/').next()?;
+    if matches!(last, "" | "." | "..") || path.file_name().is_none() {
+        return None;
+    }
+    Some(Destination(DestinationKind::File(path.to_owned())))
+}
+
+pub const MAX_CONNECTIONS: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectionLimit(u8);
+
+impl ConnectionLimit {
+    pub const SINGLE: Self = Self(1);
+    pub const OPTIONS: [Self; 7] = [
+        Self(1),
+        Self(2),
+        Self(4),
+        Self(8),
+        Self(16),
+        Self(24),
+        Self(32),
+    ];
+
+    pub const fn new(value: u8) -> Option<Self> {
+        match value {
+            1 | 2 | 4 | 8 | 16 | 24 | 32 => Some(Self(value)),
+            _ => None,
+        }
+    }
+
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// Reduce pressure only after a retryable interruption; HTTP rate-limit
+    /// responses never enter this retry path.
+    pub fn after_failures(self, failures: u8) -> Self {
+        let ceiling = match failures {
+            0 => return self,
+            1 => (self.0 / 2).min(8),
+            2 => (self.0 / 4).min(2),
+            _ => 1,
+        };
+        Self::OPTIONS
+            .into_iter()
+            .rev()
+            .find(|limit| limit.0 <= ceiling)
+            .unwrap_or(Self::SINGLE)
+    }
+}
+
+impl Default for ConnectionLimit {
+    fn default() -> Self {
+        Self(4)
+    }
+}
+
+impl std::fmt::Display for ConnectionLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// HTTP and concurrency settings captured once for a transfer attempt.
+#[derive(Clone, Debug, Default)]
+pub struct TransferOptions {
+    pub limit: ConnectionLimit,
+    pub user_agent: radiance_http::UserAgent,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConnectionProgress {
+    pub index: u8,
+    pub start: u64,
+    /// Exclusive end of the assigned range.
+    pub end: u64,
+    /// Bytes received within this range.
+    pub received: u64,
+    pub phase: ConnectionPhase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionPhase {
+    Receiving,
+    Buffered,
+    Saved,
+    Failed,
+}
+
+pub enum TransferUpdate<'a> {
+    Destination(&'a Path),
+    Recoverable,
+    Connections(u8),
+    ConnectionProgress(ConnectionProgress),
+    NetworkProgress(u64),
+    /// The explicitly supplied URL now backs this verified checkpoint.
+    VerifiedNewLink,
+    VerifyingPrefix {
+        matched: u64,
+        total: u64,
+    },
+    Restarted,
+    DurableOffset {
+        received: u64,
+        total: u64,
+    },
+    /// Offset that can be recovered after a successful checkpoint.
+    Checkpoint {
+        received: u64,
+    },
+    RetainedPartial(&'a Path),
+    Progress {
+        received: u64,
+        total: Option<u64>,
+    },
+}
+
+/// Run one blocking transfer. Callers must not run this on the UI thread.
+pub fn download(url: &str, destination: &Path) -> io::Result<u64> {
+    download_to(
+        url,
+        Destination(DestinationKind::File(destination.to_owned())),
+    )
+    .1
+}
+
+/// Return the actual path chosen for the transfer, including on publication failure.
+pub fn download_to(url: &str, destination: Destination) -> (PathBuf, io::Result<u64>) {
+    download_to_observed(url, destination, |_| {})
+}
+
+pub fn download_to_observed(
+    url: &str,
+    destination: Destination,
+    notify: impl FnMut(TransferUpdate<'_>),
+) -> (PathBuf, io::Result<u64>) {
+    download_recoverable(url, destination, None, &AtomicBool::new(false), notify)
+}
+
+pub fn download_recoverable(
+    url: &str,
+    destination: Destination,
+    journal: Option<&Path>,
+    stop: &AtomicBool,
+    notify: impl FnMut(TransferUpdate<'_>),
+) -> (PathBuf, io::Result<u64>) {
+    download_with_limit(
+        url,
+        destination,
+        journal,
+        stop,
+        ConnectionLimit::default(),
+        notify,
+    )
+}
+
+pub fn download_with_limit(
+    url: &str,
+    destination: Destination,
+    journal: Option<&Path>,
+    stop: &AtomicBool,
+    limit: ConnectionLimit,
+    notify: impl FnMut(TransferUpdate<'_>),
+) -> (PathBuf, io::Result<u64>) {
+    download_with_options(
+        url,
+        destination,
+        journal,
+        stop,
+        &TransferOptions {
+            limit,
+            ..TransferOptions::default()
+        },
+        notify,
+    )
+}
+
+pub fn download_with_options(
+    url: &str,
+    destination: Destination,
+    journal: Option<&Path>,
+    stop: &AtomicBool,
+    options: &TransferOptions,
+    mut notify: impl FnMut(TransferUpdate<'_>),
+) -> (PathBuf, io::Result<u64>) {
+    if let Err(error) = resume::check_stop(stop) {
+        return (destination.preview(), Err(error));
+    }
+    let (path, source) = match destination.0 {
+        DestinationKind::File(path) => {
+            let source = radiance_storage::PartialFile::create(&path).and_then(|partial| {
+                resume::checked_response(
+                    radiance_http::get_with_user_agent(url, &options.user_agent),
+                    stop,
+                )
+                .map(|response| (response, partial))
+            });
+            (path, source)
+        }
+        DestinationKind::Folder { path, fallback } => {
+            let response = match resume::checked_response(
+                radiance_http::get_with_user_agent(url, &options.user_agent),
+                stop,
+            ) {
+                Ok(response) => response,
+                Err(error) => return (path.join(fallback), Err(error)),
+            };
+            let path = path.join(response.filename().unwrap_or(&fallback));
+            let source =
+                radiance_storage::PartialFile::create(&path).map(|partial| (response, partial));
+            (path, source)
+        }
+    };
+    notify(TransferUpdate::Destination(&path));
+    let result = source.and_then(|(response, partial)| {
+        copy_response(url, response, partial, journal, stop, options, &mut notify)
+    });
+    (path, result)
+}
+
+/// Verify that a full response is readable before replacing any existing
+/// partial. Reuse that response for the transfer or to validate parallel ranges.
+pub fn restart_download(
+    url: &str,
+    path: &Path,
+    journal: Option<&Path>,
+    stop: &AtomicBool,
+    discard_previous: impl FnOnce() -> io::Result<()>,
+    notify: impl FnMut(TransferUpdate<'_>),
+) -> io::Result<u64> {
+    restart_with_limit(
+        url,
+        path,
+        journal,
+        stop,
+        ConnectionLimit::default(),
+        discard_previous,
+        notify,
+    )
+}
+
+pub fn restart_with_limit(
+    url: &str,
+    path: &Path,
+    journal: Option<&Path>,
+    stop: &AtomicBool,
+    limit: ConnectionLimit,
+    discard_previous: impl FnOnce() -> io::Result<()>,
+    notify: impl FnMut(TransferUpdate<'_>),
+) -> io::Result<u64> {
+    restart_with_options(
+        url,
+        path,
+        journal,
+        stop,
+        &TransferOptions {
+            limit,
+            ..TransferOptions::default()
+        },
+        discard_previous,
+        notify,
+    )
+}
+
+pub fn restart_with_options(
+    url: &str,
+    path: &Path,
+    journal: Option<&Path>,
+    stop: &AtomicBool,
+    options: &TransferOptions,
+    discard_previous: impl FnOnce() -> io::Result<()>,
+    mut notify: impl FnMut(TransferUpdate<'_>),
+) -> io::Result<u64> {
+    resume::check_stop(stop)?;
+    let mut response = resume::checked_response(
+        radiance_http::get_with_user_agent(url, &options.user_agent),
+        stop,
+    )?;
+    let started = response.verify_body_start();
+    resume::check_stop(stop)?;
+    started.map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            source_error(radiance_http::Error::RequestInterrupted)
+        } else {
+            error
+        }
+    })?;
+    let partial = radiance_storage::PartialFile::create(path)?;
+    resume::check_stop(stop)?;
+    discard_previous()?;
+    notify(TransferUpdate::Restarted);
+    notify(TransferUpdate::Destination(path));
+    copy_response(url, response, partial, journal, stop, options, &mut notify)
+}
+
+fn copy_response(
+    url: &str,
+    response: radiance_http::Response,
+    mut partial: radiance_storage::PartialFile,
+    journal: Option<&Path>,
+    stop: &AtomicBool,
+    options: &TransferOptions,
+    notify: &mut impl FnMut(TransferUpdate<'_>),
+) -> io::Result<u64> {
+    resume::check_stop(stop)?;
+    let total = response.total();
+    if let (Some(journal), Some(etag), Some(total)) = (journal, response.strong_etag(), total) {
+        let part = partial.enroll(journal, url, etag, total)?;
+        notify(TransferUpdate::Recoverable);
+        return parallel::copy_eligible(response, part, stop, options, notify);
+    }
+    notify(TransferUpdate::Connections(1));
+    notify(TransferUpdate::Progress { received: 0, total });
+    let mut last = std::time::Instant::now();
+    let copy = radiance_core::engine::copy_observed(
+        resume::StopRead {
+            input: response,
+            stop,
+        },
+        &mut partial,
+        total,
+        |received| {
+            if last.elapsed() >= std::time::Duration::from_millis(150) {
+                notify(TransferUpdate::Progress { received, total });
+                last = std::time::Instant::now();
+            }
+        },
+    );
+    let received = match copy.and_then(|received| {
+        resume::check_stop(stop)?;
+        Ok(received)
+    }) {
+        Ok(received) => received,
+        Err(error) => {
+            if journal.is_some()
+                && let Some(path) = partial.retain_unverified()?
+            {
+                notify(TransferUpdate::RetainedPartial(&path));
+            }
+            return Err(error);
+        }
+    };
+    partial.publish()?;
+    Ok(received)
+}
+
+fn source_error(error: radiance_http::Error) -> io::Error {
+    use io::ErrorKind;
+    use radiance_http::Error;
+
+    let kind = match error {
+        Error::InvalidUrl => ErrorKind::InvalidInput,
+        Error::RepresentationChanged => ErrorKind::InvalidData,
+        Error::RequestInterrupted | Error::UnexpectedStatus(408 | 500 | 502 | 503 | 504) => {
+            ErrorKind::ConnectionReset
+        }
+        Error::ClientSetup
+        | Error::RequestFailed
+        | Error::RetryLater(_)
+        | Error::UnexpectedStatus(_) => ErrorKind::NotConnected,
+        Error::TimedOut => ErrorKind::TimedOut,
+        Error::UnsupportedEncoding | Error::InvalidFraming => ErrorKind::NotConnected,
+    };
+    io::Error::new(kind, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_settings_have_exact_choices_and_backoff_never_increases_pressure() {
+        assert_eq!(
+            ConnectionLimit::OPTIONS.map(ConnectionLimit::get),
+            [1, 2, 4, 8, 16, 24, 32]
+        );
+        for value in 0..=u8::MAX {
+            assert_eq!(
+                ConnectionLimit::new(value).is_some(),
+                ConnectionLimit::OPTIONS
+                    .iter()
+                    .any(|limit| limit.get() == value)
+            );
+        }
+        for limit in ConnectionLimit::OPTIONS {
+            let sequence = [0, 1, 2, 3].map(|n| limit.after_failures(n).get());
+            assert_eq!(sequence[0], limit.get());
+            assert_eq!(sequence[3], 1);
+            assert!(sequence.windows(2).all(|pair| pair[0] >= pair[1]));
+        }
+    }
+
+    #[test]
+    fn preserves_meaningful_http_error_categories() {
+        assert_eq!(
+            source_error(radiance_http::Error::InvalidUrl).kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            source_error(radiance_http::Error::TimedOut).kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            source_error(radiance_http::Error::UnexpectedStatus(404)).kind(),
+            io::ErrorKind::NotConnected
+        );
+        for error in [
+            radiance_http::Error::RequestInterrupted,
+            radiance_http::Error::UnexpectedStatus(503),
+        ] {
+            assert_eq!(source_error(error).kind(), io::ErrorKind::ConnectionReset);
+        }
+        for error in [
+            radiance_http::Error::RequestFailed,
+            radiance_http::Error::RetryLater(503),
+            radiance_http::Error::UnexpectedStatus(403),
+        ] {
+            assert_eq!(source_error(error).kind(), io::ErrorKind::NotConnected);
+        }
+    }
+}

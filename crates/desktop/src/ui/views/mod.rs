@@ -1,0 +1,593 @@
+mod history;
+pub(crate) use history::{HISTORY_SCROLL, cells};
+
+use crate::{
+    app::{App, Message, StatusFilter},
+    color,
+    profile::formats::Category,
+    ui::components::{animation_frames, hatched_rule},
+    ui::{dialogs, presentation::transfer::progress_snapshot},
+};
+use iced::{
+    Alignment, Element, Font, Length, Pixels, Theme,
+    font::Weight,
+    widget::{
+        Button, Space, Text, button, column, container, opaque, row, rule, scrollable, stack, text,
+    },
+};
+use radiance_desktop::{
+    i18n::{Catalog, Language},
+    theme::Colors,
+};
+
+pub const HEADING: Font = Font {
+    weight: Weight::Light,
+    ..Font::DEFAULT
+};
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let catalog = app.language.catalog();
+    let colors = app.appearance.palette();
+    let base = if let Some(editor) = &app.settings {
+        dialogs::settings::view(editor, catalog, colors)
+    } else {
+        download_view(app, catalog, colors)
+    };
+    let content = if let Some(prompt) = &app.delete_prompt {
+        stack([
+            base,
+            opaque(dialogs::management::delete(
+                &prompt.name,
+                prompt.path.as_deref(),
+                prompt.error,
+                prompt.busy,
+                app.language,
+                colors,
+            )),
+        ])
+        .into()
+    } else if let Some(prompt) = &app.replacement {
+        stack([
+            base,
+            opaque(dialogs::management::replacement(
+                prompt,
+                app.language,
+                colors,
+            )),
+        ])
+        .into()
+    } else if let Some(picker) = &app.picker {
+        stack([
+            base,
+            opaque(dialogs::picker::view(picker, app.language, colors)),
+        ])
+        .into()
+    } else if let Some(draft) = &app.draft {
+        stack([
+            base,
+            opaque(dialogs::add(
+                draft,
+                &app.preferences,
+                app.category,
+                app.language,
+                colors,
+            )),
+        ])
+        .into()
+    } else if let Some(entry) = app.progress_entry() {
+        stack([
+            base,
+            opaque(dialogs::progress::view(
+                progress_snapshot(app, entry),
+                app.language,
+                colors,
+            )),
+        ])
+        .into()
+    } else if app.showing_properties
+        && let Some(entry) = app.selected_entry()
+    {
+        stack([
+            base,
+            opaque(dialogs::properties(
+                entry,
+                !app.active(),
+                app.has_checkpoint(entry.transfer.id()),
+                app.language,
+                app.preferences.units,
+                colors,
+            )),
+        ])
+        .into()
+    } else {
+        base
+    };
+    stack([content, animation_frames(app.appearance.animating())]).into()
+}
+
+fn download_view<'a>(
+    app: &'a App,
+    catalog: &'static Catalog,
+    colors: Colors,
+) -> Element<'a, Message> {
+    let toolbar = row![
+        text("Radiance")
+            .font(HEADING)
+            .size(42)
+            .line_height(Pixels(52.0))
+            .color(color(colors.text)),
+        Space::new().width(Length::Fill),
+        action(catalog.pause, colors, false)
+            .on_press_maybe(app.can_pause().then_some(Message::Pause)),
+        action(catalog.resume, colors, false)
+            .on_press_maybe(app.can_resume().then_some(Message::Resume)),
+        action(
+            if app.language == Language::Spanish {
+                "Eliminar"
+            } else {
+                "Delete"
+            },
+            colors,
+            false
+        )
+        .on_press_maybe(app.can_delete().then_some(Message::ShowDelete)),
+        action(catalog.properties, colors, false).on_press_maybe(
+            (!app.has_modal() && app.selected_entry().is_some()).then_some(Message::ShowProperties)
+        ),
+        action(catalog.add_url, colors, true)
+            .on_press_maybe((!app.active() && !app.has_modal()).then_some(Message::ShowAdd)),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center);
+
+    let content = column![toolbar, hatched_rule(colors)].spacing(16);
+
+    let footer = row![
+        text(if app.engine != crate::runtime::worker::Engine::Real {
+            catalog.demo_session
+        } else if app.history_is_local() {
+            catalog.local_history
+        } else {
+            catalog.session
+        })
+        .size(13)
+        .color(color(colors.muted)),
+        Space::new().width(Length::Fill),
+        action(catalog.settings, colors, false)
+            .on_press_maybe((!app.has_modal()).then_some(Message::Preferences)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let main = row![
+        sidebar(app, catalog, colors),
+        rule::vertical(4).style(move |theme| rule::Style {
+            color: color(colors.bar),
+            snap: true,
+            ..rule::default(theme)
+        }),
+        history::view(app, catalog, colors),
+    ]
+    .height(Length::Fill);
+    container(content.push(main).push(footer))
+        .padding([20, 26])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        // Materialize the backdrop as a full-window primitive. Software renderers
+        // must redraw it together with every themed widget, not just damaged rows.
+        .style(move |_| container::Style::default().background(color(colors.background)))
+        .into()
+}
+
+pub fn action(label: &'static str, colors: Colors, primary: bool) -> Button<'static, Message> {
+    button(
+        text(label)
+            .size(if primary { 21 } else { 15 })
+            .line_height(Pixels(if primary { 26.0 } else { 20.0 })),
+    )
+    .padding([6, 10])
+    .style(move |_, state| control_style(colors, state, false))
+}
+
+pub(crate) fn control_style(
+    colors: Colors,
+    state: button::Status,
+    selected: bool,
+) -> button::Style {
+    let (text_color, background) = match (selected, state) {
+        (_, button::Status::Disabled) => (colors.muted, None),
+        (true, button::Status::Hovered | button::Status::Pressed) => {
+            (colors.on_selected, Some(colors.selected_hover))
+        }
+        (true, button::Status::Active) => (colors.on_selected, Some(colors.selected)),
+        (false, button::Status::Hovered | button::Status::Pressed) => (colors.action_hover, None),
+        (false, button::Status::Active) => (colors.action, None),
+    };
+    button::Style {
+        text_color: color(text_color),
+        background: background.map(|rgb| color(rgb).into()),
+        snap: true,
+        ..button::Style::default()
+    }
+}
+
+pub fn flat_panel(colors: Colors) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(color(colors.panel).into()),
+        snap: true,
+        ..container::Style::default()
+    }
+}
+
+pub fn flat_scrollbar(colors: Colors) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+    move |theme, status| {
+        let mut style = scrollable::default(theme, status);
+        for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
+            rail.border.radius = 0.0.into();
+            rail.scroller.border.radius = 0.0.into();
+            rail.background = Some(color(colors.background).into());
+            let highlighted = matches!(
+                status,
+                scrollable::Status::Hovered { .. } | scrollable::Status::Dragged { .. }
+            );
+            rail.scroller.background =
+                color(if highlighted { colors.bar } else { colors.rule }).into();
+        }
+        style.auto_scroll.border.radius = 0.0.into();
+        style.auto_scroll.shadow = iced::Shadow::default();
+        style
+    }
+}
+
+pub fn line(colors: Colors) -> rule::Rule<'static> {
+    rule::horizontal(1).style(move |theme| rule::Style {
+        color: color(colors.rule),
+        snap: true,
+        ..rule::default(theme)
+    })
+}
+
+fn section(label: &'static str, colors: Colors) -> Text<'static> {
+    text(label)
+        .size(12)
+        .line_height(Pixels(16.0))
+        .color(color(colors.muted))
+}
+
+fn sidebar(app: &App, catalog: &'static Catalog, colors: Colors) -> Element<'static, Message> {
+    let mut menu = column![
+        text(catalog.queue)
+            .font(HEADING)
+            .size(28)
+            .line_height(Pixels(34.0))
+            .color(color(colors.text)),
+        hatched_rule(colors),
+        section(catalog.all_statuses, colors)
+    ]
+    .spacing(3);
+    for (i, filter) in StatusFilter::ALL.into_iter().enumerate() {
+        menu = menu.push(
+            nav(catalog.statuses[i].to_owned(), app.filter == filter, colors)
+                .on_press(Message::Filter(filter)),
+        );
+    }
+    menu = menu
+        .push(Space::new().height(12))
+        .push(section(catalog.file_types, colors));
+    for (i, category) in std::iter::once(None)
+        .chain(Category::ALL.into_iter().map(Some))
+        .enumerate()
+    {
+        let label = category
+            .map(|category| &app.preferences.rule(category).name)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| catalog.categories[i].to_owned(), Clone::clone);
+        menu = menu.push(
+            nav(label, app.category == category, colors).on_press(Message::Category(category)),
+        );
+    }
+    container(scrollable(menu).style(flat_scrollbar(colors)))
+        .padding([12, 16])
+        .width(210)
+        .height(Length::Fill)
+        .into()
+}
+
+fn nav(label: String, selected: bool, colors: Colors) -> Button<'static, Message> {
+    // Whole logical line heights keep row bounds integral on the software renderer.
+    button(text(label).size(16).line_height(Pixels(22.0)))
+        .padding([6, 11])
+        .width(Length::Fill)
+        .style(move |_, state| control_style(colors, state, selected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::history::{history_cells, history_row_style};
+    use super::*;
+    use crate::{app::Entry, ui::presentation::transfer::transfer_estimates};
+    use radiance_core::download::{Command, Download, DownloadId, Event};
+    use radiance_desktop::i18n::ByteUnits;
+    use radiance_desktop::theme::Appearance;
+    use std::time::SystemTime;
+
+    #[test]
+    fn completed_history_row_opens_and_reopens_final_progress_on_one_click() {
+        use crate::runtime::worker::{Demo, Engine};
+        use crate::ui::dialogs::progress::Mode;
+        use radiance_core::download::State;
+
+        let mut app = App::with_profile(Engine::Demo(Demo::Complete), None);
+        let id = DownloadId(504);
+        app.entries.push(Entry {
+            transfer: Download::restore_history(id, 10, Some(10), None, State::Completed).unwrap(),
+            name: "finished.zip".into(),
+            category: Category::Archive,
+            description: String::new(),
+            path: None,
+            retained: None,
+            telemetry: crate::ui::telemetry::Telemetry::default(),
+            category_override: None,
+        });
+        let _ = app.update(Message::Select(id));
+        let entry = app
+            .progress_entry()
+            .expect("final progress opens from the row");
+        let snapshot = progress_snapshot(&app, entry);
+        assert_eq!(snapshot.mode, Mode::Completed);
+        assert_eq!((snapshot.received, snapshot.total), (10, Some(10)));
+        assert_eq!(snapshot.remaining, None);
+        let _ = app.update(Message::CloseAdd);
+        assert!(app.progress_entry().is_none());
+        assert_eq!(app.selected, Some(id));
+        let _ = app.update(Message::Select(id));
+        assert_eq!(app.progress_entry().unwrap().transfer.id(), id);
+    }
+
+    #[test]
+    fn the_total_includes_live_ranges_but_pausing_uses_the_contiguous_prefix() {
+        let mut app = App::with_profile(crate::runtime::worker::Engine::Real, None);
+        let id = DownloadId(52);
+        let mut transfer = Download::new(id);
+        let now = SystemTime::UNIX_EPOCH;
+        transfer.command(Command::Start, now).unwrap();
+        let attempt = transfer.active_attempt().unwrap();
+        transfer
+            .event(
+                Event::Progress {
+                    attempt,
+                    received: 12,
+                    total: Some(40),
+                },
+                now,
+            )
+            .unwrap();
+        app.entries.push(Entry {
+            transfer,
+            name: "fixture.zip".into(),
+            category: Category::Archive,
+            description: String::new(),
+            path: None,
+            retained: None,
+            telemetry: crate::ui::telemetry::Telemetry::restored(Some(12), None),
+            category_override: None,
+        });
+        let _ = app.update(Message::Transfer(
+            id,
+            attempt,
+            crate::runtime::worker::Notice::Connections(4),
+        ));
+        let _ = app.update(Message::Transfer(
+            id,
+            attempt,
+            crate::runtime::worker::Notice::ConnectionProgress(
+                radiance_desktop::ConnectionProgress {
+                    index: 3,
+                    start: 24,
+                    end: 30,
+                    received: 6,
+                    phase: radiance_desktop::ConnectionPhase::Buffered,
+                },
+            ),
+        ));
+        let _ = app.update(Message::Transfer(
+            id,
+            attempt,
+            crate::runtime::worker::Notice::NetworkProgress(18),
+        ));
+        let live = progress_snapshot(&app, &app.entries[0]);
+        assert_eq!(live.received, 18);
+        assert_eq!(live.checkpoint, Some(12));
+        assert_eq!(live.connections, 4);
+        assert!(live.lanes[0].is_none() && live.lanes[1].is_none() && live.lanes[3].is_none());
+        assert_eq!(live.lanes[2].unwrap().progress.received, 6);
+        let _ = app.update(Message::Transfer(
+            id,
+            attempt,
+            crate::runtime::worker::Notice::Connections(2),
+        ));
+        assert_eq!(progress_snapshot(&app, &app.entries[0]).connections, 2);
+        let _ = app.update(Message::Transfer(
+            id,
+            attempt,
+            crate::runtime::worker::Notice::Paused,
+        ));
+        let stopped = progress_snapshot(&app, &app.entries[0]);
+        assert_eq!(stopped.received, 12);
+        assert_eq!(stopped.checkpoint, Some(12));
+        assert_eq!(stopped.speed, None);
+    }
+
+    #[test]
+    fn live_history_shares_the_modal_estimate_and_keeps_the_date_on_one_line() {
+        use std::time::{Duration, Instant};
+        let mut app = App::with_profile(crate::runtime::worker::Engine::Real, None);
+        app.language = Language::Spanish;
+        let id = DownloadId(51);
+        let mut transfer = Download::new(id);
+        transfer
+            .command(Command::Start, SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let attempt = transfer.active_attempt().unwrap();
+        transfer
+            .event(
+                Event::Progress {
+                    attempt,
+                    received: 100,
+                    total: Some(13_000),
+                },
+                SystemTime::UNIX_EPOCH,
+            )
+            .unwrap();
+        let start = Instant::now();
+        let mut telemetry = crate::ui::telemetry::Telemetry::default();
+        telemetry.sample(start - Duration::from_secs(1), 0);
+        telemetry.sample(start, 100);
+        app.entries.push(Entry {
+            transfer,
+            name: "fixture.zip".into(),
+            category: Category::Archive,
+            description: String::new(),
+            path: None,
+            retained: None,
+            telemetry,
+            category_override: None,
+        });
+        let entry = &app.entries[0];
+        let remaining = transfer_estimates(&app, entry, start).1;
+        assert_eq!(remaining, Some(Duration::from_secs(129)));
+        let formatted = history_cells(entry, app.language, app.preferences.units, remaining);
+        assert_eq!(formatted[4], "2 min 9 s");
+        assert_eq!(formatted[5], "01/01/70 00:00");
+        assert_eq!(progress_snapshot(&app, entry).remaining, remaining);
+        let stale = transfer_estimates(&app, entry, start + Duration::from_secs(3)).1;
+        assert_eq!(
+            history_cells(entry, app.language, app.preferences.units, stale)[4],
+            "—"
+        );
+    }
+
+    #[test]
+    fn history_hover_only_changes_text_until_a_row_is_selected() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let palette = *appearance.colors();
+            let idle = history_row_style(palette, button::Status::Active, false);
+            let hovered = history_row_style(palette, button::Status::Hovered, false);
+            assert_eq!(idle.background, None);
+            assert_eq!(hovered.background, None);
+            assert_ne!(hovered.text_color, idle.text_color);
+            let selected = history_row_style(palette, button::Status::Active, true);
+            assert_eq!(selected.background, None);
+            assert_eq!(selected.border.width, 0.0);
+            assert_eq!(selected.text_color, color(palette.action));
+            assert_ne!(selected.text_color, idle.text_color);
+            assert_eq!(selected.border.radius, 0.0.into());
+            assert!(selected.snap);
+        }
+    }
+
+    #[test]
+    fn only_selected_controls_have_a_colored_background() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            let colors = *appearance.colors();
+            let idle = control_style(colors, button::Status::Active, false);
+            assert_eq!(idle.text_color, color(colors.action));
+            assert_eq!(idle.background, None);
+            let selected_idle = control_style(colors, button::Status::Active, true);
+            assert!(selected_idle.snap);
+            assert_eq!(
+                selected_idle.background,
+                Some(color(colors.selected).into())
+            );
+            for state in [button::Status::Hovered, button::Status::Pressed] {
+                let unselected = control_style(colors, state, false);
+                assert_eq!(unselected.text_color, color(colors.action_hover));
+                assert_eq!(unselected.background, None);
+                let selected = control_style(colors, state, true);
+                assert_eq!(selected.text_color, color(colors.on_selected));
+                assert!(selected.snap);
+                assert_eq!(
+                    selected.background,
+                    Some(color(colors.selected_hover).into())
+                );
+                assert_ne!(selected.background, selected_idle.background);
+            }
+            let disabled = control_style(colors, button::Status::Disabled, false);
+            assert_eq!(disabled.text_color, color(colors.muted));
+            assert_eq!(disabled.background, None);
+        }
+    }
+
+    #[test]
+    fn switching_language_localizes_history_without_changing_user_text() {
+        let mut app = App::with_profile(crate::runtime::worker::Engine::Real, None);
+        app.language = Language::English;
+        let mut transfer = Download::new(DownloadId(5));
+        let time = SystemTime::UNIX_EPOCH;
+        transfer.command(Command::Start, time).unwrap();
+        let attempt = transfer.active_attempt().unwrap();
+        transfer
+            .event(
+                Event::Progress {
+                    attempt,
+                    received: 0,
+                    total: Some(1536),
+                },
+                time,
+            )
+            .unwrap();
+        app.entries.push(Entry {
+            transfer,
+            name: "café Original.pdf".into(),
+            category: Category::Document,
+            description: "Don't translate: revisión ñ".into(),
+            path: None,
+            retained: None,
+            telemetry: crate::ui::telemetry::Telemetry::default(),
+            category_override: None,
+        });
+
+        let english = cells(&app.entries[0], app.language, app.preferences.units);
+        let _ = app.update(Message::Preferences);
+        let _ = app.update(Message::SettingsLanguage(Some(Language::Spanish)));
+        let spanish = cells(&app.entries[0], app.language, app.preferences.units);
+        assert_eq!(english[0], spanish[0]);
+        assert_eq!(english[6], spanish[6]);
+        assert_eq!(
+            english[1..],
+            [
+                "Documents",
+                "1.5 KiB",
+                "Downloading",
+                "—",
+                "1970-01-01 00:00 UTC",
+                "Don't translate: revisión ñ"
+            ]
+        );
+        assert_eq!(
+            spanish[1..],
+            [
+                "Documentos",
+                "1,5 KiB",
+                "Descargando",
+                "—",
+                "01/01/1970 00:00 UTC",
+                "Don't translate: revisión ñ"
+            ]
+        );
+        let _ = app.update(Message::SettingsLanguage(Some(Language::English)));
+        assert_eq!(
+            cells(&app.entries[0], app.language, app.preferences.units),
+            english
+        );
+        let _ = app.update(Message::Preferences);
+        let _ = app.update(Message::SettingsUnits(ByteUnits::Si));
+        let decimal = cells(&app.entries[0], app.language, app.preferences.units);
+        assert_eq!(decimal[2], "1.5 kB");
+        assert_eq!(
+            progress_snapshot(&app, &app.entries[0]).units,
+            ByteUnits::Si
+        );
+        assert_eq!(decimal[0], english[0]);
+    }
+}

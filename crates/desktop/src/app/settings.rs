@@ -1,0 +1,56 @@
+use super::*;
+
+impl App {
+    pub(super) fn edit_preferences(&mut self, change: impl Fn(&mut Preferences, Category)) {
+        let Some(editor) = self.settings.as_mut().filter(|_| self.picker.is_none()) else {
+            return;
+        };
+        // Keep invalid intermediate text visible for correction, but never
+        // block an independent edit or persist an invalid setting.
+        let mut updated = self.preferences.clone();
+        change(&mut editor.values, editor.active);
+        change(&mut updated, editor.active);
+        if !updated.valid() {
+            return;
+        }
+        if updated != self.preferences
+            && self
+                .profile
+                .as_ref()
+                .is_some_and(|profile| updated.save(profile).is_err())
+        {
+            editor.write_error = true;
+            return;
+        }
+
+        if self.preferences.language != updated.language {
+            self.language = updated.language.unwrap_or_else(Language::system);
+        }
+        if self.preferences.theme != updated.theme {
+            self.appearance.set(updated.theme, Instant::now());
+        }
+        if self.preferences.default != updated.default
+            || self
+                .preferences
+                .rules
+                .iter()
+                .zip(&updated.rules)
+                .any(|(previous, next)| previous.extensions != next.extensions)
+        {
+            for entry in &mut self.entries {
+                entry.category = entry.category_override.unwrap_or_else(|| {
+                    updated.classify(
+                        entry
+                            .path
+                            .as_deref()
+                            .unwrap_or_else(|| Path::new(&entry.name)),
+                    )
+                });
+            }
+        }
+        self.preferences = updated;
+        if editor.values == self.preferences {
+            editor.write_error = false;
+        }
+    }
+}

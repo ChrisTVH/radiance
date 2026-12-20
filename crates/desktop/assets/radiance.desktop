@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Radiance
+Comment=Download manager
+Comment[es]=Gestor de descargas
+Exec=radiance
+Icon=radiance
+Terminal=false
+Categories=Network;FileTransfer;
+StartupWMClass=radiance

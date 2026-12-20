@@ -1,0 +1,97 @@
+use super::*;
+
+impl App {
+    pub(in crate::app) fn launch(
+        &mut self,
+        id: DownloadId,
+        attempt: AttemptId,
+        request: Request,
+    ) -> Task<Message> {
+        let (send, receive) = mpsc::unbounded();
+        let engine = self.engine;
+        let limit = self
+            .preferences
+            .max_connections
+            .after_failures(self.retries.get(&id).copied().unwrap_or(0));
+        let options = radiance_desktop::TransferOptions {
+            limit,
+            user_agent: radiance_http::UserAgent::parse(&self.preferences.user_agent)
+                .unwrap_or_default(),
+        };
+        let stop: Arc<AtomicBool> = Arc::default();
+        self.requested_stop = None;
+        self.resuming_attempt =
+            matches!(&request, Request::Resume(_) | Request::Replace { .. }).then_some(id);
+        self.retry_at = None;
+        self.retry_request = Some((id, request.clone()));
+        let history = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.transfer.id() == id)
+            .map(|entry| {
+                entry.telemetry.start_attempt();
+                crate::profile::history::encode_for_save(
+                    &entry.transfer,
+                    &entry.name,
+                    &entry.description,
+                    entry.retained.as_deref(),
+                    entry.path.as_deref(),
+                    crate::profile::history::Details {
+                        category_override: entry.category_override,
+                        diagnostic: entry.telemetry.diagnostic,
+                    },
+                )
+            });
+        let source = match &request {
+            Request::New { url, .. }
+            | Request::Restart { url, .. }
+            | Request::Replace { url, .. } => Some(url.trim().to_owned()),
+            Request::Resume(_) => None,
+        };
+        let fresh = matches!(&request, Request::New { .. });
+        let profile = self.profile.clone();
+        self.worker = Some((id, stop.clone()));
+        let _worker = std::thread::Builder::new()
+            .name("radiance-download".into())
+            .spawn(move || {
+                if let Some(profile) = &profile {
+                    if fresh && let Some(url) = &source {
+                        let _ = crate::profile::sources::save(profile, id, url);
+                    }
+                    if let Some(history) = &history {
+                        let _ = crate::profile::history::write_encoded(profile, id, history);
+                    }
+                }
+                let mut batcher = NoticeBatcher::default();
+                engine.run(request, attempt, &stop, &options, |notice| {
+                    if matches!(&notice, Notice::Restarted | Notice::VerifiedNewLink)
+                        && let (Some(profile), Some(url)) = (&profile, &source)
+                    {
+                        let _ = crate::profile::sources::save(profile, id, url);
+                    }
+                    if let Some(batch) = batcher.push(notice, Instant::now()) {
+                        let _ = send.unbounded_send(batch);
+                    }
+                });
+                if let Some(batch) = batcher.flush(Instant::now()) {
+                    let _ = send.unbounded_send(batch);
+                }
+            });
+        // If a worker stops without a terminal event, do not leave the row active.
+        // A normal terminal event clears the attempt before the fallback arrives.
+        let fallback = stream::once(async move {
+            vec![Notice::Event(Event::Failed {
+                attempt,
+                reason: Failure::Storage,
+            })]
+        });
+        Task::run(receive.chain(fallback).ready_chunks(16), move |batches| {
+            let mut notices: Vec<_> = batches.into_iter().flatten().collect();
+            if notices.len() == 1 {
+                Message::Transfer(id, attempt, notices.pop().unwrap())
+            } else {
+                Message::TransferBatch(id, attempt, notices)
+            }
+        })
+    }
+}
