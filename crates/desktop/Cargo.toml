@@ -15,6 +15,7 @@ chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 radiance-core = { path = "../core" }
 radiance-http = { path = "../http" }
 radiance-storage = { path = "../storage" }
+unicode-segmentation = "=1.14.0"
 
 [build-dependencies]
 toml = { version = "=0.8.23", default-features = false, features = ["parse"] }

@@ -2271,6 +2271,7 @@ dependencies = [
  "radiance-http",
  "radiance-storage",
  "toml",
+ "unicode-segmentation",
 ]
 
 [[package]]

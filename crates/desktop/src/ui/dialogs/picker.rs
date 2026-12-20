@@ -1,3 +1,5 @@
+mod label;
+
 use super::picker_icons::{self, Glyph};
 use crate::{
     app::Message,
@@ -725,10 +727,7 @@ fn tile<'a>(
     } else {
         colors.text
     });
-    let name = text(entry.label())
-        .size(14)
-        .line_height(Pixels(18.0))
-        .wrapping(text::Wrapping::None);
+    let name = label::name(entry.label(), picker.layout);
     let kind = text(kind)
         .size(12)
         .line_height(Pixels(18.0))
@@ -753,9 +752,7 @@ fn tile<'a>(
         Layout::List => container(
             row![
                 container(glyph.text(18.0).color(mark_color)).center_x(22),
-                container(name.width(Length::Fill))
-                    .width(Length::Fill)
-                    .clip(true),
+                name,
                 kind.width(78)
             ]
             .align_y(Alignment::Center)
@@ -766,17 +763,23 @@ fn tile<'a>(
         .align_y(Alignment::Center)
         .padding([0, 9]),
         Layout::Small => container(
-            column![glyph.text(26.0).color(mark_color), name]
-                .spacing(4)
-                .align_x(Alignment::Center),
+            column![
+                glyph.text(20.0).color(mark_color),
+                container(name).padding([0, 4]),
+            ]
+            .spacing(1)
+            .align_x(Alignment::Center),
         )
         .center_x(110)
         .height(60)
         .align_y(Alignment::Center),
         Layout::Large => container(
-            column![glyph.text(50.0).color(mark_color), name]
-                .spacing(8)
-                .align_x(Alignment::Center),
+            column![
+                glyph.text(48.0).color(mark_color),
+                container(name).padding([0, 4]),
+            ]
+            .spacing(6)
+            .align_x(Alignment::Center),
         )
         .center_x(128)
         .height(103)
