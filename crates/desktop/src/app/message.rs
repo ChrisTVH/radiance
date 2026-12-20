@@ -1,5 +1,6 @@
 use super::destination::refresh_draft_folder;
 use super::*;
+use crate::runtime::notifications::NotificationKind;
 use crate::ui::dialogs::settings::ConnectionField;
 use std::sync::atomic::AtomicU64;
 
@@ -72,6 +73,18 @@ pub enum Message {
     SettingsUnits(ByteUnits),
     SettingsUserAgent(String),
     SettingsClipboardAutofill(bool),
+    SettingsNotification(NotificationKind, bool),
+    SettingsMinimizeToTray(bool),
+    Quit,
+    TrayEvent(crate::runtime::tray::Event),
+    TrayWindow(iced::window::Id, iced::window::Event),
+    TrayProbe,
+    TrayMinimized(iced::window::Id, Option<bool>),
+    TrayWindowReady(iced::window::Id),
+    TestNotification,
+    #[cfg(test)]
+    NotificationFocus(bool),
+    TestNotificationFinished(u64, bool),
     SettingsGraphics(crate::graphics::Backend),
     GraphicsNoticeExpired(Instant),
     EditCategory(Category),
@@ -81,6 +94,9 @@ pub enum Message {
     CategoryDefault,
     RememberFolder,
     RestartChanged,
+    CopyOriginalLink,
+    RedownloadMissing,
+    SourceActionResolved(u64, super::source_actions::Resolution),
 }
 
 impl fmt::Debug for Message {
@@ -137,6 +153,18 @@ impl fmt::Debug for Message {
             Self::SettingsUnits(_) => "SettingsUnits",
             Self::SettingsUserAgent(_) => "SettingsUserAgent",
             Self::SettingsClipboardAutofill(_) => "SettingsClipboardAutofill",
+            Self::SettingsNotification(..) => "SettingsNotification",
+            Self::SettingsMinimizeToTray(_) => "SettingsMinimizeToTray",
+            Self::Quit => "Quit",
+            Self::TrayEvent(_) => "TrayEvent",
+            Self::TrayWindow(..) => "TrayWindow",
+            Self::TrayProbe => "TrayProbe",
+            Self::TrayMinimized(..) => "TrayMinimized",
+            Self::TrayWindowReady(_) => "TrayWindowReady",
+            Self::TestNotification => "TestNotification",
+            #[cfg(test)]
+            Self::NotificationFocus(_) => "NotificationFocus",
+            Self::TestNotificationFinished(..) => "TestNotificationFinished",
             Self::SettingsGraphics(_) => "SettingsGraphics",
             Self::GraphicsNoticeExpired(_) => "GraphicsNoticeExpired",
             Self::EditCategory(_) => "EditCategory",
@@ -146,6 +174,9 @@ impl fmt::Debug for Message {
             Self::CategoryDefault => "CategoryDefault",
             Self::RememberFolder => "RememberFolder",
             Self::RestartChanged => "RestartChanged",
+            Self::CopyOriginalLink => "CopyOriginalLink",
+            Self::RedownloadMissing => "RedownloadMissing",
+            Self::SourceActionResolved(..) => "SourceActionResolved",
         })
     }
 }
@@ -174,6 +205,26 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::CopyOriginalLink => return self.copy_original_link(),
+            Message::RedownloadMissing => return self.redownload_missing(),
+            Message::SourceActionResolved(serial, result) => {
+                return self.finish_source_action(serial, result);
+            }
+            #[cfg(test)]
+            Message::NotificationFocus(focused) => self.notification_focus(focused),
+            Message::SettingsMinimizeToTray(value) => {
+                self.edit_preferences(|prefs, _| prefs.minimize_to_tray = value);
+            }
+            Message::Quit => return iced::exit(),
+            Message::TrayEvent(event) => return self.tray_event(event),
+            Message::TrayWindow(id, event) => return self.tray_window_event(id, event),
+            Message::TrayProbe => return self.tray_probe(),
+            Message::TrayMinimized(id, minimized) => return self.tray_minimized(id, minimized),
+            Message::TrayWindowReady(id) => return self.tray_window_ready(id),
+            Message::TestNotification => return self.test_notification(),
+            Message::TestNotificationFinished(serial, sent) => {
+                self.finish_notification_test(serial, sent);
+            }
             Message::ShowAdd if !self.has_modal() && !self.active() => {
                 let clipboard_request = self
                     .preferences
@@ -198,6 +249,7 @@ impl App {
             }
             Message::ShowAdd => {}
             Message::CloseAdd => {
+                self.cancel_source_action();
                 if self
                     .delete_prompt
                     .as_ref()
@@ -224,6 +276,7 @@ impl App {
                 self.showing_properties = false;
                 self.showing_progress = None;
                 self.settings = None;
+                self.reset_notification_test();
             }
             Message::MoveFormFocus(previous)
                 if self.draft.is_some()
@@ -397,6 +450,9 @@ impl App {
             Message::SettingsClipboardAutofill(value) => {
                 self.edit_preferences(|prefs, _| prefs.clipboard_autofill = value);
             }
+            Message::SettingsNotification(kind, enabled) => {
+                self.edit_preferences(|prefs, _| prefs.notifications[kind.index()] = enabled);
+            }
             Message::SettingsUserAgent(value) => {
                 self.edit_preferences(|prefs, _| prefs.user_agent.clone_from(&value));
             }
@@ -502,6 +558,7 @@ impl App {
                 }
             }
             Message::ShowProgress if self.showing_properties && self.selected_entry().is_some() => {
+                self.cancel_source_action();
                 self.showing_progress = self.selected;
                 self.showing_properties = false;
             }
@@ -645,8 +702,9 @@ impl App {
         };
         let progress = self.visual_clock(Instant::now());
         let completed_files = self.completed_file_monitor();
+        let tray = self.tray_subscription();
         if !self.has_modal() {
-            return Subscription::batch([animation, progress, completed_files]);
+            return Subscription::batch([animation, progress, completed_files, tray]);
         }
         let modal = iced::event::listen_with(|event, state, _window| match event {
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -671,6 +729,13 @@ impl App {
                     .with(token)
                     .map(|(token, _)| Message::GraphicsNoticeExpired(token))
             });
-        Subscription::batch([animation, modal, progress, completed_files, graphics_notice])
+        Subscription::batch([
+            animation,
+            modal,
+            progress,
+            completed_files,
+            graphics_notice,
+            tray,
+        ])
     }
 }

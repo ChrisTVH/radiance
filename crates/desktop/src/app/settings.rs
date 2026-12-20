@@ -49,10 +49,15 @@ impl App {
                 });
             }
         }
+        let tray_changed = self.preferences.language != updated.language
+            || self.preferences.notifications != updated.notifications;
         self.preferences = updated;
         if editor.values == self.preferences {
             editor.write_error = false;
         }
         self.configure_connection();
+        if tray_changed {
+            self.refresh_tray_icon();
+        }
     }
 }

@@ -8,6 +8,7 @@ use crate::{
     profile::formats::Category,
     profile::formats::built_in_extensions,
     profile::preferences::{MAX_QUOTA_HOURS, MAX_QUOTA_MB, MAX_SPEED_LIMIT_KBPS, Preferences},
+    runtime::notifications::NotificationKind,
     ui::components::hatched_rule,
     ui::views::{HEADING, control_style, flat_panel, flat_scrollbar},
 };
@@ -26,6 +27,7 @@ pub struct Editor {
     pub values: Preferences,
     pub graphics: Backend,
     pub graphics_notice: Option<Instant>,
+    pub notification_test_failed: bool,
     pub active: Category,
     pub page: Page,
     pub write_error: bool,
@@ -47,6 +49,7 @@ impl Editor {
             values,
             graphics,
             graphics_notice: None,
+            notification_test_failed: false,
             active,
             page: Page::General,
             write_error: false,
@@ -114,16 +117,18 @@ pub enum Page {
     General,
     Downloads,
     Connection,
+    Notifications,
     Theme,
     Graphics,
     Categories,
 }
 
 impl Page {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::General,
         Self::Downloads,
         Self::Connection,
+        Self::Notifications,
         Self::Theme,
         Self::Graphics,
         Self::Categories,
@@ -134,6 +139,7 @@ impl Page {
             Self::General => catalog.settings_general,
             Self::Downloads => catalog.settings_downloads,
             Self::Connection => catalog.settings_connection,
+            Self::Notifications => catalog.settings_notifications,
             Self::Theme => catalog.theme,
             Self::Graphics => catalog.settings_graphics,
             Self::Categories => catalog.category_settings,
@@ -146,12 +152,12 @@ pub fn view<'a>(
     catalog: &'static Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
-    let mut navigation = column![hatched_rule(colors)].spacing(5);
+    let mut navigation = column![hatched_rule(colors)].spacing(2);
     for page in Page::ALL {
-        navigation = navigation.push(choice(
-            page.label(catalog),
+        navigation = navigation.push(navigation_button(
+            page,
             editor.page == page,
-            Message::SettingsPage(page),
+            catalog,
             colors,
         ));
     }
@@ -159,6 +165,7 @@ pub fn view<'a>(
         Page::General => general(editor, catalog, colors),
         Page::Downloads => downloads(editor, catalog, colors),
         Page::Connection => connection(editor, catalog, colors),
+        Page::Notifications => notifications(editor, catalog, colors),
         Page::Theme => theme(editor, catalog, colors),
         Page::Graphics => graphics(editor, catalog, colors),
         Page::Categories => categories(editor, catalog, colors),
@@ -232,6 +239,24 @@ pub fn view<'a>(
         .into()
 }
 
+fn navigation_button(
+    page: Page,
+    selected: bool,
+    catalog: &'static Catalog,
+    colors: Colors,
+) -> Button<'static, Message> {
+    button(
+        text(page.label(catalog))
+            .size(20)
+            .line_height(Pixels(25.0))
+            .wrapping(text::Wrapping::WordOrGlyph),
+    )
+    .width(Length::Fill)
+    .padding([2, 15])
+    .style(move |_, state| control_style(colors, state, selected))
+    .on_press(Message::SettingsPage(page))
+}
+
 pub const OPTIONS_SCROLL: &str = "radiance.settings.options";
 
 fn general<'a>(
@@ -261,9 +286,23 @@ fn general<'a>(
         ),
     ]
     .spacing(3);
-    column![heading(catalog.language), container(options).max_width(295),]
-        .spacing(5)
-        .into()
+    column![
+        heading(catalog.language),
+        container(options).max_width(295),
+        hatched_rule(colors),
+        heading(catalog.tray_settings),
+        checkbox(
+            catalog.tray_minimize_enabled,
+            editor.values.minimize_to_tray,
+            Message::SettingsMinimizeToTray(!editor.values.minimize_to_tray),
+            colors,
+        ),
+        text(catalog.tray_fallback)
+            .size(13)
+            .color(color(colors.muted)),
+    ]
+    .spacing(5)
+    .into()
 }
 
 fn theme<'a>(
@@ -417,6 +456,49 @@ fn connection<'a>(
     ]
     .spacing(8)
     .into()
+}
+
+fn notifications(
+    editor: &Editor,
+    catalog: &'static Catalog,
+    colors: Colors,
+) -> Element<'static, Message> {
+    let mut form = column![
+        heading(catalog.settings_notifications),
+        text(catalog.settings_notifications_hint)
+            .size(14)
+            .color(color(colors.muted)),
+    ]
+    .spacing(8);
+    for kind in NotificationKind::ALL {
+        let name = match kind {
+            NotificationKind::Completed => catalog.notification_completed_setting,
+            NotificationKind::NetworkFailed => catalog.notification_network_failed_setting,
+            NotificationKind::Restarted => catalog.notification_restarted_setting,
+            NotificationKind::ActionRequired => catalog.notification_action_required_setting,
+        };
+        let enabled = editor.values.notifications[kind.index()];
+        form = form.push(checkbox(
+            name,
+            enabled,
+            Message::SettingsNotification(kind, !enabled),
+            colors,
+        ));
+    }
+    form = form.push(hatched_rule(colors)).push(
+        button(text(catalog.notification_test).size(15))
+            .padding([6, 10])
+            .style(move |_, state| control_style(colors, state, false))
+            .on_press(Message::TestNotification),
+    );
+    if editor.notification_test_failed {
+        form = form.push(
+            text(catalog.notification_test_failed)
+                .size(14)
+                .color(color(colors.error)),
+        );
+    }
+    form.into()
 }
 
 fn downloads<'a>(
@@ -618,6 +700,70 @@ mod tests {
         ));
         assert_eq!(app.preferences.speed_limit_kbps, 386);
         assert_eq!(app.preferences.quota_hours, 7);
+    }
+
+    #[test]
+    fn notification_navigation_keeps_all_label_lines_inside_the_button() {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        for language in [Language::Spanish, Language::English] {
+            let height = |width| {
+                let mut button: Element<'_, Message> = navigation_button(
+                    Page::Notifications,
+                    true,
+                    language.catalog(),
+                    *Appearance::Dark.colors(),
+                )
+                .into();
+                let mut tree = Tree::new(button.as_widget());
+                let node = button.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(width, 250.0)),
+                );
+                let label = node.children()[0].bounds();
+                assert!(label.y + label.height <= node.size().height);
+                node.size().height
+            };
+            assert_eq!(height(230.0), 29.0);
+            assert!(height(115.0) > 29.0);
+        }
+    }
+
+    #[test]
+    fn notification_choices_are_independent_and_reflected_when_reopening_settings() {
+        use crate::{app::App, runtime::worker::Engine};
+
+        let mut app = App::with_profile(Engine::Real, None);
+        let _ = app.update(Message::SettingsNotification(
+            NotificationKind::Completed,
+            false,
+        ));
+        assert_eq!(app.preferences.notifications, [true; 4]);
+        let _ = app.update(Message::Preferences);
+        let _ = app.update(Message::SettingsPage(Page::Notifications));
+        let _ = app.update(Message::SettingsNotification(
+            NotificationKind::NetworkFailed,
+            false,
+        ));
+        let _ = app.update(Message::SettingsNotification(
+            NotificationKind::ActionRequired,
+            false,
+        ));
+        assert_eq!(app.preferences.notifications, [true, false, true, false]);
+        let _ = app.update(Message::CloseAdd);
+        let _ = app.update(Message::Preferences);
+        let editor = app.settings.as_ref().unwrap();
+        assert_eq!(editor.values.notifications, app.preferences.notifications);
+        assert!(!editor.notification_test_failed);
+        let _ = app.update(Message::SettingsPage(Page::Notifications));
+        let _ = app.update(Message::SettingsNotification(
+            NotificationKind::ActionRequired,
+            true,
+        ));
+        assert_eq!(app.preferences.notifications, [true, false, true, true]);
     }
 
     #[test]

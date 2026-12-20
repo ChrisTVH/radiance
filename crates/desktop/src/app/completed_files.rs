@@ -13,7 +13,7 @@ pub(crate) enum Availability {
 
 pub(crate) type CheckResults = Vec<(DownloadId, PathBuf, Availability)>;
 
-fn inspect(path: &Path) -> Availability {
+pub(super) fn inspect(path: &Path) -> Availability {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => Availability::Present,
         Ok(_) => Availability::NotRegular,
@@ -108,14 +108,18 @@ impl App {
         }
     }
 
-    pub(crate) fn completed_file_warning(&self, entry: &Entry) -> Option<&'static str> {
+    pub(super) fn completed_file_availability(&self, entry: &Entry) -> Option<Availability> {
         let target = completed_path(entry)?;
         let (path, availability) = self.completed_files.get(&entry.transfer.id())?;
         if target != path {
             return None;
         }
+        Some(*availability)
+    }
+
+    pub(crate) fn completed_file_warning(&self, entry: &Entry) -> Option<&'static str> {
         let catalog = self.language.catalog();
-        match availability {
+        match self.completed_file_availability(entry)? {
             Availability::Present => None,
             Availability::Missing => Some(catalog.completed_file_missing),
             Availability::NotRegular => Some(catalog.completed_file_not_regular),

@@ -84,30 +84,38 @@ fn main() -> ExitCode {
 }
 
 fn run(engine: runtime::worker::Engine, backend: Backend) -> iced::Result {
-    iced::application(
+    iced::daemon(
         move || {
             let mut app = app::App::new(engine);
             app.graphics = backend;
-            app
+            app.open_initial_window()
         },
         app::App::update,
-        ui::views::view,
+        daemon_view,
     )
     .font(ui::dialogs::picker_icons::BYTES)
     .subscription(app::App::subscription)
-    .title("Radiance")
-    .window(iced::window::Settings {
+    .title(|_: &app::App, _| String::from("Radiance"))
+    .theme(|app: &app::App, _| app.appearance.iced_theme())
+    .run()
+}
+
+fn daemon_view(app: &app::App, _: iced::window::Id) -> iced::Element<'_, app::Message> {
+    ui::views::view(app)
+}
+
+pub(crate) fn window_settings() -> iced::window::Settings {
+    iced::window::Settings {
         size: iced::Size::new(1110.0, 720.0),
         icon: Some(ui::icon::app_icon()),
+        exit_on_close_request: false,
         #[cfg(target_os = "linux")]
         platform_specific: iced::window::settings::PlatformSpecific {
             application_id: "radiance".to_owned(),
             ..Default::default()
         },
         ..iced::window::Settings::default()
-    })
-    .theme(|app: &app::App| app.appearance.iced_theme())
-    .run()
+    }
 }
 
 fn color(rgb: Rgb) -> Color {

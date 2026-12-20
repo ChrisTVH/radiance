@@ -162,6 +162,8 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
         can_resume: app.can_resume(),
         can_change_link: app.can_offer_replacement(),
         can_cancel: app.can_delete(),
+        show_redownload: app.is_missing_completed(entry),
+        can_redownload: app.can_redownload_completed(entry),
     }
 }
 

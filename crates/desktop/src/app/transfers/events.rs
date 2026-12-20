@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::notifications::NotificationKind;
 
 impl App {
     pub(in crate::app) fn on_transfer(
@@ -114,6 +115,7 @@ impl App {
                     {
                         self.remember_source(id, &url);
                     }
+                    self.notify_restart(id, attempt);
                 }
                 return Task::none();
             }
@@ -179,7 +181,12 @@ impl App {
                         .is_ok()
                     {
                         persist_entry(self.profile.as_ref(), entry);
-                        if self.engine == Engine::Real && should_offer_replacement(entry) {
+                        let offer_link =
+                            self.engine == Engine::Real && should_offer_replacement(entry);
+                        if super::notifications::network_failure(entry) {
+                            self.notify_background(NotificationKind::NetworkFailed);
+                        }
+                        if offer_link {
                             return self.offer_replacement_after_failure(id);
                         }
                     }
@@ -270,12 +277,25 @@ impl App {
                     {
                         return self.finish_delete_if_ready();
                     }
-                    if self.engine == Engine::Real && should_offer_replacement(entry) {
+                    let event = if matches!(event, Event::Published(_))
+                        && entry.transfer.state() == State::Completed
+                    {
+                        Some(NotificationKind::Completed)
+                    } else if super::notifications::network_failure(entry) {
+                        Some(NotificationKind::NetworkFailed)
+                    } else {
+                        None
+                    };
+                    let offer_link = self.engine == Engine::Real && should_offer_replacement(entry);
+                    let source_changed = self.resuming_attempt == Some(id)
+                        && entry.transfer.state() == State::Failed(Failure::SourceChanged);
+                    if let Some(kind) = event {
+                        self.notify_background(kind);
+                    }
+                    if offer_link {
                         return self.offer_replacement_after_failure(id);
                     }
-                    if self.resuming_attempt == Some(id)
-                        && entry.transfer.state() == State::Failed(Failure::SourceChanged)
-                    {
+                    if source_changed {
                         let candidate = self
                             .replacement_attempt
                             .take()

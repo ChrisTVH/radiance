@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::files::discard_data;
+use crate::runtime::{files::discard_data, notifications::NotificationKind};
 
 impl App {
     pub(super) fn remember_source(&mut self, id: DownloadId, url: &str) {
@@ -38,6 +38,13 @@ impl App {
 
     pub(super) fn open_replacement(&mut self, id: DownloadId) -> Task<Message> {
         if let Some(entry) = self.entries.iter().find(|entry| entry.transfer.id() == id) {
+            // One notification for actual network failure, not a second alert
+            // for its optional replacement prompt.
+            let new_intervention = !super::notifications::network_failure(entry)
+                && self
+                    .replacement
+                    .as_ref()
+                    .is_none_or(|prompt| prompt.id != id);
             self.selected = Some(id);
             self.selected_by_click = false;
             self.replacement = Some(ReplacementPrompt {
@@ -49,6 +56,9 @@ impl App {
                     == State::Failed(Failure::TransientNetwork),
                 restart_required: false,
             });
+            if new_intervention {
+                self.notify_background(NotificationKind::ActionRequired);
+            }
             return iced::widget::operation::focus(
                 crate::ui::dialogs::management::REPLACEMENT_FIELD,
             );
@@ -168,7 +178,7 @@ impl App {
     }
 
     pub(super) fn finish_delete_if_ready(&mut self) -> Task<Message> {
-        let Some(prompt) = &mut self.delete_prompt else {
+        let Some(prompt) = &self.delete_prompt else {
             return Task::none();
         };
         if !prompt.busy {
@@ -180,6 +190,13 @@ impl App {
             return Task::none();
         };
         if entry.transfer.active_attempt().is_some() {
+            return Task::none();
+        }
+        let superseded = self.completed_destination_is_superseded(entry);
+        let prompt = self.delete_prompt.as_mut().expect("checked above");
+        if superseded {
+            prompt.error = true;
+            prompt.busy = false;
             return Task::none();
         }
         let journal = self.profile.as_ref().map(|profile| profile.journal(id.0));
@@ -222,6 +239,7 @@ impl App {
         self.completed_files.remove(&id);
         self.retries.remove(&id);
         self.sources.remove(&id);
+        self.original_sources.remove(&id);
         if self
             .replacement_attempt
             .as_ref()

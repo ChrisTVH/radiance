@@ -7,7 +7,7 @@ use radiance_desktop::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -21,6 +21,7 @@ pub(crate) const MAX_QUOTA_HOURS: u16 = 8_760;
 const DEFAULT_SPEED_LIMIT_KBPS: u32 = 1_024;
 const DEFAULT_QUOTA_MB: u32 = 200;
 const DEFAULT_QUOTA_HOURS: u16 = 5;
+const DEFAULT_MINIMIZE_TO_TRAY: bool = false;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Rule {
@@ -48,6 +49,8 @@ pub struct Preferences {
     pub quota_mb: u32,
     pub quota_hours: u16,
     pub quota_warn: bool,
+    pub notifications: [bool; 4],
+    pub minimize_to_tray: bool,
 }
 
 impl Default for Preferences {
@@ -70,21 +73,15 @@ impl Default for Preferences {
             quota_mb: DEFAULT_QUOTA_MB,
             quota_hours: DEFAULT_QUOTA_HOURS,
             quota_warn: true,
+            notifications: [true; 4],
+            minimize_to_tray: DEFAULT_MINIMIZE_TO_TRAY,
         }
     }
 }
 
 impl Preferences {
     pub fn load(profile: &Profile) -> Option<Self> {
-        let mut raw = String::new();
-        File::open(profile.directory().join("categories"))
-            .ok()?
-            .take(MAX_RECORD + 1)
-            .read_to_string(&mut raw)
-            .ok()?;
-        if raw.len() as u64 > MAX_RECORD {
-            return None;
-        }
+        let raw = super::read_regular(&profile.directory().join("categories"), MAX_RECORD).ok()?;
         let mut v = raw.lines();
         let version = v.next()?;
         let (theme, language, max_connections, units) = match version {
@@ -94,7 +91,7 @@ impl Preferences {
                 ConnectionLimit::default(),
                 ByteUnits::default(),
             ),
-            "2" | "3" | "4" | "5" | "6" | "7" => {
+            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                 let theme = match v.next()? {
                     "dark" => Appearance::Dark,
                     "light" => Appearance::Light,
@@ -120,12 +117,12 @@ impl Preferences {
             }
             _ => return None,
         };
-        let graphics = if matches!(version, "4" | "5" | "6" | "7") {
+        let graphics = if matches!(version, "4" | "5" | "6" | "7" | "8" | "9") {
             Backend::parse(v.next()?).unwrap_or_default()
         } else {
             Backend::default()
         };
-        let user_agent = if matches!(version, "5" | "6" | "7") {
+        let user_agent = if matches!(version, "5" | "6" | "7" | "8" | "9") {
             let stored = v.next()?;
             if radiance_http::UserAgent::parse(stored).is_some() {
                 stored.to_owned()
@@ -135,7 +132,7 @@ impl Preferences {
         } else {
             String::new()
         };
-        let clipboard_autofill = if matches!(version, "6" | "7") {
+        let clipboard_autofill = if matches!(version, "6" | "7" | "8" | "9") {
             match v.next()? {
                 "0" => false,
                 "1" => true,
@@ -164,7 +161,7 @@ impl Preferences {
             quota_mb,
             quota_hours,
             quota_warn,
-        ) = if version == "7" {
+        ) = if matches!(version, "7" | "8" | "9") {
             (
                 parse_flag(v.next()?)?,
                 v.next()?.parse().ok()?,
@@ -182,6 +179,18 @@ impl Preferences {
                 DEFAULT_QUOTA_HOURS,
                 true,
             )
+        };
+        let mut notifications = [true; 4];
+        if matches!(version, "8" | "9") {
+            // Order: completed, network failed, restarted, action required.
+            for enabled in &mut notifications {
+                *enabled = parse_flag(v.next()?)?;
+            }
+        }
+        let minimize_to_tray = if version == "9" {
+            parse_flag(v.next()?)?
+        } else {
+            DEFAULT_MINIMIZE_TO_TRAY
         };
         if v.next().is_some() {
             return None;
@@ -204,6 +213,8 @@ impl Preferences {
             quota_mb,
             quota_hours,
             quota_warn,
+            notifications,
+            minimize_to_tray,
         };
         prefs.valid().then_some(prefs)
     }
@@ -314,7 +325,7 @@ impl Preferences {
         let result = (|| {
             writeln!(
                 temp,
-                "7\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                "9\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 match self.theme {
                     Appearance::Dark => "dark",
                     Appearance::Light => "light",
@@ -349,6 +360,10 @@ impl Preferences {
                 self.quota_hours,
                 u8::from(self.quota_warn),
             )?;
+            for enabled in self.notifications {
+                writeln!(temp, "{}", u8::from(enabled))?;
+            }
+            writeln!(temp, "{}", u8::from(self.minimize_to_tray))?;
             temp.sync_all()?;
             fs::rename(&path, profile.directory().join("categories"))?;
             File::open(profile.directory())?.sync_all()
@@ -500,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn v6_keeps_clipboard_and_connection_preferences_and_migrates_to_v7() {
+    fn v6_keeps_clipboard_and_connection_preferences_and_migrates_to_v9() {
         let root =
             std::env::temp_dir().join(format!("radiance-settings-v6-{}", std::process::id()));
         let profile = Profile::open(&root).unwrap();
@@ -530,7 +545,7 @@ mod tests {
         prefs.quota_warn = false;
         prefs.save(&profile).unwrap();
         let valid = fs::read_to_string(&path).unwrap();
-        assert!(valid.starts_with("7\n"));
+        assert!(valid.starts_with("9\n"));
         assert!(Preferences::load(&profile).unwrap() == prefs);
 
         prefs.quota_hours = 0;
@@ -542,6 +557,62 @@ mod tests {
 
         let malformed = format!("{}\n2\n", valid.strip_suffix("\n0\n").unwrap());
         fs::write(&path, malformed).unwrap();
+        assert!(Preferences::load(&profile).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v8_keeps_notifications_without_enabling_tray_on_upgrade() {
+        let directory =
+            std::env::temp_dir().join(format!("radiance-settings-v8-{}", std::process::id()));
+        let profile = Profile::open(&directory).unwrap();
+        let prefs = Preferences {
+            notifications: [false, true, false, true],
+            minimize_to_tray: true,
+            ..Preferences::default()
+        };
+        prefs.save(&profile).unwrap();
+        let path = profile.directory().join("categories");
+        let raw = fs::read_to_string(&path).unwrap();
+        let legacy = raw.strip_suffix("1\n").unwrap().replacen("9\n", "8\n", 1);
+        fs::write(path, legacy).unwrap();
+        let restored = Preferences::load(&profile).unwrap();
+        assert_eq!(restored.notifications, prefs.notifications);
+        assert!(!restored.minimize_to_tray);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn v7_enables_notifications_and_v9_preserves_independent_choices() {
+        let root =
+            std::env::temp_dir().join(format!("radiance-settings-v7-{}", std::process::id()));
+        let profile = Profile::open(&root).unwrap();
+        let path = profile.directory().join("categories");
+        let mut raw = format!(
+            "7\nlight\nes\n16\nsi\nopengl\nExample/1\n0\n{}\n1\n/var/tmp\n",
+            Category::Archive.index(),
+        );
+        raw.push_str(&"\n\n\n".repeat(Category::ALL.len()));
+        raw.push_str("1\n1400\n1\n640\n7\n0\n");
+        fs::write(&path, raw).unwrap();
+
+        let mut prefs = Preferences::load(&profile).unwrap();
+        assert_eq!(prefs.notifications, [true; 4]);
+        assert_eq!(prefs.max_connections.get(), 16);
+        assert!(!prefs.clipboard_autofill);
+        assert!(prefs.speed_limit_enabled && prefs.quota_enabled);
+        assert_eq!(prefs.speed_limit_kbps, 1400);
+        assert_eq!(prefs.quota_mb, 640);
+        assert_eq!(prefs.quota_hours, 7);
+        assert!(!prefs.quota_warn);
+        prefs.notifications = [true, false, true, false];
+        assert!(!prefs.minimize_to_tray);
+        prefs.minimize_to_tray = true;
+        prefs.save(&profile).unwrap();
+        assert!(Preferences::load(&profile).unwrap() == prefs);
+        let valid = fs::read_to_string(&path).unwrap();
+        assert!(valid.starts_with("9\n") && valid.ends_with("1\n0\n1\n0\n1\n"));
+        fs::write(&path, valid.strip_suffix("1\n").unwrap()).unwrap();
         assert!(Preferences::load(&profile).is_none());
         fs::remove_dir_all(root).unwrap();
     }

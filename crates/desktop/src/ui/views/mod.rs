@@ -97,6 +97,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 entry,
                 !app.active(),
                 app.has_checkpoint(entry.transfer.id()),
+                (app.original_link_feedback(), !app.source_action_pending()),
                 app.language,
                 app.preferences.units,
                 colors,

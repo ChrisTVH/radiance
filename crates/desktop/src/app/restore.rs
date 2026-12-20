@@ -166,6 +166,8 @@ impl App {
             chosen_folders: Vec::new(),
             preferences,
             connection,
+            notifications: notifications::State::default(),
+            tray: tray::State::default(),
             query: String::new(),
             history_scroll_y: Cell::default(),
             history_projection: RefCell::default(),
@@ -182,6 +184,8 @@ impl App {
             replacement_attempt: None,
             resuming_attempt: None,
             sources: HashMap::new(),
+            original_sources: HashMap::new(),
+            source_actions: source_actions::State::default(),
             completed_files: HashMap::new(),
             next_id,
         }

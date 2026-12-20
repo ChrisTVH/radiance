@@ -19,6 +19,15 @@ impl App {
         let Some(draft) = self.draft.take() else {
             return Task::none();
         };
+        self.start_with_destination(draft, destination, true)
+    }
+
+    pub(in crate::app) fn start_with_destination(
+        &mut self,
+        draft: Draft,
+        destination: Destination,
+        remember_folder: bool,
+    ) -> Task<Message> {
         let id = DownloadId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
         let mut transfer = Download::new(id);
@@ -32,7 +41,9 @@ impl App {
         let category = draft
             .category
             .unwrap_or_else(|| self.preferences.classify(&preview));
-        if let Some(folder) = preview.parent().filter(|candidate| candidate.is_dir()) {
+        if remember_folder
+            && let Some(folder) = preview.parent().filter(|candidate| candidate.is_dir())
+        {
             self.note_folder(folder.to_owned());
             self.remember_destination(
                 folder,
@@ -56,6 +67,8 @@ impl App {
         self.selected_by_click = false;
         let journal = self.profile.as_ref().map(|profile| profile.journal(id.0));
         self.remember_source(id, &draft.url);
+        self.original_sources
+            .insert(id, draft.url.trim().to_owned());
         self.launch(
             id,
             attempt,

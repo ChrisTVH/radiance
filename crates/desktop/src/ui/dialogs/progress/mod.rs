@@ -50,6 +50,8 @@ pub(crate) struct Snapshot<'a> {
     pub can_resume: bool,
     pub can_change_link: bool,
     pub can_cancel: bool,
+    pub show_redownload: bool,
+    pub can_redownload: bool,
 }
 
 fn localized(language: Language, english: &'static str, spanish: &'static str) -> &'static str {
@@ -271,6 +273,17 @@ pub(crate) fn view<'a>(
                 .on_press(message),
         );
     }
+    if snapshot.show_redownload {
+        actions = actions.push(
+            super::dialog_button(language.catalog().redownload_missing, colors)
+                .width(165)
+                .on_press_maybe(
+                    snapshot
+                        .can_redownload
+                        .then_some(Message::RedownloadMissing),
+                ),
+        );
+    }
     if snapshot.can_change_link {
         actions = actions.push(
             super::dialog_button(label("Change link", "Cambiar enlace"), colors)
@@ -388,6 +401,8 @@ mod tests {
                 can_resume: false,
                 can_change_link: false,
                 can_cancel: true,
+                show_redownload: false,
+                can_redownload: false,
             };
             let mut element = view(snapshot, Language::Spanish, colors);
             let widget = element.as_widget_mut();

@@ -71,6 +71,8 @@ fn progress_dialog_cpu() {
             can_resume: false,
             can_change_link: false,
             can_cancel: true,
+            show_redownload: false,
+            can_redownload: false,
         };
         let mut element = view(snapshot, Language::Spanish, colors);
         let widget = element.as_widget_mut();

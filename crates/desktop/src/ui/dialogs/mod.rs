@@ -235,6 +235,7 @@ pub fn properties(
     entry: &crate::app::Entry,
     can_restart: bool,
     has_checkpoint: bool,
+    link: (Option<&'static str>, bool),
     language: Language,
     units: ByteUnits,
     colors: Colors,
@@ -279,6 +280,29 @@ pub fn properties(
     if let Some(hint) = hint {
         content = content.push(text(hint).size(14).color(color(colors.muted)));
     }
+    if let Some(feedback) = link.0 {
+        content = content.push(text(feedback).size(13).color(color(colors.muted)));
+    }
+    let show_restart = entry.transfer.state()
+        == radiance_core::download::State::Failed(radiance_core::download::Failure::SourceChanged);
+    content = content.push(properties_actions(
+        language,
+        colors,
+        link.1,
+        show_restart,
+        can_restart,
+    ));
+    modal(content.into(), colors)
+}
+
+fn properties_actions(
+    language: Language,
+    colors: Colors,
+    can_copy: bool,
+    show_restart: bool,
+    can_restart: bool,
+) -> Element<'static, Message> {
+    let catalog = language.catalog();
     let mut buttons = row![
         dialog_button(
             if language == Language::Spanish {
@@ -286,22 +310,25 @@ pub fn properties(
             } else {
                 "View progress"
             },
-            colors
+            colors,
         )
         .on_press(Message::ShowProgress),
-        Space::new().width(Length::Fill)
+        dialog_button(catalog.copy_original_link, colors)
+            .on_press_maybe(can_copy.then_some(Message::CopyOriginalLink)),
     ];
-    if entry.transfer.state()
-        == radiance_core::download::State::Failed(radiance_core::download::Failure::SourceChanged)
-    {
+    if show_restart {
         buttons = buttons.push(
             dialog_button(catalog.restart, colors)
                 .on_press_maybe(can_restart.then_some(Message::RestartChanged)),
         );
     }
-    content = content
-        .push(buttons.push(dialog_button(catalog.dismiss, colors).on_press(Message::CloseAdd)));
-    modal(content.into(), colors)
+    buttons
+        .push(dialog_button(catalog.dismiss, colors).on_press(Message::CloseAdd))
+        .spacing(5)
+        .width(Length::Fill)
+        .wrap()
+        .align_x(Alignment::End)
+        .into()
 }
 
 fn property(label: &'static str, value: &str, colors: Colors) -> Element<'static, Message> {
@@ -437,4 +464,80 @@ pub(crate) fn flat_input<'a>(
             style.value = color(colors.text);
             style
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{
+        Font, Renderer, Size,
+        advanced::{layout, renderer::Headless, widget::Tree},
+        futures::FutureExt,
+    };
+    use radiance_desktop::theme::Appearance;
+
+    #[test]
+    fn properties_keeps_all_four_actions_reachable_at_the_panel_width() {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("software renderer must initialize without a display");
+        for language in [Language::Spanish, Language::English] {
+            // The properties panel is 570 px wide including 22 px padding
+            // on each side, even when the application has ample room.
+            for width in [526.0, 300.0] {
+                let mut footer =
+                    properties_actions(language, *Appearance::Dark.colors(), true, true, true);
+                let mut tree = Tree::new(footer.as_widget());
+                let node = footer.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
+                );
+                assert_eq!(node.children().len(), 4);
+                assert!(node.size().height > ACTION_HEIGHT);
+                for button in node.children() {
+                    let bounds = button.bounds();
+                    assert_eq!(bounds.width, ACTION_WIDTH);
+                    assert_eq!(bounds.height, ACTION_HEIGHT);
+                    assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= width);
+                    assert!(bounds.y >= 0.0 && bounds.y + bounds.height <= node.size().height);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_link_button_label_fits_in_one_line_with_the_software_renderer() {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("software renderer must initialize without a display");
+        for (language, expected) in [
+            (Language::Spanish, "Copiar enlace"),
+            (Language::English, "Copy link"),
+        ] {
+            let label = language.catalog().copy_original_link;
+            assert_eq!(label, expected);
+            for width in [112.0, ACTION_WIDTH] {
+                let mut element: Element<'_, Message> =
+                    dialog_button(label, *Appearance::Dark.colors()).into();
+                let widget = element.as_widget_mut();
+                let node = widget.layout(
+                    &mut Tree::new(&*widget),
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(width, ACTION_HEIGHT)),
+                );
+                let mut content = &node;
+                while let Some(first) = content.children().first() {
+                    content = first;
+                }
+                assert!(
+                    content.size().height <= 20.0,
+                    "button label wrapped at {width}px: {label}: {:?}",
+                    content.size()
+                );
+            }
+        }
+    }
 }

@@ -3,11 +3,14 @@ pub(crate) mod completed_files;
 mod destination;
 mod history_projection;
 mod message;
+mod notifications;
 mod restore;
 mod settings;
+mod source_actions;
 #[cfg(test)]
 mod tests;
 mod transfers;
+mod tray;
 
 pub use message::Message;
 
@@ -192,6 +195,8 @@ pub struct App {
     chosen_folders: Vec<PathBuf>,
     pub preferences: Preferences,
     connection: ConnectionControl,
+    notifications: notifications::State,
+    tray: tray::State,
     pub query: String,
     pub history_scroll_y: Cell<f32>,
     history_projection: RefCell<history_projection::HistoryProjection>,
@@ -208,6 +213,8 @@ pub struct App {
     replacement_attempt: Option<(DownloadId, String)>,
     resuming_attempt: Option<DownloadId>,
     sources: HashMap<DownloadId, String>,
+    original_sources: HashMap<DownloadId, String>,
+    source_actions: source_actions::State,
     completed_files: HashMap<DownloadId, (PathBuf, completed_files::Availability)>,
     next_id: u64,
 }
@@ -300,7 +307,26 @@ impl App {
     pub fn can_delete(&self) -> bool {
         !self.other_modal()
             && (self.showing_progress.is_none() || self.showing_progress == self.selected)
-            && self.selected_entry().is_some()
+            && self
+                .selected_entry()
+                .is_some_and(|entry| !self.completed_destination_is_superseded(entry))
+    }
+
+    fn completed_destination_is_superseded(&self, entry: &Entry) -> bool {
+        // Redownloading a missing file preserves its completed history row.
+        // A later attempt claiming the same path must not be removed through it,
+        // even if publication reached disk before the worker's final message.
+        entry.transfer.state() == State::Completed
+            && entry.path.as_ref().is_some_and(|path| {
+                self.entries.iter().any(|other| {
+                    other.transfer.id().0 > entry.transfer.id().0
+                        && other.path.as_ref() == Some(path)
+                        && matches!(
+                            other.transfer.state(),
+                            State::Downloading | State::WaitingToRetry | State::Completed
+                        )
+                })
+            })
     }
 
     pub fn cancel_in_progress(&self, id: DownloadId) -> bool {

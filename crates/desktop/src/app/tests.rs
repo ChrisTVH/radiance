@@ -170,6 +170,148 @@ fn clipboard_setting_applies_immediately_and_is_persisted() {
 }
 
 #[test]
+fn background_notices_respect_focus_preferences_and_demo_mode() {
+    use crate::runtime::notifications::NotificationKind as Kind;
+
+    let mut app = App::with_profile(Engine::Real, None);
+    assert_eq!(app.preferences.notifications, [true; 4]);
+    for kind in Kind::ALL {
+        app.notify_background(kind);
+    }
+    assert!(app.notifications.observed.is_empty());
+
+    let _ = app.update(Message::NotificationFocus(false));
+    app.preferences.notifications[Kind::Restarted.index()] = false;
+    for kind in Kind::ALL {
+        app.notify_background(kind);
+    }
+    assert_eq!(
+        app.notifications.observed,
+        [Kind::Completed, Kind::NetworkFailed, Kind::ActionRequired]
+    );
+
+    let _ = app.update(Message::NotificationFocus(true));
+    app.notify_background(Kind::Completed);
+    assert_eq!(app.notifications.observed.len(), 3);
+
+    let mut demo = App::with_profile(Engine::Demo(crate::runtime::worker::Demo::Complete), None);
+    let _ = demo.update(Message::NotificationFocus(false));
+    demo.notify_background(Kind::Completed);
+    assert!(demo.notifications.observed.is_empty());
+}
+
+#[test]
+fn background_transfer_notices_match_terminal_events_and_actual_restarts() {
+    use crate::runtime::notifications::NotificationKind as Kind;
+
+    let mut app = App::with_profile(Engine::Real, None);
+    let _ = app.update(Message::NotificationFocus(false));
+    let now = SystemTime::UNIX_EPOCH;
+    for case in 0..3 {
+        let id = DownloadId(89 + case);
+        let mut download = if case == 0 {
+            Download::restore_history(id, 2, Some(4), Some(now), State::Paused(PauseReason::User))
+                .unwrap()
+        } else {
+            Download::new(id)
+        };
+        let command = if case == 0 {
+            Command::Resume
+        } else {
+            Command::Start
+        };
+        download.command(command, now).unwrap();
+        let attempt = download.active_attempt().unwrap();
+        app.entries.push(test_entry(download, None));
+        match case {
+            0 => {
+                // Notify once when a restart really happens, not during a retry prompt.
+                for _ in 0..2 {
+                    let _ = app.update(Message::Transfer(id, attempt, Notice::Restarted));
+                }
+                let _ = app.update(Message::Transfer(
+                    id,
+                    attempt,
+                    Notice::Event(Event::Progress {
+                        attempt,
+                        received: 4,
+                        total: Some(4),
+                    }),
+                ));
+                for _ in 0..2 {
+                    let _ = app.update(Message::Transfer(
+                        id,
+                        attempt,
+                        Notice::Event(Event::Published(attempt)),
+                    ));
+                }
+            }
+            1 => {
+                let _ = app.update(Message::Transfer(
+                    id,
+                    attempt,
+                    Notice::Diagnostic(Diagnostic::ConnectionInterrupted),
+                ));
+                // A retrying row has not failed yet.
+                let _ = app.update(Message::Transfer(
+                    id,
+                    attempt,
+                    Notice::Event(Event::Interrupted(attempt)),
+                ));
+                assert_eq!(app.notifications.observed.len(), 2);
+                // Simulate the last attempt of the same download.
+                let entry = app.entries.last_mut().unwrap();
+                entry
+                    .transfer
+                    .event(Event::StartRetry(attempt), now)
+                    .unwrap();
+                let next = entry.transfer.active_attempt().unwrap();
+                app.retries.insert(id, MAX_AUTO_RETRIES);
+                let _ = app.update(Message::Transfer(
+                    id,
+                    next,
+                    Notice::Event(Event::Interrupted(next)),
+                ));
+                assert!(
+                    app.replacement
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.id == id)
+                );
+            }
+            _ => {
+                let _ = app.update(Message::Transfer(
+                    id,
+                    attempt,
+                    Notice::Diagnostic(Diagnostic::HttpStatus(404)),
+                ));
+                let _ = app.update(Message::Transfer(
+                    id,
+                    attempt,
+                    Notice::Event(Event::Failed {
+                        attempt,
+                        reason: Failure::SourceUnavailable,
+                    }),
+                ));
+                assert!(
+                    app.replacement
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.id == id)
+                );
+            }
+        }
+    }
+    assert_eq!(
+        app.notifications.observed,
+        [
+            Kind::Restarted,
+            Kind::Completed,
+            Kind::NetworkFailed,
+            Kind::ActionRequired
+        ]
+    );
+}
+
+#[test]
 fn history_actions_do_not_target_a_filtered_out_download() {
     let mut app = App::with_profile(Engine::Real, None);
     let id = DownloadId(42);
@@ -313,6 +455,48 @@ fn deleting_a_completed_file_requires_confirmation_and_rejects_replacement() {
     assert_eq!(fs::read(root.join("old-copy.zip")).unwrap(), b"old!");
     assert!(app.entries.is_empty());
     assert!(crate::profile::history::read_all(app.profile.as_ref().unwrap()).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_completed_history_row_cannot_delete_a_newer_download_at_the_same_path() {
+    use std::fs;
+    let root =
+        std::env::temp_dir().join(format!("radiance-delete-redownload-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = root.join("fresh.zip");
+    fs::write(&path, b"new artifact").unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile));
+    let original = DownloadId(71);
+    let redownload = DownloadId(72);
+    let completed =
+        |id| Download::restore_history(id, 12, Some(12), None, State::Completed).unwrap();
+    app.entries
+        .push(test_entry(completed(original), Some(path.clone())));
+    app.selected = Some(original);
+    let _ = app.update(Message::ShowDelete);
+    assert!(app.delete_prompt.is_some());
+
+    // A previously opened prompt also loses authority when another row now
+    // owns this destination, independently of the confirmation snapshot.
+    app.entries
+        .push(test_entry(completed(redownload), Some(path.clone())));
+    let _ = app.update(Message::DeleteConfirmed);
+    assert!(app.delete_prompt.as_ref().unwrap().error);
+    assert_eq!(app.entries.len(), 2);
+    assert_eq!(fs::read(&path).unwrap(), b"new artifact");
+    let _ = app.update(Message::CloseAdd);
+    assert!(!app.can_delete());
+    let _ = app.update(Message::ShowDelete);
+    assert!(app.delete_prompt.is_none());
+
+    app.selected = Some(redownload);
+    assert!(app.can_delete());
+    let _ = app.update(Message::ShowDelete);
+    let _ = app.update(Message::DeleteConfirmed);
+    assert!(!path.exists());
+    assert_eq!(app.entries.len(), 1);
+    assert_eq!(app.entries[0].transfer.id(), original);
     fs::remove_dir_all(root).unwrap();
 }
 
