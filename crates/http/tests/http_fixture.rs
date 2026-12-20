@@ -62,6 +62,7 @@ fn downloads_a_fixed_length_identity_body() {
         origin(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nradiance");
     let mut response = get(&url).unwrap();
     assert_eq!(response.total(), Some(8));
+    assert_eq!(response.framed_length(), Some(8));
     let mut bytes = Vec::new();
     response.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"radiance");
@@ -220,6 +221,13 @@ fn limits_consumable_bytes_when_chunked_range_lengths_differ() {
         let mut body = Vec::new();
         assert_eq!(response.read_to_end(&mut body).unwrap_err().kind(), expected);
         assert_eq!(body.len(), received);
+        assert_eq!(response.total(), Some(5));
+        assert_eq!(response.framed_length(), None);
+        if expected == std::io::ErrorKind::InvalidData {
+            assert!(response.take_discarded_overrun());
+            assert_eq!(response.read(&mut [0]).unwrap_err().kind(), expected);
+        }
+        assert!(!response.take_discarded_overrun());
         server.join().unwrap();
     }
 }

@@ -11,8 +11,16 @@ pub struct Response {
     strong_etag: Option<String>,
     range_remaining: Option<u64>,
     length_framed: bool,
-    discarded_overrun: bool,
+    overrun: Overrun,
     first_byte: Option<u8>,
+}
+
+// A rejected range must stay rejected after the caller accounts for the extra byte.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Overrun {
+    None,
+    Unreported,
+    Reported,
 }
 
 impl Response {
@@ -29,7 +37,7 @@ impl Response {
             strong_etag,
             range_remaining: None,
             length_framed: total.is_some(),
-            discarded_overrun: false,
+            overrun: Overrun::None,
             first_byte: None,
         }
     }
@@ -47,7 +55,7 @@ impl Response {
             strong_etag: Some(etag),
             range_remaining: Some(remaining),
             length_framed,
-            discarded_overrun: false,
+            overrun: Overrun::None,
             first_byte: None,
         }
     }
@@ -72,7 +80,12 @@ impl Response {
     /// Account for the byte used to reject a range overrun, which Read does not
     /// return to the caller when it reports InvalidData.
     pub fn take_discarded_overrun(&mut self) -> bool {
-        std::mem::take(&mut self.discarded_overrun)
+        if self.overrun == Overrun::Unreported {
+            self.overrun = Overrun::Reported;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn filename(&self) -> Option<&str> {
@@ -126,16 +139,16 @@ impl io::Read for Response {
             return self.inner.read(buf).map_err(body_read_error);
         };
         if remaining == 0 {
-            return match self.inner.read(&mut [0]).map_err(body_read_error)? {
-                0 => Ok(0),
-                _ => {
-                    self.discarded_overrun = true;
-                    Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "HTTP range exceeded its declared length",
-                    ))
+            if self.overrun == Overrun::None {
+                if self.inner.read(&mut [0]).map_err(body_read_error)? == 0 {
+                    return Ok(0);
                 }
-            };
+                self.overrun = Overrun::Unreported;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP range exceeded its declared length",
+            ));
         }
         let limit = remaining.min(buf.len() as u64) as usize;
         let count = self
