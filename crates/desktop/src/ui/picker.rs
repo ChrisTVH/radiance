@@ -1,6 +1,7 @@
 use crate::{app::Message, profile::formats::Category};
 use iced::Task;
 use std::{
+    cell::Cell,
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
@@ -56,6 +57,7 @@ pub enum Action {
     CancelFolder,
     Create,
     Page(bool),
+    Scrolled { generation: u64, offset: f32 },
     Confirm,
 }
 
@@ -121,6 +123,8 @@ pub struct Picker {
     pub problem: Option<Problem>,
     pub hint: Option<Hint>,
     pub page: usize,
+    pub scroll_y: Cell<f32>,
+    pub listing_generation: u64,
     history: Vec<PathBuf>,
     position: usize,
     entries: Vec<Entry>,
@@ -131,7 +135,13 @@ pub struct Picker {
 
 impl Picker {
     pub fn open(purpose: Purpose, initial: PathBuf, known: Vec<PathBuf>) -> (Self, Task<Message>) {
-        let mut picker = Self {
+        let mut picker = Self::unscanned(purpose, initial.clone(), known);
+        let task = picker.scan(initial, Navigation::Initial, false);
+        (picker, task)
+    }
+
+    fn unscanned(purpose: Purpose, initial: PathBuf, known: Vec<PathBuf>) -> Self {
+        Self {
             purpose,
             layout: Layout::default(),
             hidden: false,
@@ -144,15 +154,33 @@ impl Picker {
             problem: None,
             hint: None,
             page: 0,
+            scroll_y: Cell::new(0.0),
+            listing_generation: 0,
             history: vec![initial.clone()],
             position: 0,
             entries: Vec::new(),
             filtered: Vec::new(),
             pending: None,
             loaded: false,
-        };
-        let task = picker.scan(initial, Navigation::Initial, false);
-        (picker, task)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_entries(count: usize) -> Self {
+        let root = PathBuf::from("/fixture");
+        let mut picker = Self::unscanned(Purpose::Destination, root.clone(), Vec::new());
+        picker.entries = (0..count)
+            .map(|index| Entry {
+                path: root.join(format!("folder-{index:03}")),
+                directory: true,
+                hidden: false,
+                label: format!("folder-{index:03}"),
+                category: None,
+            })
+            .collect();
+        picker.loaded = true;
+        picker.rebuild_filter();
+        picker
     }
 
     pub fn busy(&self) -> bool {
@@ -171,10 +199,21 @@ impl Picker {
         self.filtered.iter().map(|&index| &self.entries[index])
     }
 
+    pub fn page_len(&self) -> usize {
+        self.filtered
+            .len()
+            .saturating_sub(self.page * PAGE_SIZE)
+            .min(PAGE_SIZE)
+    }
+
+    #[cfg(test)]
     pub fn page_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.page_slice(0..self.page_len())
+    }
+
+    pub fn page_slice(&self, indexes: std::ops::Range<usize>) -> impl Iterator<Item = &Entry> {
         let start = (self.page * PAGE_SIZE).min(self.filtered.len());
-        let end = (start + PAGE_SIZE).min(self.filtered.len());
-        self.filtered[start..end]
+        self.filtered[start + indexes.start..start + indexes.end]
             .iter()
             .map(|&index| &self.entries[index])
     }
@@ -209,6 +248,12 @@ impl Picker {
     }
 
     pub fn apply(&mut self, action: Action) -> Task<Message> {
+        if let Action::Scrolled { generation, .. } = action {
+            if generation == self.listing_generation {
+                self.clear_entry_hint();
+            }
+            return Task::none();
+        }
         if let Action::Hover(hint, entered) = action {
             if entered {
                 self.hint = Some(hint);
@@ -254,7 +299,7 @@ impl Picker {
             }
             Action::View(layout) => {
                 self.layout = layout;
-                self.clear_entry_hint();
+                self.reset_viewport();
             }
             Action::Hidden => {
                 self.hidden = !self.hidden;
@@ -316,7 +361,7 @@ impl Picker {
                 }
             }
             Action::Page(next) => {
-                self.clear_entry_hint();
+                self.reset_viewport();
                 self.page = if next {
                     (self.page + 1).min(self.pages() - 1)
                 } else {
@@ -334,8 +379,14 @@ impl Picker {
         }
     }
 
-    fn reset_filter(&mut self) {
+    fn reset_viewport(&mut self) {
+        self.scroll_y.set(0.0);
+        self.listing_generation = self.listing_generation.wrapping_add(1);
         self.clear_entry_hint();
+    }
+
+    fn reset_filter(&mut self) {
+        self.reset_viewport();
         self.page = 0;
         self.rebuild_filter();
         if self
@@ -410,6 +461,7 @@ impl Picker {
         }
         self.current = scan.path;
         self.entries = entries;
+        self.reset_viewport();
         self.rebuild_filter();
         self.loaded = true;
         self.selected = None;

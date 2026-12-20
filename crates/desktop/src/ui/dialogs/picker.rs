@@ -14,7 +14,8 @@ use iced::{
         widget::{self, Tree},
     },
     widget::{
-        Column, Row, Space, button, column, container, mouse_area, pick_list, row, scrollable, text,
+        Row, Space, button, column, container, keyed_column, mouse_area, pick_list, responsive,
+        row, scrollable, text,
     },
 };
 use radiance_desktop::{i18n::Language, theme::Colors};
@@ -177,22 +178,13 @@ pub fn view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, 
         );
     }
 
-    let content = entries(picker, language, colors);
-    let mut scroll = scrollable(Element::new(EntryEvents(content)))
-        .id(SCROLL)
+    contents = contents.push(
+        container(responsive(move |size| {
+            entry_viewport(picker, language, colors, size)
+        }))
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(flat_scrollbar(colors));
-    if let Some(hint @ Hint::Entry(_)) = picker.hint.clone() {
-        // Clear a visible name once as its tile scrolls away, rather than
-        // changing the hint and rebuilding the dialog at every scroll position.
-        scroll = scroll.on_scroll(move |_| msg(Action::Hover(hint.clone(), false)));
-    }
-    contents = contents.push(
-        container(scroll)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| surface(colors)),
+        .style(move |_| surface(colors)),
     );
     // Keep hover descriptions in the panel, outside the clipped and scrolling entries.
     let hint = match &picker.hint {
@@ -296,6 +288,21 @@ pub fn view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, 
         contents = contents.push(text(explanation).size(14).color(color(colors.error)));
     }
 
+    contents = contents.push(
+        responsive(move |size| footer(picker, language, colors, size.width < 720.0))
+            .height(Length::Shrink),
+    );
+    super::picker_modal(contents.into(), colors)
+}
+
+fn footer(
+    picker: &Picker,
+    language: Language,
+    colors: Colors,
+    compact: bool,
+) -> Element<'static, Message> {
+    let label = |en, es| localized(language, en, es);
+    let saving = picker.purpose.shows_types();
     let mut footer: Row<'_, Message> = row![].spacing(7).align_y(Alignment::Center);
     if saving {
         let labels = language.catalog().categories;
@@ -349,19 +356,127 @@ pub fn view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, 
             )
             .on_press_maybe(picker.ready().then_some(msg(Action::Confirm))),
         );
-    contents = contents.push(
+    if compact && saving {
+        // The controls need the full line width, not the small remainder
+        // left by the filename type picker.
+        column![footer, controls.wrap().vertical_spacing(2)]
+            .spacing(4)
+            .into()
+    } else {
         footer
             .push(Space::new().width(Length::Fill))
-            .push(controls.wrap()),
-    );
-    super::picker_modal(contents.into(), colors)
+            .push(controls.wrap())
+            .into()
+    }
 }
 
 fn msg(action: Action) -> Message {
     Message::Picker(action)
 }
 
-fn entries(picker: &Picker, language: Language, colors: Colors) -> Element<'_, Message> {
+const TILE_GAP: f32 = 4.0;
+const OVERSCAN: usize = 2;
+
+#[derive(Clone, Copy, Debug)]
+struct Grid {
+    columns: usize,
+    rows: usize,
+    stride: f32,
+    gap: f32,
+    pad_x: f32,
+    pad_y: f32,
+    viewport_height: f32,
+}
+
+impl Grid {
+    fn new(layout: Layout, count: usize, viewport: Size) -> Self {
+        let pad_x = 6.0;
+        let (width, height, gap, pad_y) = match layout {
+            Layout::List => (None, 30.0, 0.0, 5.0),
+            Layout::Small => (Some(110.0), 60.0, TILE_GAP, 6.0),
+            Layout::Large => (Some(128.0), 103.0, TILE_GAP, 6.0),
+        };
+        let columns = width.map_or(1, |width| {
+            (((viewport.width - 2.0 * pad_x + gap) / (width + gap)).floor() as usize)
+                .clamp(1, count.max(1))
+        });
+        Self {
+            columns,
+            rows: count.div_ceil(columns),
+            stride: height + gap,
+            gap,
+            pad_x,
+            pad_y,
+            viewport_height: viewport.height,
+        }
+    }
+
+    fn height(self) -> f32 {
+        2.0 * self.pad_y + (self.rows as f32 * self.stride - self.gap).max(0.0)
+    }
+
+    fn window(self, offset: f32) -> std::ops::Range<usize> {
+        let offset = offset.clamp(0.0, (self.height() - self.viewport_height).max(0.0));
+        let first = ((offset - self.pad_y) / self.stride).floor() as usize;
+        let last = ((offset + self.viewport_height - self.pad_y) / self.stride).ceil() as usize;
+        first.saturating_sub(OVERSCAN).min(self.rows)..last.saturating_add(OVERSCAN).min(self.rows)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum GridRow {
+    Before,
+    Entry(u64, usize, usize),
+    After,
+}
+
+fn entry_viewport<'a>(
+    picker: &'a Picker,
+    language: Language,
+    colors: Colors,
+    size: Size,
+) -> Element<'a, Message> {
+    let grid = Grid::new(picker.layout, picker.page_len(), size);
+    let window = grid.window(picker.scroll_y.get());
+    let entry_hint = matches!(picker.hint, Some(Hint::Entry(_)));
+    let content = entries(picker, language, colors, grid, window.clone());
+    let scroll = scrollable(Element::new(EntryEvents {
+        child: content,
+        filter: EventFilter::Tiles,
+    }))
+    .id(SCROLL)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(flat_scrollbar(colors));
+    let generation = picker.listing_generation;
+    let scroll = if grid.height() > size.height || entry_hint {
+        scroll.on_scroll(move |viewport| {
+            let offset = viewport.absolute_offset().y;
+            // Track the true viewport independently of publishing an app message.
+            // Resize/layout can then use the precise offset after a quiet scroll.
+            picker.scroll_y.set(offset);
+            msg(Action::Scrolled { generation, offset })
+        })
+    } else {
+        scroll
+    };
+    Element::new(EntryEvents {
+        child: scroll.into(),
+        filter: EventFilter::Scroll {
+            grid,
+            window,
+            entry_hint,
+        },
+    })
+}
+
+fn entries<'a>(
+    picker: &'a Picker,
+    language: Language,
+    colors: Colors,
+    grid: Grid,
+    window: std::ops::Range<usize>,
+) -> Element<'a, Message> {
     let label = |en, es| localized(language, en, es);
     if picker.busy() || picker.is_empty() {
         let status = if picker.busy() {
@@ -373,34 +488,60 @@ fn entries(picker: &Picker, language: Language, colors: Colors) -> Element<'_, M
             .padding(12)
             .into();
     }
-    if picker.layout == Layout::List {
-        return Column::with_children(
-            picker
-                .page_entries()
-                .map(|entry| tile(entry, picker, language, colors)),
-        )
-        .padding([5, 6])
-        .spacing(0)
-        .width(Length::Fill)
-        .into();
+    // Use one keyed row per grid row so rebinding a row never mixes up its
+    // MouseArea state. Every keyed child uses the same ordinary Column root.
+    let mut rows = keyed_column(std::iter::empty::<(GridRow, Element<'a, Message>)>())
+        .padding([grid.pad_y, grid.pad_x])
+        .width(Length::Fill);
+    if window.start > 0 {
+        rows = rows.push(
+            GridRow::Before,
+            column![Space::new().height(window.start as f32 * grid.stride)],
+        );
     }
-    Row::with_children(
-        picker
-            .page_entries()
-            .map(|entry| tile(entry, picker, language, colors)),
-    )
-    .padding(6)
-    .spacing(4)
-    .width(Length::Fill)
-    .wrap()
-    .into()
+    for row_index in window.clone() {
+        let from = row_index * grid.columns;
+        let to = (from + grid.columns).min(picker.page_len());
+        let children = picker
+            .page_slice(from..to)
+            .map(|entry| tile(entry, picker, language, colors));
+        let row = Row::with_children(children)
+            .width(Length::Fill)
+            .spacing(grid.gap);
+        let gap = if row_index + 1 == grid.rows {
+            0.0
+        } else {
+            grid.gap
+        };
+        rows = rows.push(
+            GridRow::Entry(picker.listing_generation, grid.columns, row_index),
+            column![row, Space::new().height(gap)],
+        );
+    }
+    if window.end < grid.rows {
+        let omitted = (grid.rows - window.end) as f32 * grid.stride - grid.gap;
+        rows = rows.push(GridRow::After, column![Space::new().height(omitted)]);
+    }
+    rows.into()
 }
 
 // The entries contain only mouse areas and passive presentation widgets.
 // Let Scrollable handle wheel/touch motion and frames without forwarding
 // these to every tile's hover state. Real cursor moves and selection still
 // use the native MouseArea, including its existing double-click behavior.
-struct EntryEvents<'a>(Element<'a, Message>);
+struct EntryEvents<'a> {
+    child: Element<'a, Message>,
+    filter: EventFilter,
+}
+
+enum EventFilter {
+    Tiles,
+    Scroll {
+        grid: Grid,
+        window: std::ops::Range<usize>,
+        entry_hint: bool,
+    },
+}
 
 fn dispatch_to_entries(event: &Event) -> bool {
     matches!(
@@ -416,15 +557,15 @@ fn dispatch_to_entries(event: &Event) -> bool {
 
 impl Widget<Message, Theme, Renderer> for EntryEvents<'_> {
     fn size(&self) -> Size<Length> {
-        self.0.as_widget().size()
+        self.child.as_widget().size()
     }
 
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(self.0.as_widget())]
+        vec![Tree::new(self.child.as_widget())]
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_ref(&self.0));
+        tree.diff_children(std::slice::from_ref(&self.child));
     }
 
     fn layout(
@@ -433,7 +574,7 @@ impl Widget<Message, Theme, Renderer> for EntryEvents<'_> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.0
+        self.child
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, limits)
     }
@@ -445,7 +586,7 @@ impl Widget<Message, Theme, Renderer> for EntryEvents<'_> {
         renderer: &Renderer,
         operation: &mut dyn widget::Operation,
     ) {
-        self.0
+        self.child
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
     }
@@ -461,8 +602,9 @@ impl Widget<Message, Theme, Renderer> for EntryEvents<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if dispatch_to_entries(event) {
-            self.0.as_widget_mut().update(
+        match &self.filter {
+            EventFilter::Tiles if !dispatch_to_entries(event) => (),
+            EventFilter::Tiles => self.child.as_widget_mut().update(
                 &mut tree.children[0],
                 event,
                 layout,
@@ -471,7 +613,53 @@ impl Widget<Message, Theme, Renderer> for EntryEvents<'_> {
                 clipboard,
                 shell,
                 viewport,
-            );
+            ),
+            EventFilter::Scroll {
+                grid,
+                window,
+                entry_hint,
+            } => {
+                let mut messages = Vec::new();
+                let mut filtered = Shell::new(&mut messages);
+                if shell.is_event_captured() {
+                    filtered.capture_event();
+                }
+                self.child.as_widget_mut().update(
+                    &mut tree.children[0],
+                    event,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    &mut filtered,
+                    viewport,
+                );
+                // Preserve redraws/capture even when the native scroll stays
+                // within the rows already mounted. Only a changed window or
+                // clearing a real hover needs a message to the application.
+                shell.request_redraw_at(filtered.redraw_request());
+                if filtered.is_event_captured() {
+                    shell.capture_event();
+                }
+                if filtered.is_layout_invalid() {
+                    shell.invalidate_layout();
+                }
+                if filtered.are_widgets_invalid() {
+                    shell.invalidate_widgets();
+                }
+                shell.request_input_method(filtered.input_method());
+                for message in messages {
+                    if !matches!(&message, Message::Picker(Action::Scrolled { offset, .. })
+                        if !entry_hint && &grid.window(*offset) == window)
+                    {
+                        shell.publish(message);
+                    } else {
+                        // Native scrolling moved the content without sending
+                        // App a new model value; still present that motion.
+                        shell.request_redraw();
+                    }
+                }
+            }
         }
     }
 
@@ -483,9 +671,13 @@ impl Widget<Message, Theme, Renderer> for EntryEvents<'_> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        self.0
-            .as_widget()
-            .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+        self.child.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
     }
 
     fn draw(
@@ -498,7 +690,7 @@ impl Widget<Message, Theme, Renderer> for EntryEvents<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.0.as_widget().draw(
+        self.child.as_widget().draw(
             &tree.children[0],
             renderer,
             theme,
@@ -701,6 +893,115 @@ pub(super) fn menu_style(colors: Colors) -> iced::overlay::menu::Style {
 mod tests {
     use super::*;
     use iced::{Point, window};
+
+    #[test]
+    fn save_picker_footer_buttons_share_one_line_when_that_line_fits() {
+        use iced::{Font, advanced::renderer::Headless, futures::FutureExt};
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        let colors = *radiance_desktop::theme::Appearance::Dark.colors();
+        let mut picker = Picker::with_test_entries(10);
+        picker.purpose = Purpose::Save { start_after: false };
+        let mut footer = footer(&picker, Language::Spanish, colors, true);
+        let mut tree = Tree::new(footer.as_widget());
+        let geometry = footer.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(472.0, 220.0)),
+        );
+        let buttons = geometry.children()[1].children();
+        assert_eq!(buttons.len(), 3);
+        assert!(
+            buttons
+                .iter()
+                .all(|button| button.bounds().y == 0.0 && button.size().width == 132.0)
+        );
+    }
+
+    #[test]
+    fn picker_windows_cover_the_page_without_mounting_out_of_view_rows() {
+        let viewport = Size::new(540.0, 201.0);
+        for layout in [Layout::List, Layout::Small, Layout::Large] {
+            let grid = Grid::new(layout, 168, viewport);
+            let top = grid.window(0.0);
+            let bottom = grid.window(f32::MAX);
+            assert_eq!(top.start, 0);
+            assert_eq!(bottom.end, grid.rows);
+            assert!(top.end < grid.rows);
+            assert_eq!(grid.window(0.5), top);
+            assert!(bottom.start > top.start);
+        }
+        let large = Grid::new(Layout::Large, 168, viewport);
+        assert_eq!(large.columns, 4);
+        assert_eq!(
+            Grid::new(Layout::Large, 168, Size::new(260.0, viewport.height)).columns,
+            1
+        );
+    }
+
+    #[test]
+    fn small_wheel_motion_draws_without_rebuilding_picker_entries() {
+        use iced::advanced::{clipboard, renderer::Headless};
+        use iced::futures::FutureExt;
+        use iced::{Font, Point};
+
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless software renderer");
+        let size = Size::new(540.0, 201.0);
+        let bounds = Rectangle::with_size(size);
+        let picker = Picker::with_test_entries(168);
+        let colors = *radiance_desktop::theme::Appearance::Dark.colors();
+        let mut element = entry_viewport(&picker, Language::Spanish, colors, size);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let wheel = |y| {
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
+            })
+        };
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &wheel(-1.0),
+            WidgetLayout::new(&node),
+            mouse::Cursor::Available(Point::new(20.0, 20.0)),
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &bounds,
+        );
+        assert!(shell.is_empty());
+        assert!(shell.is_event_captured());
+        assert_eq!(picker.scroll_y.get(), 1.0);
+        assert_eq!(
+            shell.redraw_request(),
+            iced::window::RedrawRequest::NextFrame
+        );
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &wheel(-510.0),
+            WidgetLayout::new(&node),
+            mouse::Cursor::Available(Point::new(20.0, 20.0)),
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &bounds,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Message::Picker(Action::Scrolled { offset, .. })]
+            if *offset > 500.0)
+        );
+    }
 
     #[test]
     fn scrolling_and_redraws_do_not_dispatch_to_the_tile_tree() {
