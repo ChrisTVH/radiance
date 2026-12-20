@@ -1,8 +1,13 @@
 use crate::{profile::formats::Category, runtime::Diagnostic};
 use std::{
+    borrow::Cow,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    io::{self, Write},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+    },
     path::{Path, PathBuf},
     str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
@@ -40,7 +45,7 @@ fn removal_marker(profile: &Profile, id: DownloadId) -> std::path::PathBuf {
 }
 
 pub fn is_hidden(profile: &Profile, id: DownloadId) -> bool {
-    removal_marker(profile, id).is_file()
+    fs::symlink_metadata(removal_marker(profile, id)).is_ok_and(|info| info.is_file())
 }
 
 /// Hide the row without deleting a destination or a checkpoint.
@@ -56,7 +61,9 @@ pub fn hide(profile: &Profile, id: DownloadId) -> io::Result<()> {
             file.sync_all()?;
             File::open(profile.directory())?.sync_all()
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && marker.is_file() => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && is_hidden(profile, id) => {
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }
@@ -84,15 +91,7 @@ pub fn read_all(profile: &Profile) -> Vec<(DownloadId, Record)> {
             if path != filename(profile, DownloadId(id)) {
                 return None;
             }
-            let mut raw = String::new();
-            File::open(path)
-                .ok()?
-                .take(MAX_RECORD + 1)
-                .read_to_string(&mut raw)
-                .ok()?;
-            if raw.len() as u64 > MAX_RECORD {
-                return None;
-            }
+            let raw = super::read_regular(&path, MAX_RECORD).ok()?;
             Some((DownloadId(id), decode(&raw)?))
         })
         .collect()
@@ -133,9 +132,15 @@ pub fn encode_for_save(
         _ => "pending",
     };
     // Store a length prefix so newlines and arbitrary user text round-trip.
-    let retained = retained.map_or_else(String::new, |path| path.to_string_lossy().into_owned());
-    let destination =
-        destination.map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+    // Keep v4 for UTF-8 paths. Version 5 records byte-exact paths when
+    // canonicalization or recovery yields a name not representable as UTF-8.
+    let encoded_paths = [retained, destination]
+        .into_iter()
+        .flatten()
+        .any(|path| path.to_str().is_none());
+    let version = if encoded_paths { 5 } else { 4 };
+    let retained = encode_path(retained, encoded_paths);
+    let destination = encode_path(destination, encoded_paths);
     let category = details
         .category_override
         .map_or_else(|| "-".to_owned(), |category| category.index().to_string());
@@ -143,7 +148,7 @@ pub fn encode_for_save(
         .diagnostic
         .map_or_else(|| "-".to_owned(), encode_diagnostic);
     format!(
-        "4\n{state}\n{}\n{}\n{}\n{}\n{}\n{}\n{category}\n{diagnostic}\n{name}{retained}{destination}{description}",
+        "{version}\n{state}\n{}\n{}\n{}\n{}\n{}\n{}\n{category}\n{diagnostic}\n{name}{retained}{destination}{description}",
         progress.received(),
         progress
             .total()
@@ -162,15 +167,22 @@ pub fn write_encoded(profile: &Profile, id: DownloadId, data: &str) -> io::Resul
             "history record exceeds size limit",
         ));
     }
-    let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let temp_path = profile
-        .directory()
-        .join(format!(".history-{}-{seq}", std::process::id()));
-    let mut temp = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp_path)?;
+    let (mut temp, temp_path) = loop {
+        let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let temp_path = profile
+            .directory()
+            .join(format!(".history-{}-{seq}", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp_path)
+        {
+            Ok(file) => break (file, temp_path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
     let result = (|| {
         temp.write_all(data.as_bytes())?;
         temp.sync_all()?;
@@ -193,9 +205,10 @@ fn decode(raw: &str) -> Option<Record> {
         "2" => 2,
         "3" => 3,
         "4" => 4,
+        "5" => 5,
         _ => return None,
     };
-    let mut parts = raw.splitn(if version == 4 { 11 } else { version + 6 }, '\n');
+    let mut parts = raw.splitn(if version >= 4 { 11 } else { version + 6 }, '\n');
     parts.next()?;
     let state = match parts.next()? {
         "done" => State::Completed,
@@ -225,7 +238,7 @@ fn decode(raw: &str) -> Option<Record> {
     } else {
         0
     };
-    let details = if version == 4 {
+    let details = if version >= 4 {
         let category_override = match optional_number::<usize>(parts.next()?)? {
             Some(index) => Some(*Category::ALL.get(index)?),
             None => None,
@@ -244,8 +257,8 @@ fn decode(raw: &str) -> Option<Record> {
     let (name, rest) = parts.next()?.split_at_checked(length)?;
     let (retained, rest) = rest.split_at_checked(partial_len)?;
     let (destination, description) = rest.split_at_checked(path_len)?;
-    let destination = (!destination.is_empty()).then(|| PathBuf::from(destination));
-    let retained = (!retained.is_empty()).then(|| std::path::PathBuf::from(retained));
+    let destination = decode_path(destination, version >= 5)?;
+    let retained = decode_path(retained, version >= 5)?;
     Some(Record {
         name: name.into(),
         description: description.into(),
@@ -257,6 +270,43 @@ fn decode(raw: &str) -> Option<Record> {
         retained,
         details,
     })
+}
+
+fn encode_path(path: Option<&Path>, encoded: bool) -> Cow<'_, str> {
+    let Some(path) = path else {
+        return Cow::Borrowed("");
+    };
+    if !encoded {
+        return Cow::Borrowed(path.to_str().unwrap_or_default());
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = path.as_os_str().as_bytes();
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        result.push(char::from(HEX[usize::from(byte >> 4)]));
+        result.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    Cow::Owned(result)
+}
+
+fn decode_path(value: &str, encoded: bool) -> Option<Option<PathBuf>> {
+    if value.is_empty() {
+        return Some(None);
+    }
+    if !encoded {
+        return Some(Some(PathBuf::from(value)));
+    }
+    let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let decode_digit = |byte| char::from(byte).to_digit(16).map(|digit| digit as u8);
+    let bytes = pairs
+        .iter()
+        .map(|pair| Some((decode_digit(pair[0])? << 4) | decode_digit(pair[1])?))
+        .collect::<Option<Vec<_>>>()?;
+    let path = PathBuf::from(OsString::from_vec(bytes));
+    (path.is_absolute() && !path.as_os_str().as_bytes().contains(&0)).then_some(Some(path))
 }
 
 fn optional_number<N: FromStr>(text: &str) -> Option<Option<N>> {
@@ -375,6 +425,28 @@ mod tests {
         assert_eq!(record.state, State::Paused(PauseReason::User));
         assert_eq!(record.destination, Some(PathBuf::from(path)));
         assert_eq!(record.description, "note");
+    }
+
+    #[test]
+    fn history_keeps_non_utf8_paths_and_text_in_separate_fields() {
+        let destination = PathBuf::from(OsString::from_vec(b"/tmp/archivo-\xff.zip".to_vec()));
+        let retained = PathBuf::from("/tmp/retained.part");
+        let transfer = Download::restore(DownloadId(2), 3, 8, Some(UNIX_EPOCH), false).unwrap();
+        let raw = encode_for_save(
+            &transfer,
+            "archivo.zip",
+            "Línea 1\nLínea 2",
+            Some(&retained),
+            Some(&destination),
+            Details::default(),
+        );
+        assert!(raw.starts_with("5\n"));
+        let record = decode(&raw).unwrap();
+        assert_eq!(record.destination, Some(destination));
+        assert_eq!(record.retained, Some(retained));
+        assert_eq!(record.description, "Línea 1\nLínea 2");
+        assert_eq!(decode_path("2f7", true), None);
+        assert_eq!(decode_path("2fzz", true), None);
     }
 
     #[test]
