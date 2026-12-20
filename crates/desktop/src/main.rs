@@ -7,8 +7,8 @@ mod runtime;
 mod ui;
 
 use graphics::{Backend, WORKER_ARG};
-use iced::{Color, Theme, theme::Palette};
-use radiance_desktop::theme::*;
+use iced::Color;
+use radiance_desktop::theme::Rgb;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -88,8 +88,7 @@ fn run(engine: runtime::worker::Engine, backend: Backend) -> iced::Result {
         move || {
             let mut app = app::App::new(engine);
             app.graphics = backend;
-            let check = app.check_completed_files();
-            (app, check)
+            app
         },
         app::App::update,
         ui::views::view,
@@ -107,29 +106,7 @@ fn run(engine: runtime::worker::Engine, backend: Backend) -> iced::Result {
         },
         ..iced::window::Settings::default()
     })
-    .theme(|app: &app::App| {
-        let colors = app.appearance.palette();
-        Theme::custom_with_fn(
-            match app.appearance.settled() {
-                Appearance::Dark => "Aquarelle Cymbidum",
-                Appearance::Light => "Aquarelle Cymbidum Light",
-            }
-            .to_owned(),
-            Palette {
-                background: color(colors.background),
-                text: color(colors.text),
-                primary: color(colors.bar),
-                success: color(colors.success),
-                warning: color(colors.warning),
-                danger: color(colors.error),
-            },
-            |palette| {
-                let mut extended = iced::theme::palette::Extended::generate(palette);
-                extended.is_dark = app.appearance.settled() == Appearance::Dark;
-                extended
-            },
-        )
-    })
+    .theme(|app: &app::App| app.appearance.iced_theme())
     .run()
 }
 

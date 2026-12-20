@@ -1,3 +1,4 @@
+use iced::{Theme, theme::Palette};
 use radiance_desktop::theme::{Appearance, Colors};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ struct Animation {
 pub struct AppearanceState {
     settled: Appearance,
     shown: Colors,
+    iced_theme: Theme,
     animation: Option<Animation>,
 }
 
@@ -28,15 +30,26 @@ impl Default for AppearanceState {
 
 impl AppearanceState {
     pub fn new(settled: Appearance) -> Self {
+        let shown = *settled.colors();
         Self {
             settled,
-            shown: *settled.colors(),
+            shown,
+            iced_theme: make_iced_theme(settled, iced_palette(shown)),
             animation: None,
         }
     }
 
-    pub fn settled(&self) -> Appearance {
-        self.settled
+    pub fn iced_theme(&self) -> Theme {
+        self.iced_theme.clone()
+    }
+
+    fn sync_iced_theme(&mut self) {
+        let palette = iced_palette(self.shown);
+        if self.iced_theme.palette() != palette
+            || self.iced_theme.extended_palette().is_dark != (self.settled == Appearance::Dark)
+        {
+            self.iced_theme = make_iced_theme(self.settled, palette);
+        }
     }
 
     pub fn target(&self) -> Appearance {
@@ -60,6 +73,7 @@ impl AppearanceState {
         if self.shown == *target.colors() {
             self.settled = target;
             self.animation = None;
+            self.sync_iced_theme();
         } else {
             self.animation = Some(Animation {
                 from: self.shown,
@@ -94,7 +108,31 @@ impl AppearanceState {
             let eased = t * t * (3.0 - 2.0 * t);
             self.shown = animation.from.blend(*animation.target.colors(), eased);
         }
+        self.sync_iced_theme();
     }
+}
+
+fn iced_palette(colors: Colors) -> Palette {
+    Palette {
+        background: crate::color(colors.background),
+        text: crate::color(colors.text),
+        primary: crate::color(colors.bar),
+        success: crate::color(colors.success),
+        warning: crate::color(colors.warning),
+        danger: crate::color(colors.error),
+    }
+}
+
+fn make_iced_theme(settled: Appearance, palette: Palette) -> Theme {
+    let name = match settled {
+        Appearance::Dark => "Aquarelle Cymbidum",
+        Appearance::Light => "Aquarelle Cymbidum Light",
+    };
+    Theme::custom_with_fn(name, palette, |palette| {
+        let mut extended = iced::theme::palette::Extended::generate(palette);
+        extended.is_dark = settled == Appearance::Dark;
+        extended
+    })
 }
 
 #[cfg(test)]
@@ -107,6 +145,43 @@ impl AppearanceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shares_iced_theme(first: &Theme, second: &Theme) -> bool {
+        match (first, second) {
+            (Theme::Custom(first), Theme::Custom(second)) => std::sync::Arc::ptr_eq(first, second),
+            _ => panic!("Radiance must use a custom Iced theme"),
+        }
+    }
+
+    #[test]
+    fn unchanged_theme_reuses_the_iced_palette() {
+        let start = Instant::now();
+        let mut state = AppearanceState::default();
+        let initial = state.iced_theme();
+        state.advance(start);
+        state.toggle(start);
+        state.advance(start + Duration::from_millis(1));
+        assert_eq!(initial.palette(), iced_palette(state.palette()));
+        assert!(shares_iced_theme(&initial, &state.iced_theme()));
+
+        state.advance(start + Duration::from_millis(40));
+        let intermediate = state.iced_theme();
+        assert!(!shares_iced_theme(&initial, &intermediate));
+        assert!(intermediate.extended_palette().is_dark);
+        assert_eq!(intermediate.palette(), iced_palette(state.palette()));
+        state.advance(start + Duration::from_millis(40));
+        assert!(shares_iced_theme(&intermediate, &state.iced_theme()));
+
+        for ms in [80, 120, 160, 200, 240] {
+            state.advance(start + Duration::from_millis(ms));
+        }
+        assert!(!state.animating());
+        let settled = state.iced_theme();
+        assert!(!settled.extended_palette().is_dark);
+        assert_eq!(settled.palette(), iced_palette(*Appearance::Light.colors()));
+        state.advance(start + Duration::from_secs(1));
+        assert!(shares_iced_theme(&settled, &state.iced_theme()));
+    }
 
     #[test]
     fn background_text_and_controls_move_together() {
@@ -122,12 +197,12 @@ mod tests {
                 .colors()
                 .blend(*Appearance::Light.colors(), 0.5)
         );
-        assert_eq!(state.settled(), Appearance::Dark);
+        assert_eq!(state.settled, Appearance::Dark);
         for ms in [140, 175, 210] {
             state.advance(start + Duration::from_millis(ms));
         }
         assert_eq!(state.palette(), *Appearance::Light.colors());
-        assert_eq!(state.settled(), Appearance::Light);
+        assert_eq!(state.settled, Appearance::Light);
         assert!(!state.animating());
     }
 
@@ -150,7 +225,7 @@ mod tests {
             state.advance(start + Duration::from_millis(ms));
         }
         assert_eq!(state.palette(), *Appearance::Dark.colors());
-        assert_eq!(state.settled(), Appearance::Dark);
+        assert_eq!(state.settled, Appearance::Dark);
         assert!(!state.animating());
     }
 
