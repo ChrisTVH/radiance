@@ -15,8 +15,8 @@ static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
 /// writing, and an existing file or symlink is never replaced.
 ///
 /// Dropping an unpublished transfer discards its partial file unless enrolled
-/// in recovery. Publication is atomic in the directory namespace,
-/// but does not guarantee that the new directory entry survives power loss.
+/// in recovery. Publication is atomic and attempts to persist the new directory
+/// entry, but a filesystem may not support syncing directories.
 #[derive(Debug)]
 pub struct PartialFile {
     pub(super) file: File,
@@ -102,8 +102,9 @@ impl PartialFile {
     /// Sync the file contents and make the destination visible without replacing it.
     ///
     /// The hard link is the commit point. If removing the temporary name then
-    /// fails, the destination is still successfully published and may be used.
-    /// An unsupported filesystem fails rather than falling back to overwrite.
+    /// or the directory cannot be synced, the destination is still visible:
+    /// do not report an unpublished transfer that cannot be safely retried.
+    /// A filesystem without hard links fails rather than falling back to overwrite.
     pub fn publish(self) -> io::Result<()> {
         self.file.sync_all()?;
         if !self.identity.matches(&self.temporary) {
@@ -112,7 +113,13 @@ impl PartialFile {
                 "temporary download file changed",
             ));
         }
-        fs::hard_link(&self.temporary, &self.destination)
+        fs::hard_link(&self.temporary, &self.destination)?;
+        let parent = self
+            .destination
+            .parent()
+            .expect("canonical destination has a parent");
+        let _ = File::open(parent).and_then(|directory| directory.sync_all());
+        Ok(())
     }
 }
 

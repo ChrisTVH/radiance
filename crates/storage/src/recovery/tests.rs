@@ -487,11 +487,17 @@ fn publication_requires_complete_bytes_and_preserves_collisions() {
         ErrorKind::AlreadyExists
     );
     assert_eq!(fs::read(scratch.destination()).unwrap(), b"keep");
-    assert_eq!(fs::read(temporary).unwrap(), b"abcd");
+    assert_eq!(fs::read(&temporary).unwrap(), b"abcd");
     assert_eq!(
         RecoverablePartial::open(&scratch.journal())
             .unwrap_err()
             .kind(),
         ErrorKind::AlreadyExists
     );
+
+    // The foreign file blocks publication, not an explicit discard of the partial.
+    assert!(discard_checkpoint(&scratch.journal(), &scratch.destination(), false).unwrap());
+    assert_eq!(fs::read(scratch.destination()).unwrap(), b"keep");
+    assert!(!temporary.exists());
+    assert!(!scratch.journal().exists());
 }

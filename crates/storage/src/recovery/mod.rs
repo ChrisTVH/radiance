@@ -107,7 +107,19 @@ fn discard(
         return Err(invalid("checkpoint destination changed"));
     }
 
-    let published_file = published(&record)?.is_some();
+    let has_publication = || match published(&record) {
+        Ok(result) => Ok(result.is_some()),
+        // A different file can occupy the intended name. A discard that was
+        // only allowed to remove the partial must leave that file untouched.
+        Err(error)
+            if error.kind() == ErrorKind::AlreadyExists
+                && matches!(policy, PublishedRemoval::Forbid) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    };
+    let published_file = has_publication()?;
     if published_file && matches!(policy, PublishedRemoval::Forbid) {
         return Err(io::Error::new(
             ErrorKind::AlreadyExists,
@@ -133,7 +145,7 @@ fn discard(
     }
     if !manifest_identity.matches(&journal)
         || read_record(&journal)? != record
-        || published(&record)?.is_some() != published_file
+        || has_publication()? != published_file
     {
         return Err(io::Error::new(
             ErrorKind::WouldBlock,
