@@ -59,9 +59,10 @@ fn serve_with_headers(
     body: &'static [u8],
     declared_length: usize,
     disposition: Option<&'static str>,
-    extra_headers: &'static str,
+    extra_headers: impl Into<String>,
     status: &'static str,
 ) -> (String, thread::JoinHandle<()>) {
+    let extra_headers = extra_headers.into();
     let status = if status.is_empty() { "200 OK" } else { status };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -223,7 +224,9 @@ fn a_real_transfer_emits_destination_and_positive_progress_before_it_finishes() 
             assert!(!path.exists());
             reported = Some(path.to_owned());
         }
-        TransferUpdate::RetainedPartial(_) => panic!("no journal was supplied"),
+        TransferUpdate::MissingResumeValidator | TransferUpdate::RetainedPartial(_) => {
+            panic!("no journal was supplied");
+        }
         TransferUpdate::QuotaWarning(_) => panic!("quota was not configured"),
         TransferUpdate::Recoverable
         | TransferUpdate::Restarted
@@ -271,6 +274,41 @@ fn a_truncated_source_without_a_validator_preserves_bytes_but_cannot_resume() {
     assert_eq!(fs::read(retained.unwrap()).unwrap(), b"partial body");
     assert!(!destination.exists());
     assert!(!journal.exists());
+}
+
+#[test]
+fn redirected_version_tag_is_not_evidence_for_the_original_link() {
+    let root = Scratch::new();
+    let destination = root.0.join("result.bin");
+    let journal = root.0.join("redirect.resume");
+    let (target, origin) =
+        serve_with_headers(b"partial", 500, None, "ETag: \"final-only\"\r\n", "200 OK");
+    let (url, redirect) =
+        serve_with_headers(b"", 0, None, format!("Location: {target}\r\n"), "302 Found");
+    let choice = resolve_destination(&url, destination.to_str().unwrap()).unwrap();
+    let mut missing = false;
+    let mut retained = None;
+    let (_, result) = radiance_desktop::download_recoverable(
+        &url,
+        choice,
+        Some(&journal),
+        &AtomicBool::new(false),
+        |update| match update {
+            TransferUpdate::MissingResumeValidator => missing = true,
+            TransferUpdate::RetainedPartial(path) => {
+                assert!(missing);
+                retained = Some(path.to_owned());
+            }
+            TransferUpdate::Recoverable => panic!("redirected tag enrolled the original link"),
+            _ => {}
+        },
+    );
+    redirect.join().unwrap();
+    origin.join().unwrap();
+    assert!(result.is_err());
+    assert_eq!(fs::read(retained.unwrap()).unwrap(), b"partial");
+    assert!(!journal.exists());
+    assert!(!destination.exists());
 }
 
 #[test]

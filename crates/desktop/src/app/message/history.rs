@@ -26,15 +26,17 @@ impl App {
                     .find(|entry| entry.transfer.id() == id)
                     .map(|entry| entry.transfer.state())
                 {
-                    let completed = state == State::Completed;
-                    if !completed && self.selected == Some(id) && self.selected_by_click {
+                    // Viewing a paused row does not require a checkpoint or
+                    // start any transfer work. Do not deselect on reopening.
+                    let always_show_progress = matches!(state, State::Completed | State::Paused(_));
+                    if !always_show_progress && self.selected == Some(id) && self.selected_by_click
+                    {
                         self.selected = None;
                         self.selected_by_click = false;
                     } else {
                         self.selected = Some(id);
                         self.selected_by_click = true;
-                        if completed
-                            || (matches!(state, State::Paused(_)) && self.has_checkpoint(id))
+                        if always_show_progress
                             || matches!(state, State::Downloading | State::WaitingToRetry)
                         {
                             self.showing_progress = Some(id);

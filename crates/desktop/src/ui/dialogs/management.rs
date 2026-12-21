@@ -1,13 +1,17 @@
-use super::{dialog_actions, dialog_button, flat_input, marquee::ellipsized_label, modal};
+use super::modal::modal_with_footer;
+use super::{
+    controls::fitted_dialog_button, dialog_actions, dialog_button, flat_input,
+    marquee::ellipsized_label, modal,
+};
 use crate::{
-    app::{Message, ReplacementPrompt},
+    app::{Message, ReplacementPrompt, RestartReason},
     color,
     ui::components::hatched_rule,
     ui::views::HEADING,
 };
 use iced::{
     Element, Pixels,
-    widget::{column, text},
+    widget::{column, responsive, text},
 };
 use radiance_desktop::{i18n::Language, theme::Colors};
 use std::path::Path;
@@ -86,10 +90,20 @@ pub fn replacement<'a>(
     language: Language,
     colors: Colors,
 ) -> Element<'a, Message> {
+    responsive(move |size| replacement_view(prompt, language, colors, size.height < 430.0)).into()
+}
+
+fn replacement_view<'a>(
+    prompt: &'a ReplacementPrompt,
+    language: Language,
+    colors: Colors,
+    short_window: bool,
+) -> Element<'a, Message> {
     let tr = |en, es| translated(language, en, es);
     let submit = (!prompt.url.trim().is_empty()).then_some(Message::SubmitReplacement);
+    let restart = prompt.restart_reason;
     let mut form = column![
-        text(if prompt.restart_required {
+        text(if restart.is_some() {
             tr("Restart from zero?", "¿Reiniciar desde cero?")
         } else {
             tr("Update download link", "Actualizar enlace de descarga")
@@ -99,16 +113,19 @@ pub fn replacement<'a>(
             .line_height(Pixels(34.0)),
         hatched_rule(colors),
         ellipsized_label(display_text(&prompt.name), 16.0, 20.0, None),
-        text(if prompt.restart_required {
-            tr(
-                "Radiance could not reuse the saved data with this link. Your progress is still on disk. Edit the link to try another, or restart to discard the partial download.",
-                "Radiance no pudo reutilizar los datos guardados con este enlace. El avance sigue en disco. Edita el enlace para probar otro o reinicia para descartar la descarga parcial.",
-            )
-        } else {
-            tr(
+        text(match restart {
+            Some(RestartReason::MissingVersionValidator) => tr(
+                "Radiance has no usable version identifier (strong ETag) for this link. It cannot verify that the remaining bytes belong to the same version of the file.",
+                "Radiance no tiene un identificador de versión utilizable (ETag fuerte) para este enlace. No puede verificar que los bytes restantes pertenezcan a la misma versión del archivo.",
+            ),
+            Some(RestartReason::UnverifiedPartial) => tr(
+                "Radiance could not verify that the saved bytes match the file at this link.",
+                "Radiance no pudo verificar que el avance guardado corresponda al archivo de este enlace.",
+            ),
+            None => tr(
                 "Paste a new HTTP or HTTPS link. Radiance will check whether it can reuse the saved data.",
                 "Pega un enlace HTTP o HTTPS nuevo. Radiance comprobará si puede reutilizar los datos guardados.",
-            )
+            ),
         })
         .size(14)
         .line_height(Pixels(20.0)),
@@ -116,7 +133,7 @@ pub fn replacement<'a>(
             flat_input(tr("New download link", "Nuevo enlace de descarga"), &prompt.url, colors)
                 .id(REPLACEMENT_FIELD)
                 .on_input(Message::ReplacementChanged)
-                .on_submit_maybe(if prompt.restart_required { None } else { submit.clone() }),
+                .on_submit_maybe(if restart.is_some() { None } else { submit.clone() }),
             &prompt.url,
             language,
             colors,
@@ -141,22 +158,42 @@ pub fn replacement<'a>(
             .color(color(colors.error)),
         );
     }
-    modal(
-        form.push(dialog_actions([
-            dialog_button(language.catalog().close, colors).on_press(Message::CloseAdd),
-            dialog_button(
-                if prompt.restart_required {
-                    tr("Restart from zero", "Reiniciar desde cero")
-                } else {
-                    tr("Continue", "Continuar")
-                },
-                colors,
-            )
-            .on_press_maybe(submit),
-        ]))
-        .into(),
-        colors,
-    )
+    if restart.is_some() {
+        form = form.push(
+            text(tr(
+                "You can keep the saved data or edit the link to try another source. Restarting discards the saved data.",
+                "Puedes conservar el avance o editar el enlace para probar otra fuente. Si reinicias, se descartará el avance.",
+            ))
+            .size(13)
+            .line_height(Pixels(18.0))
+            .color(color(colors.muted)),
+        );
+    }
+    let actions = dialog_actions([
+        fitted_dialog_button(
+            if restart.is_some() {
+                tr("Keep progress", "Conservar avance")
+            } else {
+                language.catalog().close
+            },
+            colors,
+        )
+        .on_press(Message::CloseAdd),
+        fitted_dialog_button(
+            if restart.is_some() {
+                tr("Restart from zero", "Reiniciar desde cero")
+            } else {
+                tr("Continue", "Continuar")
+            },
+            colors,
+        )
+        .on_press_maybe(submit),
+    ]);
+    if short_window {
+        modal_with_footer(form.into(), actions, colors, 570)
+    } else {
+        modal(form.push(actions).into(), colors)
+    }
 }
 
 fn translated(language: Language, en: &'static str, es: &'static str) -> &'static str {

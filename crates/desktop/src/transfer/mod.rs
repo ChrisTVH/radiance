@@ -261,6 +261,8 @@ pub enum ConnectionPhase {
 pub enum TransferUpdate<'a> {
     Destination(&'a Path),
     Recoverable,
+    /// The next retained partial has no usable strong validator for the requested URL.
+    MissingResumeValidator,
     Connections(u8),
     ConnectionProgress(ConnectionProgress),
     NetworkProgress(u64),
@@ -534,7 +536,9 @@ fn copy_response(
     resume::check_stop(stop)?;
     let total = response.total();
     let modified = response.last_modified();
-    if let (Some(journal), Some(etag), Some(total)) = (journal, response.strong_etag(), total) {
+    let strong_etag = response.strong_etag();
+    let missing_resume_validator = strong_etag.is_none();
+    if let (Some(journal), Some(etag), Some(total)) = (journal, strong_etag, total) {
         let mut part = partial.enroll(journal, url, etag, total)?;
         notify(TransferUpdate::Recoverable);
         part.remember_remote_modified(modified)?;
@@ -568,6 +572,9 @@ fn copy_response(
             if let Some(journal) = journal
                 && let Some(path) = partial.retain_unverified_for(journal)?
             {
+                if missing_resume_validator {
+                    notify(TransferUpdate::MissingResumeValidator);
+                }
                 notify(TransferUpdate::RetainedPartial(&path));
             }
             Err(error)

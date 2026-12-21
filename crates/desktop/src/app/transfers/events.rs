@@ -187,7 +187,10 @@ impl App {
                     .unwrap_or_else(|| self.preferences.classify(&path));
                 entry.path = Some(path);
             }
-            Notice::RetainedPartial(path) => entry.retained = Some(path),
+            Notice::RetainedPartial(partial) => {
+                entry.telemetry.retained_without_validator = partial.missing_resume_validator;
+                entry.retained = Some(partial.path);
+            }
             Notice::DurableOffset { received, total } => {
                 if entry
                     .transfer
@@ -223,6 +226,7 @@ impl App {
                 }
             }
             Notice::Recoverable => {
+                entry.telemetry.retained_without_validator = false;
                 self.recoverable.insert(id);
                 entry.telemetry.checkpoint.get_or_insert(0);
             }
@@ -280,6 +284,7 @@ impl App {
                 return Task::none();
             }
             Notice::VerifiedNewLink => {
+                entry.telemetry.retained_without_validator = false;
                 entry.telemetry.verification = None;
                 if let Some(url) = self.replacement_attempt.remove(&id) {
                     self.remember_source(id, &url);
@@ -426,6 +431,7 @@ impl App {
                 }
                 if entry.transfer.active_attempt().is_none() {
                     if entry.transfer.state() == State::Completed {
+                        entry.telemetry.retained_without_validator = false;
                         if entry.telemetry.diagnostic == Some(Diagnostic::QuotaWarning) {
                             entry.telemetry.diagnostic = None;
                         }

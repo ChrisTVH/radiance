@@ -192,13 +192,20 @@ pub struct DeletePrompt {
     final_file: Option<radiance_storage::ConfirmedFile>,
 }
 
+/// Why the current link cannot safely reuse the saved bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RestartReason {
+    UnverifiedPartial,
+    MissingVersionValidator,
+}
+
 pub struct ReplacementPrompt {
     id: DownloadId,
     pub name: String,
     pub url: String,
     pub invalid: bool,
     pub connection_problem: bool,
-    pub restart_required: bool,
+    pub(crate) restart_reason: Option<RestartReason>,
 }
 
 pub(crate) const MAX_AUTO_RETRIES: u8 = 3;

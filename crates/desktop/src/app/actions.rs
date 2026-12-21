@@ -61,7 +61,7 @@ impl App {
                 invalid: false,
                 connection_problem: entry.transfer.state()
                     == State::Failed(Failure::TransientNetwork),
-                restart_required: false,
+                restart_reason: None,
             });
             if new_intervention {
                 self.notify_background(NotificationKind::ActionRequired);
@@ -89,7 +89,7 @@ impl App {
         let (id, url, confirmed_restart) = (
             prompt.id,
             prompt.url.trim().to_owned(),
-            prompt.restart_required,
+            prompt.restart_reason.is_some(),
         );
         self.replacement = None;
         self.selected = Some(id);
@@ -115,7 +115,9 @@ impl App {
         let Some(entry) = self.entries.iter().find(|entry| entry.transfer.id() == id) else {
             return Task::none();
         };
-        if self.engine != Engine::Real || entry.transfer.progress().received() == 0 {
+        if self.engine != Engine::Real
+            || (entry.transfer.progress().received() == 0 && entry.retained.is_none())
+        {
             return self.restart_from_zero(id, url);
         }
         if self.shutdown_requested
@@ -128,6 +130,15 @@ impl App {
         {
             return Task::none();
         }
+        let reason = if entry.retained.is_some()
+            && entry.telemetry.retained_without_validator
+            && !self.recoverable.contains(&id)
+            && self.source_for(id).as_deref() == Some(url.as_str())
+        {
+            RestartReason::MissingVersionValidator
+        } else {
+            RestartReason::UnverifiedPartial
+        };
         self.selected = Some(id);
         self.selected_by_click = false;
         self.replacement = Some(ReplacementPrompt {
@@ -136,7 +147,7 @@ impl App {
             url,
             invalid: false,
             connection_problem: false,
-            restart_required: true,
+            restart_reason: Some(reason),
         });
         Task::none()
     }

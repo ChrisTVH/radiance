@@ -19,6 +19,8 @@ pub(crate) struct LaneSample {
 pub struct Telemetry {
     pub checkpoint: Option<u64>,
     pub diagnostic: Option<Diagnostic>,
+    /// Evidence about the retained partial, independent of the last attempt's error.
+    pub retained_without_validator: bool,
     pub restarted: bool,
     pub started: Option<Instant>,
     pub verification: Option<(u64, u64)>,
@@ -48,6 +50,7 @@ impl Telemetry {
         self.previous_lanes.fill(None);
         self.previous_connections = 0;
         self.restarted = true;
+        self.retained_without_validator = false;
     }
 
     pub fn start_attempt(&mut self) {

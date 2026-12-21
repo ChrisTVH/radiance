@@ -38,7 +38,7 @@ fn add_and_replacement_require_a_persistable_source_before_launching() {
             url,
             invalid: false,
             connection_problem: true,
-            restart_required: false,
+            restart_reason: None,
         });
         let _ = app.update(Message::SubmitReplacement);
         assert!(app.replacement.take().unwrap().invalid);
@@ -336,6 +336,8 @@ fn history_actions_do_not_target_a_filtered_out_download() {
         let _ = app.update(Message::Category(None));
         let _ = app.update(Message::Filter(StatusFilter::All));
         let _ = app.update(Message::Select(id));
+        assert_eq!(app.progress_entry().unwrap().transfer.id(), id);
+        let _ = app.update(Message::CloseAdd);
         assert!(app.can_resume() && app.can_delete());
         let _ = app.update(hide);
         assert!(app.visible_entries().is_empty());
@@ -348,12 +350,18 @@ fn history_actions_do_not_target_a_filtered_out_download() {
 }
 
 #[test]
-fn a_second_click_deselects_the_history_row() {
+fn a_second_click_deselects_rows_that_do_not_open_progress() {
     let mut app = App::with_profile(Engine::Real, None);
     let now = SystemTime::UNIX_EPOCH;
     for id in [DownloadId(90), DownloadId(91)] {
-        let transfer =
-            Download::restore_checkpoint(id, 4, 10, Some(now), false, PauseReason::User).unwrap();
+        let transfer = Download::restore_history(
+            id,
+            4,
+            Some(10),
+            Some(now),
+            State::Failed(Failure::TransientNetwork),
+        )
+        .unwrap();
         app.entries.push(test_entry(transfer, None));
     }
     let _ = app.update(Message::Select(DownloadId(90)));
@@ -389,8 +397,14 @@ fn clicking_an_active_row_opens_progress_and_keeps_pause_available() {
     let _ = app.update(Message::CloseAdd);
     assert!(!app.has_modal());
     assert_eq!(app.selected, Some(id));
+    assert!(!app.has_checkpoint(id));
     let _ = app.update(Message::Select(id));
-    assert_eq!(app.selected, None);
+    assert_eq!(app.selected, Some(id));
+    assert_eq!(
+        app.progress_entry().unwrap().transfer.state(),
+        State::Paused(PauseReason::User)
+    );
+    assert!(!app.active() && app.worker.is_empty());
 }
 
 #[test]
@@ -831,14 +845,17 @@ fn a_failed_replacement_keeps_progress_and_asks_before_restarting() {
         }),
     ));
     let prompt = app.replacement.as_ref().unwrap();
-    assert!(prompt.restart_required);
+    assert_eq!(
+        prompt.restart_reason,
+        Some(RestartReason::UnverifiedPartial)
+    );
     assert_eq!(prompt.url, candidate);
     assert!(!app.active());
     assert_eq!(app.entries[0].transfer.progress().received(), 75);
     let _ = app.update(Message::ReplacementChanged(
         "http://example.test/alternate".into(),
     ));
-    assert!(!app.replacement.as_ref().unwrap().restart_required);
+    assert_eq!(app.replacement.as_ref().unwrap().restart_reason, None);
     let _ = app.update(Message::CloseAdd);
     assert_eq!(app.entries[0].transfer.progress().received(), 75);
 }
@@ -979,8 +996,8 @@ fn paused_history_click_reopens_the_durable_progress_without_starting_work() {
         assert!(app.can_resume());
         assert!(!app.active() && app.worker.is_empty());
         let _ = app.update(Message::CloseAdd);
-        let _ = app.update(Message::Select(id));
-        assert!(app.selected.is_none() && app.progress_entry().is_none());
+        assert_eq!(app.selected, Some(id));
+        assert!(app.progress_entry().is_none());
     }
     drop(app);
     fs::remove_dir_all(root).unwrap();
@@ -1566,7 +1583,10 @@ fn restart_from_properties_also_requires_confirmation_to_discard_progress() {
 
     let _ = app.update(Message::RestartChanged);
     let prompt = app.replacement.as_ref().expect("restart confirmation");
-    assert!(prompt.restart_required);
+    assert_eq!(
+        prompt.restart_reason,
+        Some(RestartReason::UnverifiedPartial)
+    );
     assert_eq!(prompt.id, id);
     let _ = app.update(Message::CloseAdd);
     assert!(!app.active());
@@ -1575,6 +1595,84 @@ fn restart_from_properties_also_requires_confirmation_to_discard_progress() {
         app.entries[0].transfer.state(),
         State::Failed(Failure::SourceChanged)
     );
+}
+
+#[test]
+fn missing_resume_validator_is_only_attributed_to_the_observed_link() {
+    let mut app = App::with_profile(Engine::Real, None);
+    let id = DownloadId(152);
+    let mut transfer = Download::new(id);
+    transfer
+        .command(Command::Start, SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    app.entries.push(test_entry(transfer, None));
+    app.selected = Some(id);
+    let source = "https://example.test/file";
+    app.remember_source(id, source);
+    let _ = app.update(Message::TransferBatch(
+        id,
+        attempt,
+        vec![
+            Notice::Event(Event::Progress {
+                attempt,
+                received: 44,
+                total: Some(100),
+            }),
+            Notice::RetainedPartial(crate::runtime::worker::RetainedPartial {
+                path: PathBuf::from("/fixture/retained.part"),
+                missing_resume_validator: true,
+            }),
+            Notice::QuotaReached,
+        ],
+    ));
+    assert_eq!(
+        app.entries[0].telemetry.diagnostic,
+        Some(Diagnostic::QuotaReached)
+    );
+    let _ = app.update(Message::Resume);
+    assert_eq!(
+        app.replacement.as_ref().unwrap().restart_reason,
+        Some(RestartReason::MissingVersionValidator)
+    );
+    assert!(app.worker.is_empty());
+    assert_eq!(app.entries[0].transfer.progress().received(), 44);
+
+    let candidate = "https://other.example.test/file";
+    let _ = app.update(Message::ReplacementChanged(candidate.into()));
+    assert_eq!(app.replacement.as_ref().unwrap().restart_reason, None);
+    let _ = app.update(Message::SubmitReplacement);
+    assert_eq!(
+        app.replacement.as_ref().unwrap().restart_reason,
+        Some(RestartReason::UnverifiedPartial)
+    );
+    let _ = app.update(Message::CloseAdd);
+    assert_eq!(
+        app.entries[0].transfer.state(),
+        State::Paused(PauseReason::User)
+    );
+    assert_eq!(app.entries[0].transfer.progress().received(), 44);
+}
+
+#[test]
+fn retained_data_requires_confirmation_even_when_the_last_progress_sample_was_zero() {
+    let mut app = App::with_profile(Engine::Real, None);
+    let id = DownloadId(153);
+    let transfer =
+        Download::restore_history(id, 0, Some(10), None, State::Paused(PauseReason::User)).unwrap();
+    let mut entry = test_entry(transfer, None);
+    entry.retained = Some(PathBuf::from("/fixture/retained.part"));
+    app.entries.push(entry);
+    app.selected = Some(id);
+    app.remember_source(id, "https://example.test/file");
+    let _ = app.update(Message::Resume);
+    assert_eq!(
+        app.replacement.as_ref().unwrap().restart_reason,
+        Some(RestartReason::UnverifiedPartial)
+    );
+    let _ = app.update(Message::CloseAdd);
+    assert!(app.worker.is_empty());
+    assert!(app.entries[0].retained.is_some());
 }
 
 #[test]

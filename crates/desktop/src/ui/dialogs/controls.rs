@@ -69,6 +69,25 @@ pub(super) fn dialog_button(label: &'static str, colors: Colors) -> Button<'stat
         .style(move |_, state| control_style(colors, state, false))
 }
 
+/// A dialog action sized to its translation instead of the standard width.
+pub(super) fn fitted_dialog_button(
+    label: &'static str,
+    colors: Colors,
+) -> Button<'static, Message> {
+    button(
+        container(
+            text(label)
+                .size(15)
+                .line_height(Pixels(20.0))
+                .wrapping(text::Wrapping::None),
+        )
+        .center_y(ACTION_HEIGHT),
+    )
+    .padding([0, 15])
+    .height(ACTION_HEIGHT)
+    .style(move |_, state| control_style(colors, state, false))
+}
+
 pub(crate) fn flat_input<'a>(
     placeholder: &str,
     value: &str,

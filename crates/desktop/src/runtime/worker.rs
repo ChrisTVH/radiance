@@ -48,6 +48,12 @@ pub enum Demo {
 }
 
 #[derive(Clone)]
+pub struct RetainedPartial {
+    pub path: PathBuf,
+    pub missing_resume_validator: bool,
+}
+
+#[derive(Clone)]
 pub enum Notice {
     Destination(PathBuf),
     Recoverable,
@@ -69,7 +75,7 @@ pub enum Notice {
     },
     Checkpoint(u64),
     Diagnostic(Diagnostic),
-    RetainedPartial(PathBuf),
+    RetainedPartial(RetainedPartial),
     /// Terminal: retry requires an explicit, scoped credential decision.
     BasicAuthenticationRequired(radiance_http::BasicChallenge),
     /// Evidence that the exact candidate was used and accepted over HTTPS.
@@ -215,10 +221,15 @@ impl Engine {
             notify(notice);
         };
         let result = if self == Self::Real {
+            let mut missing_resume_validator = false;
             let update = |update: TransferUpdate<'_>| {
                 notify(match update {
                     TransferUpdate::Destination(path) => Notice::Destination(path.to_owned()),
                     TransferUpdate::Recoverable => Notice::Recoverable,
+                    TransferUpdate::MissingResumeValidator => {
+                        missing_resume_validator = true;
+                        return;
+                    }
                     TransferUpdate::QuotaWarning(_) => Notice::QuotaWarning,
                     TransferUpdate::Restarted => Notice::Restarted,
                     TransferUpdate::VerifiedNewLink => Notice::VerifiedNewLink,
@@ -238,7 +249,10 @@ impl Engine {
                     }
                     TransferUpdate::Checkpoint { received } => Notice::Checkpoint(received),
                     TransferUpdate::RetainedPartial(path) => {
-                        Notice::RetainedPartial(path.to_owned())
+                        Notice::RetainedPartial(RetainedPartial {
+                            path: path.to_owned(),
+                            missing_resume_validator,
+                        })
                     }
                     TransferUpdate::Progress { received, total } => {
                         progress(attempt, received, total)
@@ -722,6 +736,56 @@ mod tests {
         origin.join().unwrap();
         verify(&destination);
         notices
+    }
+
+    #[test]
+    fn missing_validator_evidence_belongs_to_retained_bytes_not_the_transfer_error() {
+        const PLAIN: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nabc";
+        const WEAK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nETag: W/\"fixture\"\r\nConnection: close\r\n\r\nabc";
+        const STRONG: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nETag: \"fixture\"\r\nConnection: close\r\n\r\nabc";
+        const COMPLETE: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc";
+
+        for (fixture, response, journal, retained, recoverable, published) in [
+            (215, PLAIN, true, true, false, false),
+            (216, WEAK, true, true, false, false),
+            (217, STRONG, true, false, true, false),
+            (218, PLAIN, false, false, false, false),
+            (219, COMPLETE, true, false, false, true),
+        ] {
+            let notices = observe_http_attempt(
+                fixture,
+                response,
+                &TransferOptions::default(),
+                |url, destination| Request::New {
+                    destination: radiance_desktop::resolve_destination(
+                        &url,
+                        destination.to_str().unwrap(),
+                    )
+                    .unwrap(),
+                    url,
+                    journal: journal.then(|| destination.with_extension("journal")),
+                },
+                |destination| assert_eq!(destination.exists(), published),
+            );
+            let part = notices.iter().find_map(|n| match n {
+                Notice::RetainedPartial(partial) => Some(partial),
+                _ => None,
+            });
+            assert_eq!(
+                part.map(|part| part.missing_resume_validator),
+                retained.then_some(true)
+            );
+            assert_eq!(
+                notices.iter().any(|n| matches!(n, Notice::Recoverable)),
+                recoverable
+            );
+            assert_eq!(
+                notices.iter().any(|n| matches!(n, Notice::Diagnostic(_))),
+                !published
+            );
+        }
     }
 
     fn test_site_candidate() -> TransferOptions {

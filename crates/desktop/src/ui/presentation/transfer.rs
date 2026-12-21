@@ -164,7 +164,21 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
         } else if let Some(feedback) = transfer_feedback(app, entry, checking) {
             Some(feedback)
         } else {
-            let diagnostic = transfer_diagnostic.map(|value| diagnostic_text(value, app.language));
+            let diagnostic = transfer_diagnostic
+                .map(|value| diagnostic_text(value, app.language))
+                .or_else(|| {
+                    (matches!(state, State::Paused(_) | State::Failed(_))
+                        && entry.retained.is_some()
+                        && entry.telemetry.retained_without_validator
+                        && !app.has_checkpoint(id))
+                    .then(|| {
+                        if app.language == Language::Spanish {
+                            "No hay un ETag fuerte utilizable para reanudar este enlace.".into()
+                        } else {
+                            "No usable strong ETag is available to resume this link.".into()
+                        }
+                    })
+                });
             if entry.telemetry.restarted {
                 let label = if app.language == Language::Spanish {
                     "Reiniciada desde cero"

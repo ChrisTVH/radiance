@@ -253,6 +253,25 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
         .now_or_never()
         .flatten()
         .expect("software renderer");
+    // At a narrow effective width, the longer Spanish action must still fit on one line.
+    let compact_spanish = Fixture {
+        appearance: Appearance::Dark,
+        language: Language::Spanish,
+        scale: 2.0,
+        pixels: Size::new(660, 720),
+        label: "compact-dark-es",
+    };
+    let mut app = compact_spanish.app();
+    app.entries.push(entry());
+    app.selected = Some(DownloadId(41));
+    app.showing_progress = app.selected;
+    let _ = app.update(Message::OfferReplacement);
+    let _ = app.update(Message::ReplacementChanged(URL.into()));
+    let prompt = app.replacement.as_mut().unwrap();
+    prompt.restart_reason = Some(crate::app::RestartReason::MissingVersionValidator);
+    prompt.connection_problem = false;
+    compact_spanish.capture(&output, &mut renderer, "restart-from-zero", &app, false);
+
     for fixture in [
         Fixture {
             appearance: Appearance::Dark,
@@ -290,6 +309,10 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
         );
         let _ = app.update(Message::ReplacementChanged(URL.into()));
         capture("replace-url", &app, false);
+        let prompt = app.replacement.as_mut().unwrap();
+        prompt.restart_reason = Some(crate::app::RestartReason::UnverifiedPartial);
+        prompt.connection_problem = false;
+        capture("restart-from-zero", &app, false);
         app.replacement = None;
         app.showing_progress = None;
         let _ = app.update(Message::ShowDelete);

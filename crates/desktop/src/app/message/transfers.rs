@@ -93,7 +93,7 @@ impl App {
                 if let Some(prompt) = &mut self.replacement {
                     prompt.url = url;
                     prompt.invalid = false;
-                    prompt.restart_required = false;
+                    prompt.restart_reason = None;
                 }
             }
             Message::OfferReplacement if self.can_offer_replacement() => {
