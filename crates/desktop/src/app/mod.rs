@@ -4,6 +4,7 @@ pub(crate) mod completed_files;
 mod destination;
 mod history_projection;
 mod message;
+mod notification_sounds;
 mod notifications;
 pub(crate) mod proxy;
 mod restore;
@@ -236,6 +237,8 @@ pub struct App {
     pub(crate) proxy_credentials: proxy::ProxySession,
     connection: ConnectionControl,
     notifications: notifications::State,
+    notification_sounds: crate::profile::notification_sounds::NotificationSounds,
+    sound_import: notification_sounds::ImportState,
     tray: tray::State,
     pub query: String,
     pub history_scroll_y: Cell<f32>,

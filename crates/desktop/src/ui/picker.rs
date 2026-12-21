@@ -1,4 +1,4 @@
-use crate::{app::Message, profile::formats::Category};
+use crate::{app::Message, profile::formats::Category, runtime::notifications::NotificationKind};
 use iced::Task;
 use std::{
     cell::Cell,
@@ -16,10 +16,15 @@ pub enum Purpose {
     Category,
     PartialDirectory,
     Destination,
+    NotificationSound(NotificationKind),
     Save { start_after: bool },
 }
 
 impl Purpose {
+    pub fn chooses_sound(self) -> bool {
+        matches!(self, Self::NotificationSound(_))
+    }
+
     pub fn shows_types(self) -> bool {
         matches!(self, Self::Save { .. })
     }
@@ -67,6 +72,7 @@ pub struct Entry {
     pub path: PathBuf,
     pub directory: bool,
     hidden: bool,
+    regular_file: bool,
     label: String,
     category: Option<Category>,
 }
@@ -76,11 +82,20 @@ impl Entry {
         &self.label
     }
 
-    fn visible(&self, hidden: bool, include_files: bool, filter: Option<Category>) -> bool {
+    fn visible(&self, hidden: bool, purpose: Purpose, filter: Option<Category>) -> bool {
         (hidden || !self.hidden)
             && (self.directory
-                || (include_files && filter.is_none_or(|kind| self.category == Some(kind))))
+                || if purpose.chooses_sound() {
+                    self.regular_file && wav_extension(&self.path)
+                } else {
+                    purpose.shows_types() && filter.is_none_or(|kind| self.category == Some(kind))
+                })
     }
+}
+
+fn wav_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +105,7 @@ pub enum Problem {
     Exists,
     InvalidName,
     UnsupportedPath,
+    SoundUnavailable,
     Read,
     Create,
 }
@@ -175,6 +191,7 @@ impl Picker {
                 path: root.join(format!("folder-{index:03}")),
                 directory: true,
                 hidden: false,
+                regular_file: false,
                 label: format!("folder-{index:03}"),
                 category: None,
             })
@@ -233,7 +250,7 @@ impl Picker {
 
     fn rebuild_filter(&mut self) {
         let hidden = self.hidden;
-        let include_files = self.purpose.shows_types();
+        let purpose = self.purpose;
         let filter = self.filter;
         self.filtered.clear();
         self.filtered.extend(
@@ -241,9 +258,7 @@ impl Picker {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, entry)| {
-                    entry
-                        .visible(hidden, include_files, filter)
-                        .then_some(index)
+                    entry.visible(hidden, purpose, filter).then_some(index)
                 }),
         );
     }
@@ -317,7 +332,8 @@ impl Picker {
                     self.selected = Some(index);
                     self.problem = None;
                     let entry = &self.entries[index];
-                    if !entry.directory
+                    if self.purpose.shows_types()
+                        && !entry.directory
                         && let Some(name) = entry.path.file_name().and_then(OsStr::to_str)
                     {
                         self.filename = name.to_owned();
@@ -340,7 +356,7 @@ impl Picker {
                 self.filter = filter;
                 self.reset_filter();
             }
-            Action::NewFolder if self.loaded => {
+            Action::NewFolder if self.can_create_folder() => {
                 self.new_folder = Some(String::new());
                 self.problem = None;
             }
@@ -352,7 +368,7 @@ impl Picker {
                 self.new_folder = None;
                 self.problem = None;
             }
-            Action::Create => {
+            Action::Create if !self.purpose.chooses_sound() => {
                 if let Some(name) = self.new_folder.as_deref() {
                     if valid_name(name) {
                         let child = self.current.join(name);
@@ -513,6 +529,37 @@ impl Picker {
         Ok((target.to_owned(), folder.clone()))
     }
 
+    pub fn selected_sound(&self) -> Result<PathBuf, Problem> {
+        let entry = self
+            .selection()
+            .filter(|entry| entry.regular_file && !entry.directory)
+            .filter(|entry| entry.path.is_absolute() && wav_extension(&entry.path))
+            .filter(|_| self.purpose.chooses_sound() && self.ready())
+            .ok_or(Problem::SoundUnavailable)?;
+        // The entry may have changed since the scan; the importer must also
+        // validate the opened file before installing any content.
+        if !entry
+            .path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return Err(Problem::SoundUnavailable);
+        }
+        Ok(entry.path.clone())
+    }
+
+    pub fn can_create_folder(&self) -> bool {
+        self.ready() && !self.purpose.chooses_sound()
+    }
+
+    pub fn can_confirm(&self) -> bool {
+        self.ready()
+            && (!self.purpose.chooses_sound()
+                || self
+                    .selection()
+                    .is_some_and(|entry| entry.regular_file && !entry.directory))
+    }
+
     pub fn ready(&self) -> bool {
         self.loaded && !self.busy() && self.new_folder.is_none()
     }
@@ -593,6 +640,7 @@ fn read(path: &Path) -> io::Result<Vec<Entry>> {
             category: (!directory).then(|| crate::profile::formats::category(&path)),
             path,
             directory,
+            regular_file: kind.is_file(),
             hidden: radiance_platform::dirs::is_hidden_name(&filename),
         });
     }
@@ -641,6 +689,54 @@ mod tests {
     }
 
     #[test]
+    fn notification_sound_picker_only_selects_existing_regular_wavs() {
+        let root = fixture();
+        let folder = root.join("folder.wav");
+        let wav = root.join("chime.WAV");
+        let wav_hidden = root.join(".hidden.wav");
+        let other = root.join("other.mp3");
+        let link = root.join("link.wav");
+        fs::create_dir(&folder).unwrap();
+        for path in [&wav, &wav_hidden, &other] {
+            fs::write(path, []).unwrap();
+        }
+        std::os::unix::fs::symlink(&wav, &link).unwrap();
+
+        let (mut picker, _) = Picker::open(
+            Purpose::NotificationSound(NotificationKind::Completed),
+            root.clone(),
+            vec![],
+        );
+        picker.finish_test_initial_scan();
+        assert_eq!(picker.page_entries().count(), 2);
+        assert!(!picker.can_confirm());
+        assert!(!picker.can_create_folder());
+        let _ = picker.apply(Action::NewFolder);
+        assert!(picker.new_folder.is_none());
+        let _ = picker.apply(Action::Select(link));
+        assert!(picker.selection().is_none());
+        let _ = picker.apply(Action::Select(other));
+        assert!(picker.selection().is_none());
+        let _ = picker.apply(Action::Select(folder));
+        assert!(!picker.can_confirm());
+        let _ = picker.apply(Action::Select(wav.clone()));
+        assert!(picker.can_confirm());
+        assert_eq!(picker.selected_sound(), Ok(wav.clone()));
+        assert!(picker.filename.is_empty());
+        let _ = picker.apply(Action::Hidden);
+        assert_eq!(picker.page_entries().count(), 3);
+        let _ = picker.apply(Action::Select(wav_hidden.clone()));
+        assert_eq!(picker.selected_sound(), Ok(wav_hidden));
+        let _ = picker.apply(Action::Hidden);
+        assert!(!picker.can_confirm());
+
+        let _ = picker.apply(Action::Select(wav.clone()));
+        fs::remove_file(&wav).unwrap();
+        assert_eq!(picker.selected_sound(), Err(Problem::SoundUnavailable));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn labels_preserve_natural_scripts_without_directional_controls() {
         let name = OsStr::new("café · العربية\u{200e}\n");
         assert_eq!(display(name), "café · العربية��");
@@ -661,6 +757,7 @@ mod tests {
                     path: root.join(&label),
                     directory,
                     hidden,
+                    regular_file: !directory,
                     label,
                     category: (!directory).then_some(Category::Archive),
                 }
@@ -751,20 +848,21 @@ mod tests {
         fs::write(root.join("report.ODT"), "").unwrap();
         fs::write(root.join("source.tar.zst"), "").unwrap();
         let entries = read(&root).unwrap();
-        let names = |hidden, files, filter| {
+        let names = |hidden, purpose, filter| {
             entries
                 .iter()
-                .filter(|entry| entry.visible(hidden, files, filter))
+                .filter(|entry| entry.visible(hidden, purpose, filter))
                 .map(Entry::label)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(names(false, false, None), ["Folder"]);
+        let save = Purpose::Save { start_after: false };
+        assert_eq!(names(false, Purpose::Destination, None), ["Folder"]);
         assert_eq!(
-            names(false, true, Some(Category::Document)),
+            names(false, save, Some(Category::Document)),
             ["Folder", "report.ODT"]
         );
         assert_eq!(
-            names(true, true, Some(Category::Archive)),
+            names(true, save, Some(Category::Archive)),
             [".Hidden", "Folder", "source.tar.zst"]
         );
         fs::remove_dir_all(root).unwrap();

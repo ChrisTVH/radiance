@@ -23,6 +23,7 @@ mod visual_audit;
 use crate::ui::views::flat_scrollbar;
 use controls::{ACTION_HEIGHT, checkbox, dialog_actions, dialog_button};
 use modal::{modal, modal_panel, picker_modal};
+use picker_icons::disclosure;
 
 pub(crate) use add_download::BATCH_LINK_FIELD;
 pub use add_download::URL_FIELD;

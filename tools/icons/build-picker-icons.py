@@ -31,7 +31,11 @@ EYELID = [(2, 9), (5, 11), (8, 12), (11, 13), (13, 13), (16, 12),
           (18, 14), (15, 15), (13, 15), (13, 18), (11, 18), (11, 15),
           (9, 15), (6, 14), (6, 16), (4, 16), (4, 13), (1, 11)]
 
-# E600–E60E. Each entry has solid contours and, optionally, cutouts.
+# Reflect one outline about the em center so disclosure states have the same
+# bounds, advance, and baseline at every display scale.
+DISCLOSURE = [(4, 8), (6, 6), (12, 14), (18, 6), (20, 8), (12, 18)]
+
+# E600–E610. Each entry has solid contours and, optionally, cutouts.
 GLYPHS = [
     ([BACK], []),
     ([[(24 - x, y) for x, y in BACK]], []),
@@ -51,6 +55,8 @@ GLYPHS = [
     ([rect(3, 3, 18, 18)], [TICK]),
     ([EYE, PUPIL], [EYE_INNER]),
     ([EYELID], []),
+    ([DISCLOSURE], []),
+    ([[(x, 24 - y) for x, y in DISCLOSURE]], []),
 ]
 
 
@@ -136,12 +142,13 @@ def main():
     parser.add_argument('--check', action='store_true', help='verify the font without writing it')
     args = parser.parse_args()
     assets = Path(__file__).resolve().parents[2] / 'crates' / 'desktop' / 'assets'
-    path = assets / 'picker-icons.ttf'
+    path = assets / 'file-picker' / 'picker-icons.ttf'
     data = font()
     if args.check:
-        if path.read_bytes() != data:
+        if not path.is_file() or path.read_bytes() != data:
             parser.error('picker icon font is out of date')
     else:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
 
 

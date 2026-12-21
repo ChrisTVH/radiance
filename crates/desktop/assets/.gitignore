@@ -1,7 +1,20 @@
-!/radiance.svg
-!/radiance.rgba
-!/radiance.desktop
-!/picker-icons.ttf
-!/notification-badges.rgba
+!/branding/radiance.rgba
+!/branding/radiance.svg
+
+!/file-picker/picker-icons.ttf
+
+!/launcher/radiance.desktop
+
+!/notifications/notification-badges.rgba
+!/notifications/sounds/crystal/crystal-action-required.wav
+!/notifications/sounds/crystal/crystal-download-completed.wav
+!/notifications/sounds/crystal/crystal-download-restarted.wav
+!/notifications/sounds/crystal/crystal-download-started.wav
+!/notifications/sounds/crystal/crystal-network-failure.wav
+!/notifications/sounds/pulse/pulse-action-required.wav
+!/notifications/sounds/pulse/pulse-download-completed.wav
+!/notifications/sounds/pulse/pulse-download-restarted.wav
+!/notifications/sounds/pulse/pulse-download-started.wav
+!/notifications/sounds/pulse/pulse-network-failure.wav
 
 !/tray-icons.rgba

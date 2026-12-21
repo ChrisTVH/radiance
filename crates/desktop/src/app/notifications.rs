@@ -2,7 +2,12 @@ use super::{
     App, AttemptId, Diagnostic, DownloadId, Engine, Entry, Failure, Language, Message,
     SettingsPage, Task,
 };
-use crate::runtime::notifications::{self, NotificationKind};
+#[cfg(not(test))]
+use crate::profile::notification_sounds::NotificationSounds;
+use crate::runtime::notifications::{self, NotificationKind, PreviewResult};
+#[cfg(not(test))]
+use radiance_desktop::resume::Profile;
+use radiance_platform::notifications::Delivery;
 #[cfg(not(test))]
 use std::sync::Arc;
 use std::sync::{
@@ -15,6 +20,10 @@ struct Dispatch {
     kind: NotificationKind,
     title: &'static str,
     body: &'static str,
+    #[cfg(not(test))]
+    sounds: NotificationSounds,
+    #[cfg(not(test))]
+    profile: Option<Profile>,
 }
 
 const BACKGROUND_QUEUE: usize = 16;
@@ -129,7 +138,13 @@ impl App {
                 .name("radiance-notifications".into())
                 .spawn(move || {
                     dispatch_current(recv, &generation, |notice| {
-                        notifications::send(Some(notice.kind), notice.title, notice.body);
+                        notifications::send(
+                            Some(notice.kind),
+                            notice.title,
+                            notice.body,
+                            &notice.sounds,
+                            notice.profile.as_ref(),
+                        );
                     });
                 })
                 .is_ok()
@@ -144,11 +159,13 @@ impl App {
                 kind,
                 title,
                 body,
+                sounds: self.notification_sounds.clone(),
+                profile: self.profile.clone(),
             });
         }
     }
 
-    pub(super) fn test_notification(&mut self) -> Task<Message> {
+    pub(super) fn test_notification(&mut self, kind: Option<NotificationKind>) -> Task<Message> {
         let Some(editor) = self
             .settings
             .as_mut()
@@ -156,30 +173,51 @@ impl App {
         else {
             return Task::none();
         };
-        if self.picker.is_some() || self.notifications.test_pending.is_some() {
+        if self.picker.is_some()
+            || self.notifications.test_pending.is_some()
+            || kind.is_some_and(|kind| {
+                !editor.notification_sounds_available
+                    || editor.notification_sound_busy
+                    || !editor.sound_editor.is_expanded(kind)
+                    || editor.notification_sounds.get(kind.index())
+                        == crate::profile::notification_sounds::Choice::Silent
+            })
+        {
             return Task::none();
         }
-        editor.notification_test_failed = false;
+        editor.notification_test_feedback = None;
         self.notifications.test_serial = self.notifications.test_serial.wrapping_add(1);
         let serial = self.notifications.test_serial;
         self.notifications.test_pending = Some(serial);
         let (title, body) = test_message(self.language);
+        let sounds = self.notification_sounds.clone();
+        let profile = self.profile.clone();
         let (sender, receiver) = iced::futures::channel::oneshot::channel();
         let _ = std::thread::Builder::new()
             .name("radiance-notification-test".into())
             .spawn(move || {
-                let _ = sender.send(notifications::send(None, title, body));
+                let _ = sender.send(notifications::preview(
+                    kind,
+                    title,
+                    body,
+                    &sounds,
+                    profile.as_ref(),
+                ));
             });
         Task::perform(receiver, move |sent| {
-            Message::TestNotificationFinished(serial, sent.unwrap_or(false))
+            Message::TestNotificationFinished(
+                serial,
+                sent.unwrap_or(PreviewResult::Delivery(Delivery::Unconfirmed)),
+            )
         })
     }
 
-    pub(super) fn finish_notification_test(&mut self, serial: u64, sent: bool) {
+    pub(super) fn finish_notification_test(&mut self, serial: u64, result: PreviewResult) {
         if self.notifications.test_pending == Some(serial) {
             self.notifications.test_pending = None;
             if let Some(editor) = &mut self.settings {
-                editor.notification_test_failed = !sent;
+                editor.notification_test_feedback =
+                    (result != PreviewResult::Delivery(Delivery::Accepted)).then_some(result);
             }
         }
     }

@@ -30,6 +30,10 @@ impl App {
                     .proxy_draft
                     .set_active_credentials(&self.proxy_credentials);
                 editor.autostart = startup_status(self.engine);
+                editor.notification_sounds = self.notification_sounds.clone();
+                editor.notification_sounds_available =
+                    self.engine == Engine::Real && self.profile.is_some();
+                editor.notification_sound_busy = self.sound_import.is_pending();
                 self.settings = Some(editor);
             }
             Message::SettingsPage(page) => {

@@ -9,11 +9,12 @@ use crate::{
             settings::focusable_button,
             text_context::{Access, text_context},
         },
+        style::control_border,
         views::control_style,
     },
 };
 use iced::{
-    Border, Element, Event, Length, Padding, Rectangle, Renderer, Size, Theme,
+    Element, Event, Length, Padding, Rectangle, Renderer, Size, Theme,
     advanced::{
         Clipboard, InputMethod, Layout, Shell, Widget, clipboard, input_method, layout, mouse,
         renderer,
@@ -126,11 +127,7 @@ fn password_hint_style(colors: Colors) -> container::Style {
     container::Style {
         text_color: Some(color(colors.text)),
         background: Some(color(colors.background).into()),
-        border: Border {
-            color: color(colors.rule),
-            width: 1.0,
-            radius: 3.0.into(),
-        },
+        border: control_border(color(colors.rule), 1.0),
         snap: true,
         ..container::Style::default()
     }
@@ -350,6 +347,7 @@ mod tests {
             assert_eq!(style.text_color, Some(color(colors.text)));
             assert_eq!(style.border.width, 1.0);
             assert_eq!(style.border.color, color(colors.rule));
+            assert_eq!(style.border.radius, 0.0.into());
         }
         for (width, revealed) in [(155.0, false), (380.0, true)] {
             let colors = *Appearance::Dark.colors();

@@ -1,13 +1,13 @@
 use super::super::{dialog_button, flat_input, picker_icons::Glyph, picker_modal};
 use super::{
-    NAME_FIELD, NEW_FOLDER_FIELD, file_type, localized, msg, problem_text, recent_path,
-    viewport::entries_panel,
+    NAME_FIELD, NEW_FOLDER_FIELD, confirm_label, file_type, localized, msg, picker_title,
+    problem_text, recent_path, viewport::entries_panel,
 };
 use crate::{
     app::Message,
     color,
     ui::components::hatched_rule,
-    ui::picker::{Action, Hint, Layout, Picker, Purpose, display},
+    ui::picker::{Action, Hint, Layout, Picker, display},
     ui::views::{HEADING, control_style},
 };
 use iced::{
@@ -19,11 +19,7 @@ use radiance_desktop::{i18n::Language, theme::Colors};
 pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, Message> {
     let label = |en, es| localized(language, en, es);
     let saving = picker.purpose.shows_types();
-    let title = if saving {
-        label("Save download", "Guardar descarga")
-    } else {
-        label("Choose folder", "Seleccionar carpeta")
-    };
+    let title = picker_title(picker.purpose, language);
     let toolbar = row![
         tool(
             Glyph::Back,
@@ -49,7 +45,7 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
         tool(
             Glyph::NewFolder,
             label("New folder", "Nueva carpeta"),
-            picker.ready().then_some(Action::NewFolder),
+            picker.can_create_folder().then_some(Action::NewFolder),
             false,
             colors
         ),
@@ -145,6 +141,11 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
     let hint = match &picker.hint {
         Some(Hint::Tool(label)) => (*label).to_owned(),
         Some(Hint::Entry(path)) => display(path.file_name().unwrap_or_default()),
+        None if picker.purpose.chooses_sound() => label(
+            "Select a WAV file to use for this event.",
+            "Selecciona un archivo WAV para este evento.",
+        )
+        .to_owned(),
         None => label(
             "Double-click a folder to open it.",
             "Haz doble clic para abrir una carpeta.",
@@ -257,14 +258,8 @@ fn footer(
         )
         .push(dialog_button(label("Cancel", "Cancelar"), colors).on_press(Message::CloseAdd))
         .push(
-            dialog_button(
-                match picker.purpose {
-                    Purpose::Save { .. } => label("Save here", "Guardar aquí"),
-                    _ => label("Choose", "Elegir"),
-                },
-                colors,
-            )
-            .on_press_maybe(picker.ready().then_some(msg(Action::Confirm))),
+            dialog_button(confirm_label(picker.purpose, language), colors)
+                .on_press_maybe(picker.can_confirm().then_some(msg(Action::Confirm))),
         );
     if compact && saving {
         // The controls need the full line width, not the small remainder
@@ -323,6 +318,7 @@ fn hidden_toggle(label: &'static str, checked: bool, colors: Colors) -> Element<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::picker::Purpose;
     use iced::{
         Renderer, Size,
         advanced::{layout, widget::Tree},

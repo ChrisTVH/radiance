@@ -17,6 +17,13 @@ pub(crate) fn reveal_proxy(target: &'static str) -> Task<Message> {
     operate(RevealForm::new(target))
 }
 
+pub(crate) fn reveal_form(target: &'static str) -> Task<Message> {
+    operate(RevealForm {
+        keep_visible: true,
+        ..RevealForm::new(target)
+    })
+}
+
 pub(crate) fn reveal_proxy_apply() -> Task<Message> {
     operate(RevealForm::apply_button())
 }
@@ -79,13 +86,14 @@ impl<T: 'static> Operation<T> for RevealForm {
         // Widget operations see the content's unscrolled coordinates.
         let top = form.y - viewport.y;
         let bottom = top + form.height;
-        let offset = if !self.keep_visible || top < current {
-            (top - GAP).max(0.0)
-        } else if bottom > current + viewport.height {
-            (bottom - viewport.height + GAP).max(0.0)
-        } else {
-            return Outcome::None;
-        };
+        let offset =
+            if !self.keep_visible || top < current || form.height + 2.0 * GAP > viewport.height {
+                (top - GAP).max(0.0)
+            } else if bottom > current + viewport.height {
+                (bottom - viewport.height + GAP).max(0.0)
+            } else {
+                return Outcome::None;
+            };
         Outcome::Chain(Box::new(scrollable::scroll_to(
             self.pane.clone(),
             scrollable::AbsoluteOffset {

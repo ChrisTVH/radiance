@@ -1,4 +1,5 @@
 use super::*;
+use crate::profile::notification_sounds::{Choice, NotificationSounds};
 use crate::runtime::notifications::NotificationKind;
 use crate::ui::dialogs::settings::{Concurrency, ConnectionField, ProxyAction};
 
@@ -126,6 +127,11 @@ pub enum Message {
     SettingsPreserveRemoteModified(bool),
     SettingsResetPartialDirectory,
     SettingsNotification(NotificationKind, bool),
+    SettingsNotificationSound(NotificationKind, Choice),
+    ToggleNotificationSoundEditor(NotificationKind),
+    ToggleNotificationSoundChoices(NotificationKind),
+    BrowseNotificationSound(NotificationKind),
+    NotificationSoundImported(u64, Option<Box<NotificationSounds>>),
     SettingsMinimizeToTray(bool),
     Quit,
     TrayEvent(crate::runtime::tray::Event),
@@ -135,9 +141,10 @@ pub enum Message {
     TrayMinimized(iced::window::Id, Option<bool>),
     TrayWindowReady(iced::window::Id),
     TestNotification,
+    TestNotificationSound(NotificationKind),
     #[cfg(test)]
     NotificationFocus(bool),
-    TestNotificationFinished(u64, bool),
+    TestNotificationFinished(u64, crate::runtime::notifications::PreviewResult),
     SettingsGraphics(crate::graphics::Backend),
     SettingsTextSize(crate::graphics::TextSize),
     SettingsHistoryColumn(usize, bool),
@@ -256,6 +263,11 @@ impl fmt::Debug for Message {
             Self::SettingsPreserveRemoteModified(_) => "SettingsPreserveRemoteModified",
             Self::SettingsResetPartialDirectory => "SettingsResetPartialDirectory",
             Self::SettingsNotification(..) => "SettingsNotification",
+            Self::SettingsNotificationSound(..) => "SettingsNotificationSound",
+            Self::ToggleNotificationSoundEditor(..) => "ToggleNotificationSoundEditor",
+            Self::ToggleNotificationSoundChoices(..) => "ToggleNotificationSoundChoices",
+            Self::BrowseNotificationSound(..) => "BrowseNotificationSound",
+            Self::NotificationSoundImported(..) => "NotificationSoundImported",
             Self::SettingsMinimizeToTray(_) => "SettingsMinimizeToTray",
             Self::Quit => "Quit",
             Self::TrayEvent(_) => "TrayEvent",
@@ -265,6 +277,7 @@ impl fmt::Debug for Message {
             Self::TrayMinimized(..) => "TrayMinimized",
             Self::TrayWindowReady(_) => "TrayWindowReady",
             Self::TestNotification => "TestNotification",
+            Self::TestNotificationSound(..) => "TestNotificationSound",
             #[cfg(test)]
             Self::NotificationFocus(_) => "NotificationFocus",
             Self::TestNotificationFinished(..) => "TestNotificationFinished",
@@ -422,7 +435,21 @@ impl App {
             Message::TrayWindowReady(id) => {
                 return Task::batch([self.tray_window_ready(id), self.probe_next_schedule_name()]);
             }
-            Message::TestNotification => return self.test_notification(),
+            Message::SettingsNotificationSound(kind, choice) => {
+                self.set_notification_sound(kind, choice);
+            }
+            Message::ToggleNotificationSoundEditor(kind) => {
+                return self.toggle_notification_sound_editor(kind);
+            }
+            Message::ToggleNotificationSoundChoices(kind) => {
+                return self.toggle_notification_sound_choices(kind);
+            }
+            Message::BrowseNotificationSound(kind) => return self.browse_notification_sound(kind),
+            Message::NotificationSoundImported(serial, imported) => {
+                self.finish_notification_sound_import(serial, imported);
+            }
+            Message::TestNotification => return self.test_notification(None),
+            Message::TestNotificationSound(kind) => return self.test_notification(Some(kind)),
             Message::TestNotificationFinished(serial, sent) => {
                 self.finish_notification_test(serial, sent);
             }

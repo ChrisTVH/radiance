@@ -1,4 +1,7 @@
-use radiance_platform::notifications::Icon;
+use crate::profile::notification_sounds::{BundledSound, Choice, NotificationSounds, bundled_path};
+use radiance_desktop::resume::Profile;
+use radiance_platform::notifications::{Delivery, Icon, Sound};
+use std::path::PathBuf;
 use std::sync::{LazyLock, OnceLock};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,16 +25,51 @@ impl NotificationKind {
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
+
+    pub(crate) const fn bundled_bytes(self, sound: BundledSound) -> Option<&'static [u8]> {
+        match (self, sound) {
+            (Self::Completed, BundledSound::Crystal) => Some(include_bytes!(
+                "../../assets/notifications/sounds/crystal/crystal-download-completed.wav"
+            )),
+            (Self::NetworkFailed, BundledSound::Crystal) => Some(include_bytes!(
+                "../../assets/notifications/sounds/crystal/crystal-network-failure.wav"
+            )),
+            (Self::ActionRequired, BundledSound::Crystal) => Some(include_bytes!(
+                "../../assets/notifications/sounds/crystal/crystal-action-required.wav"
+            )),
+            (Self::Completed, BundledSound::Pulse) => Some(include_bytes!(
+                "../../assets/notifications/sounds/pulse/pulse-download-completed.wav"
+            )),
+            (Self::NetworkFailed, BundledSound::Pulse) => Some(include_bytes!(
+                "../../assets/notifications/sounds/pulse/pulse-network-failure.wav"
+            )),
+            (Self::ActionRequired, BundledSound::Pulse) => Some(include_bytes!(
+                "../../assets/notifications/sounds/pulse/pulse-action-required.wav"
+            )),
+            (Self::Restarted, BundledSound::Crystal) => Some(include_bytes!(
+                "../../assets/notifications/sounds/crystal/crystal-download-restarted.wav"
+            )),
+            (Self::Started, BundledSound::Crystal) => Some(include_bytes!(
+                "../../assets/notifications/sounds/crystal/crystal-download-started.wav"
+            )),
+            (Self::Restarted, BundledSound::Pulse) => Some(include_bytes!(
+                "../../assets/notifications/sounds/pulse/pulse-download-restarted.wav"
+            )),
+            (Self::Started, BundledSound::Pulse) => Some(include_bytes!(
+                "../../assets/notifications/sounds/pulse/pulse-download-started.wav"
+            )),
+        }
+    }
 }
 
 const ICON_SOURCE_SIDE: usize = 128;
 const ICON_SIDE: usize = ICON_SOURCE_SIDE / 2;
 const RGBA: usize = 4;
 const ICON_PIXELS: &[u8; ICON_SOURCE_SIDE * ICON_SOURCE_SIDE * RGBA] =
-    include_bytes!("../../assets/radiance.rgba");
+    include_bytes!("../../assets/branding/radiance.rgba");
 const ICON_LEN: usize = ICON_SIDE * ICON_SIDE * RGBA;
 const BADGES: &[u8; ICON_LEN * NotificationKind::ALL.len()] =
-    include_bytes!("../../assets/notification-badges.rgba");
+    include_bytes!("../../assets/notifications/notification-badges.rgba");
 static ICON: LazyLock<Icon> = LazyLock::new(|| {
     Icon::from_rgba(ICON_SIDE, &app_icon_pixels()).expect("fixed notification icon dimensions")
 });
@@ -85,12 +123,89 @@ fn app_icon_pixels() -> [u8; ICON_LEN] {
     pixels
 }
 
+enum ResolvedSound {
+    Desktop,
+    Silent,
+    File(PathBuf),
+    Unavailable,
+}
+
+impl ResolvedSound {
+    fn native(&self) -> Sound<'_> {
+        match self {
+            Self::Desktop => Sound::Desktop,
+            Self::Silent | Self::Unavailable => Sound::Silent,
+            Self::File(path) => Sound::File(path),
+        }
+    }
+}
+
+fn resolve_sound(
+    kind: Option<NotificationKind>,
+    settings: &NotificationSounds,
+    profile: Option<&Profile>,
+) -> ResolvedSound {
+    let Some(kind) = kind else {
+        return ResolvedSound::Desktop;
+    };
+    let index = kind.index();
+    match settings.get(index) {
+        Choice::Desktop => ResolvedSound::Desktop,
+        Choice::Silent => ResolvedSound::Silent,
+        Choice::Bundled(sound) => profile
+            .zip(kind.bundled_bytes(sound))
+            .and_then(|(profile, bytes)| bundled_path(profile, index, sound, bytes).ok())
+            .map_or(ResolvedSound::Unavailable, ResolvedSound::File),
+        Choice::Custom => profile
+            .and_then(|profile| settings.custom_path(profile, index))
+            .map_or(ResolvedSound::Unavailable, ResolvedSound::File),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PreviewResult {
+    SoundUnavailable,
+    Delivery(Delivery),
+}
+
+pub(crate) fn preview(
+    kind: Option<NotificationKind>,
+    title: &'static str,
+    body: &'static str,
+    settings: &NotificationSounds,
+    profile: Option<&Profile>,
+) -> PreviewResult {
+    let sound = resolve_sound(kind, settings, profile);
+    if matches!(sound, ResolvedSound::Unavailable) {
+        return PreviewResult::SoundUnavailable;
+    }
+    PreviewResult::Delivery(deliver(kind, title, body, &sound))
+}
+
+#[cfg(not(test))]
 pub(crate) fn send(
     kind: Option<NotificationKind>,
     title: &'static str,
     body: &'static str,
-) -> bool {
-    radiance_platform::notifications::send(notification_icon(kind), title, body)
+    settings: &NotificationSounds,
+    profile: Option<&Profile>,
+) -> Delivery {
+    let sound = resolve_sound(kind, settings, profile);
+    deliver(kind, title, body, &sound)
+}
+
+fn deliver(
+    kind: Option<NotificationKind>,
+    title: &'static str,
+    body: &'static str,
+    sound: &ResolvedSound,
+) -> Delivery {
+    radiance_platform::notifications::send_report(
+        notification_icon(kind),
+        title,
+        body,
+        sound.native(),
+    )
 }
 
 #[cfg(test)]
@@ -113,6 +228,74 @@ mod tests {
             NotificationKind::ALL.map(NotificationKind::index),
             [0, 1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn configured_audio_never_falls_back_to_a_desktop_sound_when_unavailable() {
+        let mut settings = NotificationSounds::default();
+        let kind = NotificationKind::Completed;
+        assert!(matches!(
+            resolve_sound(Some(kind), &settings, None),
+            ResolvedSound::Desktop
+        ));
+        settings.set(kind.index(), Choice::Silent);
+        assert!(matches!(
+            resolve_sound(Some(kind), &settings, None),
+            ResolvedSound::Silent
+        ));
+        for choice in [
+            Choice::Bundled(BundledSound::Crystal),
+            Choice::Bundled(BundledSound::Pulse),
+            Choice::Custom,
+        ] {
+            settings.set(kind.index(), choice);
+            assert!(matches!(
+                resolve_sound(Some(kind), &settings, None).native(),
+                Sound::Silent
+            ));
+            assert_eq!(
+                preview(Some(kind), "Test", "Test", &settings, None),
+                PreviewResult::SoundUnavailable
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_choices_resolve_independently_for_every_event() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let directory = std::env::temp_dir().join(format!(
+            "radiance-notification-resolution-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let fixture = Fixture(directory);
+        let profile = Profile::open(&fixture.0.join("profile")).unwrap();
+        for family in BundledSound::ALL {
+            for kind in NotificationKind::ALL {
+                let mut settings = NotificationSounds::default();
+                settings.set(kind.index(), Choice::Bundled(family));
+                for other in NotificationKind::ALL {
+                    let resolved = resolve_sound(Some(other), &settings, Some(&profile));
+                    if other == kind {
+                        let Sound::File(path) = resolved.native() else {
+                            panic!("{kind:?} should select the {family:?} sound file");
+                        };
+                        assert_eq!(
+                            std::fs::read(path).unwrap(),
+                            kind.bundled_bytes(family).unwrap()
+                        );
+                    } else {
+                        assert!(matches!(resolved.native(), Sound::Desktop));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

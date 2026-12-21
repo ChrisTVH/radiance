@@ -26,6 +26,10 @@ These rules apply throughout the repository.
 - When adding or moving a tool, update the catalog and its callers. Document required host tools and supported targets; do not install missing dependencies automatically. Verify the entry point and check that the repository's directory-level Git allowlists include new scripts, documentation, and intended assets, but not generated scratch files.
 - Keep tracked icons reproducible: change the generator or its inputs, regenerate the corresponding assets, then run that generator with `--check`. Verification must not rewrite assets.
 
+## Desktop control geometry
+
+- Use the shared geometry in `crates/desktop/src/ui/style.rs` for square corners on Radiance controls. Use the shared border or adapt a stock widget style instead of setting the radius locally. Use snapped frames where a thin outline needs to remain sharp in the software renderer. Native window decorations belong to the system.
+
 ## Changes, data, and validation
 
 - Keep changes within scope. A reorganization must not change behavior, public imports, formats, or compatibility with existing data unless the task requires it. Do not add or change external dependencies without authorization.

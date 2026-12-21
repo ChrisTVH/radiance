@@ -8,7 +8,10 @@ use crate::{
     app::Message,
     color,
     profile::formats::Category,
-    ui::picker::{Action, Picker, Problem, display},
+    ui::{
+        picker::{Action, Picker, Problem, Purpose, display},
+        style::control_border,
+    },
 };
 use iced::{
     Border, Element, Length,
@@ -46,6 +49,24 @@ struct FileType {
 impl fmt::Display for FileType {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.label)
+    }
+}
+
+fn picker_title(purpose: Purpose, language: Language) -> &'static str {
+    match purpose {
+        Purpose::NotificationSound(_) => {
+            localized(language, "Choose a WAV sound", "Elegir sonido WAV")
+        }
+        Purpose::Save { .. } => localized(language, "Save download", "Guardar descarga"),
+        _ => localized(language, "Choose folder", "Seleccionar carpeta"),
+    }
+}
+
+fn confirm_label(purpose: Purpose, language: Language) -> &'static str {
+    match purpose {
+        Purpose::NotificationSound(_) => localized(language, "Choose WAV", "Elegir WAV"),
+        Purpose::Save { .. } => localized(language, "Save here", "Guardar aquí"),
+        _ => localized(language, "Choose", "Elegir"),
     }
 }
 
@@ -130,6 +151,10 @@ fn problem_text(problem: Problem, language: Language) -> &'static str {
             "This path contains characters Radiance cannot save.",
             "La ruta contiene caracteres que Radiance no puede guardar.",
         ),
+        Problem::SoundUnavailable => label(
+            "The selected WAV file is no longer available.",
+            "El archivo WAV seleccionado ya no está disponible.",
+        ),
         Problem::Read => label(
             "Could not read this folder.",
             "No se pudo leer esta carpeta.",
@@ -146,11 +171,7 @@ fn msg(action: Action) -> Message {
 }
 
 fn border(rgb: radiance_desktop::theme::Rgb) -> Border {
-    Border {
-        color: color(rgb),
-        width: 1.0,
-        radius: 0.0.into(),
-    }
+    control_border(color(rgb), 1.0)
 }
 
 fn surface(colors: Colors) -> container::Style {

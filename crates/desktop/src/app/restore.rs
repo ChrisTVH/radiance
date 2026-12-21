@@ -222,6 +222,11 @@ impl App {
             proxy_credentials: proxy::ProxySession::default(),
             connection,
             notifications: notifications::State::default(),
+            notification_sounds: profile.as_ref().map_or_else(
+                Default::default,
+                crate::profile::notification_sounds::NotificationSounds::load,
+            ),
+            sound_import: Default::default(),
             tray: tray::State::default(),
             query: String::new(),
             history_scroll_y: Cell::default(),

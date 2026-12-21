@@ -1,8 +1,12 @@
 //! Modal frames and scrollable body or footer layout.
 
-use crate::{app::Message, color, ui::views::flat_scrollbar};
+use crate::{
+    app::Message,
+    color,
+    ui::{style::control_border, views::flat_scrollbar},
+};
 use iced::{
-    Border, Color, Element, Length,
+    Color, Element, Length,
     widget::{column, container, scrollable},
 };
 use radiance_desktop::theme::Colors;
@@ -72,11 +76,7 @@ pub(super) fn modal_panel_with_insets<'a>(
         .max_width(f32::from(width))
         .style(move |_| container::Style {
             background: Some(color(colors.panel).into()),
-            border: Border {
-                color: color(colors.rule),
-                width: 1.0,
-                radius: 0.0.into(),
-            },
+            border: control_border(color(colors.rule), 1.0),
             snap: true,
             ..container::Style::default()
         });
@@ -97,11 +97,7 @@ pub(super) fn picker_modal<'a>(form: Element<'a, Message>, colors: Colors) -> El
         .max_height(640)
         .style(move |_| container::Style {
             background: Some(color(colors.panel).into()),
-            border: Border {
-                color: color(colors.rule),
-                width: 1.0,
-                radius: 0.0.into(),
-            },
+            border: control_border(color(colors.rule), 1.0),
             snap: true,
             ..container::Style::default()
         });

@@ -8,11 +8,12 @@ use crate::{
     app::Message,
     color,
     ui::components::hatched_rule,
+    ui::style::control_border,
     ui::telemetry::LaneSample,
     ui::views::{HEADING, control_style, flat_scrollbar},
 };
 use iced::{
-    Alignment, Border, Color, Element, Length, Pixels,
+    Alignment, Color, Element, Length, Pixels,
     widget::{Button, Space, button, column, container, responsive, row, rule, scrollable, text},
 };
 use radiance_desktop::{
@@ -392,11 +393,7 @@ fn progress_modal<'a>(
         .max_width(680)
         .style(move |_| container::Style {
             background: Some(color(colors.panel).into()),
-            border: Border {
-                color: color(colors.rule),
-                width: 1.0,
-                radius: 0.0.into(),
-            },
+            border: control_border(color(colors.rule), 1.0),
             snap: true,
             ..container::Style::default()
         });

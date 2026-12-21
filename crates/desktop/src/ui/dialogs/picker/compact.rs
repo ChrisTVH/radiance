@@ -1,12 +1,12 @@
 use super::super::picker_icons::Glyph;
 use super::{
-    NAME_FIELD, NEW_FOLDER_FIELD, file_type, localized, msg, problem_text, recent_path, surface,
-    viewport::entries_panel,
+    NAME_FIELD, NEW_FOLDER_FIELD, confirm_label, file_type, localized, msg, picker_title,
+    problem_text, recent_path, surface, viewport::entries_panel,
 };
 use crate::{
     app::Message,
     color,
-    ui::picker::{Action, Layout, Picker, Purpose},
+    ui::picker::{Action, Layout, Picker},
     ui::views::{HEADING, control_style},
 };
 use iced::{
@@ -30,11 +30,7 @@ pub(super) fn view(
     // At the shortest sizes, preserve room for the scrollable entries instead
     // of repeating a title above the already labeled actions.
     if size.height >= 260.0 {
-        let title = if picker.purpose.shows_types() {
-            label("Save download", "Guardar descarga")
-        } else {
-            label("Choose folder", "Seleccionar carpeta")
-        };
+        let title = picker_title(picker.purpose, language);
         contents = iced::widget::column![text(title).font(HEADING).size(22), contents].spacing(4);
     }
 
@@ -174,7 +170,7 @@ fn toolbar(picker: &Picker, language: Language, colors: Colors) -> Element<'stat
         icon(
             Glyph::NewFolder,
             label("New folder", "Nueva carpeta"),
-            picker.ready().then_some(Action::NewFolder),
+            picker.can_create_folder().then_some(Action::NewFolder),
             false,
             colors
         ),
@@ -251,15 +247,12 @@ fn actions(picker: &Picker, language: Language, colors: Colors) -> Element<'stat
         .selection()
         .filter(|entry| entry.directory && picker.ready())
         .map(|entry| msg(Action::Enter(entry.path.clone())));
-    let confirm = match picker.purpose {
-        Purpose::Save { .. } => label("Save here", "Guardar aquí"),
-        _ => label("Choose", "Elegir"),
-    };
+    let confirm = confirm_label(picker.purpose, language);
     row![
         compact_button(label("Open", "Abrir"), colors).on_press_maybe(open),
         compact_button(label("Cancel", "Cancelar"), colors).on_press(Message::CloseAdd),
         compact_button(confirm, colors)
-            .on_press_maybe(picker.ready().then_some(msg(Action::Confirm))),
+            .on_press_maybe(picker.can_confirm().then_some(msg(Action::Confirm))),
     ]
     .width(Length::Fill)
     .spacing(4)
@@ -303,6 +296,7 @@ fn icon(
 mod tests {
     use super::*;
     use crate::ui::picker::Problem;
+    use crate::ui::picker::Purpose;
     use iced::{
         Event, Font, Point, Rectangle, Renderer,
         advanced::{
@@ -351,8 +345,17 @@ mod tests {
         let renderer = renderer();
         let bounds = Rectangle::with_size(SIZE);
         for language in [Language::English, Language::Spanish] {
-            for purpose in [Purpose::Destination, Purpose::Save { start_after: true }] {
+            for purpose in [
+                Purpose::Destination,
+                Purpose::Save { start_after: true },
+                Purpose::NotificationSound(
+                    crate::runtime::notifications::NotificationKind::Completed,
+                ),
+            ] {
                 for editing_folder in [false, true] {
+                    if purpose.chooses_sound() && editing_folder {
+                        continue;
+                    }
                     let mut fixture = Picker::with_test_entries(200);
                     fixture.purpose = purpose;
                     fixture.layout = Layout::List;

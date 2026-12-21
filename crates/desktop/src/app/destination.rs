@@ -136,6 +136,15 @@ impl App {
     }
 
     pub(super) fn open_picker(&mut self, purpose: Purpose) -> Task<Message> {
+        if purpose.chooses_sound()
+            && (self.picker.is_some()
+                || self
+                    .settings
+                    .as_ref()
+                    .is_none_or(|editor| editor.page != SettingsPage::Notifications))
+        {
+            return Task::none();
+        }
         if let Some(draft) = &mut self.draft {
             draft.clipboard_request = None;
             draft.cancel_batch_paste();
@@ -158,7 +167,7 @@ impl App {
             }
         }
         let initial = match purpose {
-            Purpose::Category => None,
+            Purpose::Category | Purpose::NotificationSound(_) => None,
             Purpose::PartialDirectory => values.partial_directory.as_deref(),
             Purpose::Destination | Purpose::Save { .. } => self
                 .draft
@@ -193,6 +202,26 @@ impl App {
             return Task::none();
         }
         let purpose = picker.purpose;
+        if let Purpose::NotificationSound(kind) = purpose {
+            if self
+                .settings
+                .as_ref()
+                .is_none_or(|editor| editor.page != SettingsPage::Notifications)
+            {
+                self.picker = None;
+                return Task::none();
+            }
+            match picker.selected_sound() {
+                Ok(path) => {
+                    self.picker = None;
+                    return self.apply_notification_sound_file(kind, path);
+                }
+                Err(problem) => {
+                    picker.problem = Some(problem);
+                    return Task::none();
+                }
+            }
+        }
         let (mut path, folder) = match picker.result() {
             Ok(result) => result,
             Err(problem) => {
@@ -210,6 +239,9 @@ impl App {
         self.note_folder(folder.clone());
         self.picker = None;
         match purpose {
+            Purpose::NotificationSound(_) => {
+                unreachable!("sound handled before destination resolution")
+            }
             Purpose::PartialDirectory => {
                 if self.download_settings_open() {
                     self.edit_preferences(|prefs, _| {
@@ -313,6 +345,47 @@ pub(super) fn refresh_draft_folder(
 #[cfg(test)]
 mod preview_tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_sound_picker_preserves_the_editor_and_saved_choice() {
+        use crate::{
+            profile::notification_sounds::Choice, runtime::notifications::NotificationKind,
+        };
+
+        let root = std::env::temp_dir().join(format!(
+            "radiance-sound-editor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile = Profile::open(&root).unwrap();
+        let kind = NotificationKind::Completed;
+        let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+        let _ = app.update(Message::Preferences);
+        let _ = app.update(Message::SettingsPage(SettingsPage::Notifications));
+        let _ = app.update(Message::ToggleNotificationSoundEditor(kind));
+        let _ = app.update(Message::ToggleNotificationSoundChoices(kind));
+        // Start the file picker in our fixture, never scan the user's home in a test.
+        let (picker, _scan) = Picker::open(Purpose::NotificationSound(kind), root.clone(), vec![]);
+        app.picker = Some(picker);
+
+        let _ = app.update(Message::CloseAdd);
+        assert!(app.picker.is_none());
+        let editor = app.settings.as_ref().unwrap();
+        assert_eq!(editor.page, SettingsPage::Notifications);
+        assert!(editor.sound_editor.choices_visible(kind));
+        let _ = app.update(Message::SettingsNotificationSound(kind, Choice::Silent));
+        drop(app);
+
+        let mut restored = App::with_profile(Engine::Real, Some(profile));
+        let _ = restored.update(Message::Preferences);
+        let editor = restored.settings.as_ref().unwrap();
+        assert_eq!(editor.notification_sounds.get(kind.index()), Choice::Silent);
+        drop(restored);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn preview_uses_the_matching_probe_and_keeps_submit_authoritative() {

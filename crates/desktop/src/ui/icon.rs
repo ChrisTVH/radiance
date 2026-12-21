@@ -3,10 +3,10 @@ use iced::window::{Icon, icon};
 const SIDE: u32 = 128;
 
 // From the desktop crate, render at 4× then downsample for antialiased alpha edges:
-// magick -background none -density 384 assets/radiance.svg -colorspace sRGB
-// -alpha on -filter Box -resize 128x128 -depth 8 RGBA:assets/radiance.rgba
+// magick -background none -density 384 assets/branding/radiance.svg -colorspace sRGB
+// -alpha on -filter Box -resize 128x128 -depth 8 RGBA:assets/branding/radiance.rgba
 const PIXELS: &[u8; SIDE as usize * SIDE as usize * 4] =
-    include_bytes!("../../assets/radiance.rgba");
+    include_bytes!("../../assets/branding/radiance.rgba");
 
 pub fn app_icon() -> Icon {
     icon::from_rgba(PIXELS.to_vec(), SIDE, SIDE)

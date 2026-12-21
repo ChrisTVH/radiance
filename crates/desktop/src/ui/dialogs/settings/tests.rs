@@ -250,7 +250,7 @@ fn notification_choices_are_independent_and_reflected_when_reopening_settings() 
     let _ = app.update(Message::Preferences);
     let editor = app.settings.as_ref().unwrap();
     assert_eq!(editor.values.notifications, app.preferences.notifications);
-    assert!(!editor.notification_test_failed);
+    assert_eq!(editor.notification_test_feedback, None);
     let _ = app.update(Message::SettingsPage(Page::Notifications));
     let _ = app.update(Message::SettingsNotification(
         NotificationKind::ActionRequired,

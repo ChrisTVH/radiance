@@ -1,10 +1,13 @@
 use crate::{
     app::Message,
     color,
-    ui::views::{HEADING, control_style},
+    ui::{
+        style::control_border,
+        views::{HEADING, control_style},
+    },
 };
 use iced::{
-    Border, Color, Element, Event, Length, Pixels, Rectangle, Renderer, Size, Theme,
+    Color, Element, Event, Length, Pixels, Rectangle, Renderer, Size, Theme,
     advanced::{
         Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer,
         widget::{Operation, Tree, operation::Focusable, tree},
@@ -192,11 +195,7 @@ impl Widget<Message, Theme, Renderer> for FocusButton {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: layout.bounds(),
-                    border: Border {
-                        color: self.outline,
-                        width: 1.0,
-                        ..Border::default()
-                    },
+                    border: control_border(self.outline, 1.0),
                     snap: true,
                     ..renderer::Quad::default()
                 },

@@ -1,8 +1,15 @@
 //! Shared controls and styling for desktop dialogs.
 
-use crate::{app::Message, color, ui::views::control_style};
+use crate::{
+    app::Message,
+    color,
+    ui::{
+        style::{CONTROL_RADIUS, control_border},
+        views::control_style,
+    },
+};
 use iced::{
-    Alignment, Border, Element, Length, Pixels,
+    Alignment, Element, Length, Pixels,
     widget::{Button, Space, button, container, row, text, text_input},
 };
 use radiance_desktop::theme::Colors;
@@ -29,11 +36,7 @@ pub(super) fn checkbox(
     let mark = container(fill)
         .center(CHECKBOX_SIZE)
         .style(move |_| container::Style {
-            border: Border {
-                color: color(colors.action),
-                width: 1.0,
-                radius: 0.0.into(),
-            },
+            border: control_border(color(colors.action), 1.0),
             snap: true,
             ..container::Style::default()
         });
@@ -77,7 +80,7 @@ pub(crate) fn flat_input<'a>(
         .style(move |theme, state| {
             let mut style = text_input::default(theme, state);
             style.background = color(colors.background).into();
-            style.border.radius = 0.0.into();
+            style.border.radius = CONTROL_RADIUS.into();
             style.border.color = color(match state {
                 text_input::Status::Focused { .. } => colors.bar,
                 text_input::Status::Hovered => colors.muted,

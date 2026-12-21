@@ -71,9 +71,7 @@ fn wide<'a>(
             .width(Length::FillPortion(1))
             .height(Length::Fill)
             .style(flat_scrollbar(colors)),
-        scrollable(options)
-            .id(OPTIONS_SCROLL)
-            .spacing(OPTIONS_SCROLL_GAP)
+        options_scroll(options, editor.page)
             .width(Length::FillPortion(2))
             .height(Length::Fill)
             .style(flat_scrollbar(colors)),
@@ -146,12 +144,13 @@ fn compact<'a>(
         content = content.push(text_size_controls(editor, catalog, colors, true));
     }
     content = content.push(
-        scrollable(options_panel(editor, catalog, colors, true, site_rules))
-            .id(OPTIONS_SCROLL)
-            .spacing(OPTIONS_SCROLL_GAP)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(flat_scrollbar(colors)),
+        options_scroll(
+            options_panel(editor, catalog, colors, true, site_rules),
+            editor.page,
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(flat_scrollbar(colors)),
     );
     container(content)
         .padding(8)
@@ -159,6 +158,27 @@ fn compact<'a>(
         .height(Length::Fill)
         .style(flat_panel(colors))
         .into()
+}
+
+fn options_scroll(
+    options: iced::widget::Column<'_, Message>,
+    page: Page,
+) -> iced::widget::Scrollable<'_, Message> {
+    let pane = if page == Page::Notifications {
+        // A rail appearing under an expanded event must not shift its toggle.
+        const RAIL_WIDTH: f32 = 10.0;
+        let rail = scrollable::Scrollbar::new()
+            .width(RAIL_WIDTH)
+            .scroller_width(RAIL_WIDTH);
+        scrollable(container(options).padding(iced::Padding {
+            right: RAIL_WIDTH + OPTIONS_SCROLL_GAP,
+            ..iced::Padding::ZERO
+        }))
+        .direction(scrollable::Direction::Vertical(rail))
+    } else {
+        scrollable(options).spacing(OPTIONS_SCROLL_GAP)
+    };
+    pane.id(OPTIONS_SCROLL)
 }
 
 fn options_panel<'a>(
@@ -175,7 +195,7 @@ fn options_panel<'a>(
         Page::Credentials => {
             super::super::credentials::settings(site_rules.0, site_rules.1, catalog, colors)
         }
-        Page::Notifications => notifications(editor, catalog, colors),
+        Page::Notifications => notifications(editor, catalog, colors, compact),
         Page::Theme => theme(editor, catalog, colors),
         Page::Graphics => graphics(editor, catalog, colors, compact),
         Page::Categories => categories(editor, catalog, colors),

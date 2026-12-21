@@ -83,15 +83,16 @@ def main():
 
     from PIL import Image
 
-    base = Image.frombytes("RGBA", (128, 128), (ASSETS / "radiance.rgba").read_bytes()).resize(
+    base = Image.frombytes("RGBA", (128, 128), (ASSETS / "branding" / "radiance.rgba").read_bytes()).resize(
         (86 * SUPERSAMPLE,) * 2, Image.Resampling.LANCZOS
     )
     data = b"".join(render(base, variant, accent) for variant, accent in VARIANTS)
-    atlas = ASSETS / "notification-badges.rgba"
+    atlas = ASSETS / "notifications" / "notification-badges.rgba"
     if args.check:
-        if atlas.read_bytes() != data:
+        if not atlas.is_file() or atlas.read_bytes() != data:
             parser.exit(1, "The notification icon atlas must be regenerated.\n")
     else:
+        atlas.parent.mkdir(parents=True, exist_ok=True)
         atlas.write_bytes(data)
 
 

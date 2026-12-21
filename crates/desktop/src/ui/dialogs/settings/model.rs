@@ -1,6 +1,6 @@
 use std::{io, time::Instant};
 
-use super::proxy::ProxyDraft;
+use super::{notifications::SoundEditor, proxy::ProxyDraft};
 
 use crate::{
     graphics::Backend,
@@ -8,6 +8,7 @@ use crate::{
         formats::Category,
         preferences::{MAX_QUOTA_HOURS, MAX_QUOTA_MB, MAX_SPEED_LIMIT_KBPS, Preferences},
     },
+    runtime::notifications::PreviewResult,
 };
 use radiance_desktop::i18n::{Catalog, Language};
 
@@ -23,7 +24,12 @@ pub struct Editor {
     pub values: Preferences,
     pub graphics: Backend,
     pub graphics_notice: Option<Instant>,
-    pub notification_test_failed: bool,
+    pub(crate) notification_test_feedback: Option<PreviewResult>,
+    pub(crate) notification_sounds: crate::profile::notification_sounds::NotificationSounds,
+    pub(crate) notification_sounds_available: bool,
+    pub(crate) notification_sound_busy: bool,
+    pub(crate) notification_sound_failed: bool,
+    pub(crate) sound_editor: SoundEditor,
     pub active: Category,
     pub page: Page,
     pub write_error: bool,
@@ -48,7 +54,12 @@ impl Editor {
             values,
             graphics,
             graphics_notice: None,
-            notification_test_failed: false,
+            notification_test_feedback: None,
+            notification_sounds: Default::default(),
+            notification_sounds_available: false,
+            notification_sound_busy: false,
+            notification_sound_failed: false,
+            sound_editor: SoundEditor::default(),
             active,
             page: Page::General,
             write_error: false,

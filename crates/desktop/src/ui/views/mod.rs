@@ -9,6 +9,7 @@ use crate::{
     ui::{
         dialogs,
         presentation::transfer::{progress_snapshot, quota_label},
+        style::{CONTROL_RADIUS, control_border, flat_pick_list},
     },
 };
 use iced::{
@@ -32,13 +33,26 @@ pub const HEADING: Font = Font {
 pub fn view(app: &App) -> Element<'_, Message> {
     let catalog = app.language.catalog();
     let colors = app.appearance.palette();
+    let sound_picker = app
+        .picker
+        .as_ref()
+        .filter(|picker| app.settings.is_some() && picker.purpose.chooses_sound());
     let base = if let Some(editor) = &app.settings {
-        dialogs::settings::view(
+        let settings = dialogs::settings::view(
             editor,
             catalog,
             colors,
             (app.site_rules(), app.site_settings_error()),
-        )
+        );
+        // Preserve the accordion and scroll tree while the WAV picker owns input.
+        let mut layers = stack![dialogs::credentials::background(
+            settings,
+            sound_picker.is_some()
+        )];
+        if let Some(picker) = sound_picker {
+            layers = layers.push(opaque(dialogs::picker::view(picker, app.language, colors)));
+        }
+        layers.into()
     } else {
         download_view(app, catalog, colors)
     };
@@ -65,7 +79,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             )),
         ])
         .into()
-    } else if let Some(picker) = &app.picker {
+    } else if let Some(picker) = app.picker.as_ref().filter(|_| sound_picker.is_none()) {
         stack([
             base,
             opaque(dialogs::picker::view(picker, app.language, colors)),
@@ -227,6 +241,7 @@ fn toolbar_actions(
                 "More"
             })
             .text_size(15)
+            .style(flat_pick_list)
             .padding([2, 5])
             .width(if narrow {
                 Length::FillPortion(1)
@@ -476,6 +491,7 @@ fn compact_filters(
     let [order, direction] = history_sort_controls(app, colors);
     row![
         pick_list(statuses, status, |choice| Message::Filter(choice.0))
+            .style(flat_pick_list)
             .padding([3, 4])
             .handle(iced::widget::pick_list::Handle::Arrow {
                 size: Some(10.0.into())
@@ -483,6 +499,7 @@ fn compact_filters(
             .text_size(13)
             .width(Length::FillPortion(1)),
         pick_list(categories, category, |choice| Message::Category(choice.0))
+            .style(flat_pick_list)
             .padding([3, 4])
             .handle(iced::widget::pick_list::Handle::Arrow {
                 size: Some(10.0.into())
@@ -518,6 +535,7 @@ fn history_sort_controls(app: &App, colors: Colors) -> [Element<'static, Message
     let order = orders.iter().copied().find(|choice| choice.0 == app.sort);
     [
         pick_list(orders, order, |choice| Message::Sort(choice.0))
+            .style(flat_pick_list)
             .padding([3, 4])
             .handle(iced::widget::pick_list::Handle::Arrow {
                 size: Some(10.0.into()),
@@ -563,6 +581,7 @@ pub(crate) fn control_style(
     button::Style {
         text_color: color(text_color),
         background: background.map(|rgb| color(rgb).into()),
+        border: control_border(iced::Color::TRANSPARENT, 0.0),
         snap: true,
         ..button::Style::default()
     }
@@ -580,8 +599,8 @@ pub fn flat_scrollbar(colors: Colors) -> impl Fn(&Theme, scrollable::Status) -> 
     move |theme, status| {
         let mut style = scrollable::default(theme, status);
         for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
-            rail.border.radius = 0.0.into();
-            rail.scroller.border.radius = 0.0.into();
+            rail.border.radius = CONTROL_RADIUS.into();
+            rail.scroller.border.radius = CONTROL_RADIUS.into();
             rail.background = Some(color(colors.background).into());
             let highlighted = matches!(
                 status,
@@ -590,7 +609,7 @@ pub fn flat_scrollbar(colors: Colors) -> impl Fn(&Theme, scrollable::Status) -> 
             rail.scroller.background =
                 color(if highlighted { colors.bar } else { colors.rule }).into();
         }
-        style.auto_scroll.border.radius = 0.0.into();
+        style.auto_scroll.border.radius = CONTROL_RADIUS.into();
         style.auto_scroll.shadow = iced::Shadow::default();
         style
     }

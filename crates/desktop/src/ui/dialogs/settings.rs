@@ -19,8 +19,9 @@ pub use layout::OPTIONS_SCROLL;
 pub(crate) use layout::view;
 pub(crate) use model::Autostart;
 pub use model::{Concurrency, ConnectionField, Editor, Page};
+pub(crate) use notifications::{SOUND_CHOICES, SOUND_EDITOR};
 #[cfg(test)]
 pub(super) use proxy::ProxySlot;
 pub(crate) use proxy::USERNAME_FIELD as PROXY_USERNAME_FIELD;
 pub use proxy::{ProxyAction, ProxyMode};
-pub(crate) use scroll::{PROXY_SECTION, reveal_proxy, reveal_proxy_apply};
+pub(crate) use scroll::{PROXY_SECTION, reveal_form, reveal_proxy, reveal_proxy_apply};

@@ -1,9 +1,9 @@
 use iced::{
-    Font, Pixels,
+    Alignment, Font, Pixels,
     widget::{Text, pick_list, text},
 };
 
-pub(crate) const BYTES: &[u8] = include_bytes!("../../../assets/picker-icons.ttf");
+pub(crate) const BYTES: &[u8] = include_bytes!("../../../assets/file-picker/picker-icons.ttf");
 const FONT: Font = Font::with_name("Radiance Explorer Icons");
 
 #[derive(Clone, Copy)]
@@ -24,6 +24,8 @@ pub(super) enum Glyph {
     Checked,
     Eye,
     Eyelid,
+    DisclosureDown,
+    DisclosureUp,
 }
 
 impl Glyph {
@@ -39,6 +41,21 @@ impl Glyph {
             .line_height(Pixels(size))
             .wrapping(text::Wrapping::None)
     }
+}
+
+/// One fixed slot and one mirrored vector outline for both disclosure states.
+pub(super) fn disclosure(expanded: bool) -> Text<'static> {
+    let glyph = if expanded {
+        Glyph::DisclosureUp
+    } else {
+        Glyph::DisclosureDown
+    };
+    glyph
+        .text(16.0)
+        .width(24)
+        .height(24)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
 }
 
 pub(super) fn handle() -> pick_list::Handle<Font> {
@@ -70,7 +87,7 @@ mod tests {
             .unwrap();
         let offset = u32::from_be_bytes(cmap[8..12].try_into().unwrap()) as usize + 12;
         assert_eq!(u16_at(offset), 4); // BMP segment mapping.
-        assert_eq!(u16_at(offset + 14), Glyph::Eyelid.code() as u16);
+        assert_eq!(u16_at(offset + 14), Glyph::DisclosureUp.code() as u16);
         assert_eq!(u16_at(offset + 20), Glyph::Back.code() as u16);
         assert_eq!(
             BYTES.as_chunks::<4>().0.iter().fold(0u32, |sum, chunk| {
