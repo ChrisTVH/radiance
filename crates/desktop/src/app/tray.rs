@@ -72,6 +72,7 @@ impl App {
             return Task::none();
         };
         self.tray.probes = 0;
+        self.hide_site_password();
         self.notification_focus(false);
         // A Wayland surface cannot be hidden with set_visible(false). Keep the
         // app alive in the daemon and recreate the surface on activation.
@@ -134,6 +135,7 @@ impl App {
                 self.tray.probes = 0;
             }
             window::Event::Unfocused => {
+                self.hide_site_password();
                 self.notification_focus(false);
                 if self.tray_available() {
                     self.tray.probes = 4;

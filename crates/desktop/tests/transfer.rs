@@ -540,3 +540,74 @@ fn overlapping_recurring_transfers_publish_both_files() {
         [root.0.join("report (2).zip"), root.0.join("report.zip")]
     );
 }
+
+#[test]
+fn credential_retry_waits_for_get_before_creating_the_partial() {
+    use radiance_http::{BasicChallenge, SiteCredentials};
+    use std::io::{BufRead, BufReader};
+
+    let root = Scratch::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/report", listener.local_addr().unwrap());
+    let target = root.0.join("report.txt");
+    // A public local origin proves access but exercises no credential send.
+    let candidate = SiteCredentials::new(
+        BasicChallenge::from_https_request("https://example.test/report", "fixture").unwrap(),
+        "fixture".into(),
+        "local".into(),
+    )
+    .unwrap()
+    .for_attempt();
+    let options = TransferOptions {
+        credentials: Some(candidate.clone()),
+        ..TransferOptions::default()
+    };
+    let path = root.0.clone();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("test listener: {e}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut first = String::new();
+        stream.read_line(&mut first).unwrap();
+        assert!(first.starts_with("GET /report HTTP/"));
+        loop {
+            let mut header = String::new();
+            assert_ne!(stream.read_line(&mut header).unwrap(), 0);
+            if header == "\r\n" {
+                break;
+            }
+            assert!(!header.to_ascii_lowercase().starts_with("authorization:"));
+        }
+        assert!(fs::read_dir(path).unwrap().next().is_none());
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
+            .unwrap();
+    });
+    let destination = resolve_destination(&url, target.to_str().unwrap()).unwrap();
+    let (_, result) = download_with_options(
+        &url,
+        destination,
+        None,
+        &AtomicBool::new(false),
+        &options,
+        |_| {},
+    );
+    server.join().unwrap();
+    assert_eq!(result.unwrap(), 3);
+    assert_eq!(fs::read(target).unwrap(), b"abc");
+    assert!(candidate.has_download_access());
+    assert!(!candidate.was_accepted());
+}

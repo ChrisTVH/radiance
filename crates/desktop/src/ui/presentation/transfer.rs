@@ -91,19 +91,28 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
             .display_received(progress.received(), state == State::Downloading)
     };
     let checking = app.verifying_replacement(id);
+    let credentials = app.site_credential_status(id);
     let mode = match state {
+        _ if credentials == Some(crate::app::SiteCredentialStatus::Checking) => Mode::Waiting,
+        _ if credentials.is_some() => Mode::Stopped,
         State::Downloading if !checking && entry.telemetry.connections > 0 => Mode::Receiving,
         State::Downloading | State::WaitingToRetry | State::Pending => Mode::Waiting,
         State::Completed => Mode::Completed,
         _ => Mode::Stopped,
     };
-    let (speed, remaining) = transfer_estimates(app, entry, std::time::Instant::now());
+    let (speed, remaining) = if credentials.is_some() {
+        (None, None)
+    } else {
+        transfer_estimates(app, entry, std::time::Instant::now())
+    };
     let status = if app.cancel_in_progress(id) {
         if app.language == Language::Spanish {
             "Deteniendo para eliminar…"
         } else {
             "Stopping to delete…"
         }
+    } else if let Some(credentials) = credentials {
+        credentials.label(app.language)
     } else if checking {
         if app.language == Language::Spanish {
             "Comprobando la fuente…"
@@ -119,7 +128,11 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
     } else {
         status_label(state, app.language.catalog())
     };
-    let connections = entry.telemetry.display_connections();
+    let connections = if credentials.is_some() {
+        0
+    } else {
+        entry.telemetry.display_connections()
+    };
     let transfer_diagnostic = entry.telemetry.diagnostic.filter(|diagnostic| {
         *diagnostic != Diagnostic::QuotaWarning || app.quota_warning_applies()
     });

@@ -151,19 +151,23 @@ fn search_and_sort<'a>(
 
 fn scheduled_labels(app: &App, job: &Scheduled) -> RowLabels {
     let language = app.language;
-    let status = match (
-        language,
-        app.schedule_running.contains(&DownloadId(job.id)),
-        job.launched,
-    ) {
-        (Language::Spanish, true, _) => "Iniciando",
-        (Language::English, true, _) => "Starting",
-        (Language::Spanish, false, true) => "Requiere intervención",
-        (Language::English, false, true) => "Needs attention",
-        (Language::Spanish, false, false) if job.when == 0 => "En cola",
-        (Language::English, false, false) if job.when == 0 => "Queued",
-        (Language::Spanish, false, false) => "Programada",
-        (Language::English, false, false) => "Scheduled",
+    let status = if let Some(credentials) = app.site_credential_status(DownloadId(job.id)) {
+        credentials.label(language)
+    } else {
+        match (
+            language,
+            app.schedule_running.contains(&DownloadId(job.id)),
+            job.launched,
+        ) {
+            (Language::Spanish, true, _) => "Iniciando",
+            (Language::English, true, _) => "Starting",
+            (Language::Spanish, false, true) => "Requiere intervención",
+            (Language::English, false, true) => "Needs attention",
+            (Language::Spanish, false, false) if job.when == 0 => "En cola",
+            (Language::English, false, false) if job.when == 0 => "Queued",
+            (Language::Spanish, false, false) => "Programada",
+            (Language::English, false, false) => "Scheduled",
+        }
     };
     let category = language.catalog().categories[app.scheduled_category(job).index() + 1];
     let description = if job.description.is_empty() {
@@ -222,7 +226,13 @@ fn history_viewport<'a>(
         .width(Length::Fill)
         .padding(0)
         .style(move |_, state| history_row_style(colors, state, false))
-        .on_press_maybe((!app.has_modal()).then_some(Message::ShowScheduled));
+        .on_press_maybe((!app.has_modal()).then_some(
+            if app.waiting_site_credentials(DownloadId(job.id)) {
+                Message::OpenSiteCredentials(DownloadId(job.id))
+            } else {
+                Message::ShowScheduled
+            },
+        ));
         rows = rows.push(RowKey::Scheduled(job.id), column![row, line(colors)]);
     }
     let now = Instant::now();
@@ -237,12 +247,21 @@ fn history_viewport<'a>(
         let selected = app.selected == Some(id);
         let cached = labels.rows.entry(id).or_default();
         cached.generation = generation;
-        let values = cached.labels(app, entry, now);
+        let mut values = cached.labels(app, entry, now);
+        let waiting = app.waiting_site_credentials(id);
+        if let Some(credentials) = app.site_credential_status(id) {
+            values[3] = Arc::from(credentials.label(app.language));
+            values[4] = Arc::from("—");
+        }
         let row = button(table_row(values, narrow, app.preferences.history_layout))
             .width(Length::Fill)
             .padding(0)
             .style(move |_, state| history_row_style(colors, state, selected))
-            .on_press_maybe((!app.has_modal()).then_some(Message::Select(id)));
+            .on_press_maybe((!app.has_modal()).then_some(if waiting {
+                Message::OpenSiteCredentials(id)
+            } else {
+                Message::Select(id)
+            }));
         rows = rows.push(RowKey::Entry(id), column![row, line(colors)]);
     }
     labels.rows.retain(|_, row| row.generation == generation);

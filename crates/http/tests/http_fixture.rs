@@ -449,3 +449,16 @@ fn filename_probe_keeps_head_and_uses_only_the_final_origin_hint() {
     );
     server.join().unwrap();
 }
+
+#[test]
+fn plain_http_basic_and_non_origin_auth_statuses_do_not_request_site_credentials() {
+    for (reply, status) in [
+        (&b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=Library\r\nContent-Length: 0\r\n\r\n"[..], 401),
+        (&b"HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Basic realm=Library\r\nContent-Length: 0\r\n\r\n"[..], 403),
+        (&b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=Library\r\nContent-Length: 0\r\n\r\n"[..], 407),
+    ] {
+        let (url, server) = origin(reply);
+        assert_eq!(get(&url).unwrap_err(), Error::UnexpectedStatus(status));
+        server.join().unwrap();
+    }
+}

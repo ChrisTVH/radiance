@@ -23,6 +23,24 @@ static NEXT_CLIPBOARD_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub enum Message {
+    OpenSiteCredentials(DownloadId),
+    SiteUsernameChanged(String),
+    SitePasswordChanged(String),
+    SiteRememberChanged(bool),
+    SiteRememberSessionChanged(bool),
+    ToggleSitePassword,
+    SiteFocusPassword,
+    SiteFieldPressed {
+        password: bool,
+    },
+    SubmitSiteCredentials,
+    CloseSiteCredentials,
+    ForgetSiteCredentials(String),
+    UseSavedSiteCredentials,
+    SitePasswordLoaded(u64, Option<String>),
+    SitePasswordStored(crate::profile::site_rules::SiteRule, bool),
+    SitePasswordErased(bool),
+    SiteForgetFinished(String, bool),
     ShowAdd,
     ToggleSchedule,
     ToggleBatch,
@@ -133,6 +151,22 @@ impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Never include form values, which may contain signed download URLs.
         f.write_str(match self {
+            Self::OpenSiteCredentials(_) => "OpenSiteCredentials",
+            Self::SiteUsernameChanged(_) => "SiteUsernameChanged",
+            Self::SitePasswordChanged(_) => "SitePasswordChanged",
+            Self::SiteRememberChanged(_) => "SiteRememberChanged",
+            Self::SiteRememberSessionChanged(_) => "SiteRememberSessionChanged",
+            Self::ToggleSitePassword => "ToggleSitePassword",
+            Self::SiteFocusPassword => "SiteFocusPassword",
+            Self::SiteFieldPressed { .. } => "SiteFieldPressed",
+            Self::SubmitSiteCredentials => "SubmitSiteCredentials",
+            Self::CloseSiteCredentials => "CloseSiteCredentials",
+            Self::ForgetSiteCredentials(_) => "ForgetSiteCredentials",
+            Self::UseSavedSiteCredentials => "UseSavedSiteCredentials",
+            Self::SitePasswordLoaded(..) => "SitePasswordLoaded",
+            Self::SitePasswordStored(..) => "SitePasswordStored",
+            Self::SitePasswordErased(_) => "SitePasswordErased",
+            Self::SiteForgetFinished(..) => "SiteForgetFinished",
             Self::ShowAdd => "ShowAdd",
             Self::ToggleSchedule => "ToggleSchedule",
             Self::ToggleBatch => "ToggleBatch",
@@ -266,6 +300,51 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::OpenSiteCredentials(id) => return self.open_site_credentials(id),
+            Message::SiteUsernameChanged(username) => {
+                if username.len() <= 512 {
+                    self.edit_site_credentials(|prompt| prompt.username = username);
+                }
+            }
+            Message::SitePasswordChanged(password) => {
+                if password.len() <= 4096 {
+                    self.edit_site_credentials(|prompt| prompt.password = password);
+                }
+            }
+            Message::SiteRememberChanged(remember) => {
+                self.edit_site_credentials(|prompt| prompt.remember = remember);
+            }
+            Message::SiteRememberSessionChanged(remember) => {
+                self.edit_site_credentials(|prompt| prompt.remember_session = remember);
+            }
+            Message::ToggleSitePassword => self.toggle_site_password(),
+            Message::SiteFocusPassword => {
+                return iced::widget::operation::focus(
+                    crate::ui::dialogs::credentials::PASSWORD_FIELD,
+                );
+            }
+            Message::SiteFieldPressed { password } => {
+                if self.site_prompt.is_some() {
+                    return iced::advanced::widget::operate(
+                        crate::ui::dialogs::credentials::clear_other_field(password),
+                    )
+                    .discard();
+                }
+            }
+            Message::SubmitSiteCredentials => return self.submit_site_credentials(),
+            Message::CloseSiteCredentials => {
+                self.close_site_credentials();
+            }
+            Message::ForgetSiteCredentials(id) => return self.forget_site_credentials(id),
+            Message::UseSavedSiteCredentials => return self.use_saved_site_credentials(),
+            Message::SitePasswordLoaded(token, password) => {
+                return self.site_password_loaded(token, password);
+            }
+            Message::SitePasswordStored(rule, saved) => {
+                return self.site_password_stored(rule, saved);
+            }
+            Message::SitePasswordErased(erased) => self.site_auth.settings_error |= !erased,
+            Message::SiteForgetFinished(id, erased) => self.site_forget_finished(id, erased),
             Message::ToggleSchedule => return self.toggle_schedule(),
             Message::ToggleBatch => return self.toggle_batch(),
             Message::BatchChanged(value) => self.change_batch_input(value),
@@ -300,10 +379,25 @@ impl App {
                 self.showing_scheduled = false;
                 self.schedule_write_error = false;
             }
-            Message::CancelScheduled(id) => return self.change_scheduled(id, false),
-            Message::RetryScheduled(id) => return self.change_scheduled(id, true),
+            Message::CancelScheduled(id) => {
+                let task = self.change_scheduled(id, false);
+                let id = DownloadId(id);
+                if !self.schedule_queue.iter().any(|job| job.id == id.0) {
+                    return Task::batch([task, self.remove_parked_site_download(id)]);
+                }
+                return task;
+            }
+            Message::RetryScheduled(id) => {
+                if self.waiting_site_credentials(DownloadId(id)) {
+                    return self.open_site_credentials(DownloadId(id));
+                }
+                return self.change_scheduled(id, true);
+            }
             Message::ScheduleTick => {
-                return self.run_scheduled_due_at(super::scheduled::now_seconds());
+                return Task::batch([
+                    self.try_ready_site_credentials(),
+                    self.run_scheduled_due_at(super::scheduled::now_seconds()),
+                ]);
             }
             Message::CopyOriginalLink => return self.copy_original_link(),
             Message::RedownloadMissing => return self.redownload_missing(),
@@ -352,6 +446,9 @@ impl App {
             }
             Message::ShowAdd => {}
             Message::CloseAdd => {
+                if self.close_site_credentials() {
+                    return Task::none();
+                }
                 if self.schedule_editor.is_some() {
                     return self.close_schedule_editor();
                 }
@@ -397,7 +494,8 @@ impl App {
                 if self.draft.is_some()
                     || self.showing_scheduled
                     || self.settings.is_some()
-                    || self.replacement.is_some() =>
+                    || self.replacement.is_some()
+                    || self.site_prompt.is_some() =>
             {
                 return if previous {
                     iced::widget::operation::focus_previous()
@@ -726,7 +824,11 @@ impl App {
             Message::Transfer(id, attempt, notice) => {
                 let old_next_id = self.next_id;
                 let transfer = self.on_transfer(id, attempt, notice);
-                return Task::batch([transfer, self.after_transfer_batch(old_next_id)]);
+                return Task::batch([
+                    transfer,
+                    self.after_transfer_batch(old_next_id),
+                    self.try_ready_site_credentials(),
+                ]);
             }
             Message::TransferBatch(id, attempt, notices) => {
                 let old_next_id = self.next_id;
@@ -735,6 +837,7 @@ impl App {
                     .map(|notice| self.on_transfer(id, attempt, notice))
                     .collect();
                 tasks.push(self.after_transfer_batch(old_next_id));
+                tasks.push(self.try_ready_site_credentials());
                 return Task::batch(tasks);
             }
 
@@ -831,6 +934,13 @@ impl App {
             Message::OfferReplacement => {}
             Message::SubmitReplacement => return self.submit_replacement(),
             Message::Pause if self.can_pause() => return self.request_stop(PauseReason::User),
+            Message::Resume
+                if self
+                    .selected
+                    .is_some_and(|id| self.waiting_site_credentials(id)) =>
+            {
+                return self.open_site_credentials(self.selected.unwrap());
+            }
             Message::Resume if self.can_resume() => {
                 if let Some(id) = self.selected {
                     self.retries.remove(&id);

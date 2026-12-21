@@ -157,10 +157,11 @@ pub(crate) fn copy_eligible(
     // Share one connection pool across the probe and all workers. Building a
     // blocking HTTP client per lane starts redundant runtimes even for an
     // origin that ultimately supports only the original stream.
-    let client = match RangeClient::with_user_agent(&options.user_agent) {
-        Ok(client) => client,
-        Err(_) => return copy_checkpointed(initial, part, stop, options, notify),
-    };
+    let client =
+        match RangeClient::with_credentials(&options.user_agent, options.credentials.as_ref()) {
+            Ok(client) => client,
+            Err(_) => return copy_checkpointed(initial, part, stop, options, notify),
+        };
 
     notify(TransferUpdate::Progress {
         received: start,
@@ -402,13 +403,14 @@ fn probe_can_fall_back(error: &io::Error, stop: &AtomicBool) -> bool {
 fn priority(error: &io::Error) -> u8 {
     if is_quota_error(error) {
         // This is a user constraint, not a remote failure eligible for retry.
-        return 4;
+        return 5;
     }
     // A throttle or explicit denial in any parallel response must override a
     // simultaneous connection error that would otherwise trigger an auto-retry.
     match http_error(error) {
-        Some(HttpError::RetryLater(_)) => 3,
-        Some(HttpError::UnexpectedStatus(401 | 403 | 404 | 410)) => 2,
+        Some(HttpError::RetryLater(_)) => 4,
+        Some(HttpError::BasicAuthenticationRequired(_)) => 3,
+        Some(HttpError::UnexpectedStatus(401 | 403 | 404 | 407 | 410)) => 2,
         _ => 1,
     }
 }

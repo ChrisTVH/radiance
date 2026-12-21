@@ -2,7 +2,7 @@ use reqwest::Url;
 
 use crate::error::Error;
 
-const MAX_REDIRECTS: usize = 8;
+pub(crate) const MAX_REDIRECTS: usize = 8;
 /// Maximum source URL size accepted for transfers and private recovery records.
 const MAX_SOURCE_BYTES: usize = 64 * 1024;
 

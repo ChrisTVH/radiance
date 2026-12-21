@@ -8,6 +8,77 @@ impl App {
         attempt: AttemptId,
         notice: Notice,
     ) -> Task<Message> {
+        let current_site_attempt = self.using_site_credentials(id)
+            && self.entries.iter().any(|entry| {
+                entry.transfer.id() == id && entry.transfer.active_attempt() == Some(attempt)
+            });
+        let faulted = self.faulted_workers.contains(&id);
+        let valid_attempt = current_site_attempt && !faulted;
+        let checking = current_site_attempt
+            && !self.requested_stop.contains_key(&id)
+            && self.site_check_needs_access(id);
+        if checking {
+            let failure = match &notice {
+                Notice::QuotaReached => Some(SiteCredentialError::Capacity),
+                Notice::Paused | Notice::Event(Event::Failed { .. }) => {
+                    Some(SiteCredentialError::VerificationFailed)
+                }
+                Notice::BasicAuthenticationRequired(_) | Notice::Event(Event::Published(_))
+                    if faulted =>
+                {
+                    Some(SiteCredentialError::VerificationFailed)
+                }
+                Notice::Event(Event::Interrupted(_))
+                    if faulted
+                        || self.retries.get(&id).copied().unwrap_or(0) >= MAX_AUTO_RETRIES =>
+                {
+                    Some(SiteCredentialError::VerificationFailed)
+                }
+                _ => None,
+            };
+            if let Some(failure) = failure {
+                return self.fail_site_verification(id, attempt, failure);
+            }
+        }
+        let authenticated = valid_attempt
+            && !self.requested_stop.contains_key(&id)
+            && matches!(&notice, Notice::SiteCredentialsVerified);
+        if authenticated
+            || (checking && !faulted && matches!(&notice, Notice::SiteDownloadAccessGranted))
+        {
+            self.confirm_site_access(id, attempt);
+        }
+        let remember = if authenticated {
+            self.site_credential_accepted(id)
+        } else {
+            Task::none()
+        };
+        let published = checking && matches!(&notice, Notice::Event(Event::Published(_)));
+        let update = self.apply_transfer_notice(id, attempt, notice);
+        let state = valid_attempt
+            .then(|| {
+                self.entries
+                    .iter()
+                    .find(|entry| entry.transfer.id() == id)
+                    .map(|entry| entry.transfer.state())
+            })
+            .flatten();
+        if published && state == Some(State::Completed) {
+            // A fully recovered local file can publish without another GET.
+            self.confirm_site_access(id, attempt);
+        }
+        if valid_attempt && !matches!(state, Some(State::Downloading | State::WaitingToRetry)) {
+            self.clear_active_site_credentials(id);
+        }
+        Task::batch([update, remember])
+    }
+
+    fn apply_transfer_notice(
+        &mut self,
+        id: DownloadId,
+        attempt: AttemptId,
+        notice: Notice,
+    ) -> Task<Message> {
         // A protocol-state mismatch requests cancellation. Keep the worker and
         // slot until its terminal notice confirms no more writes can occur.
         let notice = if self.faulted_workers.contains(&id)
@@ -17,6 +88,7 @@ impl App {
             match notice {
                 Notice::Paused
                 | Notice::QuotaReached
+                | Notice::BasicAuthenticationRequired(_)
                 | Notice::Event(
                     Event::Interrupted(_) | Event::Failed { .. } | Event::Published(_),
                 ) => {
@@ -31,6 +103,12 @@ impl App {
         } else {
             notice
         };
+        let notice = match notice {
+            Notice::BasicAuthenticationRequired(challenge) => {
+                return self.park_site_credentials(id, attempt, challenge);
+            }
+            notice => notice,
+        };
         let show_quota_warning =
             matches!(notice, Notice::QuotaWarning) && self.quota_warning_applies();
         let awaiting_source = self.awaiting_source(id);
@@ -42,6 +120,8 @@ impl App {
             };
             let diagnostic = entry.telemetry.diagnostic;
             if source_accepted(&notice)
+                && (!self.site_check_needs_access(id)
+                    || matches!(notice, Notice::Event(Event::Published(_))))
                 && !matches!(
                     notice,
                     Notice::DurableOffset { .. } | Notice::Event(Event::Progress { .. })
@@ -98,6 +178,8 @@ impl App {
         }
         let now = SystemTime::now();
         match notice {
+            Notice::SiteCredentialsVerified | Notice::SiteDownloadAccessGranted => {}
+            Notice::BasicAuthenticationRequired(_) => unreachable!("challenge handled above"),
             Notice::Destination(path) => {
                 entry.name = filename(&path);
                 entry.category = entry
@@ -135,7 +217,7 @@ impl App {
                 }
                 entry.telemetry.checkpoint = Some(received);
                 entry.telemetry.sample(Instant::now(), received);
-                if awaiting_source && received > 0 {
+                if awaiting_source && received > 0 && !self.site_check_needs_access(id) {
                     self.accept_initial_source(id);
                     self.notify_background(NotificationKind::Started);
                 }
@@ -324,7 +406,7 @@ impl App {
                 if entry.telemetry.network_received.is_none() {
                     entry.telemetry.sample(Instant::now(), received);
                 }
-                if awaiting_source && received > 0 {
+                if awaiting_source && received > 0 && !self.site_check_needs_access(id) {
                     self.accept_initial_source(id);
                     self.notify_background(NotificationKind::Started);
                 }

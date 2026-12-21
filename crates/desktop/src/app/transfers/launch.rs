@@ -33,7 +33,11 @@ impl App {
             preserve_remote_modified: self.preferences.preserve_remote_modified,
             user_agent: radiance_http::UserAgent::parse(&self.preferences.user_agent)
                 .unwrap_or_default(),
+            credentials: self.site_transfer_credentials(id, &request),
         };
+        if options.credentials.is_some() {
+            self.track_site_attempt(id, attempt);
+        }
         let stop: Arc<AtomicBool> = Arc::default();
         self.requested_stop.remove(&id);
         if matches!(&request, Request::Resume(_) | Request::Replace { .. }) {
@@ -111,6 +115,7 @@ impl App {
                         notice,
                         Notice::QuotaReached
                             | Notice::Paused
+                            | Notice::BasicAuthenticationRequired(_)
                             | Notice::Event(
                                 Event::Published(_) | Event::Failed { .. } | Event::Interrupted(_)
                             )

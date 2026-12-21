@@ -9,7 +9,9 @@ mod restore;
 pub(crate) mod schedule_time;
 mod scheduled;
 mod settings;
+mod site_auth;
 pub(crate) use scheduled::ScheduledIssue;
+pub(crate) use site_auth::{SiteCredentialError, SiteCredentialPrompt, SiteCredentialStatus};
 mod source_actions;
 #[cfg(test)]
 mod tests;
@@ -249,6 +251,8 @@ pub struct App {
     retry_request: HashMap<DownloadId, Request>,
     retry_at: HashMap<DownloadId, Instant>,
     pending_source: HashMap<DownloadId, PendingSource>,
+    site_auth: site_auth::SiteAuth,
+    pub(crate) site_prompt: Option<site_auth::SiteCredentialPrompt>,
     requested_stop: HashMap<DownloadId, PauseReason>,
     replacement_attempt: HashMap<DownloadId, String>,
     resuming_attempt: HashSet<DownloadId>,
@@ -273,6 +277,7 @@ impl App {
             || self.showing_scheduled
             || self.showing_properties
             || self.settings.is_some()
+            || self.site_prompt.is_some()
             || self.picker.is_some()
             || self.delete_prompt.is_some()
             || self.replacement.is_some()
@@ -310,7 +315,12 @@ impl App {
     }
 
     fn matches_history(&self, entry: &Entry, query: &str) -> bool {
-        !self.awaiting_source(entry.transfer.id())
+        (!self.awaiting_source(entry.transfer.id())
+            || (self.site_credential_status(entry.transfer.id()).is_some()
+                && !self
+                    .schedule_queue
+                    .iter()
+                    .any(|job| job.id == entry.transfer.id().0)))
             && self.filter.matches(entry.transfer.state())
             && self
                 .category
@@ -350,7 +360,8 @@ impl App {
         !self.other_modal()
             && (self.showing_progress.is_none() || self.showing_progress == self.selected)
             && self.selected_entry().is_some_and(|entry| {
-                !self.awaiting_source(entry.transfer.id())
+                (!self.awaiting_source(entry.transfer.id())
+                    || self.waiting_site_credentials(entry.transfer.id()))
                     && !self.completed_destination_is_superseded(entry)
             })
     }

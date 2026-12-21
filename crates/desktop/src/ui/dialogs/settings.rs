@@ -131,6 +131,7 @@ pub enum Page {
     General,
     Downloads,
     Connection,
+    Credentials,
     Notifications,
     Theme,
     Graphics,
@@ -138,10 +139,11 @@ pub enum Page {
 }
 
 impl Page {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::General,
         Self::Downloads,
         Self::Connection,
+        Self::Credentials,
         Self::Notifications,
         Self::Theme,
         Self::Graphics,
@@ -153,6 +155,10 @@ impl Page {
             Self::General => catalog.settings_general,
             Self::Downloads => catalog.settings_downloads,
             Self::Connection => catalog.settings_connection,
+            Self::Credentials if std::ptr::eq(catalog, Language::Spanish.catalog()) => {
+                "Credenciales"
+            }
+            Self::Credentials => "Credentials",
             Self::Notifications => catalog.settings_notifications,
             Self::Theme => catalog.theme,
             Self::Graphics => catalog.settings_graphics,
@@ -161,22 +167,28 @@ impl Page {
     }
 }
 
-pub fn view<'a>(
+pub(crate) fn view<'a>(
     editor: &'a Editor,
     catalog: &'static Catalog,
     colors: Colors,
+    site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
 ) -> Element<'a, Message> {
     responsive(move |size| {
         if size.width < 620.0 || size.height < 400.0 {
-            compact(editor, catalog, colors)
+            compact(editor, catalog, colors, site_rules)
         } else {
-            wide(editor, catalog, colors)
+            wide(editor, catalog, colors, site_rules)
         }
     })
     .into()
 }
 
-fn wide<'a>(editor: &'a Editor, catalog: &'static Catalog, colors: Colors) -> Element<'a, Message> {
+fn wide<'a>(
+    editor: &'a Editor,
+    catalog: &'static Catalog,
+    colors: Colors,
+    site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
+) -> Element<'a, Message> {
     let mut navigation = column![hatched_rule(colors)].spacing(2);
     for page in Page::ALL {
         navigation = navigation.push(focusable_button(
@@ -185,7 +197,7 @@ fn wide<'a>(editor: &'a Editor, catalog: &'static Catalog, colors: Colors) -> El
             colors,
         ));
     }
-    let options = options_panel(editor, catalog, colors, false);
+    let options = options_panel(editor, catalog, colors, false, site_rules);
     let body = row![
         scrollable(navigation)
             .width(Length::FillPortion(1))
@@ -236,6 +248,7 @@ fn compact<'a>(
     editor: &'a Editor,
     catalog: &'static Catalog,
     colors: Colors,
+    site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
 ) -> Element<'a, Message> {
     let current = Page::ALL
         .iter()
@@ -264,7 +277,7 @@ fn compact<'a>(
         content = content.push(text_size_controls(editor, catalog, colors, true));
     }
     content = content.push(
-        scrollable(options_panel(editor, catalog, colors, true))
+        scrollable(options_panel(editor, catalog, colors, true, site_rules))
             .id(OPTIONS_SCROLL)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -283,11 +296,15 @@ fn options_panel<'a>(
     catalog: &'static Catalog,
     colors: Colors,
     compact: bool,
+    site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
 ) -> iced::widget::Column<'a, Message> {
     let selected = match editor.page {
         Page::General => general(editor, catalog, colors),
         Page::Downloads => downloads(editor, catalog, colors),
         Page::Connection => connection(editor, catalog, colors),
+        Page::Credentials => {
+            super::credentials::settings(site_rules.0, site_rules.1, catalog, colors)
+        }
         Page::Notifications => notifications(editor, catalog, colors),
         Page::Theme => theme(editor, catalog, colors),
         Page::Graphics => graphics(editor, catalog, colors, compact),
@@ -347,7 +364,7 @@ fn step_button(
     )
 }
 
-fn focusable_button(
+pub(super) fn focusable_button(
     child: Button<'static, Message>,
     action: Option<Message>,
     colors: Colors,
@@ -1211,7 +1228,12 @@ mod tests {
                     Category::Document,
                 );
                 editor.page = Page::Graphics;
-                let mut view = view(&editor, language.catalog(), *Appearance::Dark.colors());
+                let mut view = view(
+                    &editor,
+                    language.catalog(),
+                    *Appearance::Dark.colors(),
+                    (&[], false),
+                );
                 let mut tree = Tree::new(view.as_widget());
                 let widget = view.as_widget_mut();
                 let node =
@@ -1403,7 +1425,7 @@ mod tests {
                 );
                 editor.graphics_notice = (page == Page::Graphics).then(Instant::now);
                 editor.page = page;
-                let mut element = view(&editor, Language::Spanish.catalog(), colors);
+                let mut element = view(&editor, Language::Spanish.catalog(), colors, (&[], false));
                 let widget = element.as_widget_mut();
                 let mut tree = Tree::new(&*widget);
                 let node = widget.layout(

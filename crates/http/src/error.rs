@@ -2,7 +2,9 @@ use std::{error::Error as StdError, fmt, io};
 
 use reqwest::{blocking::Response as HttpResponse, header};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+use crate::auth::{self, BasicChallenge};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidUrl,
     ClientSetup,
@@ -11,6 +13,7 @@ pub enum Error {
     RetryLater(u16),
     TimedOut,
     UnexpectedStatus(u16),
+    BasicAuthenticationRequired(BasicChallenge),
     UnsupportedEncoding,
     InvalidFraming,
     RepresentationChanged,
@@ -26,6 +29,9 @@ impl fmt::Display for Error {
             Self::RetryLater(status) => write!(f, "HTTP server asked to retry later ({status})"),
             Self::TimedOut => f.write_str("HTTP operation timed out"),
             Self::UnexpectedStatus(status) => write!(f, "unexpected HTTP status {status}"),
+            Self::BasicAuthenticationRequired(_) => {
+                f.write_str("site requests Basic authentication")
+            }
             Self::UnsupportedEncoding => f.write_str("unexpected response content encoding"),
             Self::InvalidFraming => f.write_str("invalid or ambiguous HTTP message framing"),
             Self::RepresentationChanged => f.write_str("HTTP representation changed"),
@@ -37,6 +43,9 @@ impl std::error::Error for Error {}
 
 pub(crate) fn response_status(response: &HttpResponse) -> Error {
     let status = response.status().as_u16();
+    if let Some(challenge) = auth::challenge(response) {
+        return Error::BasicAuthenticationRequired(challenge);
+    }
     // The desktop retry schedule does not interpret Retry-After. Do not retry
     // automatically when throttled or when the service asks us to wait.
     if status == 429 || (status == 503 && response.headers().contains_key(header::RETRY_AFTER)) {

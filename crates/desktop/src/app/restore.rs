@@ -180,6 +180,7 @@ impl App {
                 }
             }
         }
+        let site_auth = Self::load_site_auth(profile.as_ref());
         Self {
             engine,
             graphics: crate::graphics::Backend::Software,
@@ -230,6 +231,8 @@ impl App {
             retry_request: HashMap::new(),
             retry_at: HashMap::new(),
             pending_source: HashMap::new(),
+            site_auth,
+            site_prompt: None,
             requested_stop: HashMap::new(),
             replacement_attempt: HashMap::new(),
             resuming_attempt: HashSet::new(),

@@ -53,14 +53,29 @@ pub enum Notice {
     Recoverable,
     Connections(u8),
     ConnectionProgress(ConnectionProgress),
-    NetworkProgress { received: u64, sampled_at: Instant },
+    NetworkProgress {
+        received: u64,
+        sampled_at: Instant,
+    },
     VerifiedNewLink,
-    VerifyingPrefix { matched: u64, total: u64 },
+    VerifyingPrefix {
+        matched: u64,
+        total: u64,
+    },
     Restarted,
-    DurableOffset { received: u64, total: u64 },
+    DurableOffset {
+        received: u64,
+        total: u64,
+    },
     Checkpoint(u64),
     Diagnostic(Diagnostic),
     RetainedPartial(PathBuf),
+    /// Terminal: retry requires an explicit, scoped credential decision.
+    BasicAuthenticationRequired(radiance_http::BasicChallenge),
+    /// Evidence that the exact candidate was used and accepted over HTTPS.
+    SiteCredentialsVerified,
+    /// A validated file response was received, without proof of login.
+    SiteDownloadAccessGranted,
     Paused,
     QuotaWarning,
     QuotaReached,
@@ -134,6 +149,20 @@ fn is_visual_sample(notice: &Notice) -> bool {
     )
 }
 
+// Header validation alone does not prove that this particular download can
+// proceed: a resume can still reject its representation, and a new transfer
+// can fail to reserve its destination. These notices are emitted only after
+// the transfer has admitted its source and prepared to write or publish.
+fn is_download_admission(notice: &Notice) -> bool {
+    matches!(
+        notice,
+        Notice::Connections(_)
+            | Notice::ConnectionProgress(_)
+            | Notice::NetworkProgress { .. }
+            | Notice::Event(Event::Progress { .. } | Event::Published(_))
+    )
+}
+
 impl Engine {
     pub fn parse(argument: Option<&OsStr>) -> Option<Self> {
         match argument {
@@ -153,6 +182,38 @@ impl Engine {
         options: &TransferOptions,
         mut notify: impl FnMut(Notice),
     ) {
+        // A fresh acceptance tracker is shared by just this attempt's
+        // full, resumed and parallel requests; session clones are untouched.
+        let attempt_options = options
+            .credentials
+            .as_ref()
+            .filter(|_| self == Self::Real)
+            .map(|credentials| TransferOptions {
+                credentials: Some(credentials.for_attempt()),
+                ..options.clone()
+            });
+        let options = attempt_options.as_ref().unwrap_or(options);
+        let attempt_credentials = attempt_options
+            .as_ref()
+            .and_then(|attempt| attempt.credentials.as_ref());
+        let mut reported_access = false;
+        let mut reported_credentials = false;
+        let mut notify = |notice| {
+            if is_download_admission(&notice)
+                && !stop.load(Ordering::Relaxed)
+                && let Some(credentials) = attempt_credentials
+            {
+                if !reported_credentials && credentials.was_accepted() {
+                    reported_credentials = true;
+                    reported_access = true;
+                    notify(Notice::SiteCredentialsVerified);
+                } else if !reported_access && credentials.has_download_access() {
+                    reported_access = true;
+                    notify(Notice::SiteDownloadAccessGranted);
+                }
+            }
+            notify(notice);
+        };
         let result = if self == Self::Real {
             let update = |update: TransferUpdate<'_>| {
                 notify(match update {
@@ -249,6 +310,17 @@ impl Engine {
                     notify(Notice::QuotaReached);
                     return;
                 }
+                if let Some(radiance_http::Error::BasicAuthenticationRequired(challenge)) = error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<radiance_http::Error>())
+                {
+                    if stop.load(Ordering::Relaxed) {
+                        notify(Notice::Paused);
+                    } else {
+                        notify(Notice::BasicAuthenticationRequired(challenge.clone()));
+                    }
+                    return;
+                }
                 let reason = failure(&error);
                 notify(Notice::Diagnostic(diagnostic(&error, reason)));
                 // All transient failures share the same bounded retry budget.
@@ -320,6 +392,7 @@ fn diagnostic(error: &io::Error, failure: Failure) -> Diagnostic {
         .and_then(|source| source.downcast_ref::<HttpError>())
     {
         return match source {
+            HttpError::BasicAuthenticationRequired(_) => Diagnostic::HttpStatus(401),
             HttpError::UnexpectedStatus(code) | HttpError::RetryLater(code) => {
                 Diagnostic::HttpStatus(*code)
             }
@@ -545,6 +618,30 @@ mod tests {
     }
 
     fn observe_initial_http_error(code: u16, response: &'static [u8]) -> Vec<Notice> {
+        observe_http_attempt(
+            code,
+            response,
+            &TransferOptions::default(),
+            |url, destination| Request::New {
+                destination: radiance_desktop::resolve_destination(
+                    &url,
+                    destination.to_str().unwrap(),
+                )
+                .unwrap(),
+                url,
+                journal: None,
+            },
+            |destination| assert!(!destination.exists()),
+        )
+    }
+
+    fn observe_http_attempt(
+        code: u16,
+        response: &'static [u8],
+        options: &TransferOptions,
+        prepare: impl FnOnce(String, &std::path::Path) -> Request,
+        verify: impl FnOnce(&std::path::Path),
+    ) -> Vec<Notice> {
         use std::{
             io::{Read, Write},
             net::TcpListener,
@@ -558,7 +655,11 @@ mod tests {
             "radiance-diagnostic-test-{}-{code}",
             std::process::id()
         ));
-        std::fs::create_dir(&root).unwrap();
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -567,12 +668,19 @@ mod tests {
         }
         let _cleanup = Cleanup(root.clone());
         let destination = root.join("result.bin");
-        let selected =
-            radiance_desktop::resolve_destination(&url, destination.to_str().unwrap()).unwrap();
+        let request = prepare(url, &destination);
         let mut download = Download::new(DownloadId(2));
         download
             .command(Command::Start, SystemTime::UNIX_EPOCH)
             .unwrap();
+        if matches!(request, Request::Resume(_) | Request::Replace { .. }) {
+            download
+                .command(Command::Pause, SystemTime::UNIX_EPOCH)
+                .unwrap();
+            download
+                .command(Command::Resume, SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
         let attempt = download.active_attempt().unwrap();
         let origin = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -603,19 +711,200 @@ mod tests {
         });
         let mut notices = Vec::new();
         Engine::Real.run(
-            Request::New {
-                url,
-                destination: selected,
-                journal: None,
-            },
+            request,
             attempt,
             &AtomicBool::new(false),
-            &TransferOptions::default(),
+            options,
             |notice| notices.push(notice),
         );
         origin.join().unwrap();
-        assert!(!destination.exists());
+        verify(&destination);
         notices
+    }
+
+    fn test_site_candidate() -> TransferOptions {
+        let challenge = radiance_http::BasicChallenge::from_https_request(
+            "https://example.test/archive",
+            "public-response fixture",
+        )
+        .unwrap();
+        TransferOptions {
+            credentials: radiance_http::SiteCredentials::new(
+                challenge,
+                "fixture".into(),
+                "local".into(),
+            ),
+            ..TransferOptions::default()
+        }
+    }
+
+    #[test]
+    fn site_access_precedes_zero_byte_transfer_but_never_claims_a_public_login() {
+        let notices = observe_http_attempt(
+            200,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            &test_site_candidate(),
+            |url, destination| Request::New {
+                destination: radiance_desktop::resolve_destination(
+                    &url,
+                    destination.to_str().unwrap(),
+                )
+                .unwrap(),
+                url,
+                journal: None,
+            },
+            |destination| assert!(std::fs::read(destination).unwrap().is_empty()),
+        );
+        assert!(matches!(
+            notices.as_slice(),
+            [
+                Notice::Destination(_),
+                Notice::SiteDownloadAccessGranted,
+                Notice::Connections(1),
+                ..,
+                Notice::Event(Event::Published(_)),
+            ]
+        ));
+        assert!(
+            !notices
+                .iter()
+                .any(|notice| matches!(notice, Notice::SiteCredentialsVerified))
+        );
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| matches!(notice, Notice::SiteDownloadAccessGranted))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn site_access_does_not_open_progress_for_a_changed_representation() {
+        let notices = observe_http_attempt(
+            210,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: \"changed\"\r\nConnection: close\r\n\r\nabc",
+            &test_site_candidate(),
+            |url, destination| {
+                let journal = destination.with_extension("journal");
+                drop(radiance_storage::PartialFile::create(destination)
+                    .unwrap()
+                    .enroll(&journal, &url, "\"old\"", 3).unwrap());
+                Request::Resume(journal)
+            },
+            |destination| {
+                assert!(!destination.exists());
+                let radiance_storage::Recovery::Partial(part) =
+                    radiance_storage::RecoverablePartial::open(&destination.with_extension("journal")).unwrap()
+                else { panic!("checkpoint no longer available") };
+                assert_eq!(part.offset(), 0);
+                assert_eq!(part.etag(), "\"old\"");
+            },
+        );
+        assert!(matches!(
+            notices.as_slice(),
+            [
+                Notice::Destination(_),
+                Notice::Recoverable,
+                Notice::DurableOffset { received: 0, .. },
+                Notice::Diagnostic(Diagnostic::SourceChanged),
+                Notice::Event(Event::Failed {
+                    reason: Failure::SourceChanged,
+                    ..
+                }),
+            ]
+        ));
+    }
+
+    #[test]
+    fn published_local_resume_does_not_assert_remote_access() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!(
+            "radiance-local-auth-proof-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let destination = root.join("result.bin");
+        let journal = root.join("result.journal");
+        let bytes = b"already complete";
+        let mut stored = radiance_storage::PartialFile::create(&destination)
+            .unwrap()
+            .enroll(
+                &journal,
+                "https://example.test/not-requested",
+                "\"local\"",
+                bytes.len() as u64,
+            )
+            .unwrap();
+        stored.write_all(bytes).unwrap();
+        stored.publish().unwrap();
+        let mut download = Download::new(DownloadId(2));
+        download
+            .command(Command::Start, SystemTime::UNIX_EPOCH)
+            .unwrap();
+        download
+            .command(Command::Pause, SystemTime::UNIX_EPOCH)
+            .unwrap();
+        download
+            .command(Command::Resume, SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let mut notices = Vec::new();
+        Engine::Real.run(
+            Request::Resume(journal),
+            download.active_attempt().unwrap(),
+            &AtomicBool::new(false),
+            &test_site_candidate(),
+            |notice| notices.push(notice),
+        );
+        assert!(matches!(notices.as_slice(), [
+            Notice::Destination(_),
+            Notice::DurableOffset { received, total },
+            Notice::Event(Event::Progress { .. }),
+            Notice::Event(Event::Published(_)),
+        ] if received == total && *total == bytes.len() as u64));
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn site_access_does_not_open_progress_when_destination_is_occupied() {
+        let notices = observe_http_attempt(
+            211,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nnew",
+            &test_site_candidate(),
+            |url, destination| {
+                std::fs::write(destination, b"existing").unwrap();
+                Request::New {
+                    destination: radiance_desktop::resolve_destination(
+                        &url,
+                        destination.to_str().unwrap(),
+                    )
+                    .unwrap(),
+                    url,
+                    journal: None,
+                }
+            },
+            |destination| assert_eq!(std::fs::read(destination).unwrap(), b"existing"),
+        );
+        assert!(matches!(
+            notices.as_slice(),
+            [
+                Notice::Destination(_),
+                Notice::Diagnostic(Diagnostic::Storage),
+                Notice::Event(Event::Failed {
+                    reason: Failure::DestinationExists,
+                    ..
+                }),
+            ]
+        ));
     }
 
     #[test]
@@ -639,6 +928,24 @@ mod tests {
             format!("{:?}", Diagnostic::HttpStatus(403)),
             "HttpStatus(403)"
         );
+    }
+
+    #[test]
+    fn plain_http_and_proxy_challenges_never_request_site_credentials() {
+        for (code, response) in [
+            (401, &b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..]),
+            (407, &b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=proxy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..]),
+        ] {
+            let notices = observe_initial_http_error(code, response);
+            assert!(matches!(
+                notices.as_slice(),
+                [
+                    Notice::Destination(_),
+                    Notice::Diagnostic(Diagnostic::HttpStatus(reported)),
+                    Notice::Event(Event::Failed { reason: Failure::SourceUnavailable, .. }),
+                ] if *reported == code
+            ));
+        }
     }
 
     #[test]

@@ -133,12 +133,13 @@ fn continue_from(
     if let Some(url) = replacement {
         if url == part.url() && offset > 0 {
             let ranged = checked_response(
-                radiance_http::get_range_with_user_agent(
+                radiance_http::get_range_with_credentials(
                     url,
                     offset,
                     part.etag(),
                     total,
                     &options.user_agent,
+                    options.credentials.as_ref(),
                 ),
                 stop,
             );
@@ -163,7 +164,11 @@ fn continue_from(
         }
         options.connection.check_quota()?;
         let response = checked_response(
-            radiance_http::get_with_user_agent(url, &options.user_agent),
+            radiance_http::get_with_credentials(
+                url,
+                &options.user_agent,
+                options.credentials.as_ref(),
+            ),
             stop,
         )?;
         let etag = response
@@ -196,12 +201,13 @@ fn continue_from(
             notify(TransferUpdate::VerifiedNewLink);
             options.connection.check_quota()?;
             let remainder = checked_response(
-                radiance_http::get_range_with_user_agent(
+                radiance_http::get_range_with_credentials(
                     url,
                     offset,
                     &etag,
                     total,
                     &options.user_agent,
+                    options.credentials.as_ref(),
                 ),
                 stop,
             )?;
@@ -226,7 +232,11 @@ fn continue_from(
     }
     let response = if offset == 0 {
         let response = checked_response(
-            radiance_http::get_with_user_agent(part.url(), &options.user_agent),
+            radiance_http::get_with_credentials(
+                part.url(),
+                &options.user_agent,
+                options.credentials.as_ref(),
+            ),
             stop,
         )?;
         if response.strong_etag() != Some(part.etag()) || response.total() != Some(total) {
@@ -235,12 +245,13 @@ fn continue_from(
         response
     } else {
         checked_response(
-            radiance_http::get_range_with_user_agent(
+            radiance_http::get_range_with_credentials(
                 part.url(),
                 offset,
                 part.etag(),
                 total,
                 &options.user_agent,
+                options.credentials.as_ref(),
             )
             .map_err(|error| match error {
                 radiance_http::Error::UnexpectedStatus(

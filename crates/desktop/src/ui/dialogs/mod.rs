@@ -1,3 +1,4 @@
+pub(crate) mod credentials;
 pub mod management;
 pub(crate) mod marquee;
 pub mod picker;

@@ -214,6 +214,13 @@ impl App {
         if entry.transfer.active_attempt().is_some() {
             return Task::none();
         }
+        if self.awaiting_source(id) && self.waiting_site_credentials(id) {
+            // A preview path is not evidence of ownership. Discard only the
+            // in-memory job and any verified empty checkpoint for this ID.
+            self.delete_prompt = None;
+            self.showing_progress = self.showing_progress.filter(|open| *open != id);
+            return self.remove_parked_site_download(id);
+        }
         let superseded = self.completed_destination_is_superseded(entry);
         let prompt = self.delete_prompt.as_mut().expect("checked above");
         if superseded {
@@ -256,6 +263,7 @@ impl App {
             self.selected = None;
             self.selected_by_click = false;
         }
+        self.discard_site_credentials(id);
         self.entries.retain(|entry| entry.transfer.id() != id);
         self.recoverable.remove(&id);
         self.completed_files.remove(&id);

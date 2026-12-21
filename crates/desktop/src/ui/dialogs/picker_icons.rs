@@ -22,6 +22,8 @@ pub(super) enum Glyph {
     Chevron,
     Unchecked,
     Checked,
+    Eye,
+    Eyelid,
 }
 
 impl Glyph {
@@ -68,7 +70,7 @@ mod tests {
             .unwrap();
         let offset = u32::from_be_bytes(cmap[8..12].try_into().unwrap()) as usize + 12;
         assert_eq!(u16_at(offset), 4); // BMP segment mapping.
-        assert_eq!(u16_at(offset + 14), Glyph::Checked.code() as u16);
+        assert_eq!(u16_at(offset + 14), Glyph::Eyelid.code() as u16);
         assert_eq!(u16_at(offset + 20), Glyph::Back.code() as u16);
         assert_eq!(
             BYTES.as_chunks::<4>().0.iter().fold(0u32, |sum, chunk| {

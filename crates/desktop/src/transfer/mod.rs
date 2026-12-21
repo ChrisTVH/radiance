@@ -229,6 +229,8 @@ impl std::fmt::Display for ConnectionLimit {
 pub struct TransferOptions {
     pub limit: ConnectionLimit,
     pub user_agent: radiance_http::UserAgent,
+    /// User-approved HTTPS Basic credentials, scoped by the HTTP client.
+    pub credentials: Option<radiance_http::SiteCredentials>,
     pub connection: ConnectionControl,
     /// Storage for newly allocated partial files; current checkpoints never move.
     pub partial_directory: Option<PathBuf>,
@@ -356,17 +358,33 @@ pub fn download_with_options(
     }
     let (path, source, _name_reservation) = match destination.0 {
         DestinationKind::File(path) => {
-            let source = radiance_storage::PartialFile::create_in(
-                &path,
-                options.partial_directory.as_deref(),
-            )
-            .and_then(|partial| {
+            let get = || {
                 resume::checked_response(
-                    radiance_http::get_with_user_agent(url, &options.user_agent),
+                    radiance_http::get_with_credentials(
+                        url,
+                        &options.user_agent,
+                        options.credentials.as_ref(),
+                    ),
                     stop,
                 )
-                .map(|response| (response, partial))
-            });
+            };
+            let create = || {
+                radiance_storage::PartialFile::create_in(
+                    &path,
+                    options.partial_directory.as_deref(),
+                )
+            };
+            // A credential retry must establish access before creating any
+            // partial, not just before publishing the final file.
+            let source = if options.credentials.is_some() {
+                get().and_then(|response| {
+                    resume::check_stop(stop)?;
+                    options.connection.check_quota()?;
+                    create().map(|partial| (response, partial))
+                })
+            } else {
+                create().and_then(|partial| get().map(|response| (response, partial)))
+            };
             (path, source, None)
         }
         DestinationKind::Folder {
@@ -375,7 +393,11 @@ pub fn download_with_options(
             unique_name,
         } => {
             let response = match resume::checked_response(
-                radiance_http::get_with_user_agent(url, &options.user_agent),
+                radiance_http::get_with_credentials(
+                    url,
+                    &options.user_agent,
+                    options.credentials.as_ref(),
+                ),
                 stop,
             ) {
                 Ok(response) => response,
@@ -463,7 +485,7 @@ pub fn restart_with_options(
     resume::check_stop(stop)?;
     options.connection.check_quota()?;
     let response = resume::checked_response(
-        radiance_http::get_with_user_agent(url, &options.user_agent),
+        radiance_http::get_with_credentials(url, &options.user_agent, options.credentials.as_ref()),
         stop,
     )?;
     let mut response = MeteredResponse::new(response, stop, &options.connection);
@@ -560,6 +582,7 @@ fn source_error(error: radiance_http::Error) -> io::Error {
         Error::RequestInterrupted | Error::UnexpectedStatus(408 | 500 | 502 | 503 | 504) => {
             ErrorKind::ConnectionReset
         }
+        Error::BasicAuthenticationRequired(_) => ErrorKind::PermissionDenied,
         Error::ClientSetup
         | Error::RequestFailed
         | Error::RetryLater(_)

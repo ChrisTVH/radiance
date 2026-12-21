@@ -1,26 +1,24 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use reqwest::{
-    StatusCode, Url,
-    blocking::{Client, ClientBuilder},
+    Method, StatusCode, Url,
+    blocking::{Client, ClientBuilder, RequestBuilder, Response as HttpResponse},
     header,
     redirect::Policy,
 };
 
 use crate::{
+    auth::SiteCredentials,
     error::{Error, request_error, response_status},
     protocol::{
         filename::response_filename,
         framing::{
             body_length, identity_body_length, is_strong_etag, read_strong_etag, validate_range,
         },
-        url::{parse_url, redirect_allowed},
+        url::{MAX_REDIRECTS, parse_url, redirect_allowed},
     },
     response::Response,
 };
@@ -70,33 +68,50 @@ pub fn get(url: &str) -> Result<Response, Error> {
 }
 
 pub fn get_with_user_agent(url: &str, user_agent: &UserAgent) -> Result<Response, Error> {
-    let url = parse_url(url)?;
-    get_using(url, client_builder().user_agent(user_agent.0.clone()))
+    get_with_credentials(url, user_agent, None)
 }
 
-/// Read a server-supplied filename using HEAD only. A response without a valid
-/// Content-Disposition filename has no hint; no transfer is started.
-pub fn probe_filename(url: &str, user_agent: &UserAgent) -> Result<Option<String>, Error> {
-    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+pub fn get_with_credentials(
+    url: &str,
+    user_agent: &UserAgent,
+    credentials: Option<&SiteCredentials>,
+) -> Result<Response, Error> {
     let url = parse_url(url)?;
-    let client = client_builder()
-        .connect_timeout(PROBE_TIMEOUT)
-        .timeout(PROBE_TIMEOUT)
-        .user_agent(user_agent.0.clone())
-        .redirect(Policy::custom(|attempt| {
-            if redirect_allowed(attempt.previous(), attempt.url()) {
-                attempt.follow()
-            } else {
-                attempt.error("redirect rejected")
-            }
-        }))
-        .build()
-        .map_err(|_| Error::ClientSetup)?;
-    let response = client
-        .head(url)
-        .header(header::ACCEPT_ENCODING, "identity")
-        .send()
-        .map_err(request_error)?;
+    get_using(
+        url,
+        client_builder().user_agent(user_agent.0.clone()),
+        credentials,
+    )
+}
+
+/// Read a server-supplied filename using HEAD only. Background calls use
+/// this anonymous entry point and never request credentials.
+pub fn probe_filename(url: &str, user_agent: &UserAgent) -> Result<Option<String>, Error> {
+    probe_filename_with_credentials(url, user_agent, None)
+}
+
+pub fn probe_filename_with_credentials(
+    url: &str,
+    user_agent: &UserAgent,
+    credentials: Option<&SiteCredentials>,
+) -> Result<Option<String>, Error> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+    probe_using(
+        parse_url(url)?,
+        client_builder()
+            .connect_timeout(PROBE_TIMEOUT)
+            .timeout(PROBE_TIMEOUT)
+            .user_agent(user_agent.0.clone()),
+        credentials,
+    )
+}
+
+fn probe_using(
+    url: Url,
+    builder: ClientBuilder,
+    credentials: Option<&SiteCredentials>,
+) -> Result<Option<String>, Error> {
+    let (response, _, _) = request_following(Method::HEAD, url, builder, credentials)?;
     if response.status() != StatusCode::OK {
         return Err(response_status(&response));
     }
@@ -115,36 +130,112 @@ fn client_builder() -> ClientBuilder {
         .no_deflate()
 }
 
-fn get_using(url: Url, builder: ClientBuilder) -> Result<Response, Error> {
-    let redirected = Arc::new(AtomicBool::new(false));
-    let saw_redirect = Arc::clone(&redirected);
+fn request_following(
+    method: Method,
+    url: Url,
+    builder: ClientBuilder,
+    credentials: Option<&SiteCredentials>,
+) -> Result<(HttpResponse, bool, bool), Error> {
+    let state = Arc::new(Mutex::new(RedirectState::default()));
+    let policy_state = Arc::clone(&state);
     let client = builder
         .redirect(Policy::custom(move |attempt| {
-            if redirect_allowed(attempt.previous(), attempt.url()) {
-                saw_redirect.store(true, Ordering::Relaxed);
-                attempt.follow()
+            let Ok(mut state) = policy_state.lock() else {
+                return attempt.error("redirect unavailable");
+            };
+            if state.hops >= MAX_REDIRECTS || !redirect_allowed(attempt.previous(), attempt.url()) {
+                return attempt.error("redirect rejected");
+            }
+            state.hops += 1;
+            if state.authenticated {
+                // Stop this request before reqwest sends any headers. The
+                // caller may start a fresh anonymous request to this target.
+                state.anonymous_target = Some(attempt.url().clone());
+                attempt.stop()
             } else {
-                attempt.error("redirect rejected")
+                attempt.follow()
             }
         }))
         .build()
         .map_err(|_| Error::ClientSetup)?;
-    let inner = client
-        .get(url)
-        .header(header::ACCEPT_ENCODING, "identity")
-        .send()
-        .map_err(request_error)?;
+    let make_request = |url| {
+        client
+            .request(method.clone(), url)
+            .header(header::ACCEPT_ENCODING, "identity")
+    };
+    let (response, authenticated) = send_with_basic(url, make_request, credentials, || {
+        state
+            .lock()
+            .map_err(|_| Error::RequestFailed)?
+            .authenticated = true;
+        Ok(())
+    })?;
+    let target = {
+        let mut state = state.lock().map_err(|_| Error::RequestFailed)?;
+        state.authenticated = false;
+        state.anonymous_target.take()
+    };
+    let (response, authenticated) = if let Some(target) = target {
+        // A public CDN response does not prove the credential was accepted.
+        // Do not carry Authorization or try any further Basic challenge here.
+        drop(response);
+        (make_request(target).send().map_err(request_error)?, false)
+    } else {
+        (response, authenticated)
+    };
+    let redirected = state.lock().map_err(|_| Error::RequestFailed)?.hops != 0;
+    Ok((response, redirected, authenticated))
+}
 
+#[derive(Default)]
+struct RedirectState {
+    authenticated: bool,
+    anonymous_target: Option<Url>,
+    hops: usize,
+}
+
+fn send_with_basic(
+    url: Url,
+    request: impl Fn(Url) -> RequestBuilder,
+    credentials: Option<&SiteCredentials>,
+    before_retry: impl FnOnce() -> Result<(), Error>,
+) -> Result<(HttpResponse, bool), Error> {
+    let response = request(url).send().map_err(request_error)?;
+    let Some((username, password)) = credentials.and_then(|value| value.matching(&response)) else {
+        return Ok((response, false));
+    };
+    // The challenge may come from a permitted anonymous redirect. Retry only
+    // that exact URL; the client's redirect policy never forwards credentials.
+    let url = response.url().clone();
+    drop(response);
+    before_retry()?;
+    request(url)
+        .basic_auth(username, Some(password))
+        .send()
+        .map(|response| (response, true))
+        .map_err(request_error)
+}
+
+fn get_using(
+    url: Url,
+    builder: ClientBuilder,
+    credentials: Option<&SiteCredentials>,
+) -> Result<Response, Error> {
+    let (inner, redirected, authenticated) =
+        request_following(Method::GET, url, builder, credentials)?;
     if inner.status() != StatusCode::OK {
         return Err(response_status(&inner));
     }
     let total = body_length(inner.headers())?;
     let filename = response_filename(inner.headers());
-    let strong_etag = if redirected.load(Ordering::Relaxed) {
+    let strong_etag = if redirected {
         None
     } else {
         read_strong_etag(inner.headers()).ok().map(str::to_owned)
     };
+    if let Some(credentials) = credentials {
+        credentials.mark_download_access(authenticated);
+    }
     Ok(Response::full(inner, total, filename, strong_etag))
 }
 
@@ -172,15 +263,35 @@ pub fn get_range_with_user_agent(
     expected_total: u64,
     user_agent: &UserAgent,
 ) -> Result<Response, Error> {
+    get_range_with_credentials(url, offset, strong_etag, expected_total, user_agent, None)
+}
+
+pub fn get_range_with_credentials(
+    url: &str,
+    offset: u64,
+    strong_etag: &str,
+    expected_total: u64,
+    user_agent: &UserAgent,
+    credentials: Option<&SiteCredentials>,
+) -> Result<Response, Error> {
     let url = parse_url(url)?;
     if offset >= expected_total || !is_strong_etag(strong_etag) {
         return Err(Error::InvalidFraming);
     }
-    RangeClient::with_user_agent(user_agent)?.fetch(url, offset, None, strong_etag, expected_total)
+    RangeClient::with_credentials(user_agent, credentials)?.fetch(
+        url,
+        offset,
+        None,
+        strong_etag,
+        expected_total,
+    )
 }
 
 /// A reusable HTTP client for validated, non-redirecting range requests.
-pub struct RangeClient(Client);
+pub struct RangeClient {
+    client: Client,
+    credentials: Option<SiteCredentials>,
+}
 
 impl RangeClient {
     pub fn new() -> Result<Self, Error> {
@@ -188,12 +299,17 @@ impl RangeClient {
     }
 
     pub fn with_user_agent(user_agent: &UserAgent) -> Result<Self, Error> {
-        client_builder()
-            .user_agent(user_agent.0.clone())
-            .redirect(Policy::none())
-            .build()
-            .map(Self)
-            .map_err(|_| Error::ClientSetup)
+        Self::with_credentials(user_agent, None)
+    }
+
+    pub fn with_credentials(
+        user_agent: &UserAgent,
+        credentials: Option<&SiteCredentials>,
+    ) -> Result<Self, Error> {
+        range_client_using(
+            client_builder().user_agent(user_agent.0.clone()),
+            credentials,
+        )
     }
 
     /// Fetch one inclusive span from a representation already validated at this URL.
@@ -224,14 +340,18 @@ impl RangeClient {
             Some(end) => format!("bytes={start}-{end}"),
             None => format!("bytes={start}-"),
         };
-        let inner = self
-            .0
-            .get(url)
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::RANGE, range)
-            .header(header::IF_RANGE, etag)
-            .send()
-            .map_err(request_error)?;
+        let (inner, authenticated) = send_with_basic(
+            url,
+            |url| {
+                self.client
+                    .get(url)
+                    .header(header::ACCEPT_ENCODING, "identity")
+                    .header(header::RANGE, &range)
+                    .header(header::IF_RANGE, etag)
+            },
+            self.credentials.as_ref(),
+            || Ok(()),
+        )?;
 
         if inner.status() != StatusCode::PARTIAL_CONTENT {
             return Err(response_status(&inner));
@@ -244,6 +364,9 @@ impl RangeClient {
             total,
             length,
         )?;
+        if let Some(credentials) = &self.credentials {
+            credentials.mark_download_access(authenticated);
+        }
         Ok(Response::range(
             inner,
             remaining,
@@ -251,6 +374,20 @@ impl RangeClient {
             length.is_some(),
         ))
     }
+}
+
+fn range_client_using(
+    builder: ClientBuilder,
+    credentials: Option<&SiteCredentials>,
+) -> Result<RangeClient, Error> {
+    let client = builder
+        .redirect(Policy::none())
+        .build()
+        .map_err(|_| Error::ClientSetup)?;
+    Ok(RangeClient {
+        client,
+        credentials: credentials.cloned(),
+    })
 }
 
 #[cfg(test)]

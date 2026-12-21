@@ -318,7 +318,10 @@ pub(crate) fn queue<'a>(
     jobs: &'a [crate::profile::scheduled::Scheduled],
     running: &'a std::collections::HashSet<radiance_core::download::DownloadId>,
     labels: &'a std::collections::HashMap<u64, String>,
-    name: impl Fn(&crate::profile::scheduled::Scheduled) -> String + 'a,
+    name: impl Fn(
+        &crate::profile::scheduled::Scheduled,
+    ) -> (String, Option<crate::app::SiteCredentialStatus>)
+    + 'a,
     write_error: bool,
     language: Language,
     colors: Colors,
@@ -341,7 +344,9 @@ fn queue_content<'a>(
     jobs: &'a [crate::profile::scheduled::Scheduled],
     running: &std::collections::HashSet<radiance_core::download::DownloadId>,
     labels: &std::collections::HashMap<u64, String>,
-    name: impl Fn(&crate::profile::scheduled::Scheduled) -> String,
+    name: impl Fn(
+        &crate::profile::scheduled::Scheduled,
+    ) -> (String, Option<crate::app::SiteCredentialStatus>),
     write_error: bool,
     (language, colors): (Language, Colors),
     viewport_height: f32,
@@ -385,7 +390,10 @@ fn queue_content<'a>(
         if index > 0 {
             content = content.push(hatched_rule(colors));
         }
-        let active = running.contains(&radiance_core::download::DownloadId(job.id));
+        let id = radiance_core::download::DownloadId(job.id);
+        let active = running.contains(&id);
+        let (name, credentials) = name(job);
+        let awaits_credentials = credentials == Some(crate::app::SiteCredentialStatus::Required);
         let target = crate::ui::picker::display(std::ffi::OsStr::new(&job.destination));
         let when = labels.get(&job.id).cloned().unwrap_or_else(|| {
             i64::try_from(job.when)
@@ -396,7 +404,9 @@ fn queue_content<'a>(
                     |at| at.format("%Y-%m-%d %H:%M UTC").to_string(),
                 )
         });
-        let status = if active {
+        let status = if let Some(credentials) = credentials {
+            credentials.label(language)
+        } else if active {
             tr(language, "In progress", "En curso")
         } else if job.launched {
             tr(language, "Needs attention", "Requiere atención")
@@ -413,7 +423,7 @@ fn queue_content<'a>(
             )
         };
         let mut item = column![
-            ellipsized_label(name(job), 16.0, 23.0, None),
+            ellipsized_label(name, 16.0, 23.0, None),
             ellipsized_label(
                 format!("{}: {target}", tr(language, "Destination", "Destino")),
                 13.0,
@@ -423,9 +433,14 @@ fn queue_content<'a>(
             text(details).size(13).color(color(colors.muted)),
         ]
         .spacing(3);
-        if !active {
+        if !active || awaits_credentials {
             let mut actions = Vec::new();
-            if job.launched {
+            if awaits_credentials {
+                actions.push(
+                    dialog_button(tr(language, "Sign in", "Iniciar sesión"), colors)
+                        .on_press(Message::OpenSiteCredentials(id)),
+                );
+            } else if job.launched {
                 actions.push(
                     dialog_button(tr(language, "Retry", "Reintentar"), colors)
                         .on_press(Message::RetryScheduled(job.id)),
@@ -507,7 +522,7 @@ mod tests {
                 &jobs[..count],
                 &running,
                 &labels,
-                |_| "test.zip".to_owned(),
+                |_| ("test.zip".to_owned(), None),
                 false,
                 Language::Spanish,
                 *Appearance::Dark.colors(),

@@ -7,7 +7,7 @@ use std::{
 // The origin owns the disposable CA, key and certificate. Closing stdin stops
 // it and removes its temporary directory, even if an assertion unwinds.
 const ORIGIN: &str = r#"
-import http.server, os, ssl, subprocess, sys, tempfile, threading
+import base64, http.server, os, ssl, subprocess, sys, tempfile, threading
 from pathlib import Path
 
 def openssl(*args):
@@ -16,11 +16,65 @@ def openssl(*args):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        self.serve_file(True)
+    def do_HEAD(self):
+        self.serve_file(False)
+    def serve_file(self, write_body):
+        authorization = self.headers.get("Authorization")
+        fixture_auth = "Basic " + base64.b64encode(b"fixture:local").decode("ascii")
+        if self.path == "/initial":
+            assert authorization is None
+            self.send_response(302)
+            self.send_header("Location", "/books/file")
+            self.end_headers()
+            return
+        if self.path in ("/status/403", "/status/407"):
+            assert authorization is None
+            status = int(self.path.rsplit("/", 1)[1])
+            self.send_response(status)
+            if status == 407:
+                self.send_header("Proxy-Authenticate", 'Basic realm="Loopback"')
+            self.end_headers()
+            return
+        if self.path == "/outside/public":
+            assert authorization is None
+        elif self.path != "/fixture":
+            realm = "Other" if self.path == "/books/other-realm" else "Biblioteca · Edición"
+            bearer = self.path == "/books/bearer"
+            if not self.path.startswith("/books/") or realm == "Other" or bearer:
+                assert authorization is None
+            if authorization != fixture_auth:
+                self.send_response(401)
+                challenge = f'Bearer realm="{realm}"' if bearer else f'Basic realm="{realm}"'
+                # The handler emits Latin-1 header bytes; pass the intended UTF-8 octets.
+                self.send_header("WWW-Authenticate", challenge.encode("utf-8").decode("latin-1"))
+                self.end_headers()
+                return
+            if self.path in ("/books/redirect", "/books/cross-origin"):
+                target = "/outside/public"
+                if self.path == "/books/cross-origin":
+                    target = f"https://localhost:{self.server.sibling_port}{target}"
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.end_headers()
+                return
         body = b"verified HTTPS bytes"
-        self.send_response(200)
+        if self.headers.get("Range") == "bytes=1-3":
+            assert self.headers.get("If-Range") == '"fixture-v1"'
+            self.send_response(206)
+            bounds = "0-2" if self.path == "/books/invalid-range" else "1-3"
+            self.send_header("Content-Range", f"bytes {bounds}/{len(body)}")
+            body = body[1:4]
+        else:
+            self.send_response(200)
+        if self.path == "/books/invalid-framing":
+            self.send_header("Content-Range", f"bytes 0-0/{len(body)}")
+        self.send_header("ETag", '"fixture-v1"')
+        self.send_header("Content-Disposition", "attachment; filename=book.txt")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if write_body:
+            self.wfile.write(body)
     def log_message(self, *args):
         pass
 
@@ -37,15 +91,23 @@ with tempfile.TemporaryDirectory(prefix="radiance-tls-") as directory:
             "-CAcreateserial", "-days", "1", "-extfile", "leaf.ext", "-out", "origin.pem")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain("origin.pem", "origin.key")
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
+    with (http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
+          http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as sibling):
+        server.sibling_port = sibling.server_port
+        sibling.sibling_port = server.server_port
+        threads = []
+        for origin in (server, sibling):
+            origin.socket = context.wrap_socket(origin.socket, server_side=True)
+            thread = threading.Thread(target=origin.serve_forever, daemon=True)
+            thread.start()
+            threads.append(thread)
         print(server.server_port, flush=True)
         print(Path("ca.pem").resolve(), flush=True)
         sys.stdin.read()
         server.shutdown()
-        thread.join()
+        sibling.shutdown()
+        for thread in threads:
+            thread.join()
 "#;
 
 struct Origin(Child);
@@ -83,12 +145,132 @@ fn verifies_tls_trust_and_hostname_for_a_complete_transfer() {
 
     let wrong_host = format!("https://127.0.0.1:{port}/fixture");
     assert_eq!(
-        get_using(parse_url(&wrong_host).unwrap(), trusted()).unwrap_err(),
+        get_using(parse_url(&wrong_host).unwrap(), trusted(), None).unwrap_err(),
         Error::RequestFailed
     );
-    let mut response = get_using(parse_url(&url).unwrap(), trusted()).unwrap();
+    let mut response = get_using(parse_url(&url).unwrap(), trusted(), None).unwrap();
     let mut body = Vec::new();
     response.read_to_end(&mut body).unwrap();
     assert_eq!(response.total(), Some(body.len() as u64));
     assert_eq!(body, b"verified HTTPS bytes");
+
+    let url = |path: &str| parse_url(&format!("https://localhost:{port}{path}")).unwrap();
+    let error = get_using(url("/books/file"), trusted(), None).unwrap_err();
+    let Error::BasicAuthenticationRequired(challenge) = error else {
+        panic!("expected typed Basic challenge: {error:?}");
+    };
+    assert_eq!(challenge.origin(), format!("https://localhost:{port}"));
+    assert_eq!(challenge.directory(), "/books/");
+    assert_eq!(challenge.realm(), "Biblioteca · Edición");
+    let credentials =
+        SiteCredentials::new(challenge.clone(), "fixture".into(), "local".into()).unwrap();
+
+    let attempt = credentials.for_attempt();
+    let _ = get_using(url("/fixture"), trusted(), Some(&attempt)).unwrap();
+    assert!(attempt.has_download_access());
+    assert!(
+        !attempt.was_accepted(),
+        "a public response does not verify the candidate"
+    );
+    let response = get_using(url("/books/file"), trusted(), Some(&attempt)).unwrap();
+    assert!(attempt.was_accepted());
+    assert!(!credentials.has_download_access());
+    assert!(!attempt.for_attempt().has_download_access());
+
+    assert_eq!(response.filename(), Some("book.txt"));
+    assert_eq!(response.strong_etag(), Some("\"fixture-v1\""));
+    let response = get_using(url("/initial"), trusted(), Some(&credentials)).unwrap();
+    assert!(
+        response.strong_etag().is_none(),
+        "a redirected representation is not resumable"
+    );
+    assert_eq!(
+        probe_using(url("/books/file"), trusted(), Some(&credentials))
+            .unwrap()
+            .as_deref(),
+        Some("book.txt")
+    );
+
+    let attempt = credentials.for_attempt();
+    let _ = probe_using(url("/books/file"), trusted(), Some(&attempt)).unwrap();
+    assert!(!attempt.has_download_access());
+    assert!(
+        !attempt.was_accepted(),
+        "HEAD alone does not verify the candidate"
+    );
+    let ranges = range_client_using(trusted(), Some(&attempt)).unwrap();
+    let mut range = ranges
+        .get_bounded(
+            url("/books/file").as_str(),
+            1,
+            3,
+            "\"fixture-v1\"",
+            body.len() as u64,
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    range.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"eri");
+    assert!(attempt.has_download_access());
+    assert!(
+        attempt.was_accepted(),
+        "the range worker shares the attempt tracker"
+    );
+
+    for path in ["/outside/file", "/books/other-realm"] {
+        assert!(matches!(
+            get_using(url(path), trusted(), Some(&credentials)),
+            Err(Error::BasicAuthenticationRequired(_))
+        ));
+    }
+    assert_eq!(
+        get_using(url("/books/bearer"), trusted(), Some(&credentials)).unwrap_err(),
+        Error::UnexpectedStatus(401)
+    );
+    for path in ["/books/redirect", "/books/cross-origin"] {
+        let attempt = credentials.for_attempt();
+        let mut response = get_using(url(path), trusted(), Some(&attempt)).unwrap();
+        assert!(response.strong_etag().is_none());
+        let mut bytes = Vec::new();
+        response.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, body);
+        assert!(attempt.has_download_access());
+        assert!(
+            !attempt.was_accepted(),
+            "anonymous redirect response cannot verify credentials"
+        );
+    }
+    let retry = credentials.for_attempt();
+    for (path, expected) in [
+        ("/status/403", Error::UnexpectedStatus(403)),
+        ("/status/407", Error::UnexpectedStatus(407)),
+        ("/books/invalid-framing", Error::InvalidFraming),
+    ] {
+        assert_eq!(
+            get_using(url(path), trusted(), Some(&retry)).unwrap_err(),
+            expected
+        );
+        assert!(!retry.has_download_access());
+    }
+    let ranges = range_client_using(trusted(), Some(&retry)).unwrap();
+    assert!(
+        ranges
+            .get_bounded(
+                url("/books/invalid-range").as_str(),
+                1,
+                3,
+                "\"fixture-v1\"",
+                body.len() as u64,
+            )
+            .is_err()
+    );
+    assert!(!retry.has_download_access());
+    let rejected =
+        SiteCredentials::new(challenge, "fixture".into(), "not the test password".into()).unwrap();
+    let rejected = rejected.for_attempt();
+    assert!(matches!(
+        get_using(url("/books/file"), trusted(), Some(&rejected)),
+        Err(Error::BasicAuthenticationRequired(_))
+    ));
+    assert!(!rejected.has_download_access());
 }

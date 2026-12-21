@@ -245,11 +245,20 @@ impl App {
         *self.history_projection.borrow_mut() = Default::default();
     }
 
+    pub(super) fn remove_parked_site_download(&mut self, id: DownloadId) -> Task<Message> {
+        if !self.waiting_site_credentials(id) {
+            return Task::none();
+        }
+        self.discard_site_credentials(id);
+        self.reject_initial_source(id, None)
+    }
+
     fn reject_initial_source(
         &mut self,
         id: DownloadId,
         issue: Option<(Failure, Option<Diagnostic>)>,
     ) -> Task<Message> {
+        self.discard_site_credentials(id);
         let Some(PendingSource { mut draft, .. }) = self.pending_source.remove(&id) else {
             return Task::none();
         };
@@ -454,6 +463,7 @@ impl App {
             persist_entry(self.profile.as_ref(), entry);
             self.transfer_hosts.remove(&id);
             self.resuming_attempt.remove(&id);
+            self.clear_active_site_credentials(id);
             self.finish_scheduled(id, true);
         }
         Task::none()

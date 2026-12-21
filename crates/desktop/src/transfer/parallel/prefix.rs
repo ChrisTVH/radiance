@@ -35,7 +35,9 @@ impl<'a> PrefixRanges<'a> {
         if capacity < 2 || offset <= 2 * CHECKPOINT_BYTES || !options.connection.can_cover(total) {
             return Ok(None);
         }
-        let client = RangeClient::with_user_agent(&options.user_agent).map_err(source_error)?;
+        let client =
+            RangeClient::with_credentials(&options.user_agent, options.credentials.as_ref())
+                .map_err(source_error)?;
         let context = RangeContext {
             control: &options.connection,
             url,

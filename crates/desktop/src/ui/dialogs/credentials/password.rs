@@ -1,0 +1,524 @@
+use super::{PASSWORD_FIELD, USERNAME_FIELD, tr};
+use crate::{
+    app::Message,
+    color,
+    ui::{
+        dialogs::{flat_input, picker_icons::Glyph, settings::focusable_button},
+        views::control_style,
+    },
+};
+use iced::{
+    Border, Element, Event, Length, Padding, Rectangle, Renderer, Size, Theme,
+    advanced::{
+        Clipboard, InputMethod, Layout, Shell, Widget, clipboard, input_method, layout, mouse,
+        renderer,
+        widget::{Operation, Tree},
+    },
+    touch,
+    widget::{Tooltip, button, container, stack, text, tooltip},
+};
+use radiance_desktop::{i18n::Language, theme::Colors};
+
+const ACTION_WIDTH: f32 = 32.0;
+const ACTION_INSET: f32 = 3.0;
+const TEXT_GUTTER: f32 = 7.0;
+
+pub(super) fn username_field(
+    username: &str,
+    editable: bool,
+    language: Language,
+    colors: Colors,
+) -> Element<'static, Message> {
+    let input = flat_input(tr(language, "Username", "Usuario"), username, colors)
+        .id(USERNAME_FIELD)
+        .on_input_maybe(editable.then_some(Message::SiteUsernameChanged))
+        .on_submit_maybe(editable.then_some(Message::SiteFocusPassword));
+    Element::new(CredentialInput {
+        inner: input.into(),
+        password: false,
+    })
+}
+
+pub(super) fn field(
+    password: &str,
+    revealed: bool,
+    editable: bool,
+    can_submit: bool,
+    language: Language,
+    colors: Colors,
+) -> Element<'static, Message> {
+    let input = flat_input(tr(language, "Password", "Contraseña"), password, colors)
+        .id(PASSWORD_FIELD)
+        .padding(Padding {
+            top: 9.0,
+            right: ACTION_WIDTH + ACTION_INSET + TEXT_GUTTER,
+            bottom: 9.0,
+            left: 11.0,
+        })
+        .secure(!revealed)
+        .on_input_maybe(editable.then_some(Message::SitePasswordChanged))
+        .on_submit_maybe(can_submit.then_some(Message::SubmitSiteCredentials));
+    let glyph = visibility_glyph(revealed);
+    let hint = if revealed {
+        tr(language, "Hide password", "Ocultar contraseña")
+    } else {
+        tr(language, "Show password", "Mostrar contraseña")
+    };
+    let action = editable.then_some(Message::ToggleSitePassword);
+    let toggle = focusable_button(
+        button(container(glyph.text(18.0).color(color(colors.action))).center(Length::Fill))
+            .width(ACTION_WIDTH)
+            .height(ACTION_WIDTH)
+            .padding(0)
+            .style(move |_, state| control_style(colors, state, false))
+            .on_press_maybe(action.clone()),
+        action,
+        colors,
+    );
+    let toggle = Tooltip::new(toggle, text(hint).size(13), tooltip::Position::Left)
+        .gap(5.0)
+        .padding(6.0)
+        .style(move |_| password_hint_style(colors));
+    stack![
+        Element::new(CredentialInput {
+            inner: input.into(),
+            password: true,
+        }),
+        container(toggle)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_right(Length::Fill)
+            .center_y(Length::Fill)
+            .padding(Padding::new(0.0).right(ACTION_INSET)),
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+fn password_hint_style(colors: Colors) -> container::Style {
+    container::Style {
+        text_color: Some(color(colors.text)),
+        background: Some(color(colors.background).into()),
+        border: Border {
+            color: color(colors.rule),
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        snap: true,
+        ..container::Style::default()
+    }
+}
+
+fn visibility_glyph(revealed: bool) -> Glyph {
+    if revealed { Glyph::Eye } else { Glyph::Eyelid }
+}
+
+/// Revealing is a display choice only. Preserve the secure IME hint and never
+/// let the inner editor export the value via either system clipboard.
+struct CredentialInput {
+    inner: Element<'static, Message>,
+    password: bool,
+}
+
+struct ReadOnlyClipboard<'a>(&'a dyn Clipboard);
+
+impl Clipboard for ReadOnlyClipboard<'_> {
+    fn read(&self, kind: clipboard::Kind) -> Option<String> {
+        self.0.read(kind)
+    }
+
+    fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
+}
+
+impl Widget<Message, Theme, Renderer> for CredentialInput {
+    fn size(&self) -> Size<Length> {
+        self.inner.as_widget().size()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(self.inner.as_widget())]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.inner));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.inner
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.inner
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let mut messages = Vec::new();
+        let mut local = Shell::new(&mut messages);
+        let mut protected_clipboard = ReadOnlyClipboard(clipboard);
+        let clipboard: &mut dyn Clipboard = if self.password {
+            &mut protected_clipboard
+        } else {
+            clipboard
+        };
+        self.inner.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            &mut local,
+            viewport,
+        );
+        if self.password
+            && let InputMethod::Enabled { purpose, .. } = local.input_method_mut()
+        {
+            *purpose = input_method::Purpose::Secure;
+        }
+        let chose_input = local.is_event_captured()
+            && cursor.is_over(layout.bounds())
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                    | Event::Touch(touch::Event::FingerPressed { .. })
+            );
+        shell.merge(local, std::convert::identity);
+        if chose_input {
+            // A sibling later in the column may not see an already-captured
+            // click, so clear its focus without disturbing the chosen input.
+            shell.publish(Message::SiteFieldPressed {
+                password: self.password,
+            });
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.inner.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.inner.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{
+        Font, Pixels, Point,
+        advanced::{
+            renderer::Headless,
+            widget::{Id, Operation, operation::Focusable},
+        },
+        futures::FutureExt,
+        keyboard::{self, key},
+    };
+    use radiance_desktop::theme::Appearance;
+
+    struct FocusLast;
+    impl Operation for FocusLast {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, _bounds: Rectangle, focus: &mut dyn Focusable) {
+            if id.is_none() {
+                focus.focus();
+            } else {
+                focus.unfocus();
+            }
+        }
+    }
+
+    #[test]
+    fn password_icon_describes_current_visibility() {
+        assert!(matches!(visibility_glyph(false), Glyph::Eyelid));
+        assert!(matches!(visibility_glyph(true), Glyph::Eye));
+    }
+
+    #[test]
+    fn eye_hint_has_an_opaque_box_and_stays_left_of_the_eye() {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("CPU renderer");
+        for colors in [*Appearance::Dark.colors(), *Appearance::Light.colors()] {
+            let style = password_hint_style(colors);
+            assert_eq!(style.background, Some(color(colors.background).into()));
+            assert_eq!(style.text_color, Some(color(colors.text)));
+            assert_eq!(style.border.width, 1.0);
+            assert_eq!(style.border.color, color(colors.rule));
+        }
+        for (width, revealed) in [(155.0, false), (380.0, true)] {
+            let colors = *Appearance::Dark.colors();
+            let mut element = field("", revealed, true, false, Language::Spanish, colors);
+            let mut tree = Tree::new(element.as_widget());
+            let widget = element.as_widget_mut();
+            let viewport = Rectangle::with_size(Size::new(width + 100.0, 130.0));
+            let node = widget.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 60.0)),
+            );
+            let layout = Layout::new(&node);
+            let eye = layout
+                .children()
+                .nth(1)
+                .unwrap()
+                .children()
+                .next()
+                .unwrap()
+                .bounds();
+            let cursor = Point::new(eye.x + 8.0, eye.y + 8.0);
+            widget.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorMoved { position: cursor }),
+                layout,
+                mouse::Cursor::Available(cursor),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            let translate_x = 50.0;
+            let mut overlay = widget
+                .overlay(
+                    &mut tree,
+                    layout,
+                    &renderer,
+                    &viewport,
+                    iced::Vector::new(translate_x, 25.0),
+                )
+                .expect("tooltip on hover");
+            let tooltip = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+            fn contains_box(node: &layout::Node, to_the_left_of: f32) -> bool {
+                let bounds = node.bounds();
+                (bounds.width > 70.0
+                    && bounds.width < 150.0
+                    && bounds.height > 20.0
+                    && bounds.x >= 28.0
+                    && bounds.x + bounds.width <= to_the_left_of)
+                    || node
+                        .children()
+                        .iter()
+                        .any(|child| contains_box(child, to_the_left_of))
+            }
+            assert!(contains_box(&tooltip, eye.x + translate_x), "{tooltip:?}");
+        }
+    }
+
+    #[test]
+    fn password_eye_stays_inside_the_field_and_works_with_mouse_and_keyboard() {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("CPU renderer");
+        let colors = *Appearance::Dark.colors();
+        let password = "long-fixture-password-".repeat(40);
+        for (width, revealed) in [(155.0, false), (312.0, true)] {
+            let mut element = field(&password, revealed, true, true, Language::Spanish, colors);
+            let mut tree = Tree::new(element.as_widget());
+            let widget = element.as_widget_mut();
+            let size = Size::new(width, 90.0);
+            let viewport = Rectangle::with_size(size);
+            let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let layout = Layout::new(&node);
+            let input = layout.children().next().unwrap();
+            let text = input.children().next().unwrap().bounds();
+            let eye = layout
+                .children()
+                .nth(1)
+                .unwrap()
+                .children()
+                .next()
+                .unwrap()
+                .bounds();
+            assert!(
+                eye.width == ACTION_WIDTH && eye.height == ACTION_WIDTH,
+                "{eye:?}"
+            );
+            assert!(eye.x + eye.width <= input.bounds().x + input.bounds().width);
+            assert!(
+                eye.y >= input.bounds().y
+                    && eye.y + eye.height <= input.bounds().y + input.bounds().height
+            );
+            assert!(text.x + text.width + TEXT_GUTTER <= eye.x);
+
+            let mut messages = Vec::new();
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                widget.update(
+                    &mut tree,
+                    &Event::Mouse(event),
+                    layout,
+                    mouse::Cursor::Available(Point::new(eye.x + 8.0, eye.y + 8.0)),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+            }
+            assert!(matches!(messages.as_slice(), [Message::ToggleSitePassword]));
+            widget.operate(&mut tree, layout, &renderer, &mut FocusLast);
+            messages.clear();
+            widget.update(
+                &mut tree,
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(key::Named::Space),
+                    modified_key: keyboard::Key::Named(key::Named::Space),
+                    physical_key: key::Physical::Code(key::Code::Space),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: Some(" ".into()),
+                    repeat: false,
+                }),
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert!(matches!(messages.as_slice(), [Message::ToggleSitePassword]));
+        }
+    }
+
+    #[test]
+    fn switching_credentials_with_mouse_leaves_one_active_field() {
+        #[derive(Default)]
+        struct Focused(Vec<Id>);
+        impl Operation for Focused {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+                if state.is_focused()
+                    && let Some(id) = id
+                {
+                    self.0.push(id.clone());
+                }
+            }
+        }
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("CPU renderer");
+        let colors = *Appearance::Dark.colors();
+        let mut form: Element<'_, Message> = iced::widget::column![
+            username_field("demo", true, Language::Spanish, colors),
+            field("fixture", false, true, true, Language::Spanish, colors),
+        ]
+        .spacing(9)
+        .into();
+        let mut tree = Tree::new(form.as_widget());
+        let widget = form.as_widget_mut();
+        let size = Size::new(360.0, 120.0);
+        let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let layout = Layout::new(&node);
+        for (index, id, password) in [
+            (1, PASSWORD_FIELD, true),
+            (0, USERNAME_FIELD, false),
+            (1, PASSWORD_FIELD, true),
+        ] {
+            let bounds = layout.children().nth(index).unwrap().bounds();
+            let cursor = mouse::Cursor::Available(Point::new(bounds.x + 14.0, bounds.y + 12.0));
+            let mut messages = Vec::new();
+            widget.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                layout,
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Rectangle::with_size(size),
+            );
+            assert!(
+                matches!(messages.as_slice(), [Message::SiteFieldPressed { password: chosen }] if *chosen == password)
+            );
+            widget.operate(
+                &mut tree,
+                layout,
+                &renderer,
+                &mut crate::ui::dialogs::credentials::clear_other_field(password),
+            );
+            let mut focused = Focused::default();
+            widget.operate(&mut tree, layout, &renderer, &mut focused);
+            assert_eq!(focused.0, vec![Id::new(id)]);
+        }
+    }
+
+    #[test]
+    fn private_input_can_paste_but_cannot_write_to_either_clipboard() {
+        struct TestClipboard;
+        impl Clipboard for TestClipboard {
+            fn read(&self, _kind: clipboard::Kind) -> Option<String> {
+                Some("incoming".into())
+            }
+            fn write(&mut self, _kind: clipboard::Kind, _contents: String) {
+                panic!("secret clipboard write")
+            }
+        }
+        let mut filtered = ReadOnlyClipboard(&TestClipboard);
+        for kind in [clipboard::Kind::Primary, clipboard::Kind::Standard] {
+            filtered.write(kind, "fixture-secret".into());
+            assert_eq!(filtered.read(kind).as_deref(), Some("incoming"));
+        }
+    }
+}

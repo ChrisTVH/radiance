@@ -33,7 +33,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let catalog = app.language.catalog();
     let colors = app.appearance.palette();
     let base = if let Some(editor) = &app.settings {
-        dialogs::settings::view(editor, catalog, colors)
+        dialogs::settings::view(
+            editor,
+            catalog,
+            colors,
+            (app.site_rules(), app.site_settings_error()),
+        )
     } else {
         download_view(app, catalog, colors)
     };
@@ -96,7 +101,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 &app.schedule_queue,
                 &app.schedule_running,
                 &app.schedule_labels,
-                |job| app.scheduled_name(job),
+                |job| {
+                    (
+                        app.scheduled_name(job),
+                        app.site_credential_status(radiance_core::download::DownloadId(job.id)),
+                    )
+                },
                 app.schedule_write_error,
                 app.language,
                 colors,
@@ -131,6 +141,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .into()
     } else {
         base
+    };
+    let content = dialogs::credentials::background(content, app.site_prompt.is_some());
+    // Keep the queue/progress surface under the credential panel. Changes
+    // to its model must not replace the foreground while authenticating.
+    let content = if let Some(prompt) = &app.site_prompt {
+        stack([
+            content,
+            opaque(dialogs::credentials::prompt(prompt, app.language, colors)),
+        ])
+        .into()
+    } else {
+        content
     };
     stack([content, animation_frames(app.appearance.animating())]).into()
 }
