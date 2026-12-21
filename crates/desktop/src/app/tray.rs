@@ -7,10 +7,13 @@ use crate::runtime::{
     tray_icons,
 };
 use iced::{Point, Size, window};
+use std::time::Instant;
 
 // The login task can run before the panel. Allow multiple watcher probes,
 // but never leave the user without a window on desktops with no tray.
 const STARTUP_TRAY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const TURN_STEP: Duration = Duration::from_millis(100);
 
 const PRIORITY: [NotificationKind; NotificationKind::ALL.len()] =
     [ActionRequired, NetworkFailed, Restarted, Completed, Started];
@@ -24,6 +27,41 @@ pub(super) struct State {
     position: Option<Point>,
     probes: u8,
     pending: PendingNotices,
+    activity: Activity,
+}
+
+#[derive(Default)]
+struct Activity {
+    frame: Option<usize>,
+    started: Option<Instant>,
+}
+
+impl Activity {
+    fn advance(&mut self, active: bool, animate: bool, now: Instant) -> bool {
+        let previous = self.frame;
+        if !active {
+            self.started = None;
+            self.frame = None;
+        } else if !animate {
+            self.started = None;
+            self.frame = Some(0);
+        } else {
+            if self.frame.is_none() {
+                self.started = Some(now);
+            }
+            self.frame = Some(self.started.map_or(0, |start| {
+                let frame =
+                    now.saturating_duration_since(start).as_millis() / TURN_STEP.as_millis();
+                if frame >= tray_icons::TURN_FRAMES as u128 {
+                    self.started = None;
+                    0
+                } else {
+                    frame as usize
+                }
+            }));
+        }
+        self.frame != previous
+    }
 }
 
 impl App {
@@ -250,7 +288,12 @@ impl App {
         } else {
             Subscription::none()
         };
-        Subscription::batch([windows, probes, startup, quit])
+        let activity = if self.tray.activity.started.is_some() {
+            iced::time::every(TURN_STEP).map(|_| Message::TrayFrame)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([windows, probes, startup, quit, activity])
     }
 
     pub(super) fn tray_alert(&mut self, kind: NotificationKind) {
@@ -265,6 +308,23 @@ impl App {
         }
     }
 
+    pub(super) fn update_tray_activity(&mut self) {
+        if self.tray.backend.is_none() {
+            return;
+        }
+        // The worker registry excludes queued jobs and retry delays. A stop
+        // request ceases to count even before the worker acknowledges it.
+        let active = !self.shutdown_requested
+            && self
+                .worker
+                .values()
+                .any(|stop| !stop.load(std::sync::atomic::Ordering::Relaxed));
+        let animate = self.tray_registered();
+        if self.tray.activity.advance(active, animate, Instant::now()) {
+            self.refresh_tray_icon();
+        }
+    }
+
     pub(super) fn refresh_tray_icon(&self) {
         if let Some(backend) = &self.tray.backend {
             let enabled = NotificationKind::ALL.map(|kind| self.notification_enabled(kind));
@@ -273,7 +333,7 @@ impl App {
                 super::notifications::message(kind, self.language).0
             });
             backend.set_icon(
-                tray_icons::icons(pending),
+                tray_icons::icons(pending, self.tray.activity.frame),
                 title,
                 self.language == radiance_desktop::i18n::Language::Spanish,
                 self.tray.pending.count(enabled),
@@ -323,6 +383,42 @@ impl PendingNotices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turns_once_and_handles_delayed_ticks_and_new_activity() {
+        let mut activity = Activity::default();
+        let now = Instant::now();
+        assert!(!activity.advance(false, true, now));
+        assert!(activity.advance(true, true, now));
+        assert_eq!(activity.frame, Some(0));
+        assert_eq!(activity.started, Some(now));
+        assert!(activity.advance(true, true, now + TURN_STEP * 6));
+        assert_eq!(activity.frame, Some(6));
+        assert!(activity.advance(true, true, now + TURN_STEP * 18));
+        assert_eq!(activity.frame, Some(0));
+        assert_eq!(activity.started, None);
+        assert!(!activity.advance(true, true, now + TURN_STEP * 22));
+        assert!(activity.advance(false, true, now + TURN_STEP * 23));
+        assert!(activity.advance(true, true, now + TURN_STEP * 24));
+        assert!(activity.advance(false, true, now + TURN_STEP * 25));
+        assert_eq!(activity.frame, None);
+        assert_eq!(activity.started, None);
+    }
+
+    #[test]
+    fn does_not_replay_a_turn_when_the_panel_connects_or_disconnects() {
+        let mut activity = Activity::default();
+        let now = Instant::now();
+        assert!(activity.advance(true, false, now));
+        assert!(!activity.advance(true, true, now + TURN_STEP));
+        assert_eq!(activity.started, None);
+        activity.advance(false, true, now + TURN_STEP * 2);
+        activity.advance(true, true, now + TURN_STEP * 3);
+        assert!(activity.advance(true, true, now + TURN_STEP * 4));
+        assert!(activity.advance(true, false, now + TURN_STEP * 5));
+        assert_eq!(activity.frame, Some(0));
+        assert_eq!(activity.started, None);
+    }
 
     #[test]
     fn login_waits_for_the_tray_and_opens_on_activation() {

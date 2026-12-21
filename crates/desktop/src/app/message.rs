@@ -138,6 +138,7 @@ pub enum Message {
     TrayStartupTimeout,
     TrayWindow(iced::window::Id, iced::window::Event),
     TrayProbe,
+    TrayFrame,
     TrayMinimized(iced::window::Id, Option<bool>),
     TrayWindowReady(iced::window::Id),
     TestNotification,
@@ -274,6 +275,7 @@ impl fmt::Debug for Message {
             Self::TrayStartupTimeout => "TrayStartupTimeout",
             Self::TrayWindow(..) => "TrayWindow",
             Self::TrayProbe => "TrayProbe",
+            Self::TrayFrame => "TrayFrame",
             Self::TrayMinimized(..) => "TrayMinimized",
             Self::TrayWindowReady(_) => "TrayWindowReady",
             Self::TestNotification => "TestNotification",
@@ -302,6 +304,12 @@ impl fmt::Debug for Message {
 
 impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.dispatch(message);
+        self.update_tray_activity();
+        task
+    }
+
+    fn dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::CloseAdd
                 if self
@@ -431,6 +439,7 @@ impl App {
             Message::TrayStartupTimeout => return self.tray_startup_timeout(),
             Message::TrayWindow(id, event) => return self.tray_window_event(id, event),
             Message::TrayProbe => return self.tray_probe(),
+            Message::TrayFrame => {}
             Message::TrayMinimized(id, minimized) => return self.tray_minimized(id, minimized),
             Message::TrayWindowReady(id) => {
                 return Task::batch([self.tray_window_ready(id), self.probe_next_schedule_name()]);
