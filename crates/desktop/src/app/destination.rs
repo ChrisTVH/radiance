@@ -156,10 +156,11 @@ impl App {
                 known.push(path);
             }
         }
-        let initial = if matches!(purpose, Purpose::Category) {
-            None
-        } else {
-            self.draft
+        let initial = match purpose {
+            Purpose::Category => None,
+            Purpose::PartialDirectory => values.partial_directory.as_deref(),
+            Purpose::Destination | Purpose::Save { .. } => self
+                .draft
                 .as_ref()
                 .and_then(|draft| {
                     if draft.configured_destination {
@@ -168,7 +169,7 @@ impl App {
                     }
                     picker_destination_folder(&draft.destination)
                 })
-                .or_else(|| self.preferences.remembered_folder())
+                .or_else(|| self.preferences.remembered_folder()),
         };
         let (picker, task) =
             Picker::open(purpose, initial.map(Path::to_owned).unwrap_or(home), known);
@@ -198,7 +199,7 @@ impl App {
                 return Task::none();
             }
         };
-        if !matches!(purpose, Purpose::Category)
+        if matches!(purpose, Purpose::Destination | Purpose::Save { .. })
             && Path::new(&path) == folder
             && !path.ends_with('/')
         {
@@ -208,6 +209,14 @@ impl App {
         self.note_folder(folder.clone());
         self.picker = None;
         match purpose {
+            Purpose::PartialDirectory => {
+                if self.download_settings_open() {
+                    self.edit_preferences(|prefs, _| {
+                        prefs.partial_directory = Some(folder.clone())
+                    });
+                }
+                return Task::none();
+            }
             Purpose::Category => {
                 self.edit_preferences(|prefs, active| {
                     prefs.rule_mut(active).folder.clone_from(&path)

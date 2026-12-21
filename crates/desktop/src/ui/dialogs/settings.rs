@@ -556,6 +556,35 @@ fn general<'a>(
         ),
     ]
     .spacing(3);
+    let spanish = std::ptr::eq(catalog, Language::Spanish.catalog());
+    let title = |en, es| if spanish { es } else { en };
+    let layout = editor.values.history_layout;
+    let columns = catalog
+        .columns
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(index, label)| {
+            checkbox(
+                label,
+                layout.column(index),
+                Message::SettingsHistoryColumn(index, !layout.column(index)),
+                colors,
+            )
+            .into()
+        });
+    let actions = crate::ui::views::toolbar_labels(catalog)
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| {
+            checkbox(
+                label,
+                layout.action(index),
+                Message::SettingsToolbarAction(index, !layout.action(index)),
+                colors,
+            )
+            .into()
+        });
     column![
         heading(catalog.language),
         container(options).max_width(295),
@@ -571,6 +600,12 @@ fn general<'a>(
             .size(13)
             .color(color(colors.muted)),
     ]
+    .push(hatched_rule(colors))
+    .push(heading(title("History columns", "Columnas del historial")))
+    .extend(columns)
+    .push(hatched_rule(colors))
+    .push(heading(title("Toolbar buttons", "Botones de la barra")))
+    .extend(actions)
     .spacing(5)
     .into()
 }
@@ -907,6 +942,40 @@ fn downloads<'a>(
                 .color(color(colors.error)),
         );
     }
+    form = form.push(hatched_rule(colors)).push(checkbox(
+        catalog.preserve_remote_modified,
+        editor.values.preserve_remote_modified,
+        Message::SettingsPreserveRemoteModified(!editor.values.preserve_remote_modified),
+        colors,
+    ));
+    let directory = editor.values.partial_directory.as_deref();
+    form = form
+        .push(hatched_rule(colors))
+        .push(heading(catalog.partial_directory))
+        .push(super::marquee::ellipsized_label(
+            directory.map_or_else(
+                || catalog.partial_directory_default.to_owned(),
+                |path| path.to_string_lossy().into_owned(),
+            ),
+            14.0,
+            22.0,
+            None,
+        ))
+        .push(
+            row![
+                dialog_button(catalog.browse_folder, colors)
+                    .on_press(Message::BrowsePartialDirectory),
+                dialog_button(catalog.partial_directory_reset, colors)
+                    .on_press_maybe(directory.map(|_| Message::SettingsResetPartialDirectory)),
+            ]
+            .spacing(8)
+            .wrap(),
+        )
+        .push(
+            text(catalog.partial_directory_hint)
+                .size(13)
+                .color(color(colors.muted)),
+        );
     form.into()
 }
 

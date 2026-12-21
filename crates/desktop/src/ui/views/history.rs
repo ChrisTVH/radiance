@@ -94,10 +94,7 @@ pub(super) fn view<'a>(
         Column::from_vec(vec![
             title,
             decoration,
-            dialogs::flat_input(catalog.search, &app.query, colors)
-                .padding(if narrow { [4, 6] } else { [9, 11] })
-                .on_input_maybe((!app.has_modal()).then_some(Message::Search))
-                .into(),
+            search_and_sort(app, catalog, colors, narrow),
             header,
             line(colors).into(),
             list.into(),
@@ -111,6 +108,35 @@ pub(super) fn view<'a>(
     .height(Length::Fill)
     .style(flat_panel(colors))
     .into()
+}
+
+fn has_hidden_sort_column(layout: crate::profile::preferences::HistoryLayout) -> bool {
+    SortColumn::BY_HEADER
+        .into_iter()
+        .enumerate()
+        .any(|(index, column)| column.is_some() && !layout.column(index))
+}
+
+fn search_and_sort<'a>(
+    app: &'a App,
+    catalog: &'static Catalog,
+    colors: Colors,
+    narrow: bool,
+) -> Element<'a, Message> {
+    let search = dialogs::flat_input(catalog.search, &app.query, colors)
+        .padding(if narrow { [4, 6] } else { [9, 11] })
+        .on_input_maybe((!app.has_modal()).then_some(Message::Search));
+    // Compact mode already offers a sort picker above the table. At regular
+    // width add it only when a sortable header is no longer available.
+    if narrow || !has_hidden_sort_column(app.preferences.history_layout) {
+        search.into()
+    } else {
+        let [order, direction] = super::history_sort_controls(app, colors);
+        iced::widget::row![search, container(order).width(108), direction]
+            .spacing(6)
+            .align_y(iced::Alignment::Center)
+            .into()
+    }
 }
 
 fn history_viewport<'a>(
@@ -151,7 +177,7 @@ fn history_viewport<'a>(
         let cached = labels.rows.entry(id).or_default();
         cached.generation = generation;
         let values = cached.labels(app, entry, now);
-        let row = button(table_row(values, narrow))
+        let row = button(table_row(values, narrow, app.preferences.history_layout))
             .width(Length::Fill)
             .padding(0)
             .style(move |_, state| history_row_style(colors, state, selected))
@@ -346,12 +372,19 @@ impl Widget<Message, Theme, Renderer> for VirtualScroll<'_> {
 const FULL_COLUMNS: [(usize, u16); 7] = [(0, 4), (1, 2), (2, 2), (3, 3), (4, 2), (5, 3), (6, 3)];
 const NARROW_COLUMNS: [(usize, u16); 2] = [(0, 3), (3, 2)];
 
-fn table_columns(narrow: bool) -> &'static [(usize, u16)] {
-    if narrow {
+fn table_columns(
+    narrow: bool,
+    visible: crate::profile::preferences::HistoryLayout,
+) -> impl Iterator<Item = (usize, u16)> {
+    let columns: &[(usize, u16)] = if narrow {
         &NARROW_COLUMNS
     } else {
         &FULL_COLUMNS
-    }
+    };
+    columns
+        .iter()
+        .copied()
+        .filter(move |(index, _)| visible.column(*index))
 }
 
 fn table_header(
@@ -361,7 +394,7 @@ fn table_header(
     narrow: bool,
 ) -> Element<'static, Message> {
     let mut row = Row::new().spacing(10).width(Length::Fill);
-    for &(index, portions) in table_columns(narrow) {
+    for (index, portions) in table_columns(narrow, app.preferences.history_layout) {
         let label = catalog.columns[index];
         let key = SortColumn::BY_HEADER[index];
         let label = if key == Some(SortColumn::LastAttempt) {
@@ -411,9 +444,13 @@ pub(super) fn history_row_style(
     }
 }
 
-fn table_row(values: RowLabels, narrow: bool) -> Element<'static, Message> {
+fn table_row(
+    values: RowLabels,
+    narrow: bool,
+    layout: crate::profile::preferences::HistoryLayout,
+) -> Element<'static, Message> {
     let mut row = Row::new().spacing(10).width(Length::Fill);
-    for &(index, portions) in table_columns(narrow) {
+    for (index, portions) in table_columns(narrow, layout) {
         row = row.push(
             container(dialogs::marquee::history_cell(Arc::clone(&values[index])))
                 .width(Length::FillPortion(portions))
@@ -647,6 +684,28 @@ pub(crate) fn cells(entry: &Entry, language: Language, units: ByteUnits) -> [Str
 #[cfg(test)]
 mod viewport_tests {
     use super::*;
+
+    #[test]
+    fn hidden_history_columns_use_the_same_projection_at_regular_and_compact_widths() {
+        let mut visible = crate::profile::preferences::HistoryLayout::default();
+        assert!(!has_hidden_sort_column(visible));
+        visible.set_column(4, false); // ETA has no sorting action.
+        assert!(!has_hidden_sort_column(visible));
+        visible.set_column(4, true);
+        visible.set_column(3, false);
+        visible.set_column(5, false);
+        assert!(has_hidden_sort_column(visible));
+        assert_eq!(
+            table_columns(true, visible).collect::<Vec<_>>(),
+            vec![(0, 3)]
+        );
+        assert_eq!(
+            table_columns(false, visible)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 4, 6]
+        );
+    }
 
     #[test]
     fn history_labels_keep_stable_cells_when_visible_progress_changes() {

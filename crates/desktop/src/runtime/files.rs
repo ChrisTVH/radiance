@@ -27,6 +27,11 @@ pub(crate) fn discard_data(
             return Err(std::io::Error::other("file requires fresh confirmation"));
         }
     } else if let Some(path) = retained {
+        if let Some(journal) = journal
+            && radiance_storage::discard_recorded_partial(journal, target, path)?
+        {
+            return Ok(());
+        }
         let same_directory = path.parent().zip(target.parent()).is_some_and(|(a, b)| {
             a == b
                 || a.canonicalize()

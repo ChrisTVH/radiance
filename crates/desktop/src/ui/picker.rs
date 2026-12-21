@@ -14,6 +14,7 @@ const PAGE_SIZE: usize = 168;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Purpose {
     Category,
+    PartialDirectory,
     Destination,
     Save { start_after: bool },
 }

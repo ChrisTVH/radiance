@@ -110,6 +110,77 @@ pub fn view(app: &App) -> Element<'_, Message> {
     stack([content, animation_frames(app.appearance.animating())]).into()
 }
 
+pub(crate) fn toolbar_labels(catalog: &Catalog) -> [&'static str; 4] {
+    [
+        catalog.pause,
+        catalog.resume,
+        if std::ptr::eq(catalog, Language::Spanish.catalog()) {
+            "Eliminar"
+        } else {
+            "Delete"
+        },
+        catalog.properties,
+    ]
+}
+
+fn toolbar_message(index: usize, app: &App) -> Option<Message> {
+    match index {
+        0 if app.can_pause() => Some(Message::Pause),
+        1 if app.can_resume() => Some(Message::Resume),
+        2 if app.can_delete() => Some(Message::ShowDelete),
+        3 if !app.has_modal() && app.selected_entry().is_some() => Some(Message::ShowProperties),
+        _ => None,
+    }
+}
+
+fn toolbar_actions(
+    app: &App,
+    catalog: &Catalog,
+    colors: Colors,
+    narrow: bool,
+) -> Vec<Element<'static, Message>> {
+    let labels = toolbar_labels(catalog);
+    let layout = app.preferences.history_layout;
+    let mut buttons = Vec::with_capacity(4);
+    let mut hidden = Vec::new();
+    for (index, label) in labels.into_iter().enumerate() {
+        let message = toolbar_message(index, app);
+        if layout.action(index) {
+            buttons.push(
+                action(label, colors, false)
+                    .padding(if narrow { [2, 5] } else { [6, 10] })
+                    .on_press_maybe(message)
+                    .into(),
+            );
+        } else if message.is_some() {
+            hidden.push(CompactChoice(index, label));
+        }
+    }
+    if !hidden.is_empty() {
+        buttons.push(
+            pick_list(
+                hidden,
+                None::<CompactChoice<usize, &'static str>>,
+                |choice| match choice.0 {
+                    0 => Message::Pause,
+                    1 => Message::Resume,
+                    2 => Message::ShowDelete,
+                    _ => Message::ShowProperties,
+                },
+            )
+            .placeholder(if app.language == Language::Spanish {
+                "Más"
+            } else {
+                "More"
+            })
+            .text_size(15)
+            .padding([2, 5])
+            .into(),
+        );
+    }
+    buttons
+}
+
 fn download_toolbar<'a>(
     app: &'a App,
     catalog: &'static Catalog,
@@ -135,28 +206,12 @@ fn download_toolbar<'a>(
     ]
     .spacing(9)
     .align_y(Alignment::End);
-    let actions = [
-        action(catalog.pause, colors, false)
-            .on_press_maybe(app.can_pause().then_some(Message::Pause)),
-        action(catalog.resume, colors, false)
-            .on_press_maybe(app.can_resume().then_some(Message::Resume)),
-        action(
-            if app.language == Language::Spanish {
-                "Eliminar"
-            } else {
-                "Delete"
-            },
-            colors,
-            false,
-        )
-        .on_press_maybe(app.can_delete().then_some(Message::ShowDelete)),
-        action(catalog.properties, colors, false).on_press_maybe(
-            (!app.has_modal() && app.selected_entry().is_some()).then_some(Message::ShowProperties),
-        ),
+    let mut actions = toolbar_actions(app, catalog, colors, false);
+    actions.push(
         action(catalog.add_url, colors, true)
-            .on_press_maybe((!app.active() && !app.has_modal()).then_some(Message::ShowAdd)),
-    ]
-    .map(Element::from);
+            .on_press_maybe((!app.active() && !app.has_modal()).then_some(Message::ShowAdd))
+            .into(),
+    );
     if compact {
         column![brand, row(actions).spacing(4).wrap().vertical_spacing(2)]
             .spacing(3)
@@ -292,31 +347,10 @@ fn narrow_toolbar(
     .align_y(Alignment::Center)
     .spacing(6);
 
-    let delete = if app.language == Language::Spanish {
-        "Eliminar"
-    } else {
-        "Delete"
-    };
-    let actions = row![
-        action(catalog.pause, colors, false)
-            .padding([2, 5])
-            .on_press_maybe(app.can_pause().then_some(Message::Pause)),
-        action(catalog.resume, colors, false)
-            .padding([2, 5])
-            .on_press_maybe(app.can_resume().then_some(Message::Resume)),
-        action(delete, colors, false)
-            .padding([2, 5])
-            .on_press_maybe(app.can_delete().then_some(Message::ShowDelete)),
-        action(catalog.properties, colors, false)
-            .padding([2, 5])
-            .on_press_maybe(
-                (!app.has_modal() && app.selected_entry().is_some())
-                    .then_some(Message::ShowProperties),
-            ),
-    ]
-    .spacing(3)
-    .wrap()
-    .vertical_spacing(0);
+    let actions = row(toolbar_actions(app, catalog, colors, true))
+        .spacing(3)
+        .wrap()
+        .vertical_spacing(0);
     column![heading, actions].spacing(1).into()
 }
 
@@ -359,6 +393,40 @@ fn compact_filters(
         .map(|(filter, label)| CompactChoice(filter, label))
         .collect::<Vec<_>>();
     let categories = category_choices(app, catalog);
+    let status = statuses
+        .iter()
+        .copied()
+        .find(|choice| choice.0 == app.filter);
+    let category = categories
+        .iter()
+        .find(|choice| choice.0 == app.category)
+        .cloned();
+    let [order, direction] = history_sort_controls(app, colors);
+    row![
+        pick_list(statuses, status, |choice| Message::Filter(choice.0))
+            .padding([3, 4])
+            .handle(iced::widget::pick_list::Handle::Arrow {
+                size: Some(10.0.into())
+            })
+            .text_size(13)
+            .width(Length::FillPortion(1)),
+        pick_list(categories, category, |choice| Message::Category(choice.0))
+            .padding([3, 4])
+            .handle(iced::widget::pick_list::Handle::Arrow {
+                size: Some(10.0.into())
+            })
+            .text_size(13)
+            .width(Length::FillPortion(1)),
+        order,
+        direction,
+    ]
+    .spacing(3)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn history_sort_controls(app: &App, colors: Colors) -> [Element<'static, Message>; 2] {
+    let spanish = app.language == Language::Spanish;
     let orders = [
         SortColumn::Name,
         SortColumn::Type,
@@ -375,44 +443,21 @@ fn compact_filters(
     })
     .map(|(order, label)| CompactChoice(order, label))
     .collect::<Vec<_>>();
-    let status = statuses
-        .iter()
-        .copied()
-        .find(|choice| choice.0 == app.filter);
-    let category = categories
-        .iter()
-        .find(|choice| choice.0 == app.category)
-        .cloned();
     let order = orders.iter().copied().find(|choice| choice.0 == app.sort);
-    row![
-        pick_list(statuses, status, |choice| Message::Filter(choice.0))
-            .padding([3, 4])
-            .handle(iced::widget::pick_list::Handle::Arrow {
-                size: Some(10.0.into())
-            })
-            .text_size(13)
-            .width(Length::FillPortion(1)),
-        pick_list(categories, category, |choice| Message::Category(choice.0))
-            .padding([3, 4])
-            .handle(iced::widget::pick_list::Handle::Arrow {
-                size: Some(10.0.into())
-            })
-            .text_size(13)
-            .width(Length::FillPortion(1)),
+    [
         pick_list(orders, order, |choice| Message::Sort(choice.0))
             .padding([3, 4])
             .handle(iced::widget::pick_list::Handle::Arrow {
-                size: Some(10.0.into())
+                size: Some(10.0.into()),
             })
             .text_size(13)
-            .width(Length::FillPortion(1)),
+            .width(Length::FillPortion(1))
+            .into(),
         action(if app.descending { "↓" } else { "↑" }, colors, false)
             .padding([1, 4])
-            .on_press_maybe((!app.has_modal()).then_some(Message::Sort(app.sort))),
+            .on_press_maybe((!app.has_modal()).then_some(Message::Sort(app.sort)))
+            .into(),
     ]
-    .spacing(3)
-    .align_y(Alignment::Center)
-    .into()
 }
 
 pub(super) fn short_label(value: &str) -> Element<'static, Message> {

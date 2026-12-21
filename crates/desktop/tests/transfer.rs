@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 
 use radiance_desktop::{
-    TransferUpdate, download, download_to, download_to_observed, resolve_destination,
+    TransferOptions, TransferUpdate, download, download_to, download_to_observed,
+    download_with_options, resolve_destination,
+    resume::{Profile, continue_with_options},
 };
 use std::{
     fs,
     io::{self, Read, Write},
     net::TcpListener,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -17,11 +20,14 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
+        Self::under(&std::env::temp_dir())
+    }
+
+    fn under(parent: &Path) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("radiance-transfer-{}-{serial}", std::process::id()));
+            let path = parent.join(format!("radiance-transfer-{}-{serial}", std::process::id()));
             match fs::create_dir(&path) {
                 Ok(()) => return Self(path),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -46,6 +52,17 @@ fn serve_with_disposition(
     declared_length: usize,
     disposition: Option<&'static str>,
 ) -> (String, thread::JoinHandle<()>) {
+    serve_with_headers(body, declared_length, disposition, "", "")
+}
+
+fn serve_with_headers(
+    body: &'static [u8],
+    declared_length: usize,
+    disposition: Option<&'static str>,
+    extra_headers: &'static str,
+    status: &'static str,
+) -> (String, thread::JoinHandle<()>) {
+    let status = if status.is_empty() { "200 OK" } else { status };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -76,7 +93,7 @@ fn serve_with_disposition(
         assert!(header.starts_with(b"GET /file HTTP/1."));
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {declared_length}\r\nConnection: close\r\n"
+            "HTTP/1.1 {status}\r\nContent-Length: {declared_length}\r\n{extra_headers}Connection: close\r\n"
         )
         .unwrap();
         if let Some(value) = disposition {
@@ -256,4 +273,174 @@ fn an_unusable_destination_directory_fails_without_touching_existing_data() {
     let error = download("not a URL", &parent.join("result.bin")).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
     assert_eq!(fs::read(parent).unwrap(), b"untouched");
+}
+
+const MODIFIED: &str = "Last-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n";
+const DATE_SECONDS: u64 = 784_111_777;
+
+#[test]
+fn preserves_the_server_timestamp_only_when_requested() {
+    for enabled in [false, true] {
+        let root = Scratch::new();
+        let destination = root.0.join("modified.dat");
+        let (url, origin) = serve_with_headers(b"test", 4, None, MODIFIED, "200 OK");
+        let options = TransferOptions {
+            preserve_remote_modified: enabled,
+            ..Default::default()
+        };
+        let choice = resolve_destination(&url, destination.to_str().unwrap()).unwrap();
+        let (_, result) = download_with_options(
+            &url,
+            choice,
+            None,
+            &AtomicBool::new(false),
+            &options,
+            |_| {},
+        );
+        assert_eq!(result.unwrap(), 4);
+        origin.join().unwrap();
+        let expected = std::time::UNIX_EPOCH + Duration::from_secs(DATE_SECONDS);
+        assert_eq!(
+            fs::metadata(&destination).unwrap().modified().unwrap() == expected,
+            enabled
+        );
+    }
+}
+
+#[test]
+fn cross_device_resume_keeps_the_original_partial_and_date_when_settings_change() {
+    // No mount or elevated system permissions are needed: tmpfs is normally
+    // already present. Skip only when this Linux runner has no second device.
+    let root = Scratch::new();
+    let tmpfs = Path::new("/dev/shm");
+    let Ok(device) = fs::metadata(tmpfs) else {
+        return;
+    };
+    if device.dev() == fs::metadata(&root.0).unwrap().dev() {
+        return;
+    }
+    let partials = Scratch::under(tmpfs);
+    let target = root.0.join("across-devices.bin");
+    let profile = Profile::open(&root.0.join("profile")).unwrap();
+    let journal = profile.journal(1);
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/file", origin.local_addr().unwrap());
+    origin.set_nonblocking(true).unwrap();
+    let server = thread::spawn(move || {
+        for ranged in [false, true] {
+            let cutoff = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                match origin.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < cutoff =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept fixture: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut single = [0];
+                stream.read_exact(&mut single).unwrap();
+                request.push(single[0]);
+                assert!(request.len() < 8192);
+            }
+            if ranged {
+                assert!(
+                    String::from_utf8(request)
+                        .unwrap()
+                        .to_ascii_lowercase()
+                        .contains("\r\nrange: bytes=4-\r\n")
+                );
+                stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\nETag: \"stable\"\r\nConnection: close\r\n\r\nefgh").unwrap();
+            } else {
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nETag: \"stable\"\r\n{MODIFIED}Connection: close\r\n\r\nabcd").unwrap();
+            }
+        }
+    });
+    let stop = AtomicBool::new(false);
+    let options = TransferOptions {
+        partial_directory: Some(partials.0.clone()),
+        ..Default::default()
+    };
+    let destination = resolve_destination(&url, target.to_str().unwrap()).unwrap();
+    let (_, result) =
+        download_with_options(&url, destination, Some(&journal), &stop, &options, |_| {});
+    assert!(result.is_err());
+    assert!(!target.exists());
+    let files: Vec<_> = fs::read_dir(&partials.0)
+        .unwrap()
+        .map(|item| item.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(fs::read(&files[0]).unwrap(), b"abcd");
+    // Start a fresh attempt, with the directory setting reset and dates now enabled.
+    let next = TransferOptions {
+        preserve_remote_modified: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        continue_with_options(&journal, &stop, &next, |_| {}).unwrap(),
+        8
+    );
+    server.join().unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"abcdefgh");
+    assert_eq!(
+        fs::metadata(&target).unwrap().modified().unwrap(),
+        std::time::UNIX_EPOCH + Duration::from_secs(DATE_SECONDS)
+    );
+    assert!(fs::read_dir(&partials.0).unwrap().next().is_none());
+    assert!(profile.recover().unwrap()[0].completed);
+}
+
+#[test]
+fn retained_external_partial_records_do_not_allow_deleting_a_replaced_file() {
+    let root = Scratch::new();
+    let partials = root.0.join("alternate");
+    fs::create_dir(&partials).unwrap();
+    let profile = Profile::open(&root.0.join("profile")).unwrap();
+    let options = TransferOptions {
+        partial_directory: Some(partials),
+        ..Default::default()
+    };
+    for replace in [false, true] {
+        let journal = profile.journal(u64::from(replace));
+        let target = root.0.join("result.bin");
+        let (url, origin) = serve(b"partial body", 500);
+        let choice = resolve_destination(&url, target.to_str().unwrap()).unwrap();
+        let mut retained = None;
+        let (_, result) = download_with_options(
+            &url,
+            choice,
+            Some(&journal),
+            &AtomicBool::new(false),
+            &options,
+            |update| {
+                if let TransferUpdate::RetainedPartial(path) = update {
+                    retained = Some(path.to_owned());
+                }
+            },
+        );
+        assert!(result.is_err());
+        origin.join().unwrap();
+        let retained = retained.unwrap();
+        assert_eq!(fs::read(&retained).unwrap(), b"partial body");
+        if replace {
+            fs::rename(&retained, retained.with_extension("old")).unwrap();
+            fs::write(&retained, b"unrelated file").unwrap();
+        }
+        assert!(radiance_storage::discard_recorded_partial(&journal, &target, &retained).unwrap());
+        if replace {
+            assert_eq!(fs::read(&retained).unwrap(), b"unrelated file");
+        } else {
+            assert!(!retained.exists());
+        }
+        assert!(!journal.with_extension("retained").exists());
+    }
 }

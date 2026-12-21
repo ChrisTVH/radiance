@@ -302,6 +302,7 @@ pub(crate) fn copy_eligible(
         Ok(())
     })?;
     check_stop(stop)?;
+    super::resume::apply_remote_modified(&part, options)?;
     part.publish()?;
     telemetry.saved(total, notify);
     Ok(total)

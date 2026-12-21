@@ -45,6 +45,9 @@ pub struct Preferences {
     pub units: ByteUnits,
     pub graphics: Backend,
     pub text_size: TextSize,
+    pub history_layout: HistoryLayout,
+    pub partial_directory: Option<PathBuf>,
+    pub preserve_remote_modified: bool,
     pub user_agent: String,
     pub clipboard_autofill: bool,
     pub speed_limit_enabled: bool,
@@ -55,6 +58,43 @@ pub struct Preferences {
     pub quota_warn: bool,
     pub notifications: [bool; 4],
     pub minimize_to_tray: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HistoryLayout {
+    columns: u8,
+    actions: u8,
+}
+
+impl Default for HistoryLayout {
+    fn default() -> Self {
+        Self {
+            columns: 127,
+            actions: 15,
+        }
+    }
+}
+
+impl HistoryLayout {
+    pub fn column(self, index: usize) -> bool {
+        index == 0 || (index < 7 && self.columns & (1 << index) != 0)
+    }
+
+    pub fn action(self, index: usize) -> bool {
+        index < 4 && self.actions & (1 << index) != 0
+    }
+
+    pub fn set_column(&mut self, index: usize, shown: bool) {
+        if (1..7).contains(&index) {
+            self.columns = (self.columns & !(1 << index)) | (u8::from(shown) << index);
+        }
+    }
+
+    pub fn set_action(&mut self, index: usize, shown: bool) {
+        if index < 4 {
+            self.actions = (self.actions & !(1 << index)) | (u8::from(shown) << index);
+        }
+    }
 }
 
 impl Default for Preferences {
@@ -70,6 +110,9 @@ impl Default for Preferences {
             units: ByteUnits::default(),
             graphics: Backend::default(),
             text_size: TextSize::default(),
+            history_layout: HistoryLayout::default(),
+            partial_directory: None,
+            preserve_remote_modified: false,
             user_agent: String::new(),
             clipboard_autofill: true,
             speed_limit_enabled: false,
@@ -96,7 +139,7 @@ impl Preferences {
                 ConnectionLimit::default(),
                 ByteUnits::default(),
             ),
-            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" => {
+            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" => {
                 let theme = match v.next()? {
                     "dark" => Appearance::Dark,
                     "light" => Appearance::Light,
@@ -122,12 +165,12 @@ impl Preferences {
             }
             _ => return None,
         };
-        let graphics = if matches!(version, "4" | "5" | "6" | "7" | "8" | "9" | "10") {
+        let graphics = if matches!(version, "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11") {
             Backend::parse(v.next()?).unwrap_or_default()
         } else {
             Backend::default()
         };
-        let user_agent = if matches!(version, "5" | "6" | "7" | "8" | "9" | "10") {
+        let user_agent = if matches!(version, "5" | "6" | "7" | "8" | "9" | "10" | "11") {
             let stored = v.next()?;
             if radiance_http::UserAgent::parse(stored).is_some() {
                 stored.to_owned()
@@ -137,7 +180,7 @@ impl Preferences {
         } else {
             String::new()
         };
-        let clipboard_autofill = if matches!(version, "6" | "7" | "8" | "9" | "10") {
+        let clipboard_autofill = if matches!(version, "6" | "7" | "8" | "9" | "10" | "11") {
             match v.next()? {
                 "0" => false,
                 "1" => true,
@@ -166,7 +209,7 @@ impl Preferences {
             quota_mb,
             quota_hours,
             quota_warn,
-        ) = if matches!(version, "7" | "8" | "9" | "10") {
+        ) = if matches!(version, "7" | "8" | "9" | "10" | "11") {
             (
                 parse_flag(v.next()?)?,
                 v.next()?.parse().ok()?,
@@ -186,23 +229,51 @@ impl Preferences {
             )
         };
         let mut notifications = [true; 4];
-        if matches!(version, "8" | "9" | "10") {
+        if matches!(version, "8" | "9" | "10" | "11") {
             // Order: completed, network failed, restarted, action required.
             for enabled in &mut notifications {
                 *enabled = parse_flag(v.next()?)?;
             }
         }
-        let minimize_to_tray = if matches!(version, "9" | "10") {
+        let minimize_to_tray = if matches!(version, "9" | "10" | "11") {
             parse_flag(v.next()?)?
         } else {
             DEFAULT_MINIMIZE_TO_TRAY
         };
-        let text_size = if version == "10" {
+        let text_size = if matches!(version, "10" | "11") {
             // An unknown display scale must not reset unrelated settings,
             // especially bandwidth quotas and notification preferences.
             TextSize::parse(v.next()?).unwrap_or_default()
         } else {
             TextSize::default()
+        };
+        let (history_layout, partial_directory, preserve_remote_modified) = if version == "11" {
+            // Require all fields to be present, but a bad optional setting must
+            // not disable valid bandwidth limits or reset unrelated preferences.
+            let defaults = HistoryLayout::default();
+            let columns = v
+                .next()?
+                .parse::<u8>()
+                .ok()
+                .filter(|n| *n <= defaults.columns)
+                .unwrap_or(defaults.columns);
+            let actions = v
+                .next()?
+                .parse::<u8>()
+                .ok()
+                .filter(|n| *n <= defaults.actions)
+                .unwrap_or(defaults.actions);
+            let path = v.next()?;
+            (
+                HistoryLayout {
+                    columns: columns | 1,
+                    actions,
+                },
+                (!path.is_empty() && valid_path(path)).then(|| PathBuf::from(path)),
+                parse_flag(v.next()?).unwrap_or(false),
+            )
+        } else {
+            (HistoryLayout::default(), None, false)
         };
         if v.next().is_some() {
             return None;
@@ -218,6 +289,9 @@ impl Preferences {
             units,
             graphics,
             text_size,
+            history_layout,
+            partial_directory,
+            preserve_remote_modified,
             user_agent,
             clipboard_autofill,
             speed_limit_enabled,
@@ -243,6 +317,10 @@ impl Preferences {
     pub fn valid(&self) -> bool {
         self.valid_categories()
             && self.valid_user_agent()
+            && self.partial_directory.as_ref().is_none_or(|path| {
+                path.to_str()
+                    .is_some_and(|value| !value.is_empty() && valid_path(value))
+            })
             && (1..=MAX_SPEED_LIMIT_KBPS).contains(&self.speed_limit_kbps)
             && (1..=MAX_QUOTA_MB).contains(&self.quota_mb)
             && (1..=MAX_QUOTA_HOURS).contains(&self.quota_hours)
@@ -338,7 +416,7 @@ impl Preferences {
         let result = (|| {
             writeln!(
                 temp,
-                "10\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                "11\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 match self.theme {
                     Appearance::Dark => "dark",
                     Appearance::Light => "light",
@@ -378,6 +456,17 @@ impl Preferences {
             }
             writeln!(temp, "{}", u8::from(self.minimize_to_tray))?;
             writeln!(temp, "{}", self.text_size.id())?;
+            writeln!(
+                temp,
+                "{}\n{}\n{}\n{}",
+                self.history_layout.columns,
+                self.history_layout.actions,
+                self.partial_directory
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .unwrap_or(""),
+                u8::from(self.preserve_remote_modified)
+            )?;
             temp.sync_all()?;
             fs::rename(&path, profile.directory().join("categories"))?;
             File::open(profile.directory())?.sync_all()
@@ -529,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn v6_keeps_clipboard_and_connection_preferences_and_migrates_to_v10() {
+    fn v6_keeps_clipboard_and_connection_preferences_and_migrates_to_v11() {
         let root =
             std::env::temp_dir().join(format!("radiance-settings-v6-{}", std::process::id()));
         let profile = Profile::open(&root).unwrap();
@@ -559,7 +648,7 @@ mod tests {
         prefs.quota_warn = false;
         prefs.save(&profile).unwrap();
         let valid = fs::read_to_string(&path).unwrap();
-        assert!(valid.starts_with("10\n"));
+        assert!(valid.starts_with("11\n"));
         assert!(Preferences::load(&profile).unwrap() == prefs);
 
         prefs.quota_hours = 0;
@@ -569,7 +658,10 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), valid);
 
-        let malformed = format!("{}\n2\n100\n", valid.strip_suffix("\n0\n100\n").unwrap());
+        let malformed = format!(
+            "{}\n2\n100\n127\n15\n\n0\n",
+            valid.strip_suffix("\n0\n100\n127\n15\n\n0\n").unwrap()
+        );
         fs::write(&path, malformed).unwrap();
         assert!(Preferences::load(&profile).is_none());
         fs::remove_dir_all(root).unwrap();
@@ -589,9 +681,9 @@ mod tests {
         let path = profile.directory().join("categories");
         let raw = fs::read_to_string(&path).unwrap();
         let legacy = raw
-            .strip_suffix("1\n100\n")
+            .strip_suffix("1\n100\n127\n15\n\n0\n")
             .unwrap()
-            .replacen("10\n", "8\n", 1);
+            .replacen("11\n", "8\n", 1);
         fs::write(path, legacy).unwrap();
         let restored = Preferences::load(&profile).unwrap();
         assert_eq!(restored.notifications, prefs.notifications);
@@ -600,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn v7_enables_notifications_and_v10_preserves_independent_choices() {
+    fn v7_enables_notifications_and_v11_preserves_independent_choices() {
         let root =
             std::env::temp_dir().join(format!("radiance-settings-v7-{}", std::process::id()));
         let profile = Profile::open(&root).unwrap();
@@ -628,9 +720,82 @@ mod tests {
         prefs.save(&profile).unwrap();
         assert!(Preferences::load(&profile).unwrap() == prefs);
         let valid = fs::read_to_string(&path).unwrap();
-        assert!(valid.starts_with("10\n") && valid.ends_with("1\n0\n1\n0\n1\n100\n"));
-        fs::write(&path, valid.strip_suffix("100\n").unwrap()).unwrap();
+        assert!(valid.starts_with("11\n") && valid.ends_with("1\n0\n1\n0\n1\n100\n127\n15\n\n0\n"));
+        fs::write(&path, valid.strip_suffix("0\n").unwrap()).unwrap();
         assert!(Preferences::load(&profile).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_visibility_and_download_file_preferences_roundtrip() {
+        let root =
+            std::env::temp_dir().join(format!("radiance-history-layout-{}", std::process::id()));
+        let profile = Profile::open(&root).unwrap();
+        let mut prefs = Preferences {
+            partial_directory: Some(PathBuf::from("/tmp/radiance-parciales")),
+            preserve_remote_modified: true,
+            ..Preferences::default()
+        };
+        prefs.history_layout.set_column(0, false);
+        prefs.history_layout.set_column(3, false);
+        prefs.history_layout.set_action(1, false);
+        prefs.history_layout.set_action(99, false);
+        prefs.save(&profile).unwrap();
+        let restored = Preferences::load(&profile).unwrap();
+        assert!(restored == prefs);
+        assert!(restored.history_layout.column(0));
+        assert!(!restored.history_layout.column(3));
+        assert!(!restored.history_layout.action(1));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_v11_field_does_not_disable_limits_or_reset_other_settings() {
+        let root =
+            std::env::temp_dir().join(format!("radiance-v11-recovery-{}", std::process::id()));
+        let profile = Profile::open(&root).unwrap();
+        let path = profile.directory().join("categories");
+        let prefs = Preferences {
+            history_layout: HistoryLayout {
+                columns: 3,
+                actions: 2,
+            },
+            partial_directory: Some(PathBuf::from("/tmp/partials")),
+            preserve_remote_modified: true,
+            speed_limit_enabled: true,
+            quota_enabled: true,
+            quota_mb: 321,
+            ..Preferences::default()
+        };
+        prefs.save(&profile).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        let mut invalid = prefs.clone();
+        invalid.partial_directory = Some(PathBuf::from("relative"));
+        assert_eq!(
+            invalid.save(&profile).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        let base = raw.strip_suffix("3\n2\n/tmp/partials\n1\n").unwrap();
+        for (field, value) in [
+            (0, "128"),
+            (0, "bad"),
+            (1, "16"),
+            (2, "relative"),
+            (3, "bad"),
+        ] {
+            let mut fields = ["3", "2", "/tmp/partials", "1"];
+            fields[field] = value;
+            fs::write(&path, format!("{}{}\n", base, fields.join("\n"))).unwrap();
+            let mut expected = prefs.clone();
+            match field {
+                0 => expected.history_layout.columns = HistoryLayout::default().columns,
+                1 => expected.history_layout.actions = HistoryLayout::default().actions,
+                2 => expected.partial_directory = None,
+                _ => expected.preserve_remote_modified = false,
+            }
+            assert!(Preferences::load(&profile).unwrap() == expected);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -654,6 +819,10 @@ mod tests {
             assert_eq!(restored.text_size.factor(), scale);
         }
         let raw = fs::read_to_string(&path).unwrap();
+        let raw = raw
+            .strip_suffix("127\n15\n\n0\n")
+            .unwrap()
+            .replacen("11\n", "10\n", 1);
         let v9 = raw
             .strip_suffix("200\n")
             .unwrap()

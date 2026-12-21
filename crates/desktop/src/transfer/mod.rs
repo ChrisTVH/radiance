@@ -120,6 +120,9 @@ pub struct TransferOptions {
     pub limit: ConnectionLimit,
     pub user_agent: radiance_http::UserAgent,
     pub connection: ConnectionControl,
+    /// Storage for newly allocated partial files; current checkpoints never move.
+    pub partial_directory: Option<PathBuf>,
+    pub preserve_remote_modified: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -243,7 +246,11 @@ pub fn download_with_options(
     }
     let (path, source) = match destination.0 {
         DestinationKind::File(path) => {
-            let source = radiance_storage::PartialFile::create(&path).and_then(|partial| {
+            let source = radiance_storage::PartialFile::create_in(
+                &path,
+                options.partial_directory.as_deref(),
+            )
+            .and_then(|partial| {
                 resume::checked_response(
                     radiance_http::get_with_user_agent(url, &options.user_agent),
                     stop,
@@ -261,8 +268,11 @@ pub fn download_with_options(
                 Err(error) => return (path.join(fallback), Err(error)),
             };
             let path = path.join(response.filename().unwrap_or(&fallback));
-            let source =
-                radiance_storage::PartialFile::create(&path).map(|partial| (response, partial));
+            let source = radiance_storage::PartialFile::create_in(
+                &path,
+                options.partial_directory.as_deref(),
+            )
+            .map(|partial| (response, partial));
             (path, source)
         }
     };
@@ -344,7 +354,8 @@ pub fn restart_with_options(
             error
         }
     })?;
-    let partial = radiance_storage::PartialFile::create(path)?;
+    let partial =
+        radiance_storage::PartialFile::create_in(path, options.partial_directory.as_deref())?;
     resume::check_stop(stop)?;
     // Preserve existing partial data if reading the new body is already
     // prohibited. A fully prefetched one-byte (or empty) body needs no budget.
@@ -368,9 +379,11 @@ fn copy_response(
 ) -> io::Result<u64> {
     resume::check_stop(stop)?;
     let total = response.total();
+    let modified = response.last_modified();
     if let (Some(journal), Some(etag), Some(total)) = (journal, response.strong_etag(), total) {
-        let part = partial.enroll(journal, url, etag, total)?;
+        let mut part = partial.enroll(journal, url, etag, total)?;
         notify(TransferUpdate::Recoverable);
+        part.remember_remote_modified(modified)?;
         return parallel::copy_eligible(response, part, stop, options, notify);
     }
     notify(TransferUpdate::Connections(1));
@@ -384,22 +397,26 @@ fn copy_response(
         }
     });
     emit_quota_warning(options, notify);
-    let received = match copy.and_then(|received| {
+    match copy.and_then(|received| {
         resume::check_stop(stop)?;
+        if options.preserve_remote_modified
+            && let Some(modified) = modified
+        {
+            partial.set_modified(modified)?;
+        }
+        partial.publish_in_place()?;
         Ok(received)
     }) {
-        Ok(received) => received,
+        Ok(received) => Ok(received),
         Err(error) => {
-            if journal.is_some()
-                && let Some(path) = partial.retain_unverified()?
+            if let Some(journal) = journal
+                && let Some(path) = partial.retain_unverified_for(journal)?
             {
                 notify(TransferUpdate::RetainedPartial(&path));
             }
-            return Err(error);
+            Err(error)
         }
-    };
-    partial.publish()?;
-    Ok(received)
+    }
 }
 
 fn emit_quota_warning(options: &TransferOptions, notify: &mut impl FnMut(TransferUpdate<'_>)) {

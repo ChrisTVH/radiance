@@ -1800,3 +1800,41 @@ fn startup_does_not_restore_a_provisional_empty_checkpoint_as_history() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn download_file_settings_save_selected_folder_and_support_reset() {
+    let suffix = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "radiance-file-options-{}-{suffix}",
+        std::process::id()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+    assert!(!app.preferences.preserve_remote_modified);
+    let _ = app.update(Message::Preferences);
+    let _ = app.update(Message::BrowsePartialDirectory);
+    assert!(app.picker.is_none());
+    let _ = app.update(Message::SettingsPage(SettingsPage::Downloads));
+    let _ = app.update(Message::SettingsPreserveRemoteModified(true));
+    let _ = app.update(Message::BrowsePartialDirectory);
+    assert_eq!(
+        app.picker.as_ref().unwrap().purpose,
+        Purpose::PartialDirectory
+    );
+    let path = app.picker.as_ref().unwrap().current.clone();
+    app.picker.as_mut().unwrap().finish_test_initial_scan();
+    let _ = app.update(Message::Picker(PickerAction::Confirm));
+    assert!(app.picker.is_none());
+    let saved = Preferences::load(&profile).unwrap();
+    assert!(saved.preserve_remote_modified);
+    assert_eq!(saved.partial_directory.as_deref(), Some(path.as_path()));
+    let _ = app.update(Message::SettingsResetPartialDirectory);
+    let saved = Preferences::load(&profile).unwrap();
+    assert!(saved.preserve_remote_modified);
+    assert!(saved.partial_directory.is_none());
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
+}

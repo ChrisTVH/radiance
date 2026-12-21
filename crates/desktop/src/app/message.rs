@@ -27,6 +27,7 @@ pub enum Message {
     CloseAdd,
     BrowseDestination,
     BrowseCategory,
+    BrowsePartialDirectory,
     Picker(PickerAction),
     PickerScanned(Scan),
     PickerScanLost(u64),
@@ -73,6 +74,8 @@ pub enum Message {
     SettingsUnits(ByteUnits),
     SettingsUserAgent(String),
     SettingsClipboardAutofill(bool),
+    SettingsPreserveRemoteModified(bool),
+    SettingsResetPartialDirectory,
     SettingsNotification(NotificationKind, bool),
     SettingsMinimizeToTray(bool),
     Quit,
@@ -87,6 +90,8 @@ pub enum Message {
     TestNotificationFinished(u64, bool),
     SettingsGraphics(crate::graphics::Backend),
     SettingsTextSize(crate::graphics::TextSize),
+    SettingsHistoryColumn(usize, bool),
+    SettingsToolbarAction(usize, bool),
     GraphicsNoticeExpired(Instant),
     EditCategory(Category),
     CategoryName(String),
@@ -108,6 +113,7 @@ impl fmt::Debug for Message {
             Self::CloseAdd => "CloseAdd",
             Self::BrowseDestination => "BrowseDestination",
             Self::BrowseCategory => "BrowseCategory",
+            Self::BrowsePartialDirectory => "BrowsePartialDirectory",
             Self::Picker(_) => "Picker",
             Self::PickerScanned(_) => "PickerScanned",
             Self::PickerScanLost(_) => "PickerScanLost",
@@ -154,6 +160,8 @@ impl fmt::Debug for Message {
             Self::SettingsUnits(_) => "SettingsUnits",
             Self::SettingsUserAgent(_) => "SettingsUserAgent",
             Self::SettingsClipboardAutofill(_) => "SettingsClipboardAutofill",
+            Self::SettingsPreserveRemoteModified(_) => "SettingsPreserveRemoteModified",
+            Self::SettingsResetPartialDirectory => "SettingsResetPartialDirectory",
             Self::SettingsNotification(..) => "SettingsNotification",
             Self::SettingsMinimizeToTray(_) => "SettingsMinimizeToTray",
             Self::Quit => "Quit",
@@ -168,6 +176,8 @@ impl fmt::Debug for Message {
             Self::TestNotificationFinished(..) => "TestNotificationFinished",
             Self::SettingsGraphics(_) => "SettingsGraphics",
             Self::SettingsTextSize(_) => "SettingsTextSize",
+            Self::SettingsHistoryColumn(..) => "SettingsHistoryColumn",
+            Self::SettingsToolbarAction(..) => "SettingsToolbarAction",
             Self::GraphicsNoticeExpired(_) => "GraphicsNoticeExpired",
             Self::EditCategory(_) => "EditCategory",
             Self::CategoryName(_) => "CategoryName",
@@ -361,6 +371,11 @@ impl App {
             Message::BrowseCategory if self.picker.is_none() && self.settings.is_some() => {
                 return self.open_picker(Purpose::Category);
             }
+            Message::BrowsePartialDirectory
+                if self.picker.is_none() && self.download_settings_open() =>
+            {
+                return self.open_picker(Purpose::PartialDirectory);
+            }
             Message::Picker(PickerAction::Confirm) => return self.confirm_picker(),
             Message::Picker(action) => {
                 if let Some(picker) = &mut self.picker {
@@ -433,6 +448,12 @@ impl App {
                     self.edit_preferences(|prefs, _| prefs.text_size = value);
                 }
             }
+            Message::SettingsHistoryColumn(index, shown) => {
+                self.edit_preferences(|prefs, _| prefs.history_layout.set_column(index, shown));
+            }
+            Message::SettingsToolbarAction(index, shown) => {
+                self.edit_preferences(|prefs, _| prefs.history_layout.set_action(index, shown));
+            }
             Message::SettingsAppearance(value) => {
                 self.edit_preferences(|prefs, _| prefs.theme = value);
             }
@@ -461,6 +482,12 @@ impl App {
             }
             Message::SettingsClipboardAutofill(value) => {
                 self.edit_preferences(|prefs, _| prefs.clipboard_autofill = value);
+            }
+            Message::SettingsPreserveRemoteModified(enabled) if self.download_settings_open() => {
+                self.edit_preferences(|prefs, _| prefs.preserve_remote_modified = enabled);
+            }
+            Message::SettingsResetPartialDirectory if self.download_settings_open() => {
+                self.edit_preferences(|prefs, _| prefs.partial_directory = None);
             }
             Message::SettingsNotification(kind, enabled) => {
                 self.edit_preferences(|prefs, _| prefs.notifications[kind.index()] = enabled);
@@ -689,7 +716,11 @@ impl App {
             }
             Message::ThemeFrame(now) => self.appearance.advance(now),
             Message::Start | Message::BrowseCategory | Message::BrowseDestination => {}
-            Message::Filter(_) | Message::Category(_) => {}
+            Message::Filter(_)
+            | Message::Category(_)
+            | Message::BrowsePartialDirectory
+            | Message::SettingsPreserveRemoteModified(_)
+            | Message::SettingsResetPartialDirectory => {}
         }
         Task::none()
     }

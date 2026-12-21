@@ -388,6 +388,10 @@ impl<'a> MeteredResponse<'a> {
         self.input.total()
     }
 
+    pub(super) fn last_modified(&self) -> Option<std::time::SystemTime> {
+        self.input.last_modified()
+    }
+
     pub(super) fn strong_etag(&self) -> Option<&str> {
         self.input.strong_etag()
     }

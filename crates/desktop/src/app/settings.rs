@@ -1,6 +1,12 @@
 use super::*;
 
 impl App {
+    pub(super) fn download_settings_open(&self) -> bool {
+        self.settings
+            .as_ref()
+            .is_some_and(|editor| editor.page == SettingsPage::Downloads)
+    }
+
     pub(super) fn edit_preferences(&mut self, change: impl Fn(&mut Preferences, Category)) {
         let Some(editor) = self.settings.as_mut().filter(|_| self.picker.is_none()) else {
             return;

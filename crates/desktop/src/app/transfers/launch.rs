@@ -16,6 +16,8 @@ impl App {
         let options = radiance_desktop::TransferOptions {
             limit,
             connection: self.connection.clone(),
+            partial_directory: self.preferences.partial_directory.clone(),
+            preserve_remote_modified: self.preferences.preserve_remote_modified,
             user_agent: radiance_http::UserAgent::parse(&self.preferences.user_agent)
                 .unwrap_or_default(),
         };

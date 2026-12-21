@@ -123,6 +123,7 @@ fn continue_from(
     });
     check_stop(stop)?;
     if part.ready_to_publish() {
+        apply_remote_modified(&part, options)?;
         part.publish()?;
         return Ok(total);
     }
@@ -143,6 +144,9 @@ fn continue_from(
             );
             match ranged {
                 Ok(response) => {
+                    if let Some(modified) = response.last_modified() {
+                        part.remember_remote_modified(Some(modified))?;
+                    }
                     notify(TransferUpdate::VerifiedNewLink);
                     let response = MeteredResponse::new(response, stop, &options.connection);
                     return super::parallel::copy_eligible(
@@ -167,6 +171,7 @@ fn continue_from(
             .filter(|_| response.total() == Some(total))
             .ok_or_else(|| source_error(radiance_http::Error::RepresentationChanged))?
             .to_owned();
+        let modified = response.last_modified();
         let prefix = super::parallel::PrefixRanges::probe(
             url,
             &etag,
@@ -182,7 +187,7 @@ fn continue_from(
             verify_replacement(
                 &mut part,
                 url,
-                &etag,
+                (&etag, modified),
                 &mut prefix,
                 stop,
                 options,
@@ -200,6 +205,9 @@ fn continue_from(
                 ),
                 stop,
             )?;
+            if let Some(modified) = remainder.last_modified() {
+                part.remember_remote_modified(Some(modified))?;
+            }
             let remainder = MeteredResponse::new(remainder, stop, &options.connection);
             return super::parallel::copy_eligible(remainder, part, stop, options, &mut notify);
         }
@@ -207,7 +215,7 @@ fn continue_from(
         verify_replacement(
             &mut part,
             url,
-            &etag,
+            (&etag, modified),
             &mut response,
             stop,
             options,
@@ -247,6 +255,9 @@ fn continue_from(
             stop,
         )?
     };
+    if let Some(modified) = response.last_modified() {
+        part.remember_remote_modified(Some(modified))?;
+    }
     let response = MeteredResponse::new(response, stop, &options.connection);
     super::parallel::copy_eligible(response, part, stop, options, &mut notify)
 }
@@ -254,7 +265,7 @@ fn continue_from(
 fn verify_replacement(
     part: &mut RecoverablePartial,
     url: &str,
-    etag: &str,
+    (etag, modified): (&str, Option<std::time::SystemTime>),
     response: &mut impl Read,
     stop: &AtomicBool,
     options: &TransferOptions,
@@ -266,9 +277,10 @@ fn verify_replacement(
         total: offset,
     });
     let mut last = Instant::now();
-    let result = part.verify_and_replace_source_observed(
+    let result = part.verify_and_replace_source_with_modified(
         url,
         etag,
+        modified,
         &mut StopRead {
             input: response,
             stop,
@@ -348,8 +360,21 @@ pub(super) fn copy_checkpointed(
     notify(TransferUpdate::Checkpoint { received });
     result?;
     check_stop(stop)?;
+    apply_remote_modified(&part, options)?;
     part.publish()?;
     Ok(total)
+}
+
+pub(super) fn apply_remote_modified(
+    part: &RecoverablePartial,
+    options: &TransferOptions,
+) -> io::Result<()> {
+    if options.preserve_remote_modified
+        && let Some(modified) = part.remote_modified()
+    {
+        part.set_modified(modified)?;
+    }
+    Ok(())
 }
 
 struct CheckpointWriter<'a> {
