@@ -1,5 +1,5 @@
 //! Graphics backend selection and process startup.
-use std::{env, ffi::OsStr, io, os::unix::process::CommandExt, path::Path, process::Command};
+use std::{ffi::OsStr, io, path::Path, process::Command};
 
 pub const WORKER_ARG: &str = "--renderer-worker";
 
@@ -128,10 +128,7 @@ impl Backend {
     }
 
     pub fn launch(self, mode: Option<&OsStr>) -> io::Error {
-        match env::current_exe() {
-            Ok(program) => self.command(&program, mode).exec(),
-            Err(error) => error,
-        }
+        radiance_platform::process::exec_current(|program| self.command(program, mode))
     }
 }
 

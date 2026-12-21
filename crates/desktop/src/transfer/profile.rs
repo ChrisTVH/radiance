@@ -1,9 +1,9 @@
 //! Private profile location and durable download discovery.
 
+use radiance_platform::{dirs, fs as native_fs};
 use radiance_storage::{RecoverablePartial, Recovery as StorageRecovery};
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -22,26 +22,15 @@ pub struct RecoveredRow {
 
 impl Profile {
     pub fn system() -> io::Result<Self> {
-        let state = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .map(|home| home.join(".local/state"))
-            })
+        let state = dirs::state_dir()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no state directory"))?;
         Self::open(&state.join("radiance"))
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)?;
+        native_fs::create_private_directories(path)?;
         let info = fs::symlink_metadata(path)?;
-        if !info.is_dir() || info.permissions().mode() & 0o077 != 0 {
+        if !info.is_dir() || !native_fs::is_private(&info) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "recovery directory is not private",

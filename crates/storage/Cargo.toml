@@ -3,3 +3,6 @@ name = "radiance-storage"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+radiance-platform = { path = "../platform" }

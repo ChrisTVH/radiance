@@ -2311,11 +2311,10 @@ dependencies = [
  "iced",
  "radiance-core",
  "radiance-http",
+ "radiance-platform",
  "radiance-storage",
- "tokio",
  "toml",
  "unicode-segmentation",
- "zbus",
 ]
 
 [[package]]
@@ -2327,8 +2326,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "radiance-platform"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "zbus",
+]
+
+[[package]]
 name = "radiance-storage"
 version = "0.1.0"
+dependencies = [
+ "radiance-platform",
+]
 
 [[package]]
 name = "rand"

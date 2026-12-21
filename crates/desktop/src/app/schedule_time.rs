@@ -1,10 +1,8 @@
-//! Local civil-time input for scheduled downloads on Linux.
+//! Local civil-time input for scheduled downloads.
 
 use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike, Utc};
-use std::{
-    process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use radiance_platform::locale;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ClockFormat {
@@ -309,16 +307,7 @@ fn clock_parts(text: &str) -> Option<(&str, &str)> {
 }
 
 fn system_uses_twelve_hour_clock() -> bool {
-    let output = Command::new("/usr/bin/locale")
-        .args(["-k", "t_fmt"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok();
-    output
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .is_some_and(|value| uses_twelve_hour_clock(&value))
+    locale::clock_format().is_some_and(|value| uses_twelve_hour_clock(&value))
 }
 
 fn uses_twelve_hour_clock(format: &str) -> bool {
@@ -338,38 +327,18 @@ fn uses_twelve_hour_clock(format: &str) -> bool {
     false
 }
 
-fn date(input: &str, format: &str, zone: Option<&str>) -> Option<String> {
-    // Use the system tzdata through GNU date, without a shell or PATH lookup.
-    // Locale is fixed only for the numeric output; TZ and /etc/localtime keep
-    // their normal precedence. The override exists for deterministic tests.
-    let mut command = Command::new("/usr/bin/date");
-    command
-        .args(["--date", input, format])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(zone) = zone {
-        command.env("TZ", zone);
-    }
-    let output = command.output().ok()?;
-    if !output.status.success() || output.stdout.len() > 64 {
-        return None;
-    }
-    Some(String::from_utf8(output.stdout).ok()?.trim_end().to_owned())
-}
-
 fn local_at(epoch: u64) -> Option<NaiveDateTime> {
     local_at_in(epoch, None)
 }
 
 fn local_at_in(epoch: u64, zone: Option<&str>) -> Option<NaiveDateTime> {
-    let local = date(&format!("@{epoch}"), "+%Y-%m-%d %H:%M", zone)?;
+    let local = locale::format_date(&format!("@{epoch}"), "+%Y-%m-%d %H:%M", zone)?;
     NaiveDateTime::parse_from_str(&local, LOCAL_FORMAT).ok()
 }
 
 fn resolve_local(local: NaiveDateTime, zone: Option<&str>) -> Option<u64> {
     let wall = local.format(LOCAL_FORMAT).to_string();
-    let result = date(&wall, "+%s|%Y-%m-%d %H:%M", zone)?;
+    let result = locale::format_date(&wall, "+%s|%Y-%m-%d %H:%M", zone)?;
     let (epoch, displayed) = result.split_once('|')?;
     // Reject gaps, as well as overlaps caused by moving the clock backwards.
     let epoch: u64 = epoch.parse().ok()?;
@@ -381,7 +350,7 @@ fn resolve_local(local: NaiveDateTime, zone: Option<&str>) -> Option<u64> {
         epoch,
         epoch.checked_add(86_400)?,
     ];
-    let offsets = date_batch(&nearby, "+%::z", zone)?;
+    let offsets = locale::format_date_batch(&nearby, "+%::z", zone)?;
     let current = offset_seconds(offsets.lines().nth(1)?)?;
     let alternatives: Vec<u64> = offsets
         .lines()
@@ -390,7 +359,7 @@ fn resolve_local(local: NaiveDateTime, zone: Option<&str>) -> Option<u64> {
         .filter_map(|offset| epoch.checked_add_signed(current - offset))
         .collect();
     if !alternatives.is_empty()
-        && date_batch(&alternatives, "+%Y-%m-%d %H:%M", zone)?
+        && locale::format_date_batch(&alternatives, "+%Y-%m-%d %H:%M", zone)?
             .lines()
             .any(|time| time == wall)
     {
@@ -432,7 +401,7 @@ fn queue_labels_for(
         "+%Y-%m-%d %H:%M %:z"
     };
     let epochs: Vec<_> = times.iter().map(|(_, epoch)| *epoch).collect();
-    let text = date_batch(&epochs, format, zone)?;
+    let text = locale::format_date_batch(&epochs, format, zone)?;
     let lines = text.lines();
     if lines.clone().count() != times.len() {
         return None;
@@ -444,36 +413,6 @@ fn queue_labels_for(
             .map(|((id, _), label)| (id, label.to_owned()))
             .collect(),
     )
-}
-
-fn date_batch(epochs: &[u64], format: &str, zone: Option<&str>) -> Option<String> {
-    use std::io::Write;
-
-    let mut command = Command::new("/usr/bin/date");
-    command
-        .args(["--file=-", format])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Some(zone) = zone {
-        command.env("TZ", zone);
-    }
-    let mut child = command.spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    // Feed the child while collecting stdout so neither pipe can deadlock.
-    let output = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || {
-            for epoch in epochs {
-                writeln!(stdin, "@{epoch}")?;
-            }
-            Ok::<_, std::io::Error>(())
-        });
-        let output = child.wait_with_output().ok()?;
-        writer.join().ok()?.ok()?;
-        output.status.success().then_some(output.stdout)
-    })?;
-    String::from_utf8(output).ok()
 }
 
 #[cfg(test)]

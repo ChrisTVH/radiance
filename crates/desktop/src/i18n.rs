@@ -1,8 +1,5 @@
 use chrono::{DateTime, Utc};
-use std::{
-    env,
-    time::{Duration, SystemTime},
-};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Language {
@@ -29,10 +26,7 @@ impl ByteUnits {
 
 impl Language {
     pub fn system() -> Self {
-        ["LC_ALL", "LC_MESSAGES", "LANG"]
-            .into_iter()
-            .filter_map(|key| env::var(key).ok())
-            .find(|value| !value.is_empty())
+        radiance_platform::locale::system_locale()
             .map_or(Self::English, |locale| Self::from_locale(&locale))
     }
 

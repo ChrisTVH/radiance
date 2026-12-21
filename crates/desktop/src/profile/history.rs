@@ -1,13 +1,9 @@
 use crate::{profile::formats::Category, runtime::Diagnostic};
+use radiance_platform::fs as native_fs;
 use std::{
     borrow::Cow,
-    ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs,
     io::{self, Write},
-    os::unix::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::OpenOptionsExt,
-    },
     path::{Path, PathBuf},
     str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
@@ -51,15 +47,10 @@ pub fn is_hidden(profile: &Profile, id: DownloadId) -> bool {
 /// Hide the row without deleting a destination or a checkpoint.
 pub fn hide(profile: &Profile, id: DownloadId) -> io::Result<()> {
     let marker = removal_marker(profile, id);
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&marker)
-    {
+    match native_fs::create_new_private(&marker) {
         Ok(file) => {
             file.sync_all()?;
-            File::open(profile.directory())?.sync_all()
+            native_fs::sync_directory(profile.directory())
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && is_hidden(profile, id) => {
             Ok(())
@@ -70,7 +61,7 @@ pub fn hide(profile: &Profile, id: DownloadId) -> io::Result<()> {
 
 pub fn purge(profile: &Profile, id: DownloadId) -> io::Result<()> {
     match fs::remove_file(filename(profile, id)) {
-        Ok(()) => File::open(profile.directory())?.sync_all(),
+        Ok(()) => native_fs::sync_directory(profile.directory()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
@@ -172,12 +163,7 @@ pub fn write_encoded(profile: &Profile, id: DownloadId, data: &str) -> io::Resul
         let temp_path = profile
             .directory()
             .join(format!(".history-{}-{seq}", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp_path)
-        {
+        match native_fs::create_new_private(&temp_path) {
             Ok(file) => break (file, temp_path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -187,7 +173,7 @@ pub fn write_encoded(profile: &Profile, id: DownloadId, data: &str) -> io::Resul
         temp.write_all(data.as_bytes())?;
         temp.sync_all()?;
         fs::rename(&temp_path, filename(profile, id))?;
-        File::open(profile.directory())?.sync_all()
+        native_fs::sync_directory(profile.directory())
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp_path);
@@ -280,7 +266,7 @@ fn encode_path(path: Option<&Path>, encoded: bool) -> Cow<'_, str> {
         return Cow::Borrowed(path.to_str().unwrap_or_default());
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let bytes = path.as_os_str().as_bytes();
+    let bytes = native_fs::unix_path_bytes(path);
     let mut result = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {
         result.push(char::from(HEX[usize::from(byte >> 4)]));
@@ -305,8 +291,8 @@ fn decode_path(value: &str, encoded: bool) -> Option<Option<PathBuf>> {
         .iter()
         .map(|pair| Some((decode_digit(pair[0])? << 4) | decode_digit(pair[1])?))
         .collect::<Option<Vec<_>>>()?;
-    let path = PathBuf::from(OsString::from_vec(bytes));
-    (path.is_absolute() && !path.as_os_str().as_bytes().contains(&0)).then_some(Some(path))
+    let path = native_fs::path_from_unix_bytes(bytes);
+    (path.is_absolute() && !native_fs::unix_path_bytes(&path).contains(&0)).then_some(Some(path))
 }
 
 fn optional_number<N: FromStr>(text: &str) -> Option<Option<N>> {
@@ -429,7 +415,7 @@ mod tests {
 
     #[test]
     fn history_keeps_non_utf8_paths_and_text_in_separate_fields() {
-        let destination = PathBuf::from(OsString::from_vec(b"/tmp/archivo-\xff.zip".to_vec()));
+        let destination = native_fs::path_from_unix_bytes(b"/tmp/archivo-\xff.zip".to_vec());
         let retained = PathBuf::from("/tmp/retained.part");
         let transfer = Download::restore(DownloadId(2), 3, 8, Some(UNIX_EPOCH), false).unwrap();
         let raw = encode_for_save(

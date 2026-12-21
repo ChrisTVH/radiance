@@ -1,11 +1,11 @@
 //! Private references to site credentials. Passwords are held only by the
 //! session or the system keyring, never by this profile record.
 
+use radiance_platform::fs as native_fs;
 use std::{
     collections::HashSet,
-    fs::{self, File, Metadata, OpenOptions, Permissions},
+    fs::{self, File, Metadata},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -75,14 +75,14 @@ fn valid(rules: &[SiteRule]) -> bool {
 }
 
 fn open_private_directory(path: &Path) -> io::Result<File> {
-    let private = |meta: &Metadata| meta.is_dir() && meta.permissions().mode() & 0o077 == 0;
+    let private = |meta: &Metadata| meta.is_dir() && native_fs::is_private(meta);
     let before = fs::symlink_metadata(path)?;
     if !private(&before) {
         return Err(invalid());
     }
-    let directory = File::open(path)?;
+    let directory = native_fs::open_directory(path)?;
     let after = directory.metadata()?;
-    if !private(&after) || (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+    if !private(&after) || !native_fs::same_file(&before, &after) {
         return Err(invalid());
     }
     Ok(directory)
@@ -97,12 +97,12 @@ pub(crate) fn load(profile: &Profile) -> io::Result<Vec<SiteRule>> {
 
 fn read(dir: &Path, directory: &File) -> io::Result<Vec<SiteRule>> {
     let path = dir.join(FILE);
-    let owner = directory.metadata()?.uid();
+    let owner = native_fs::owner_id(&directory.metadata()?);
     let private = |meta: &Metadata| {
         meta.is_file()
-            && meta.uid() == owner
-            && meta.permissions().mode() & 0o7777 == 0o600
-            && meta.nlink() == 1
+            && native_fs::owner_id(meta) == owner
+            && native_fs::unix_mode(meta) & 0o7777 == 0o600
+            && native_fs::link_count(meta) == 1
             && meta.len() <= MAX_RECORD
     };
     let before = match fs::symlink_metadata(&path) {
@@ -113,7 +113,7 @@ fn read(dir: &Path, directory: &File) -> io::Result<Vec<SiteRule>> {
     };
     let file = File::open(&path)?;
     let after = file.metadata()?;
-    if !private(&after) || (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+    if !private(&after) || !native_fs::same_file(&before, &after) {
         return Err(invalid());
     }
     let mut text = String::new();
@@ -169,24 +169,19 @@ pub(crate) fn save(
         ));
     }
     if expected == next {
-        return dir.sync_all().map(|()| SaveOutcome::Durable);
+        return native_fs::sync_directory_handle(&dir).map(|()| SaveOutcome::Durable);
     }
     let (mut temp, staged) = loop {
         let count = SERIAL.fetch_add(1, Ordering::Relaxed);
         let staged = path.join(format!(".site-rules-{}-{count}", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staged)
-        {
+        match native_fs::create_new_private(&staged) {
             Ok(file) => break (file, staged),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     };
     let result = (|| {
-        temp.set_permissions(Permissions::from_mode(0o600))?;
+        native_fs::set_private_file_permissions(&temp)?;
         temp.write_all(VERSION.as_bytes())?;
         for rule in next {
             writeln!(
@@ -196,7 +191,9 @@ pub(crate) fn save(
             )?;
         }
         temp.sync_all()?;
-        publish(&staged, &path.join(FILE), || dir.sync_all())
+        publish(&staged, &path.join(FILE), || {
+            native_fs::sync_directory_handle(&dir)
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_file(staged);
@@ -222,7 +219,10 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{
+        fs::Permissions,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
     fn profile(test: &str) -> (Profile, std::path::PathBuf) {
         let root =

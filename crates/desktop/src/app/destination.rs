@@ -140,9 +140,8 @@ impl App {
             draft.clipboard_request = None;
             draft.cancel_batch_paste();
         }
-        let home = std::env::home_dir()
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| PathBuf::from("/"));
+        let home =
+            radiance_platform::dirs::home_dir().unwrap_or_else(radiance_platform::dirs::root_dir);
         let mut known = vec![home.clone()];
         let values = self
             .settings

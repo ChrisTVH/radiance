@@ -1,10 +1,5 @@
-use std::{
-    fmt::Write,
-    process::{Command, Stdio},
-    sync::{LazyLock, OnceLock},
-    thread,
-    time::{Duration, Instant},
-};
+use radiance_platform::notifications::Icon;
+use std::sync::{LazyLock, OnceLock};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum NotificationKind {
@@ -29,8 +24,6 @@ impl NotificationKind {
     }
 }
 
-const SEND_TIMEOUT: Duration = Duration::from_secs(2);
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const ICON_SOURCE_SIDE: usize = 128;
 const ICON_SIDE: usize = ICON_SOURCE_SIDE / 2;
 const RGBA: usize = 4;
@@ -39,25 +32,31 @@ const ICON_PIXELS: &[u8; ICON_SOURCE_SIDE * ICON_SOURCE_SIDE * RGBA] =
 const ICON_LEN: usize = ICON_SIDE * ICON_SIDE * RGBA;
 const BADGES: &[u8; ICON_LEN * NotificationKind::ALL.len()] =
     include_bytes!("../../assets/notification-badges.rgba");
-static ICON_HINT: LazyLock<String> = LazyLock::new(icon_hint);
-static BADGE_HINTS: [OnceLock<String>; NotificationKind::ALL.len()] =
+static ICON: LazyLock<Icon> = LazyLock::new(|| {
+    Icon::from_rgba(ICON_SIDE, &app_icon_pixels()).expect("fixed notification icon dimensions")
+});
+static BADGE_ICONS: [OnceLock<Icon>; NotificationKind::ALL.len()] =
     [const { OnceLock::new() }; NotificationKind::ALL.len()];
 
-fn notification_icon(kind: Option<NotificationKind>) -> &'static str {
+fn notification_icon(kind: Option<NotificationKind>) -> &'static Icon {
     match kind {
-        None => ICON_HINT.as_str(),
+        None => &ICON,
         Some(kind) => {
             let index = kind.index();
-            BADGE_HINTS[index]
-                .get_or_init(|| encode_icon(&BADGES[index * ICON_LEN..(index + 1) * ICON_LEN]))
-                .as_str()
+            BADGE_ICONS[index].get_or_init(|| {
+                Icon::from_rgba(ICON_SIDE, badge_pixels(index))
+                    .expect("fixed notification badge dimensions")
+            })
         }
     }
 }
 
-fn icon_hint() -> String {
-    // Freedesktop image-data uses packed RGBA rows. A 2× reduction keeps
-    // the serialized GVariant well below Linux's per-argument size limit.
+fn badge_pixels(index: usize) -> &'static [u8] {
+    &BADGES[index * ICON_LEN..(index + 1) * ICON_LEN]
+}
+
+fn app_icon_pixels() -> [u8; ICON_LEN] {
+    // Preserve alpha while downsampling the application artwork by 2×.
     let mut pixels = [0u8; ICON_LEN];
     for y in 0..ICON_SIDE {
         for x in 0..ICON_SIDE {
@@ -83,91 +82,20 @@ fn icon_hint() -> String {
             ]);
         }
     }
-    encode_icon(&pixels)
+    pixels
 }
 
-fn encode_icon(pixels: &[u8]) -> String {
-    let mut hint = format!(
-        "variant:image-data:({ICON_SIDE},{ICON_SIDE},{},true,8,{RGBA},@ay [",
-        ICON_SIDE * RGBA,
-    );
-    for (index, byte) in pixels.iter().enumerate() {
-        if index != 0 {
-            hint.push(',');
-        }
-        write!(hint, "{byte}").expect("writing to a String does not fail");
-    }
-    hint.push_str("])");
-    hint
-}
-
-/// Ask the local desktop to show an alert. Call this from a worker, not the UI.
 pub(crate) fn send(
     kind: Option<NotificationKind>,
     title: &'static str,
     body: &'static str,
 ) -> bool {
-    send_with(
-        Command::new("notify-send"),
-        Some(notification_icon(kind)),
-        title,
-        body,
-        SEND_TIMEOUT,
-    )
-}
-
-fn send_with(
-    mut command: Command,
-    hint: Option<&str>,
-    title: &str,
-    body: &str,
-    timeout: Duration,
-) -> bool {
-    if let Some(icon) = hint {
-        command.arg("--app-name=Radiance").arg("--hint").arg(icon);
-    } else {
-        command.arg("--app-name=Radiance");
-    }
-    let Ok(mut child) = command
-        .args(["--", title, body])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) => {}
-            Err(_) => break,
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        thread::sleep(remaining.min(POLL_INTERVAL));
-    }
-
-    // The child may have exited just after try_wait; in either case reap it.
-    let _ = child.kill();
-    let _ = child.wait();
-    false
+    radiance_platform::notifications::send(notification_icon(kind), title, body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn fake_sender(script: &str) -> Command {
-        let mut command = Command::new("/bin/sh");
-        // The test helper interprets only a fixed script, never the alert strings.
-        command.args(["-c", script, "fake-notify-send"]);
-        command
-    }
 
     #[test]
     fn notification_kinds_keep_their_preference_indices() {
@@ -188,46 +116,8 @@ mod tests {
     }
 
     #[test]
-    fn passes_literal_arguments_to_sender_and_checks_exit_status() {
-        let script = r#"[ "$#" -eq 6 ] &&
-            [ "$1" = '--app-name=Radiance' ] &&
-            [ "$2" = '--hint' ] &&
-            case "$3" in
-                'variant:image-data:(64,64,256,true,8,4,@ay ['*) true;;
-                *) false;;
-            esac &&
-            [ "$4" = '--' ] &&
-            [ "$5" = '--title' ] &&
-            [ "$6" = 'Done; $literal' ]"#;
-        assert!(send_with(
-            fake_sender(script),
-            Some(notification_icon(None)),
-            "--title",
-            "Done; $literal",
-            SEND_TIMEOUT,
-        ));
-        assert!(!send_with(
-            fake_sender("exit 1"),
-            None,
-            "Title",
-            "Body",
-            SEND_TIMEOUT,
-        ));
-    }
-
-    #[test]
-    fn icon_hint_contains_rgba_with_transparent_and_opaque_pixels() {
-        let prefix = "variant:image-data:(64,64,256,true,8,4,@ay [";
-        assert!(ICON_HINT.len() < 100_000);
-        let values = ICON_HINT
-            .strip_prefix(prefix)
-            .unwrap()
-            .strip_suffix("])")
-            .unwrap();
-        let pixels: Vec<u8> = values
-            .split(',')
-            .map(|value| value.parse().unwrap())
-            .collect();
+    fn app_icon_contains_rgba_with_transparent_and_opaque_pixels() {
+        let pixels = app_icon_pixels();
         assert_eq!(pixels.len(), ICON_SIDE * ICON_SIDE * RGBA);
         assert_eq!(&pixels[..RGBA], &[0, 0, 0, 0]);
         assert!(
@@ -255,9 +145,10 @@ mod tests {
             [0xef, 0xcc, 0x90],
             [0xc1, 0xa3, 0xf6],
         ];
-        let plain = notification_icon(None);
-        for (index, kind) in NotificationKind::ALL.into_iter().enumerate() {
-            let image = &BADGES[index * ICON_LEN..(index + 1) * ICON_LEN];
+        let plain = app_icon_pixels();
+        let mut previous = Vec::new();
+        for (index, _) in NotificationKind::ALL.into_iter().enumerate() {
+            let image = badge_pixels(index);
             assert!(
                 image
                     .as_chunks::<RGBA>()
@@ -273,21 +164,9 @@ mod tests {
                     .iter()
                     .any(|pixel| (1..255).contains(&pixel[3]))
             );
-            let hint = notification_icon(Some(kind));
-            assert_eq!(hint, encode_icon(image));
-            assert_ne!(hint, plain);
-            assert!(hint.len() < 100_000);
+            assert_ne!(image, &plain);
+            assert!(!previous.contains(&image));
+            previous.push(image);
         }
-    }
-
-    #[test]
-    fn terminates_an_unresponsive_sender() {
-        assert!(!send_with(
-            fake_sender("exec /usr/bin/sleep 10"),
-            None,
-            "Title",
-            "Body",
-            Duration::from_millis(35),
-        ));
     }
 }

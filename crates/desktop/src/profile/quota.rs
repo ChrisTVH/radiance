@@ -1,9 +1,9 @@
 //! Private fixed-window quota accounting retained between launches.
 use radiance_desktop::{ConnectionControl, QuotaSnapshot, resume::Profile};
+use radiance_platform::fs as native_fs;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
@@ -21,8 +21,8 @@ pub(crate) fn load(profile: &Profile) -> Option<QuotaSnapshot> {
     let before = fs::symlink_metadata(&path).ok()?;
     let private = |info: &fs::Metadata| {
         info.is_file()
-            && info.permissions().mode() & 0o077 == 0
-            && info.nlink() == 1
+            && native_fs::is_private(info)
+            && native_fs::link_count(info) == 1
             && info.len() <= 128
     };
     if !private(&before) {
@@ -30,7 +30,7 @@ pub(crate) fn load(profile: &Profile) -> Option<QuotaSnapshot> {
     }
     let file = File::open(path).ok()?;
     let info = file.metadata().ok()?;
-    if !private(&info) || (before.dev(), before.ino()) != (info.dev(), info.ino()) {
+    if !private(&info) || !native_fs::same_file(&before, &info) {
         return None;
     }
     let mut raw = String::new();
@@ -73,12 +73,7 @@ fn write(profile: &Profile, snapshot: &QuotaSnapshot) -> io::Result<()> {
             std::process::id(),
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-        {
+        match native_fs::create_new_private(&temp) {
             Ok(file) => break (file, temp),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -95,7 +90,7 @@ fn write(profile: &Profile, snapshot: &QuotaSnapshot) -> io::Result<()> {
         )?;
         file.sync_all()?;
         fs::rename(&temp, dir.join(NAME))?;
-        File::open(dir)?.sync_all()
+        native_fs::sync_directory(dir)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);

@@ -1,10 +1,10 @@
 //! Private, bounded queue for immediate, one-shot and recurring downloads.
 
+use radiance_platform::fs as native_fs;
 use std::{
     collections::HashSet,
-    fs::{self, File, Metadata, OpenOptions, Permissions},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, BufWriter, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -45,19 +45,28 @@ pub(crate) struct Scheduled {
 
 /// Keep this handle for the scheduler's lifetime. The file stays in place
 /// when the app exits so every instance locks the same inode.
-pub(crate) fn acquire_owner(profile: &Profile) -> io::Result<File> {
+#[derive(Debug)]
+pub(crate) struct Owner(File);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec,
+        // even with close-on-exec. Release the lock when the scheduler ends.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn acquire_owner(profile: &Profile) -> io::Result<Owner> {
     let path = profile.directory().join(".scheduled-owner");
     let private = |info: &Metadata| {
-        info.is_file() && info.mode() & 0o7777 == 0o600 && info.nlink() == 1 && info.len() == 0
+        info.is_file()
+            && native_fs::unix_mode(info) & 0o7777 == 0o600
+            && native_fs::link_count(info) == 1
+            && info.len() == 0
     };
-    let file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-    {
+    let file = match native_fs::create_new_private(&path) {
         Ok(file) => {
-            file.set_permissions(Permissions::from_mode(0o600))?;
+            native_fs::set_private_file_permissions(&file)?;
             file
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -67,7 +76,7 @@ pub(crate) fn acquire_owner(profile: &Profile) -> io::Result<File> {
             }
             let file = OpenOptions::new().write(true).open(&path)?;
             let after = file.metadata()?;
-            if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            if !native_fs::same_file(&before, &after) {
                 return Err(invalid());
             }
             file
@@ -78,11 +87,11 @@ pub(crate) fn acquire_owner(profile: &Profile) -> io::Result<File> {
         return Err(invalid());
     }
     file.try_lock()?;
-    Ok(file)
+    Ok(Owner(file))
 }
 
 pub(crate) fn load(profile: &Profile) -> io::Result<Vec<Scheduled>> {
-    let directory = File::open(profile.directory())?;
+    let directory = native_fs::open_directory(profile.directory())?;
     directory.lock_shared()?;
     read(&profile.directory().join(NAME))
 }
@@ -101,7 +110,7 @@ pub(crate) fn save(
         ));
     }
     let dir = profile.directory();
-    let directory = File::open(dir)?;
+    let directory = native_fs::open_directory(dir)?;
     directory.lock()?;
     let destination = dir.join(NAME);
     if read(&destination)? != expected {
@@ -120,19 +129,14 @@ pub(crate) fn save(
             ".scheduled-downloads-{}-{nonce}",
             std::process::id()
         ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
+        match native_fs::create_new_private(&path) {
             Ok(file) => break (file, path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     };
     let result = (|| {
-        file.set_permissions(Permissions::from_mode(0o600))?;
+        native_fs::set_private_file_permissions(&file)?;
         let mut out = BufWriter::new(&file);
         out.write_all(V3.as_bytes())?;
         for record in next {
@@ -165,7 +169,7 @@ pub(crate) fn save(
         out.flush()?;
         file.sync_all()?;
         fs::rename(&temporary, &destination)?;
-        directory.sync_all()
+        native_fs::sync_directory_handle(&directory)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -183,8 +187,8 @@ fn invalid() -> io::Error {
 fn read(path: &Path) -> io::Result<Vec<Scheduled>> {
     let private = |info: &Metadata| {
         info.is_file()
-            && info.mode() & 0o7777 == 0o600
-            && info.nlink() == 1
+            && native_fs::unix_mode(info) & 0o7777 == 0o600
+            && native_fs::link_count(info) == 1
             && info.len() <= MAX_RECORD as u64
     };
     let before = match fs::symlink_metadata(path) {
@@ -195,7 +199,7 @@ fn read(path: &Path) -> io::Result<Vec<Scheduled>> {
     };
     let file = File::open(path)?;
     let after = file.metadata()?;
-    if !private(&after) || (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+    if !private(&after) || !native_fs::same_file(&before, &after) {
         return Err(invalid());
     }
     let mut bytes = Vec::new();
@@ -352,7 +356,7 @@ fn valid_basename(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt, symlink};
 
     struct Fixture(Profile);
     impl Fixture {
@@ -387,15 +391,24 @@ mod tests {
     }
 
     #[test]
-    fn owner_lock_is_exclusive_and_released_on_close() {
+    fn owner_lock_is_exclusive_and_released_even_if_a_descriptor_is_retained() {
         let fixture = Fixture::new();
         let profile = &fixture.0;
         let owner = acquire_owner(profile).unwrap();
+        // A duplicate models the shared open file description of a pre-exec child.
+        let retained = owner.0.try_clone().unwrap();
         assert_eq!(
             acquire_owner(profile).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
         drop(owner);
+        let next = acquire_owner(profile).unwrap();
+        drop(retained);
+        assert_eq!(
+            acquire_owner(profile).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(next);
         assert!(acquire_owner(profile).is_ok());
     }
 

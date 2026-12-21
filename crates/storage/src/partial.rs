@@ -1,7 +1,7 @@
 use crate::file_identity::{Identity, canonical_file_path};
-use std::fs::{self, File, OpenOptions};
+use radiance_platform::fs::{create_new_private, link_count, sync_directory};
+use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -64,12 +64,7 @@ impl PartialFile {
             if temporary == destination {
                 continue;
             }
-            let file = match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-            {
+            let file = match create_new_private(&temporary) {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
@@ -93,7 +88,7 @@ impl PartialFile {
     /// Keep written bytes for inspection, without publishing or authorizing resume.
     pub fn retain_unverified(mut self) -> io::Result<Option<PathBuf>> {
         let meta = self.file.metadata()?;
-        if !self.identity.matches(&self.temporary) || meta.nlink() != 1 {
+        if !self.identity.matches(&self.temporary) || link_count(&meta) != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "temporary download file changed",
@@ -146,7 +141,7 @@ impl PartialFile {
             .destination
             .parent()
             .expect("canonical destination has a parent");
-        let _ = File::open(parent).and_then(|directory| directory.sync_all());
+        let _ = sync_directory(parent);
         Ok(())
     }
 

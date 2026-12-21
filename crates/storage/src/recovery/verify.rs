@@ -1,9 +1,9 @@
 use super::RecoverablePartial;
 use super::invalid;
 use super::journal::{read_record, sync_parent, write_record};
+use radiance_platform::fs::{change_stamp, link_count, modified_stamp};
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The replacement representation did not match the durable prefix.
@@ -97,21 +97,14 @@ impl RecoverablePartial {
         seek?;
         let current = self.partial.file.metadata()?;
         if !self.record.identity.matches(&self.record.temporary)
-            || current.nlink() != 1
+            || link_count(&current) != 1
             || current.len() < offset
-            || (
-                old.len(),
-                old.ctime(),
-                old.ctime_nsec(),
-                old.mtime(),
-                old.mtime_nsec(),
-            ) != (
-                current.len(),
-                current.ctime(),
-                current.ctime_nsec(),
-                current.mtime(),
-                current.mtime_nsec(),
-            )
+            || (old.len(), change_stamp(&old), modified_stamp(&old))
+                != (
+                    current.len(),
+                    change_stamp(&current),
+                    modified_stamp(&current),
+                )
             || read_record(&self.journal)? != *self.record
         {
             return Err(invalid("checkpoint changed while verifying source"));

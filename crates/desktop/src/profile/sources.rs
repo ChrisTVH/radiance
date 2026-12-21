@@ -1,9 +1,9 @@
 //! Private, bounded download sources for explicit restart.
 
+use radiance_platform::fs as native_fs;
 use std::{
-    fs::{self, File, Metadata, OpenOptions, Permissions},
+    fs::{self, File, Metadata},
     io::{self, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -43,7 +43,10 @@ fn invalid_entry() -> io::Error {
 }
 
 fn check_entry(info: &Metadata) -> io::Result<()> {
-    if !info.is_file() || info.permissions().mode() & 0o7777 != 0o600 || info.nlink() != 1 {
+    if !info.is_file()
+        || native_fs::unix_mode(info) & 0o7777 != 0o600
+        || native_fs::link_count(info) != 1
+    {
         return Err(invalid_entry());
     }
     Ok(())
@@ -67,7 +70,7 @@ pub fn save(profile: &Profile, id: DownloadId, url: &str) -> io::Result<()> {
             "invalid download source",
         ));
     }
-    let directory = File::open(profile.directory())?;
+    let directory = native_fs::open_directory(profile.directory())?;
     // Keep legacy migration and publication serialized across app processes.
     directory.lock()?;
     let destination = filename(profile, id);
@@ -80,16 +83,16 @@ pub fn save(profile: &Profile, id: DownloadId, url: &str) -> io::Result<()> {
         let previous = read_source(&destination)?;
         let first = previous.as_deref().unwrap_or(url);
         write_source(profile, &original, first, false)?;
-        directory.sync_all()?;
+        native_fs::sync_directory_handle(&directory)?;
     }
     if let Err(error) = write_source(profile, &destination, url, true) {
         if creating_original && !had_current {
             let _ = fs::remove_file(original);
-            let _ = directory.sync_all();
+            let _ = native_fs::sync_directory_handle(&directory);
         }
         return Err(error);
     }
-    directory.sync_all()
+    native_fs::sync_directory_handle(&directory)
 }
 
 fn write_source(profile: &Profile, destination: &Path, url: &str, replace: bool) -> io::Result<()> {
@@ -107,19 +110,14 @@ fn write_source(profile: &Profile, destination: &Path, url: &str, replace: bool)
         let path = profile
             .directory()
             .join(format!(".source-{}-{sequence}", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
+        match native_fs::create_new_private(&path) {
             Ok(file) => break (file, path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     };
     let result = (|| {
-        file.set_permissions(Permissions::from_mode(0o600))?;
+        native_fs::set_private_file_permissions(&file)?;
         file.write_all(url.as_bytes())?;
         file.sync_all()?;
         fs::rename(&temporary, destination)
@@ -131,13 +129,13 @@ fn write_source(profile: &Profile, destination: &Path, url: &str, replace: bool)
 }
 
 pub fn load(profile: &Profile, id: DownloadId) -> io::Result<Option<String>> {
-    let directory = File::open(profile.directory())?;
+    let directory = native_fs::open_directory(profile.directory())?;
     directory.lock_shared()?;
     read_source(&filename(profile, id))
 }
 
 pub fn load_original(profile: &Profile, id: DownloadId) -> io::Result<Option<String>> {
-    let directory = File::open(profile.directory())?;
+    let directory = native_fs::open_directory(profile.directory())?;
     directory.lock_shared()?;
     match read_source(&original_filename(profile, id))? {
         Some(original) => Ok(Some(original)),
@@ -158,7 +156,7 @@ fn read_source(path: &Path) -> io::Result<Option<String>> {
     };
     let after = file.metadata()?;
     check_entry(&after)?;
-    if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+    if !native_fs::same_file(&before, &after) {
         return Err(invalid_entry());
     }
     let mut url = String::new();
@@ -173,7 +171,7 @@ fn read_source(path: &Path) -> io::Result<Option<String>> {
 }
 
 pub fn remove(profile: &Profile, id: DownloadId) -> io::Result<()> {
-    let directory = File::open(profile.directory())?;
+    let directory = native_fs::open_directory(profile.directory())?;
     directory.lock()?;
     let current = filename(profile, id);
     let original = original_filename(profile, id);
@@ -187,13 +185,19 @@ pub fn remove(profile: &Profile, id: DownloadId) -> io::Result<()> {
             return Err(error);
         }
     }
-    directory.sync_all()
+    native_fs::sync_directory_handle(&directory)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::{fs::symlink, net::UnixListener};
+    use std::{
+        fs::Permissions,
+        os::unix::{
+            fs::{MetadataExt, PermissionsExt, symlink},
+            net::UnixListener,
+        },
+    };
 
     const ID: DownloadId = DownloadId(7);
     const URL: &str = "https://example.test/file.zip?token=private";

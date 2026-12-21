@@ -1,0 +1,130 @@
+//! Serialize preferences and publish the record durably in the private profile.
+
+use crate::app::schedule_time::ClockFormat;
+use radiance_desktop::{
+    i18n::{ByteUnits, Language},
+    resume::Profile,
+    theme::Appearance,
+};
+use radiance_platform::fs as native_fs;
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use super::{
+    DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST, FILE_NAME, Preferences,
+    model::DEFAULT_MAX_ACTIVE_QUEUED,
+};
+
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+impl Preferences {
+    pub fn save(&self, profile: &Profile) -> io::Result<()> {
+        if !self.valid() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid preferences",
+            ));
+        }
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = profile
+            .directory()
+            .join(format!(".categories-{}-{serial}", std::process::id()));
+        let mut temp = native_fs::create_new_private(&path)?;
+        let result = (|| {
+            // Keep the older record layouts when the new setting is at its default.
+            let version = if self.max_active_queued != DEFAULT_MAX_ACTIVE_QUEUED {
+                15
+            } else if self.max_active_downloads != DEFAULT_MAX_ACTIVE_DOWNLOADS
+                || self.max_active_per_host != DEFAULT_MAX_ACTIVE_PER_HOST
+            {
+                14
+            } else {
+                match (self.notification_started, self.clock_format) {
+                    (false, _) => 13,
+                    (true, ClockFormat::System) => 11,
+                    (true, _) => 12,
+                }
+            };
+            writeln!(
+                temp,
+                "{version}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                match self.theme {
+                    Appearance::Dark => "dark",
+                    Appearance::Light => "light",
+                },
+                match self.language {
+                    None => "system",
+                    Some(Language::Spanish) => "es",
+                    Some(Language::English) => "en",
+                },
+                self.max_connections,
+                match self.units {
+                    ByteUnits::Iec => "iec",
+                    ByteUnits::Si => "si",
+                },
+                self.graphics.id(),
+                self.user_agent,
+                u8::from(self.clipboard_autofill),
+                self.default.index(),
+                u8::from(self.remember),
+                self.last_folder
+            )?;
+            for rule in &self.rules {
+                writeln!(temp, "{}\n{}\n{}", rule.name, rule.extensions, rule.folder)?;
+            }
+            writeln!(
+                temp,
+                "{}\n{}\n{}\n{}\n{}\n{}",
+                u8::from(self.speed_limit_enabled),
+                self.speed_limit_kbps,
+                u8::from(self.quota_enabled),
+                self.quota_mb,
+                self.quota_hours,
+                u8::from(self.quota_warn),
+            )?;
+            for enabled in self.notifications {
+                writeln!(temp, "{}", u8::from(enabled))?;
+            }
+            writeln!(temp, "{}", u8::from(self.minimize_to_tray))?;
+            writeln!(temp, "{}", self.text_size.id())?;
+            writeln!(
+                temp,
+                "{}\n{}\n{}\n{}",
+                self.history_layout.columns,
+                self.history_layout.actions,
+                self.partial_directory
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .unwrap_or(""),
+                u8::from(self.preserve_remote_modified)
+            )?;
+            if version >= 12 {
+                writeln!(temp, "{}", self.clock_format.id())?;
+            }
+            if version >= 13 {
+                writeln!(temp, "{}", u8::from(self.notification_started))?;
+            }
+            if version >= 14 {
+                writeln!(
+                    temp,
+                    "{}\n{}",
+                    self.max_active_downloads, self.max_active_per_host
+                )?;
+            }
+            if version >= 15 {
+                writeln!(temp, "{}", self.max_active_queued)?;
+            }
+            temp.sync_all()?;
+            fs::rename(&path, profile.directory().join(FILE_NAME))?;
+            native_fs::sync_directory(profile.directory())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        result
+    }
+}

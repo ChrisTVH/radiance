@@ -1,10 +1,10 @@
 use crate::confirmed::ConfirmedFile;
 use crate::file_identity::{Identity, canonical_file_path};
 use crate::partial::PartialFile;
+use radiance_platform::fs::link_count;
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub(super) mod journal;
@@ -315,7 +315,7 @@ impl RecoverablePartial {
             return Ok(done);
         }
         let metadata = file.metadata()?;
-        if Identity::from_metadata(&metadata) != record.identity || metadata.nlink() != 1 {
+        if Identity::from_metadata(&metadata) != record.identity || link_count(&metadata) != 1 {
             return Err(invalid("partial identity changed"));
         }
         if metadata.len() < record.committed {
@@ -467,7 +467,7 @@ impl RecoverablePartial {
             && metadata.len() == self.record.total;
         if !self.record.identity.matches(&self.record.temporary)
             || (metadata.len() != self.written && !unverified_tail)
-            || metadata.nlink() != 1
+            || link_count(&metadata) != 1
         {
             return Err(invalid("partial changed while writing"));
         }

@@ -1,7 +1,7 @@
 use crate::file_identity::{Identity, canonical_file_path};
+use radiance_platform::fs::{change_stamp, modified_stamp, sync_directory};
 use std::fs::{self, File, Metadata};
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// A snapshot of an explicitly selected regular file. The parent directory
@@ -24,8 +24,8 @@ impl Fingerprint {
     fn from(metadata: &Metadata) -> Self {
         Self {
             identity: Identity::from_metadata(metadata),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: change_stamp(metadata),
+            modified: modified_stamp(metadata),
             size: metadata.len(),
         }
     }
@@ -62,7 +62,7 @@ impl ConfirmedFile {
         self.file.try_lock()?;
         self.verify()?;
         fs::remove_file(&self.path)?;
-        File::open(self.path.parent().expect("canonical file has a parent"))?.sync_all()
+        sync_directory(self.path.parent().expect("canonical file has a parent"))
     }
 
     pub(super) fn verify_for_path(&self, path: &Path) -> io::Result<()> {

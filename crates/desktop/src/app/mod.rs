@@ -216,7 +216,7 @@ pub struct App {
     pub(crate) schedule_write_error: bool,
     pub(crate) schedule_labels: HashMap<u64, String>,
     schedule_label_generation: u64,
-    schedule_owner: Option<std::fs::File>,
+    schedule_owner: Option<crate::profile::scheduled::Owner>,
     pub(crate) schedule_running: HashSet<DownloadId>,
     schedule_name_in_flight: Option<u64>,
     schedule_name_attempted: HashSet<u64>,

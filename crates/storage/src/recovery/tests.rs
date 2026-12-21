@@ -36,8 +36,10 @@ fn preserves_legacy_v1_journal_with_non_utf8_paths() {
     assert_eq!(record.etag, "\"legacy\"");
     assert_eq!(record.total, 0x0807_0605_0403_0201);
     assert_eq!(record.committed, 0x0102_0304_0506_0708);
-    assert_eq!(record.identity.device, 0x8877_6655_4433_2211);
-    assert_eq!(record.identity.inode, 0x1020_3040_5060_7080);
+    assert_eq!(
+        record.identity.unix_parts(),
+        (0x8877_6655_4433_2211, 0x1020_3040_5060_7080)
+    );
     assert!(!record.publishing);
     assert_eq!(record.encode().unwrap(), LEGACY_V1);
 }
@@ -344,7 +346,7 @@ fn restart_truncates_only_uncheckpointed_bytes_and_finishes_without_overwrite() 
     first.write_all(b"xx").unwrap();
     let temporary = first.record.temporary.clone();
     assert_eq!(
-        fs::metadata(scratch.journal()).unwrap().mode() & 0o777,
+        radiance_platform::fs::unix_mode(&fs::metadata(scratch.journal()).unwrap()) & 0o777,
         0o600
     );
     drop(first);

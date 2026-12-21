@@ -1,0 +1,542 @@
+use crate::{
+    app::schedule_time::ClockFormat,
+    graphics::{Backend, TextSize},
+    profile::formats::Category,
+};
+use radiance_desktop::{
+    ConnectionLimit,
+    i18n::{ByteUnits, Language},
+    resume::Profile,
+    theme::Appearance,
+};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use super::{
+    DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST, HistoryLayout, MAX_SPEED_LIMIT_KBPS,
+    Preferences, model::valid_extension,
+};
+
+#[test]
+fn disabling_remember_forgets_the_previous_folder() {
+    let mut preferences = Preferences {
+        remember: true,
+        last_folder: "/tmp".into(),
+        ..Preferences::default()
+    };
+    preferences.set_remember(false);
+    assert!(preferences.last_folder.is_empty());
+    preferences.set_remember(true);
+    assert!(preferences.target(None).is_empty());
+}
+
+#[test]
+fn a_v1_record_keeps_categories_and_uses_safe_defaults_for_new_settings() {
+    let root = std::env::temp_dir().join(format!("radiance-settings-v1-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let mut raw = format!("1\n{}\n0\n\n", Category::Music.index());
+    for category in Category::ALL {
+        if category == Category::Document {
+            raw.push_str("Custom documents\nnote\n/var/tmp\n");
+        } else {
+            raw.push_str("\n\n\n");
+        }
+    }
+    fs::write(profile.directory().join("categories"), raw).unwrap();
+    let prefs = Preferences::load(&profile).unwrap();
+    assert_eq!(prefs.theme, Appearance::Dark);
+    assert_eq!(prefs.language, None);
+    assert_eq!(prefs.max_connections.get(), 4);
+    assert_eq!(prefs.units, ByteUnits::Iec);
+    assert_eq!(prefs.graphics, Backend::Vulkan);
+    assert_eq!(prefs.default, Category::Music);
+    assert!(!prefs.remember);
+    assert_eq!(prefs.rule(Category::Document).extensions, "note");
+    prefs.save(&profile).unwrap();
+    assert_eq!(
+        Preferences::load(&profile)
+            .unwrap()
+            .rule(Category::Document)
+            .folder,
+        "/var/tmp"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_v2_record_defaults_to_iec_without_losing_other_preferences() {
+    let root = std::env::temp_dir().join(format!("radiance-settings-v2-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let mut raw = format!("2\nlight\nes\n16\n{}\n0\n\n", Category::Music.index());
+    raw.push_str(&"\n\n\n".repeat(Category::ALL.len()));
+    fs::write(profile.directory().join("categories"), raw).unwrap();
+    let prefs = Preferences::load(&profile).unwrap();
+    assert_eq!(prefs.theme, Appearance::Light);
+    assert_eq!(prefs.language, Some(Language::Spanish));
+    assert_eq!(prefs.max_connections.get(), 16);
+    assert_eq!(prefs.units, ByteUnits::Iec);
+    assert_eq!(prefs.graphics, Backend::Vulkan);
+    assert_eq!(prefs.default, Category::Music);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v3_and_unknown_graphics_preserve_preferences() {
+    let root =
+        std::env::temp_dir().join(format!("radiance-settings-graphics-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    for (version, graphics_line) in [(3, ""), (4, "unknown\n")] {
+        let mut raw = format!(
+            "{version}\nlight\nes\n8\nsi\n{graphics_line}{}\n1\n/var/tmp\n",
+            Category::Archive.index(),
+        );
+        raw.push_str(&"\n\n\n".repeat(Category::ALL.len()));
+        fs::write(profile.directory().join("categories"), raw).unwrap();
+        let prefs = Preferences::load(&profile).unwrap();
+        assert_eq!(prefs.graphics, Backend::Vulkan);
+        assert!(prefs.user_agent.is_empty());
+        assert_eq!(prefs.language, Some(Language::Spanish));
+        assert_eq!(prefs.units, ByteUnits::Si);
+        assert_eq!(prefs.max_connections.get(), 8);
+        assert_eq!(prefs.last_folder, "/var/tmp");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_v5_profile_uses_clipboard_autofill_by_default() {
+    let root = std::env::temp_dir().join(format!("radiance-settings-v5-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let mut raw = format!(
+        "5\nlight\nes\n16\nsi\nopengl\nExample/1\n{}\n1\n/var/tmp\n",
+        Category::Archive.index(),
+    );
+    raw.push_str(&"\n\n\n".repeat(Category::ALL.len()));
+    fs::write(profile.directory().join("categories"), raw).unwrap();
+    let prefs = Preferences::load(&profile).unwrap();
+    assert!(prefs.clipboard_autofill);
+    assert_eq!(prefs.user_agent, "Example/1");
+    assert_eq!(prefs.graphics, Backend::OpenGl);
+    assert_eq!(prefs.last_folder, "/var/tmp");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v6_keeps_clipboard_and_connection_preferences_and_migrates_to_v11() {
+    let root = std::env::temp_dir().join(format!("radiance-settings-v6-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let mut raw = format!(
+        "6\nlight\nes\n16\nsi\nopengl\nExample/1\n0\n{}\n1\n/var/tmp\n",
+        Category::Archive.index(),
+    );
+    raw.push_str(&"\n\n\n".repeat(Category::ALL.len()));
+    fs::write(&path, raw).unwrap();
+    let mut prefs = Preferences::load(&profile).unwrap();
+    assert!(!prefs.clipboard_autofill);
+    assert_eq!(prefs.max_connections.get(), 16);
+    assert_eq!(prefs.user_agent, "Example/1");
+    assert!(!prefs.speed_limit_enabled);
+    assert_eq!(prefs.speed_limit_kbps, 1_024);
+    assert!(!prefs.quota_enabled);
+    assert_eq!(prefs.quota_mb, 200);
+    assert_eq!(prefs.quota_hours, 5);
+    assert!(prefs.quota_warn);
+
+    prefs.speed_limit_enabled = true;
+    prefs.speed_limit_kbps = MAX_SPEED_LIMIT_KBPS;
+    prefs.quota_enabled = true;
+    prefs.quota_mb = 275;
+    prefs.quota_hours = 10;
+    prefs.quota_warn = false;
+    prefs.save(&profile).unwrap();
+    let valid = fs::read_to_string(&path).unwrap();
+    assert!(valid.starts_with("11\n"));
+    assert!(Preferences::load(&profile).unwrap() == prefs);
+
+    prefs.quota_hours = 0;
+    assert_eq!(
+        prefs.save(&profile).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), valid);
+
+    let malformed = format!(
+        "{}\n2\n100\n127\n15\n\n0\n",
+        valid.strip_suffix("\n0\n100\n127\n15\n\n0\n").unwrap()
+    );
+    fs::write(&path, malformed).unwrap();
+    assert!(Preferences::load(&profile).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v8_keeps_notifications_without_enabling_tray_on_upgrade() {
+    let directory =
+        std::env::temp_dir().join(format!("radiance-settings-v8-{}", std::process::id()));
+    let profile = Profile::open(&directory).unwrap();
+    let prefs = Preferences {
+        notifications: [false, true, false, true],
+        minimize_to_tray: true,
+        ..Preferences::default()
+    };
+    prefs.save(&profile).unwrap();
+    let path = profile.directory().join("categories");
+    let raw = fs::read_to_string(&path).unwrap();
+    let legacy = raw
+        .strip_suffix("1\n100\n127\n15\n\n0\n")
+        .unwrap()
+        .replacen("11\n", "8\n", 1);
+    fs::write(path, legacy).unwrap();
+    let restored = Preferences::load(&profile).unwrap();
+    assert_eq!(restored.notifications, prefs.notifications);
+    assert!(!restored.minimize_to_tray);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn v7_enables_notifications_and_v11_preserves_independent_choices() {
+    let root = std::env::temp_dir().join(format!("radiance-settings-v7-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let mut raw = format!(
+        "7\nlight\nes\n16\nsi\nopengl\nExample/1\n0\n{}\n1\n/var/tmp\n",
+        Category::Archive.index(),
+    );
+    raw.push_str(&"\n\n\n".repeat(Category::ALL.len()));
+    raw.push_str("1\n1400\n1\n640\n7\n0\n");
+    fs::write(&path, raw).unwrap();
+
+    let mut prefs = Preferences::load(&profile).unwrap();
+    assert_eq!(prefs.notifications, [true; 4]);
+    assert_eq!(prefs.max_connections.get(), 16);
+    assert!(!prefs.clipboard_autofill);
+    assert!(prefs.speed_limit_enabled && prefs.quota_enabled);
+    assert_eq!(prefs.speed_limit_kbps, 1400);
+    assert_eq!(prefs.quota_mb, 640);
+    assert_eq!(prefs.quota_hours, 7);
+    assert!(!prefs.quota_warn);
+    prefs.notifications = [true, false, true, false];
+    assert!(!prefs.minimize_to_tray);
+    prefs.minimize_to_tray = true;
+    prefs.save(&profile).unwrap();
+    assert!(Preferences::load(&profile).unwrap() == prefs);
+    let valid = fs::read_to_string(&path).unwrap();
+    assert!(valid.starts_with("11\n") && valid.ends_with("1\n0\n1\n0\n1\n100\n127\n15\n\n0\n"));
+    fs::write(&path, valid.strip_suffix("0\n").unwrap()).unwrap();
+    assert!(Preferences::load(&profile).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn history_visibility_and_download_file_preferences_roundtrip() {
+    let root = std::env::temp_dir().join(format!("radiance-history-layout-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let mut prefs = Preferences {
+        partial_directory: Some(PathBuf::from("/tmp/radiance-parciales")),
+        preserve_remote_modified: true,
+        ..Preferences::default()
+    };
+    prefs.history_layout.set_column(0, false);
+    prefs.history_layout.set_column(3, false);
+    prefs.history_layout.set_action(1, false);
+    prefs.history_layout.set_action(99, false);
+    prefs.save(&profile).unwrap();
+    let restored = Preferences::load(&profile).unwrap();
+    assert!(restored == prefs);
+    assert!(restored.history_layout.column(0));
+    assert!(!restored.history_layout.column(3));
+    assert!(!restored.history_layout.action(1));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn damaged_v11_field_does_not_disable_limits_or_reset_other_settings() {
+    let root = std::env::temp_dir().join(format!("radiance-v11-recovery-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let prefs = Preferences {
+        history_layout: HistoryLayout {
+            columns: 3,
+            actions: 2,
+        },
+        partial_directory: Some(PathBuf::from("/tmp/partials")),
+        preserve_remote_modified: true,
+        speed_limit_enabled: true,
+        quota_enabled: true,
+        quota_mb: 321,
+        ..Preferences::default()
+    };
+    prefs.save(&profile).unwrap();
+    let raw = fs::read_to_string(&path).unwrap();
+    let mut invalid = prefs.clone();
+    invalid.partial_directory = Some(PathBuf::from("relative"));
+    assert_eq!(
+        invalid.save(&profile).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    let base = raw.strip_suffix("3\n2\n/tmp/partials\n1\n").unwrap();
+    for (field, value) in [
+        (0, "128"),
+        (0, "bad"),
+        (1, "16"),
+        (2, "relative"),
+        (3, "bad"),
+    ] {
+        let mut fields = ["3", "2", "/tmp/partials", "1"];
+        fields[field] = value;
+        fs::write(&path, format!("{}{}\n", base, fields.join("\n"))).unwrap();
+        let mut expected = prefs.clone();
+        match field {
+            0 => expected.history_layout.columns = HistoryLayout::default().columns,
+            1 => expected.history_layout.actions = HistoryLayout::default().actions,
+            2 => expected.partial_directory = None,
+            _ => expected.preserve_remote_modified = false,
+        }
+        assert!(Preferences::load(&profile).unwrap() == expected);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clock_format_roundtrips_and_unknown_override_keeps_other_settings() {
+    let root = std::env::temp_dir().join(format!("radiance-clock-format-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let system = Preferences {
+        quota_enabled: true,
+        quota_mb: 543,
+        preserve_remote_modified: true,
+        ..Preferences::default()
+    };
+    system.save(&profile).unwrap();
+    let legacy = fs::read_to_string(&path).unwrap();
+    assert!(legacy.starts_with("11\n"));
+    assert!(Preferences::load(&profile).unwrap() == system);
+    for clock_format in [ClockFormat::H12, ClockFormat::H24] {
+        let prefs = Preferences {
+            clock_format,
+            ..system.clone()
+        };
+        prefs.save(&profile).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with("12\n"));
+        assert!(Preferences::load(&profile).unwrap() == prefs);
+    }
+
+    let raw = legacy.replacen("11\n", "12\n", 1);
+    fs::write(&path, format!("{raw}unknown\n")).unwrap();
+    assert!(Preferences::load(&profile).unwrap() == system);
+    fs::write(&path, raw).unwrap();
+    assert!(Preferences::load(&profile).is_none());
+    system.save(&profile).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), legacy);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn concurrency_migrates_and_bad_fields_fall_back_independently() {
+    let root = std::env::temp_dir().join(format!("radiance-concurrency-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let legacy = Preferences {
+        notification_started: false,
+        speed_limit_enabled: true,
+        ..Preferences::default()
+    };
+    legacy.save(&profile).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().starts_with("13\n"));
+    assert!(Preferences::load(&profile).unwrap() == legacy);
+    let changed = Preferences {
+        max_active_downloads: 7,
+        max_active_per_host: 12,
+        ..legacy.clone()
+    };
+    changed.save(&profile).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("14\n"));
+    assert!(Preferences::load(&profile).unwrap() == changed);
+    let base = text.strip_suffix("7\n12\n").unwrap();
+    for (suffix, global, host) in [
+        ("bad\n12\n", DEFAULT_MAX_ACTIVE_DOWNLOADS, 12),
+        ("7\n17\n", 7, DEFAULT_MAX_ACTIVE_PER_HOST),
+        ("7\n", 7, DEFAULT_MAX_ACTIVE_PER_HOST),
+    ] {
+        fs::write(&path, format!("{base}{suffix}")).unwrap();
+        assert!(
+            Preferences::load(&profile).unwrap()
+                == Preferences {
+                    max_active_downloads: global,
+                    max_active_per_host: host,
+                    ..legacy.clone()
+                }
+        );
+    }
+    let queued = Preferences {
+        max_active_queued: 4,
+        ..changed.clone()
+    };
+    queued.save(&profile).unwrap();
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.starts_with("15\n"));
+    assert!(Preferences::load(&profile).unwrap() == queued);
+    let base = text.strip_suffix("4\n").unwrap();
+    for suffix in ["0\n", "17\n", ""] {
+        fs::write(&path, format!("{base}{suffix}")).unwrap();
+        assert!(Preferences::load(&profile).unwrap() == changed);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn started_notification_migrates_independently_of_existing_flags_and_clock() {
+    let root = std::env::temp_dir().join(format!(
+        "radiance-started-notification-{}",
+        std::process::id()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    for (clock_format, version) in [(ClockFormat::System, "11"), (ClockFormat::H24, "12")] {
+        let enabled = Preferences {
+            clock_format,
+            notifications: [false, true, false, true],
+            quota_enabled: true,
+            ..Preferences::default()
+        };
+        enabled.save(&profile).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        assert_eq!(before.lines().next(), Some(version));
+        assert!(Preferences::load(&profile).unwrap() == enabled);
+
+        let disabled = Preferences {
+            notification_started: false,
+            ..enabled.clone()
+        };
+        disabled.save(&profile).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("13\n") && saved.ends_with("0\n"));
+        assert!(Preferences::load(&profile).unwrap() == disabled);
+
+        let base = saved.strip_suffix("0\n").unwrap();
+        fs::write(&path, format!("{base}unknown\n")).unwrap();
+        assert!(Preferences::load(&profile).unwrap() == enabled);
+        enabled.save(&profile).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn text_size_roundtrips_and_v9_keeps_the_system_default() {
+    let root = std::env::temp_dir().join(format!("radiance-text-size-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    for (size, scale) in TextSize::ALL
+        .into_iter()
+        .zip([1.0, 1.1, 1.25, 1.5, 1.75, 2.0])
+    {
+        let prefs = Preferences {
+            text_size: size,
+            minimize_to_tray: true,
+            ..Preferences::default()
+        };
+        prefs.save(&profile).unwrap();
+        let restored = Preferences::load(&profile).unwrap();
+        assert!(restored == prefs);
+        assert_eq!(restored.text_size.factor(), scale);
+    }
+    let raw = fs::read_to_string(&path).unwrap();
+    let raw = raw
+        .strip_suffix("127\n15\n\n0\n")
+        .unwrap()
+        .replacen("11\n", "10\n", 1);
+    let v9 = raw
+        .strip_suffix("200\n")
+        .unwrap()
+        .replacen("10\n", "9\n", 1);
+    fs::write(&path, v9).unwrap();
+    let restored = Preferences::load(&profile).unwrap();
+    assert_eq!(restored.text_size, TextSize::Default);
+    assert!(restored.minimize_to_tray);
+    let unknown = format!("{}250\n", raw.strip_suffix("200\n").unwrap());
+    fs::write(&path, unknown).unwrap();
+    assert!(Preferences::load(&profile).unwrap() == restored);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn custom_extensions_and_folders_survive_reload() {
+    let root = std::env::temp_dir().join(format!("radiance-category-test-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let mut prefs = Preferences {
+        default: Category::Music,
+        theme: Appearance::Light,
+        language: Some(Language::Spanish),
+        max_connections: ConnectionLimit::new(24).unwrap(),
+        units: ByteUnits::Si,
+        graphics: Backend::OpenGl,
+        user_agent: "RadianceFixture/2.0 (Custom)".into(),
+        ..Preferences::default()
+    };
+    prefs.rule_mut(Category::Document).extensions = "conf, .note, .backup.zz".into();
+    prefs.rule_mut(Category::Archive).extensions = "zz".into();
+    prefs.rule_mut(Category::Document).name = "My documents".into();
+    prefs.rule_mut(Category::Document).folder = root.to_string_lossy().into_owned();
+    prefs.save(&profile).unwrap();
+    let recovered = Preferences::load(&profile).unwrap();
+    assert_eq!(recovered.theme, Appearance::Light);
+    assert_eq!(recovered.language, Some(Language::Spanish));
+    assert_eq!(recovered.max_connections.get(), 24);
+    assert_eq!(recovered.units, ByteUnits::Si);
+    assert_eq!(recovered.graphics, Backend::OpenGl);
+    assert_eq!(recovered.user_agent, "RadianceFixture/2.0 (Custom)");
+    assert_eq!(
+        recovered.classify(Path::new("README.NOTE")),
+        Category::Document
+    );
+    assert_eq!(
+        recovered.classify(Path::new("without-extension")),
+        Category::Music
+    );
+    assert_eq!(recovered.classify(Path::new("photo.JPG")), Category::Other);
+    assert_eq!(
+        recovered.classify(Path::new("my.BACKUP.ZZ")),
+        Category::Document
+    );
+    assert_eq!(recovered.classify(Path::new("my.zz")), Category::Archive);
+    assert!(!valid_extension("tar..madeup"));
+    assert!(!valid_extension("*"));
+    assert_eq!(recovered.rule(Category::Document).name, "My documents");
+    assert_eq!(
+        recovered.target(Some(Category::Document)),
+        root.to_string_lossy()
+    );
+    assert!(recovered.target(Some(Category::Video)).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn multiline_extensions_cannot_replace_the_saved_preferences() {
+    let root = std::env::temp_dir().join(format!(
+        "radiance-settings-extensions-{}",
+        std::process::id()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let mut saved = Preferences::default();
+    saved.rule_mut(Category::Document).extensions = ".note,\t.txt".into();
+    saved.save(&profile).unwrap();
+    assert!(Preferences::load(&profile).unwrap() == saved);
+    let mut edited = saved.clone();
+    for value in ["note\n", "\n,txt", "note\r\n,txt"] {
+        edited.rule_mut(Category::Document).extensions = value.into();
+        assert_eq!(
+            edited.save(&profile).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(Preferences::load(&profile).unwrap() == saved);
+    }
+    fs::remove_dir_all(root).unwrap();
+}

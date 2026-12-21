@@ -1,9 +1,9 @@
 use super::invalid;
 use super::record::{MANIFEST_LIMIT, Record};
 use crate::file_identity::{Identity, file_name};
+use radiance_platform::fs::{create_new_private, is_private, sync_directory};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,7 +13,7 @@ pub(crate) fn journal_path(path: &Path) -> io::Result<PathBuf> {
     let filename = file_name(path).ok_or_else(|| invalid("missing journal filename"))?;
     let actual_parent = parent(path)?.canonicalize()?;
     let metadata = actual_parent.metadata()?;
-    if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+    if !metadata.is_dir() || !is_private(&metadata) {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "journal directory is not private",
@@ -29,11 +29,11 @@ pub(super) fn parent(path: &Path) -> io::Result<&Path> {
 }
 
 pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
-    File::open(parent(path)?)?.sync_all()
+    sync_directory(parent(path)?)
 }
 
 pub(super) fn private_regular(metadata: &Metadata) -> bool {
-    metadata.is_file() && metadata.mode() & 0o077 == 0
+    metadata.is_file() && is_private(metadata)
 }
 
 pub(crate) fn open_regular(path: &Path, writable: bool) -> io::Result<File> {
@@ -80,12 +80,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8], replace: bool) -> io::Res
         if temporary == path {
             continue;
         }
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-        {
+        let mut file = match create_new_private(&temporary) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),

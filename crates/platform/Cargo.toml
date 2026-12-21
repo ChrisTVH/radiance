@@ -1,0 +1,12 @@
+[package]
+name = "radiance-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+desktop = ["dep:tokio", "dep:zbus"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt", "sync", "time"], optional = true }
+zbus = { version = "=6.8.0", default-features = false, features = ["tokio", "proxy", "service"], optional = true }

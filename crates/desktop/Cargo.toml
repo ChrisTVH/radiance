@@ -10,16 +10,16 @@ path = "src/main.rs"
 
 [dependencies]
 # Use the same sRGB blending for text edges as the software renderer.
-iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "wgpu", "advanced", "x11", "wayland", "tokio", "web-colors"] }
+iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "wgpu", "advanced", "tokio", "web-colors"] }
 chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
 radiance-core = { path = "../core" }
 radiance-http = { path = "../http" }
+radiance-platform = { path = "../platform", features = ["desktop"] }
 radiance-storage = { path = "../storage" }
 unicode-segmentation = "=1.14.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt", "sync", "time"] }
-zbus = { version = "=6.8.0", default-features = false, features = ["tokio", "proxy", "service"] }
+iced = { version = "=0.14.0", default-features = false, features = ["x11", "wayland"] }
 
 [build-dependencies]
 toml = { version = "=0.8.23", default-features = false, features = ["parse"] }

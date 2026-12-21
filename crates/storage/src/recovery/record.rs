@@ -1,8 +1,8 @@
 use super::invalid;
 use crate::file_identity::Identity;
-use std::ffi::{OsStr, OsString};
+use radiance_platform::fs::{path_from_unix_bytes, unix_path_bytes};
+use std::ffi::OsStr;
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,7 +34,7 @@ impl Record {
             path.is_absolute()
                 && path.file_name().is_some()
                 && !path.components().any(|c| matches!(c, Component::ParentDir))
-                && !path.as_os_str().as_bytes().contains(&0)
+                && !unix_path_bytes(path).contains(&0)
         };
         let partial_name = |path: &Path| {
             path.file_name()
@@ -81,8 +81,8 @@ impl Record {
 
     fn fields(&self) -> [&[u8]; 4] {
         [
-            self.temporary.as_os_str().as_bytes(),
-            self.destination.as_os_str().as_bytes(),
+            unix_path_bytes(&self.temporary),
+            unix_path_bytes(&self.destination),
             self.url.as_bytes(),
             self.etag.as_bytes(),
         ]
@@ -98,12 +98,8 @@ impl Record {
             MAGIC.to_vec()
         };
         bytes.push(u8::from(self.publishing));
-        for value in [
-            self.total,
-            self.committed,
-            self.identity.device,
-            self.identity.inode,
-        ] {
+        let (device, inode) = self.identity.unix_parts();
+        for value in [self.total, self.committed, device, inode] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         for field in self.fields() {
@@ -117,12 +113,13 @@ impl Record {
             );
         }
         if let Some((path, identity)) = &self.stage {
-            let path = path.as_os_str().as_bytes();
+            let path = unix_path_bytes(path);
             check_field_length(path.len())?;
             bytes.extend_from_slice(&(path.len() as u32).to_le_bytes());
             bytes.extend_from_slice(path);
-            bytes.extend_from_slice(&identity.device.to_le_bytes());
-            bytes.extend_from_slice(&identity.inode.to_le_bytes());
+            let (device, inode) = identity.unix_parts();
+            bytes.extend_from_slice(&device.to_le_bytes());
+            bytes.extend_from_slice(&inode.to_le_bytes());
         }
         if let Some(modified) = self.remote_modified {
             let nanos = modified.duration_since(UNIX_EPOCH).map_or_else(
@@ -149,12 +146,12 @@ impl Record {
         };
         let total = u64::from_le_bytes(take(&mut bytes)?);
         let committed = u64::from_le_bytes(take(&mut bytes)?);
-        let identity = Identity {
-            device: u64::from_le_bytes(take(&mut bytes)?),
-            inode: u64::from_le_bytes(take(&mut bytes)?),
-        };
-        let temporary = PathBuf::from(OsString::from_vec(take_field(&mut bytes)?));
-        let destination = PathBuf::from(OsString::from_vec(take_field(&mut bytes)?));
+        let identity = Identity::from_unix_parts(
+            u64::from_le_bytes(take(&mut bytes)?),
+            u64::from_le_bytes(take(&mut bytes)?),
+        );
+        let temporary = path_from_unix_bytes(take_field(&mut bytes)?);
+        let destination = path_from_unix_bytes(take_field(&mut bytes)?);
         let text = |field| String::from_utf8(field).map_err(|_| invalid("invalid journal text"));
         let url = text(take_field(&mut bytes)?)?;
         let etag = text(take_field(&mut bytes)?)?;
@@ -164,11 +161,11 @@ impl Record {
         }
         let stage = if flags & 1 != 0 {
             Some((
-                PathBuf::from(OsString::from_vec(take_field(&mut bytes)?)),
-                Identity {
-                    device: u64::from_le_bytes(take(&mut bytes)?),
-                    inode: u64::from_le_bytes(take(&mut bytes)?),
-                },
+                path_from_unix_bytes(take_field(&mut bytes)?),
+                Identity::from_unix_parts(
+                    u64::from_le_bytes(take(&mut bytes)?),
+                    u64::from_le_bytes(take(&mut bytes)?),
+                ),
             ))
         } else {
             None

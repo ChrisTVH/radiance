@@ -7,10 +7,10 @@ pub(crate) mod site_rules;
 pub(crate) mod site_secrets;
 pub(crate) mod sources;
 
+use radiance_platform::fs as native_fs;
 use std::{
     fs::{self, File, Metadata},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
     path::Path,
 };
 
@@ -18,7 +18,7 @@ use std::{
 /// check avoids opening an accidental non-file; the opened inode must match.
 fn read_regular(path: &Path, limit: u64) -> io::Result<String> {
     let valid = |metadata: &Metadata| {
-        metadata.is_file() && metadata.nlink() == 1 && metadata.len() <= limit
+        metadata.is_file() && native_fs::link_count(metadata) == 1 && metadata.len() <= limit
     };
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid profile record");
     let expected = fs::symlink_metadata(path)?;
@@ -27,7 +27,7 @@ fn read_regular(path: &Path, limit: u64) -> io::Result<String> {
     }
     let file = File::open(path)?;
     let actual = file.metadata()?;
-    if !valid(&actual) || (expected.dev(), expected.ino()) != (actual.dev(), actual.ino()) {
+    if !valid(&actual) || !native_fs::same_file(&expected, &actual) {
         return Err(invalid());
     }
     let mut data = String::new();

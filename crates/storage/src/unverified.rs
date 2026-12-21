@@ -5,11 +5,13 @@ use crate::{
     file_identity::canonical_file_path,
     recovery::journal::{journal_path, open_regular, sync_parent, write_private},
 };
+use radiance_platform::fs::{
+    FileIdentity, change_stamp, link_count, modified_stamp, unix_path_bytes,
+};
 use std::{
     ffi::OsStr,
     fs::{self, Metadata},
     io::{self, Read},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -24,7 +26,7 @@ impl PartialFile {
             return self.retain_unverified();
         }
         let metadata = self.file.metadata()?;
-        if !self.identity.matches(&self.temporary) || metadata.nlink() != 1 {
+        if !self.identity.matches(&self.temporary) || link_count(&metadata) != 1 {
             return Err(invalid());
         }
         if metadata.len() == 0 {
@@ -87,8 +89,8 @@ pub fn discard_recorded_partial(journal: &Path, target: &Path, partial: &Path) -
         .ok_or_else(invalid)?;
     let paths = data.get(header.len() + 1..).ok_or_else(invalid)?;
     let (expected_target, expected_partial) = paths.split_at_checked(size).ok_or_else(invalid)?;
-    if expected_target != target.as_os_str().as_bytes()
-        || expected_partial != current.as_os_str().as_bytes()
+    if expected_target != unix_path_bytes(&target)
+        || expected_partial != unix_path_bytes(&current)
         || current == target
     {
         return Err(invalid());
@@ -113,24 +115,21 @@ pub fn discard_recorded_partial(journal: &Path, target: &Path, partial: &Path) -
 }
 
 pub(super) fn signature(meta: &Metadata) -> String {
+    let (device, inode) = FileIdentity::from_metadata(meta).unix_parts();
+    let (ctime, ctime_nsec) = change_stamp(meta);
+    let (mtime, mtime_nsec) = modified_stamp(meta);
     format!(
-        "{} {} {} {} {} {} {}",
-        meta.dev(),
-        meta.ino(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-        meta.mtime(),
-        meta.mtime_nsec(),
+        "{device} {inode} {ctime} {ctime_nsec} {mtime} {mtime_nsec} {}",
         meta.len()
     )
 }
 
 fn encode(target: &Path, partial: &Path, meta: &Metadata) -> Vec<u8> {
-    let target = target.as_os_str().as_bytes();
+    let target = unix_path_bytes(target);
     [
         format!("v1 {} {}\n", target.len(), signature(meta)).as_bytes(),
         target,
-        partial.as_os_str().as_bytes(),
+        unix_path_bytes(partial),
     ]
     .concat()
 }
