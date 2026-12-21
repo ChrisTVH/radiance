@@ -4,7 +4,7 @@ use super::{checkbox, dialog_button, flat_input};
 use crate::{
     app::Message,
     color,
-    graphics::Backend,
+    graphics::{Backend, TextSize},
     profile::formats::Category,
     profile::formats::built_in_extensions,
     profile::preferences::{MAX_QUOTA_HOURS, MAX_QUOTA_MB, MAX_SPEED_LIMIT_KBPS, Preferences},
@@ -13,8 +13,13 @@ use crate::{
     ui::views::{HEADING, control_style, flat_panel, flat_scrollbar},
 };
 use iced::{
-    Alignment, Element, Length, Pixels,
-    widget::{Button, button, column, container, row, rule, scrollable, text},
+    Alignment, Border, Color, Element, Event, Length, Pixels, Rectangle, Renderer, Size, Theme,
+    advanced::{
+        Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer,
+        widget::{Operation, Tree, operation::Focusable, tree},
+    },
+    keyboard,
+    widget::{Button, button, column, container, responsive, row, rule, scrollable, text},
 };
 use radiance_desktop::{
     ConnectionLimit,
@@ -152,38 +157,26 @@ pub fn view<'a>(
     catalog: &'static Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
+    responsive(move |size| {
+        if size.width < 620.0 || size.height < 400.0 {
+            compact(editor, catalog, colors)
+        } else {
+            wide(editor, catalog, colors)
+        }
+    })
+    .into()
+}
+
+fn wide<'a>(editor: &'a Editor, catalog: &'static Catalog, colors: Colors) -> Element<'a, Message> {
     let mut navigation = column![hatched_rule(colors)].spacing(2);
     for page in Page::ALL {
-        navigation = navigation.push(navigation_button(
-            page,
-            editor.page == page,
-            catalog,
+        navigation = navigation.push(focusable_button(
+            navigation_button(page, editor.page == page, catalog, colors),
+            Some(Message::SettingsPage(page)),
             colors,
         ));
     }
-    let selected = match editor.page {
-        Page::General => general(editor, catalog, colors),
-        Page::Downloads => downloads(editor, catalog, colors),
-        Page::Connection => connection(editor, catalog, colors),
-        Page::Notifications => notifications(editor, catalog, colors),
-        Page::Theme => theme(editor, catalog, colors),
-        Page::Graphics => graphics(editor, catalog, colors),
-        Page::Categories => categories(editor, catalog, colors),
-    };
-    let mut options = column![hatched_rule(colors), selected]
-        .width(Length::Fill)
-        .spacing(10)
-        .padding([0, 4]);
-    let hint = if editor.write_error {
-        Some(catalog.settings_write_error)
-    } else if !editor.categories_valid {
-        Some(catalog.invalid_category)
-    } else {
-        None
-    };
-    if let Some(hint) = hint {
-        options = options.push(text(hint).size(14).color(color(colors.error)));
-    }
+    let options = options_panel(editor, catalog, colors, false);
     let body = row![
         scrollable(navigation)
             .width(Length::FillPortion(1))
@@ -221,22 +214,299 @@ pub fn view<'a>(
         panel,
     ]
     .height(Length::Fill);
-    let back = button(
-        text(catalog.settings_back)
-            .font(HEADING)
-            .size(32)
-            .line_height(Pixels(39.0)),
-    )
-    .padding([3, 10])
-    .style(move |_, state| control_style(colors, state, false))
-    .on_press(Message::CloseAdd);
-
+    let back = back_button(catalog, colors, false);
     container(column![panel, back].spacing(10))
         .padding([20, 26])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style::default().background(color(colors.background)))
         .into()
+}
+
+fn compact<'a>(
+    editor: &'a Editor,
+    catalog: &'static Catalog,
+    colors: Colors,
+) -> Element<'a, Message> {
+    let current = Page::ALL
+        .iter()
+        .position(|&page| page == editor.page)
+        .unwrap_or_default();
+    let direction = |label, delta| {
+        let index = (current + delta) % Page::ALL.len();
+        step_button(label, Some(Message::SettingsPage(Page::ALL[index])), colors)
+    };
+    let navigation = row![
+        back_button(catalog, colors, true),
+        direction("‹", Page::ALL.len() - 1),
+        text(editor.page.label(catalog))
+            .size(16)
+            .line_height(Pixels(19.0))
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+            .align_x(Alignment::Center),
+        direction("›", 1),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    let mut content = column![navigation].spacing(6);
+    if editor.page == Page::Graphics {
+        // Keep the control needed to undo a large scale outside the scroll pane.
+        content = content.push(text_size_controls(editor, catalog, colors, true));
+    }
+    content = content.push(
+        scrollable(options_panel(editor, catalog, colors, true))
+            .id(OPTIONS_SCROLL)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(flat_scrollbar(colors)),
+    );
+    container(content)
+        .padding(8)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(flat_panel(colors))
+        .into()
+}
+
+fn options_panel<'a>(
+    editor: &'a Editor,
+    catalog: &'static Catalog,
+    colors: Colors,
+    compact: bool,
+) -> iced::widget::Column<'a, Message> {
+    let selected = match editor.page {
+        Page::General => general(editor, catalog, colors),
+        Page::Downloads => downloads(editor, catalog, colors),
+        Page::Connection => connection(editor, catalog, colors),
+        Page::Notifications => notifications(editor, catalog, colors),
+        Page::Theme => theme(editor, catalog, colors),
+        Page::Graphics => graphics(editor, catalog, colors, compact),
+        Page::Categories => categories(editor, catalog, colors),
+    };
+    let mut options = column![hatched_rule(colors), selected]
+        .width(Length::Fill)
+        .spacing(10)
+        .padding([0, 4]);
+    let hint = if editor.write_error {
+        Some(catalog.settings_write_error)
+    } else if !editor.categories_valid {
+        Some(catalog.invalid_category)
+    } else {
+        None
+    };
+    if let Some(hint) = hint {
+        options = options.push(text(hint).size(14).color(color(colors.error)));
+    }
+    options
+}
+
+fn back_button(
+    catalog: &'static Catalog,
+    colors: Colors,
+    compact: bool,
+) -> Element<'static, Message> {
+    focusable_button(
+        button(
+            text(catalog.settings_back)
+                .font(HEADING)
+                .size(if compact { 16 } else { 32 })
+                .line_height(Pixels(if compact { 22.0 } else { 39.0 }))
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .padding([3, 10])
+        .style(move |_, state| control_style(colors, state, false))
+        .on_press(Message::CloseAdd),
+        Some(Message::CloseAdd),
+        colors,
+    )
+}
+
+fn step_button(
+    label: &'static str,
+    action: Option<Message>,
+    colors: Colors,
+) -> Element<'static, Message> {
+    focusable_button(
+        button(text(label).size(19))
+            .padding([2, 9])
+            .height(29)
+            .style(move |_, state| control_style(colors, state, false))
+            .on_press_maybe(action.clone()),
+        action,
+        colors,
+    )
+}
+
+fn focusable_button(
+    child: Button<'static, Message>,
+    action: Option<Message>,
+    colors: Colors,
+) -> Element<'static, Message> {
+    Element::new(FocusButton {
+        child: child.into(),
+        action,
+        outline: color(colors.bar),
+    })
+}
+
+struct FocusButton {
+    child: Element<'static, Message>,
+    action: Option<Message>,
+    outline: Color,
+}
+
+#[derive(Default)]
+struct FocusState(bool);
+
+impl Focusable for FocusState {
+    fn is_focused(&self) -> bool {
+        self.0
+    }
+    fn focus(&mut self) {
+        self.0 = true;
+    }
+    fn unfocus(&mut self) {
+        self.0 = false;
+    }
+}
+
+impl Widget<Message, Theme, Renderer> for FocusButton {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<FocusState>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(FocusState::default())
+    }
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(self.child.as_widget())]
+    }
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.child));
+        if self.action.is_none() {
+            tree.state.downcast_mut::<FocusState>().unfocus();
+        }
+    }
+    fn size(&self) -> Size<Length> {
+        self.child.as_widget().size()
+    }
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.child
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if self.action.is_some() {
+            operation.focusable(
+                None,
+                layout.bounds(),
+                tree.state.downcast_mut::<FocusState>(),
+            );
+        }
+        self.child
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if !shell.is_event_captured()
+            && tree.state.downcast_ref::<FocusState>().is_focused()
+            && viewport.intersects(&layout.bounds())
+            && let Some(action) = &self.action
+            && matches!(
+                event,
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space),
+                    repeat: false, modifiers, ..
+                }) if modifiers.is_empty()
+            )
+        {
+            shell.capture_event();
+            shell.publish(action.clone());
+            return;
+        }
+        self.child.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.child.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+        if tree.state.downcast_ref::<FocusState>().is_focused() {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: Border {
+                        color: self.outline,
+                        width: 1.0,
+                        ..Border::default()
+                    },
+                    snap: true,
+                    ..renderer::Quad::default()
+                },
+                Color::TRANSPARENT,
+            );
+        }
+    }
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.child.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
 }
 
 fn navigation_button(
@@ -334,6 +604,7 @@ fn graphics<'a>(
     editor: &'a Editor,
     catalog: &'static Catalog,
     colors: Colors,
+    compact: bool,
 ) -> Element<'a, Message> {
     let mut options = column![].spacing(3);
     for backend in Backend::ALL {
@@ -344,20 +615,30 @@ fn graphics<'a>(
             colors,
         ));
     }
-    let mut form = column![
-        heading(catalog.settings_graphics),
-        container(options).max_width(295),
-        text(format!(
-            "{}: {}",
-            catalog.graphics_in_use,
-            editor.graphics.label(catalog)
-        ))
-        .size(14),
-        text(catalog.graphics_fallback_hint)
+    let mut form = column![].spacing(9);
+    if !compact {
+        form = form
+            .push(text_size_controls(editor, catalog, colors, false))
+            .push(hatched_rule(colors));
+    }
+    form = form
+        .push(heading(catalog.settings_graphics))
+        .push(container(options).max_width(295))
+        .push(
+            text(format!(
+                "{}: {}",
+                catalog.graphics_in_use,
+                editor.graphics.label(catalog)
+            ))
             .size(14)
-            .color(color(colors.muted)),
-    ]
-    .spacing(9);
+            .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .push(
+            text(catalog.graphics_fallback_hint)
+                .size(14)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .color(color(colors.muted)),
+        );
     if editor.graphics_notice.is_some() {
         form = form.push(
             text(catalog.graphics_restart_hint)
@@ -366,6 +647,73 @@ fn graphics<'a>(
         );
     }
     form.into()
+}
+
+fn text_size_controls(
+    editor: &Editor,
+    catalog: &'static Catalog,
+    colors: Colors,
+    compact: bool,
+) -> Element<'static, Message> {
+    let selected = editor.values.text_size;
+    let choices: Element<'static, Message> = if compact {
+        let index = TextSize::ALL
+            .iter()
+            .position(|&size| size == selected)
+            .unwrap_or_default();
+        let previous = index
+            .checked_sub(1)
+            .map(|index| Message::SettingsTextSize(TextSize::ALL[index]));
+        let next = TextSize::ALL
+            .get(index + 1)
+            .copied()
+            .map(Message::SettingsTextSize);
+        row![
+            step_button("−", previous, colors),
+            text(selected.label(catalog))
+                .size(15)
+                .line_height(Pixels(18.0))
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            step_button("+", next, colors),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        let mut choices = row![].spacing(3);
+        for size in TextSize::ALL {
+            let action = Message::SettingsTextSize(size);
+            choices = choices.push(focusable_button(
+                button(
+                    text(size.label(catalog))
+                        .size(15)
+                        .line_height(Pixels(20.0))
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .padding([4, 8])
+                .style(move |_, state| control_style(colors, state, size == selected))
+                .on_press(action.clone()),
+                Some(action),
+                colors,
+            ));
+        }
+        choices.wrap().into()
+    };
+    column![
+        heading(catalog.text_size)
+            .size(if compact { 19 } else { 24 })
+            .line_height(Pixels(if compact { 23.0 } else { 31.0 })),
+        text(catalog.text_size_hint)
+            .size(13)
+            .line_height(Pixels(16.0))
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .color(color(colors.muted)),
+        choices,
+    ]
+    .spacing(4)
+    .into()
 }
 
 fn connection<'a>(
@@ -650,11 +998,109 @@ mod tests {
     use iced::{
         Color, Event, Font, Rectangle, Renderer, Size, Theme,
         advanced::{
-            Layout, Renderer as _, Shell, clipboard, layout, mouse,
+            Layout, Shell, clipboard, layout, mouse,
             renderer::{Headless, Style},
             widget::Tree,
         },
     };
+
+    #[test]
+    fn compact_graphics_keeps_back_and_scale_accessible_at_two_hundred_percent() {
+        #[derive(Default)]
+        struct FocusSmaller {
+            buttons: Vec<Rectangle>,
+            options: Option<Rectangle>,
+        }
+
+        impl Operation for FocusSmaller {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn focusable(
+                &mut self,
+                _id: Option<&iced::advanced::widget::Id>,
+                bounds: Rectangle,
+                state: &mut dyn Focusable,
+            ) {
+                // Back, previous section, next section, then the enabled "−".
+                if self.buttons.len() == 3 {
+                    state.focus();
+                }
+                self.buttons.push(bounds);
+            }
+
+            fn scrollable(
+                &mut self,
+                _id: Option<&iced::advanced::widget::Id>,
+                bounds: Rectangle,
+                _content: Rectangle,
+                _translation: iced::Vector,
+                _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+            ) {
+                self.options = Some(bounds);
+            }
+        }
+
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        let enter = keyboard::Key::Named(keyboard::key::Named::Enter);
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: enter.clone(),
+            modified_key: enter,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        for size in [Size::new(330.0, 220.0), Size::new(555.0, 360.0)] {
+            for language in [Language::Spanish, Language::English] {
+                let mut editor = Editor::new(
+                    Preferences {
+                        text_size: TextSize::P200,
+                        ..Preferences::default()
+                    },
+                    Backend::Vulkan,
+                    Category::Document,
+                );
+                editor.page = Page::Graphics;
+                let mut view = view(&editor, language.catalog(), *Appearance::Dark.colors());
+                let mut tree = Tree::new(view.as_widget());
+                let widget = view.as_widget_mut();
+                let node =
+                    widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+                let mut focus = FocusSmaller::default();
+                widget.operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+                assert_eq!(node.size(), size);
+                assert_eq!(focus.buttons.len(), 4);
+                let options = focus.options.expect("backend options remain scrollable");
+                assert!(options.height >= 40.0);
+                for bounds in focus.buttons {
+                    assert!(bounds.width > 0.0 && bounds.height > 0.0);
+                    assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= size.width);
+                    assert!(bounds.y >= 0.0 && bounds.y + bounds.height <= options.y);
+                }
+                let mut messages = Vec::new();
+                widget.update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &Rectangle::with_size(size),
+                );
+                assert!(matches!(
+                    messages.as_slice(),
+                    [Message::SettingsTextSize(TextSize::P175)]
+                ));
+            }
+        }
+    }
 
     #[test]
     fn connection_drafts_keep_invalid_text_and_apply_independent_valid_values() {

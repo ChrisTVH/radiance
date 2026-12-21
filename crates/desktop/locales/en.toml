@@ -112,3 +112,7 @@ redownload_missing = "Download again"
 copy_original_link = "Copy link"
 original_link_copied = "Link copied to the clipboard."
 original_link_missing = "Could not retrieve the link for this download."
+
+text_size = "Text Size"
+text_size_hint = "Increase text size relative to the system setting."
+text_size_default = "Default"

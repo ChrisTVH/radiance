@@ -112,3 +112,7 @@ redownload_missing = "Descargar de nuevo"
 copy_original_link = "Copiar enlace"
 original_link_copied = "Enlace copiado al portapapeles."
 original_link_missing = "No se pudo recuperar el enlace de esta descarga."
+
+text_size = "Tamaño del texto"
+text_size_hint = "Aumenta el texto con respecto a la escala del sistema."
+text_size_default = "Por defecto"

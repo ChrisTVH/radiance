@@ -1,4 +1,7 @@
-use crate::{graphics::Backend, profile::formats::Category};
+use crate::{
+    graphics::{Backend, TextSize},
+    profile::formats::Category,
+};
 use radiance_desktop::{
     ConnectionLimit,
     i18n::{ByteUnits, Language},
@@ -41,6 +44,7 @@ pub struct Preferences {
     pub max_connections: ConnectionLimit,
     pub units: ByteUnits,
     pub graphics: Backend,
+    pub text_size: TextSize,
     pub user_agent: String,
     pub clipboard_autofill: bool,
     pub speed_limit_enabled: bool,
@@ -65,6 +69,7 @@ impl Default for Preferences {
             max_connections: ConnectionLimit::default(),
             units: ByteUnits::default(),
             graphics: Backend::default(),
+            text_size: TextSize::default(),
             user_agent: String::new(),
             clipboard_autofill: true,
             speed_limit_enabled: false,
@@ -91,7 +96,7 @@ impl Preferences {
                 ConnectionLimit::default(),
                 ByteUnits::default(),
             ),
-            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
+            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" => {
                 let theme = match v.next()? {
                     "dark" => Appearance::Dark,
                     "light" => Appearance::Light,
@@ -117,12 +122,12 @@ impl Preferences {
             }
             _ => return None,
         };
-        let graphics = if matches!(version, "4" | "5" | "6" | "7" | "8" | "9") {
+        let graphics = if matches!(version, "4" | "5" | "6" | "7" | "8" | "9" | "10") {
             Backend::parse(v.next()?).unwrap_or_default()
         } else {
             Backend::default()
         };
-        let user_agent = if matches!(version, "5" | "6" | "7" | "8" | "9") {
+        let user_agent = if matches!(version, "5" | "6" | "7" | "8" | "9" | "10") {
             let stored = v.next()?;
             if radiance_http::UserAgent::parse(stored).is_some() {
                 stored.to_owned()
@@ -132,7 +137,7 @@ impl Preferences {
         } else {
             String::new()
         };
-        let clipboard_autofill = if matches!(version, "6" | "7" | "8" | "9") {
+        let clipboard_autofill = if matches!(version, "6" | "7" | "8" | "9" | "10") {
             match v.next()? {
                 "0" => false,
                 "1" => true,
@@ -161,7 +166,7 @@ impl Preferences {
             quota_mb,
             quota_hours,
             quota_warn,
-        ) = if matches!(version, "7" | "8" | "9") {
+        ) = if matches!(version, "7" | "8" | "9" | "10") {
             (
                 parse_flag(v.next()?)?,
                 v.next()?.parse().ok()?,
@@ -181,16 +186,23 @@ impl Preferences {
             )
         };
         let mut notifications = [true; 4];
-        if matches!(version, "8" | "9") {
+        if matches!(version, "8" | "9" | "10") {
             // Order: completed, network failed, restarted, action required.
             for enabled in &mut notifications {
                 *enabled = parse_flag(v.next()?)?;
             }
         }
-        let minimize_to_tray = if version == "9" {
+        let minimize_to_tray = if matches!(version, "9" | "10") {
             parse_flag(v.next()?)?
         } else {
             DEFAULT_MINIMIZE_TO_TRAY
+        };
+        let text_size = if version == "10" {
+            // An unknown display scale must not reset unrelated settings,
+            // especially bandwidth quotas and notification preferences.
+            TextSize::parse(v.next()?).unwrap_or_default()
+        } else {
+            TextSize::default()
         };
         if v.next().is_some() {
             return None;
@@ -205,6 +217,7 @@ impl Preferences {
             max_connections,
             units,
             graphics,
+            text_size,
             user_agent,
             clipboard_autofill,
             speed_limit_enabled,
@@ -325,7 +338,7 @@ impl Preferences {
         let result = (|| {
             writeln!(
                 temp,
-                "9\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                "10\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 match self.theme {
                     Appearance::Dark => "dark",
                     Appearance::Light => "light",
@@ -364,6 +377,7 @@ impl Preferences {
                 writeln!(temp, "{}", u8::from(enabled))?;
             }
             writeln!(temp, "{}", u8::from(self.minimize_to_tray))?;
+            writeln!(temp, "{}", self.text_size.id())?;
             temp.sync_all()?;
             fs::rename(&path, profile.directory().join("categories"))?;
             File::open(profile.directory())?.sync_all()
@@ -515,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn v6_keeps_clipboard_and_connection_preferences_and_migrates_to_v9() {
+    fn v6_keeps_clipboard_and_connection_preferences_and_migrates_to_v10() {
         let root =
             std::env::temp_dir().join(format!("radiance-settings-v6-{}", std::process::id()));
         let profile = Profile::open(&root).unwrap();
@@ -545,7 +559,7 @@ mod tests {
         prefs.quota_warn = false;
         prefs.save(&profile).unwrap();
         let valid = fs::read_to_string(&path).unwrap();
-        assert!(valid.starts_with("9\n"));
+        assert!(valid.starts_with("10\n"));
         assert!(Preferences::load(&profile).unwrap() == prefs);
 
         prefs.quota_hours = 0;
@@ -555,7 +569,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), valid);
 
-        let malformed = format!("{}\n2\n", valid.strip_suffix("\n0\n").unwrap());
+        let malformed = format!("{}\n2\n100\n", valid.strip_suffix("\n0\n100\n").unwrap());
         fs::write(&path, malformed).unwrap();
         assert!(Preferences::load(&profile).is_none());
         fs::remove_dir_all(root).unwrap();
@@ -574,7 +588,10 @@ mod tests {
         prefs.save(&profile).unwrap();
         let path = profile.directory().join("categories");
         let raw = fs::read_to_string(&path).unwrap();
-        let legacy = raw.strip_suffix("1\n").unwrap().replacen("9\n", "8\n", 1);
+        let legacy = raw
+            .strip_suffix("1\n100\n")
+            .unwrap()
+            .replacen("10\n", "8\n", 1);
         fs::write(path, legacy).unwrap();
         let restored = Preferences::load(&profile).unwrap();
         assert_eq!(restored.notifications, prefs.notifications);
@@ -583,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn v7_enables_notifications_and_v9_preserves_independent_choices() {
+    fn v7_enables_notifications_and_v10_preserves_independent_choices() {
         let root =
             std::env::temp_dir().join(format!("radiance-settings-v7-{}", std::process::id()));
         let profile = Profile::open(&root).unwrap();
@@ -611,9 +628,43 @@ mod tests {
         prefs.save(&profile).unwrap();
         assert!(Preferences::load(&profile).unwrap() == prefs);
         let valid = fs::read_to_string(&path).unwrap();
-        assert!(valid.starts_with("9\n") && valid.ends_with("1\n0\n1\n0\n1\n"));
-        fs::write(&path, valid.strip_suffix("1\n").unwrap()).unwrap();
+        assert!(valid.starts_with("10\n") && valid.ends_with("1\n0\n1\n0\n1\n100\n"));
+        fs::write(&path, valid.strip_suffix("100\n").unwrap()).unwrap();
         assert!(Preferences::load(&profile).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn text_size_roundtrips_and_v9_keeps_the_system_default() {
+        let root = std::env::temp_dir().join(format!("radiance-text-size-{}", std::process::id()));
+        let profile = Profile::open(&root).unwrap();
+        let path = profile.directory().join("categories");
+        for (size, scale) in TextSize::ALL
+            .into_iter()
+            .zip([1.0, 1.1, 1.25, 1.5, 1.75, 2.0])
+        {
+            let prefs = Preferences {
+                text_size: size,
+                minimize_to_tray: true,
+                ..Preferences::default()
+            };
+            prefs.save(&profile).unwrap();
+            let restored = Preferences::load(&profile).unwrap();
+            assert!(restored == prefs);
+            assert_eq!(restored.text_size.factor(), scale);
+        }
+        let raw = fs::read_to_string(&path).unwrap();
+        let v9 = raw
+            .strip_suffix("200\n")
+            .unwrap()
+            .replacen("10\n", "9\n", 1);
+        fs::write(&path, v9).unwrap();
+        let restored = Preferences::load(&profile).unwrap();
+        assert_eq!(restored.text_size, TextSize::Default);
+        assert!(restored.minimize_to_tray);
+        let unknown = format!("{}250\n", raw.strip_suffix("200\n").unwrap());
+        fs::write(&path, unknown).unwrap();
+        assert!(Preferences::load(&profile).unwrap() == restored);
         fs::remove_dir_all(root).unwrap();
     }
 

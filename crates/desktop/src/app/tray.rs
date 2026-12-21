@@ -113,9 +113,18 @@ impl App {
                 };
             }
             window::Event::Closed => return iced::exit(),
-            window::Event::Moved(position) => self.tray.position = Some(position),
-            window::Event::Resized(size) if size.width >= 100.0 && size.height >= 100.0 => {
-                self.tray.size = Some(size);
+            window::Event::Moved(position) => {
+                let scale = self.preferences.text_size.factor();
+                self.tray.position = Some(Point::new(position.x * scale, position.y * scale));
+            }
+            window::Event::Resized(size) => {
+                // Iced delivers viewport units, but window settings expect OS
+                // logical units when the surface is recreated from the tray.
+                let scale = self.preferences.text_size.factor();
+                let system = Size::new(size.width * scale, size.height * scale);
+                if system.width >= 100.0 && system.height >= 100.0 {
+                    self.tray.size = Some(system);
+                }
             }
             window::Event::Focused => {
                 self.notification_focus(true);
@@ -261,6 +270,18 @@ impl PendingNotices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_stores_os_geometry_when_accessibility_scale_is_active() {
+        let mut app = App::with_profile(Engine::Real, None);
+        let id = window::Id::unique();
+        app.tray.window = Some(id);
+        app.preferences.text_size = crate::graphics::TextSize::P200;
+        let _ = app.tray_window_event(id, window::Event::Moved(Point::new(50.0, 25.0)));
+        let _ = app.tray_window_event(id, window::Event::Resized(Size::new(330.0, 220.0)));
+        assert_eq!(app.tray.position, Some(Point::new(100.0, 50.0)));
+        assert_eq!(app.tray.size, Some(Size::new(660.0, 440.0)));
+    }
 
     #[test]
     fn chooses_the_pending_notice_that_most_needs_attention() {

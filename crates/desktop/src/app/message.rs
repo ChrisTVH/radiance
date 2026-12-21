@@ -86,6 +86,7 @@ pub enum Message {
     NotificationFocus(bool),
     TestNotificationFinished(u64, bool),
     SettingsGraphics(crate::graphics::Backend),
+    SettingsTextSize(crate::graphics::TextSize),
     GraphicsNoticeExpired(Instant),
     EditCategory(Category),
     CategoryName(String),
@@ -166,6 +167,7 @@ impl fmt::Debug for Message {
             Self::NotificationFocus(_) => "NotificationFocus",
             Self::TestNotificationFinished(..) => "TestNotificationFinished",
             Self::SettingsGraphics(_) => "SettingsGraphics",
+            Self::SettingsTextSize(_) => "SettingsTextSize",
             Self::GraphicsNoticeExpired(_) => "GraphicsNoticeExpired",
             Self::EditCategory(_) => "EditCategory",
             Self::CategoryName(_) => "CategoryName",
@@ -420,6 +422,15 @@ impl App {
             }
             Message::SettingsLanguage(value) => {
                 self.edit_preferences(|prefs, _| prefs.language = value);
+            }
+            Message::SettingsTextSize(value) => {
+                if self
+                    .settings
+                    .as_ref()
+                    .is_some_and(|editor| editor.page == SettingsPage::Graphics)
+                {
+                    self.edit_preferences(|prefs, _| prefs.text_size = value);
+                }
             }
             Message::SettingsAppearance(value) => {
                 self.edit_preferences(|prefs, _| prefs.theme = value);

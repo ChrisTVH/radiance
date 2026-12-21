@@ -3,6 +3,66 @@ use std::{env, ffi::OsStr, io, os::unix::process::CommandExt, path::Path, proces
 
 pub const WORKER_ARG: &str = "--renderer-worker";
 
+/// Additional, per-application scale applied on top of the compositor's DPI.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TextSize {
+    #[default]
+    Default,
+    P110,
+    P125,
+    P150,
+    P175,
+    P200,
+}
+
+impl TextSize {
+    pub const ALL: [Self; 6] = [
+        Self::Default,
+        Self::P110,
+        Self::P125,
+        Self::P150,
+        Self::P175,
+        Self::P200,
+    ];
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|size| size.id() == value)
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Default => "100",
+            Self::P110 => "110",
+            Self::P125 => "125",
+            Self::P150 => "150",
+            Self::P175 => "175",
+            Self::P200 => "200",
+        }
+    }
+
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Default => 1.0,
+            Self::P110 => 1.10,
+            Self::P125 => 1.25,
+            Self::P150 => 1.50,
+            Self::P175 => 1.75,
+            Self::P200 => 2.0,
+        }
+    }
+
+    pub fn label(self, catalog: &'static radiance_desktop::i18n::Catalog) -> &'static str {
+        match self {
+            Self::Default => catalog.text_size_default,
+            Self::P110 => "110%",
+            Self::P125 => "125%",
+            Self::P150 => "150%",
+            Self::P175 => "175%",
+            Self::P200 => "200%",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Backend {
     #[default]

@@ -1,4 +1,4 @@
-use super::{dialog_button, flat_input, modal};
+use super::{dialog_actions, dialog_button, flat_input, marquee::ellipsized_label, modal};
 use crate::{
     app::{Message, ReplacementPrompt},
     color,
@@ -6,8 +6,8 @@ use crate::{
     ui::views::HEADING,
 };
 use iced::{
-    Alignment, Element, Length, Pixels,
-    widget::{Space, column, row, text},
+    Element, Pixels,
+    widget::{column, text},
 };
 use radiance_desktop::{i18n::Language, theme::Colors};
 use std::path::Path;
@@ -29,19 +29,20 @@ pub fn delete<'a>(
             .size(28)
             .line_height(Pixels(34.0)),
         hatched_rule(colors),
-        text(display_text(name)).size(16),
+        ellipsized_label(display_text(name), 16.0, 20.0, None),
     ]
     .spacing(10);
     if let Some(path) = path {
-        form = form.push(
-            text(format!(
+        form = form.push(ellipsized_label(
+            format!(
                 "{} {}",
                 tr("Destination:", "Destino:"),
                 display_text(&path.to_string_lossy())
-            ))
-            .size(13)
-            .color(color(colors.muted)),
-        );
+            ),
+            13.0,
+            18.0,
+            Some(color(colors.muted)),
+        ));
     }
     form = form.push(
         text(tr(
@@ -62,24 +63,19 @@ pub fn delete<'a>(
         );
     }
     modal(
-        form.push(
-            row![
-                Space::new().width(Length::Fill),
-                dialog_button(language.catalog().close, colors)
-                    .on_press_maybe((!busy).then_some(Message::CloseAdd)),
-                dialog_button(
-                    if busy {
-                        tr("Deleting…", "Eliminando…")
-                    } else {
-                        tr("Delete", "Eliminar")
-                    },
-                    colors,
-                )
-                .on_press_maybe((!busy).then_some(Message::DeleteConfirmed)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
+        form.push(dialog_actions([
+            dialog_button(language.catalog().close, colors)
+                .on_press_maybe((!busy).then_some(Message::CloseAdd)),
+            dialog_button(
+                if busy {
+                    tr("Deleting…", "Eliminando…")
+                } else {
+                    tr("Delete", "Eliminar")
+                },
+                colors,
+            )
+            .on_press_maybe((!busy).then_some(Message::DeleteConfirmed)),
+        ]))
         .into(),
         colors,
     )
@@ -102,7 +98,7 @@ pub fn replacement<'a>(
             .size(28)
             .line_height(Pixels(34.0)),
         hatched_rule(colors),
-        text(display_text(&prompt.name)).size(16),
+        ellipsized_label(display_text(&prompt.name), 16.0, 20.0, None),
         text(if prompt.restart_required {
             tr(
                 "Radiance could not reuse the saved data with this link. Your progress is still on disk. Edit the link to try another, or restart to discard the partial download.",
@@ -141,23 +137,18 @@ pub fn replacement<'a>(
         );
     }
     modal(
-        form.push(
-            row![
-                Space::new().width(Length::Fill),
-                dialog_button(language.catalog().close, colors).on_press(Message::CloseAdd),
-                dialog_button(
-                    if prompt.restart_required {
-                        tr("Restart from zero", "Reiniciar desde cero")
-                    } else {
-                        tr("Continue", "Continuar")
-                    },
-                    colors
-                )
-                .on_press_maybe(submit),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
+        form.push(dialog_actions([
+            dialog_button(language.catalog().close, colors).on_press(Message::CloseAdd),
+            dialog_button(
+                if prompt.restart_required {
+                    tr("Restart from zero", "Reiniciar desde cero")
+                } else {
+                    tr("Continue", "Continuar")
+                },
+                colors,
+            )
+            .on_press_maybe(submit),
+        ]))
         .into(),
         colors,
     )

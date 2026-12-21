@@ -9,11 +9,11 @@ use crate::{
     color,
     ui::components::hatched_rule,
     ui::telemetry::LaneSample,
-    ui::views::{HEADING, flat_scrollbar},
+    ui::views::{HEADING, control_style, flat_scrollbar},
 };
 use iced::{
     Alignment, Border, Color, Element, Length, Pixels,
-    widget::{Space, column, container, row, rule, scrollable, text},
+    widget::{Button, Space, button, column, container, responsive, row, rule, scrollable, text},
 };
 use radiance_desktop::{
     MAX_CONNECTIONS,
@@ -31,6 +31,7 @@ pub(crate) enum Mode {
     Completed,
 }
 
+#[derive(Clone)]
 pub(crate) struct Snapshot<'a> {
     pub name: &'a str,
     pub status: &'a str,
@@ -66,6 +67,24 @@ pub(crate) fn view<'a>(
     language: Language,
     colors: Colors,
 ) -> Element<'a, Message> {
+    responsive(move |size| {
+        // Iced supplies logical dimensions at the active text scale.
+        progress_dialog(
+            snapshot.clone(),
+            language,
+            colors,
+            size.width < 560.0 || size.height < 400.0,
+        )
+    })
+    .into()
+}
+
+fn progress_dialog<'a>(
+    snapshot: Snapshot<'a>,
+    language: Language,
+    colors: Colors,
+    compact: bool,
+) -> Element<'a, Message> {
     let label = |en, es| localized(language, en, es);
     let amounts = Amounts::from(&snapshot);
     let bytes = |n: Option<u64>| {
@@ -96,17 +115,27 @@ pub(crate) fn view<'a>(
         Mode::Stopped => colors.muted,
     };
 
+    let name = if compact {
+        super::marquee::ellipsized_label(snapshot.name, 19.0, 25.0, None)
+    } else {
+        text(snapshot.name)
+            .size(19)
+            .line_height(Pixels(25.0))
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .into()
+    };
     let mut form = column![
         text(label("Download progress", "Progreso de descarga"))
             .font(HEADING)
             .size(28)
             .line_height(Pixels(34.0)),
         hatched_rule(colors),
-        text(snapshot.name).size(19).line_height(Pixels(25.0)),
+        name,
         row![
             text(snapshot.status)
                 .size(14)
                 .line_height(Pixels(23.0))
+                .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill)
                 .color(color(status_color)),
             text(percent)
@@ -216,7 +245,8 @@ pub(crate) fn view<'a>(
                 text(connection_count(language, snapshot.connections)).size(15),
             ]
             .spacing(8)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .wrap(),
             legend.wrap(),
             text(details).size(13).color(color(colors.muted)),
         ]
@@ -242,20 +272,22 @@ pub(crate) fn view<'a>(
                 language,
                 snapshot.units,
                 colors,
+                compact,
             ));
         }
         form = form.push(detail_content);
     }
     let mut actions = row![
-        super::dialog_button(
+        progress_button(
             if snapshot.show_details {
                 label("Hide details", "Ocultar detalles")
             } else {
                 label("Show details", "Mostrar detalles")
             },
             colors,
+            148.0,
+            compact,
         )
-        .width(148)
         .on_press(Message::ToggleProgressDetails),
     ]
     .spacing(5)
@@ -267,58 +299,95 @@ pub(crate) fn view<'a>(
         } else {
             (label("Resume", "Reanudar"), Message::Resume)
         };
-        actions = actions.push(
-            super::dialog_button(title, colors)
-                .width(action_width)
-                .on_press(message),
-        );
+        actions =
+            actions.push(progress_button(title, colors, action_width, compact).on_press(message));
     }
     if snapshot.show_redownload {
         actions = actions.push(
-            super::dialog_button(language.catalog().redownload_missing, colors)
-                .width(165)
-                .on_press_maybe(
-                    snapshot
-                        .can_redownload
-                        .then_some(Message::RedownloadMissing),
-                ),
+            progress_button(
+                language.catalog().redownload_missing,
+                colors,
+                165.0,
+                compact,
+            )
+            .on_press_maybe(
+                snapshot
+                    .can_redownload
+                    .then_some(Message::RedownloadMissing),
+            ),
         );
     }
     if snapshot.can_change_link {
         actions = actions.push(
-            super::dialog_button(label("Change link", "Cambiar enlace"), colors)
-                .width(action_width)
-                .on_press(Message::OfferReplacement),
+            progress_button(
+                label("Change link", "Cambiar enlace"),
+                colors,
+                action_width,
+                compact,
+            )
+            .on_press(Message::OfferReplacement),
         );
     }
     if snapshot.can_cancel {
         actions = actions.push(
-            super::dialog_button(label("Delete", "Eliminar"), colors)
-                .width(action_width)
+            progress_button(label("Delete", "Eliminar"), colors, action_width, compact)
                 .on_press(Message::ShowDelete),
         );
     }
     actions = actions.push(
-        super::dialog_button(label("Close", "Cerrar"), colors)
-            .width(action_width)
+        progress_button(label("Close", "Cerrar"), colors, action_width, compact)
             .on_press(Message::CloseAdd),
     );
     let footer = actions.width(Length::Fill).wrap().align_x(Alignment::End);
-    progress_modal(form.into(), footer.into(), colors)
+    progress_modal(form.into(), footer.into(), colors, compact)
+}
+
+fn progress_button(
+    title: &'static str,
+    colors: Colors,
+    width: f32,
+    compact: bool,
+) -> Button<'static, Message> {
+    if compact {
+        button(
+            text(title)
+                .size(15)
+                .line_height(Pixels(20.0))
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .padding([6, 8])
+        .style(move |_, status| control_style(colors, status, false))
+    } else {
+        super::dialog_button(title, colors).width(width)
+    }
 }
 
 fn progress_modal<'a>(
     form: Element<'a, Message>,
     footer: Element<'a, Message>,
     colors: Colors,
+    compact: bool,
 ) -> Element<'a, Message> {
-    // Natural height by default. If the window is genuinely too short,
-    // scroll the whole form so its actions remain reachable.
-    let body = scrollable(column![form, footer].spacing(11))
-        .height(Length::Shrink)
-        .style(flat_scrollbar(colors));
+    let body: Element<'_, Message> = if compact {
+        // The footer measures first; only the report takes the remaining
+        // height. Even with expanded details, closing never requires a scroll.
+        column![
+            scrollable(form)
+                .height(Length::Fill)
+                .style(flat_scrollbar(colors)),
+            footer,
+        ]
+        .spacing(7)
+        .into()
+    } else {
+        // Remain naturally sized, with no scrollbar while the form fits.
+        scrollable(column![form, footer].spacing(11))
+            .height(Length::Shrink)
+            .style(flat_scrollbar(colors))
+            .into()
+    };
     let panel = container(body)
-        .padding(22)
+        .padding(if compact { 12 } else { 22 })
         .width(Length::Fill)
         .max_width(680)
         .style(move |_| container::Style {
@@ -333,7 +402,7 @@ fn progress_modal<'a>(
         });
     container(panel)
         .center(Length::Fill)
-        .padding(16)
+        .padding(if compact { 10 } else { 16 })
         .style(|_| container::Style::default().background(Color::from_rgba(0.0, 0.0, 0.0, 0.52)))
         .into()
 }
@@ -341,7 +410,10 @@ fn progress_modal<'a>(
 fn stat(label: &'static str, value: String, colors: Colors) -> Element<'static, Message> {
     column![
         text(label).size(12).color(color(colors.muted)),
-        text(value).size(17).line_height(Pixels(23.0)),
+        text(value)
+            .size(17)
+            .line_height(Pixels(23.0))
+            .wrapping(text::Wrapping::WordOrGlyph),
     ]
     .spacing(2)
     .width(Length::FillPortion(1))
@@ -373,38 +445,46 @@ mod tests {
 
     #[test]
     fn progress_dialog_shrinks_without_an_outer_scrollbar_and_grows_with_details() {
-        use iced::{Font, advanced::renderer::Headless, futures::FutureExt};
+        use iced::{
+            Event, Font, Rectangle,
+            advanced::{Layout, Shell, clipboard, mouse, renderer::Headless},
+            futures::FutureExt,
+        };
 
         let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
             .now_or_never()
             .flatten()
             .expect("software renderer must initialize without a display");
         let colors = *radiance_desktop::theme::Appearance::Dark.colors();
+        let snapshot = |show_details, connections| Snapshot {
+            name: "illustration fixture.png",
+            status: "Descargando",
+            received: 1_000_000,
+            units: ByteUnits::Si,
+            connections,
+            lanes: (show_details && visible_lane_count(connections).is_some())
+                .then_some([None; MAX_CONNECTIONS]),
+            total: Some(2_000_000),
+            checkpoint: None,
+            speed: Some(500_000),
+            remaining: Some(Duration::from_secs(2)),
+            diagnostic: None,
+            diagnostic_is_warning: false,
+            mode: Mode::Receiving,
+            show_details,
+            can_pause: true,
+            can_resume: false,
+            can_change_link: false,
+            can_cancel: true,
+            show_redownload: false,
+            can_redownload: false,
+        };
         let layout = |size: Size, show_details, connections| {
-            let snapshot = Snapshot {
-                name: "illustration fixture.png",
-                status: "Descargando",
-                received: 1_000_000,
-                units: ByteUnits::Si,
-                connections,
-                lanes: (show_details && visible_lane_count(connections).is_some())
-                    .then_some([None; MAX_CONNECTIONS]),
-                total: Some(2_000_000),
-                checkpoint: None,
-                speed: Some(500_000),
-                remaining: Some(Duration::from_secs(2)),
-                diagnostic: None,
-                diagnostic_is_warning: false,
-                mode: Mode::Receiving,
-                show_details,
-                can_pause: true,
-                can_resume: false,
-                can_change_link: false,
-                can_cancel: true,
-                show_redownload: false,
-                can_redownload: false,
-            };
-            let mut element = view(snapshot, Language::Spanish, colors);
+            let mut element = view(
+                snapshot(show_details, connections),
+                Language::Spanish,
+                colors,
+            );
             let widget = element.as_widget_mut();
             widget.layout(
                 &mut Tree::new(&*widget),
@@ -417,14 +497,14 @@ mod tests {
         let single = layout(roomy, true, 1);
         let parallel = layout(roomy, true, MAX_CONNECTIONS as u8);
         fn inner(node: &layout::Node) -> &layout::Node {
-            &node.children()[0].children()[0]
+            &node.children()[0].children()[0].children()[0]
         }
         for (label, node) in [
             ("compact", &compact),
             ("single", &single),
             ("parallel", &parallel),
         ] {
-            let viewport = &node.children()[0].children()[0];
+            let viewport = inner(node);
             let body = &viewport.children()[0];
             assert_eq!(
                 viewport.size().height,
@@ -450,7 +530,77 @@ mod tests {
         );
         assert_eq!(lane_scroll.children()[0].children().len(), MAX_CONNECTIONS);
 
-        let tiny = layout(Size::new(540.0, 300.0), true, 1);
-        assert!(inner(&tiny).size().height < inner(&tiny).children()[0].size().height);
+        for size in [Size::new(330.0, 220.0), Size::new(555.0, 360.0)] {
+            let mut element = view(
+                snapshot(true, MAX_CONNECTIONS as u8),
+                Language::Spanish,
+                colors,
+            );
+            let widget = element.as_widget_mut();
+            let mut tree = Tree::new(&*widget);
+            let tiny = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let body = inner(&tiny);
+            let viewport = &body.children()[0];
+            let footer = &body.children()[1];
+            assert!(viewport.size().height > 40.0);
+            assert!(viewport.size().height < viewport.children()[0].size().height);
+            assert!(footer.bounds().y + footer.size().height <= body.size().height);
+            assert_eq!(footer.children().len(), 4);
+            assert!(footer.children().iter().all(|button| {
+                button.size().height >= 30.0
+                    && button.bounds().x + button.size().width <= body.size().width
+            }));
+
+            let root = Layout::new(&tiny);
+            let mut parts = root
+                .children()
+                .next()
+                .unwrap()
+                .children()
+                .next()
+                .unwrap()
+                .children()
+                .next()
+                .unwrap()
+                .children();
+            let report = parts.next().unwrap().bounds();
+            let close = parts.next().unwrap().children().last().unwrap().bounds();
+            let visible = Rectangle::with_size(size);
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            widget.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -120.0 },
+                }),
+                root,
+                mouse::Cursor::Available(report.center()),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &visible,
+            );
+            assert!(shell.is_event_captured());
+            assert!(
+                shell.is_empty(),
+                "scrolling the report should stay widget-local"
+            );
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                widget.update(
+                    &mut tree,
+                    &Event::Mouse(event),
+                    root,
+                    mouse::Cursor::Available(close.center()),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &visible,
+                );
+            }
+            assert!(matches!(messages.as_slice(), [Message::CloseAdd]));
+        }
     }
 }

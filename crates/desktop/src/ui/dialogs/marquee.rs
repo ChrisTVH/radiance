@@ -13,6 +13,7 @@ use iced::{
 };
 use radiance_desktop::theme::Colors;
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 const SPEED: f32 = 42.0;
 const END_PAUSE: f32 = 2.0;
@@ -39,14 +40,38 @@ pub(crate) const HISTORY_CELL_HEIGHT: f32 = 18.0;
 const CELL_TEXT_SIZE: f32 = 13.0;
 
 pub(crate) fn history_cell(value: Arc<str>) -> Element<'static, Message> {
-    Element::new(HistoryCell(value))
+    Element::new(HistoryCell {
+        value,
+        size: CELL_TEXT_SIZE,
+        height: HISTORY_CELL_HEIGHT,
+        ink: None,
+    })
 }
 
 pub(crate) fn history_cell_text(value: &str) -> Arc<str> {
     Arc::from(single_line(value.to_owned()))
 }
 
-struct HistoryCell(Arc<str>);
+pub(crate) fn ellipsized_label(
+    value: impl Into<String>,
+    size: f32,
+    height: f32,
+    ink: Option<Color>,
+) -> Element<'static, Message> {
+    Element::new(HistoryCell {
+        value: Arc::from(single_line(value.into())),
+        size,
+        height,
+        ink,
+    })
+}
+
+struct HistoryCell {
+    value: Arc<str>,
+    size: f32,
+    height: f32,
+    ink: Option<Color>,
+}
 
 fn single_line(value: String) -> String {
     const BREAKS: [char; 7] = [
@@ -69,7 +94,7 @@ impl Widget<Message, Theme, Renderer> for HistoryCell {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fixed(HISTORY_CELL_HEIGHT))
+        Size::new(Length::Fill, Length::Fixed(self.height))
     }
 
     fn layout(
@@ -78,12 +103,12 @@ impl Widget<Message, Theme, Renderer> for HistoryCell {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let node = layout::atomic(limits, Length::Fill, Length::Fixed(HISTORY_CELL_HEIGHT));
+        let node = layout::atomic(limits, Length::Fill, Length::Fixed(self.height));
         tree.state.downcast_mut::<Line>().measure(
-            &self.0,
+            &self.value,
             renderer,
             node.size(),
-            Pixels(CELL_TEXT_SIZE),
+            Pixels(self.size),
         );
         node
     }
@@ -105,7 +130,13 @@ impl Widget<Message, Theme, Renderer> for HistoryCell {
         let line = tree.state.downcast_ref::<Line>();
         // The paragraph already receives the cell/viewport clip. A separate
         // renderer layer would rebuild the software clip mask for every cell.
-        line.draw(renderer, bounds, clip, style.text_color, None);
+        line.draw(
+            renderer,
+            bounds,
+            clip,
+            self.ink.unwrap_or(style.text_color),
+            None,
+        );
     }
 }
 
@@ -404,7 +435,11 @@ impl Widget<Message, Theme, Renderer> for Marquee<'_> {
 }
 
 fn ellipsize(style: text::Text<&str, iced::Font>, width: f32) -> Paragraph {
-    let mut endpoints: Vec<_> = style.content.char_indices().map(|(end, _)| end).collect();
+    let mut endpoints: Vec<_> = style
+        .content
+        .grapheme_indices(true)
+        .map(|(end, _)| end)
+        .collect();
     endpoints.push(style.content.len());
 
     // Measure shaped runs rather than counting characters (wide and narrow glyphs differ).

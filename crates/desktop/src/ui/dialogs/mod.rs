@@ -17,7 +17,9 @@ use crate::{
 };
 use iced::{
     Alignment, Border, Color, Element, Length, Pixels,
-    widget::{Button, Space, button, column, container, row, scrollable, text, text_input},
+    widget::{
+        Button, Space, button, column, container, responsive, row, scrollable, text, text_input,
+    },
 };
 use radiance_desktop::{
     i18n::{ByteUnits, Language},
@@ -44,10 +46,31 @@ impl std::fmt::Display for CategoryChoice {
 
 pub fn add<'a>(
     draft: &'a Draft,
+    preferences: &'a Preferences,
+    fallback: Option<Category>,
+    language: Language,
+    colors: Colors,
+) -> Element<'a, Message> {
+    responsive(move |size| {
+        add_form(
+            draft,
+            preferences,
+            fallback,
+            language,
+            colors,
+            size.width < 500.0,
+        )
+    })
+    .into()
+}
+
+fn add_form<'a>(
+    draft: &'a Draft,
     preferences: &Preferences,
     fallback: Option<Category>,
     language: Language,
     colors: Colors,
+    compact: bool,
 ) -> Element<'a, Message> {
     let catalog = language.catalog();
     let text_for = |en, es| {
@@ -131,6 +154,25 @@ pub fn add<'a>(
         .spacing(3)
         .into()
     };
+    let destination_input = marquee::destination_input(
+        catalog.destination,
+        &draft.destination,
+        submit_message.clone(),
+        colors,
+    );
+    let browse = dialog_button(catalog.browse_folder, colors).on_press(Message::BrowseDestination);
+    let destination_field: Element<'_, Message> = if compact {
+        column![destination_input, browse].spacing(5).into()
+    } else {
+        row![destination_input, browse]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+    };
+    let url = flat_input(catalog.url, &draft.url, colors)
+        .id(URL_FIELD)
+        .on_input(Message::UrlChanged)
+        .on_submit_maybe(submit_message.clone());
     let form = column![
         text(text_for(
             "Download information",
@@ -140,34 +182,21 @@ pub fn add<'a>(
         .size(28)
         .line_height(Pixels(34.0)),
         hatched_rule(colors),
+        form_field("URL", url.into(), colors, compact),
         form_field(
-            "URL",
-            flat_input(catalog.url, &draft.url, colors)
-                .id(URL_FIELD)
-                .on_input(Message::UrlChanged)
-                .on_submit_maybe(submit_message.clone())
-                .into(),
-            colors
+            text_for("Category", "Categoría"),
+            categories.into(),
+            colors,
+            compact
         ),
-        form_field(text_for("Category", "Categoría"), categories.into(), colors),
         form_field(
             text_for("Save as", "Guardar como"),
-            row![
-                marquee::destination_input(
-                    catalog.destination,
-                    &draft.destination,
-                    submit_message.clone(),
-                    colors
-                ),
-                dialog_button(catalog.browse_folder, colors).on_press(Message::BrowseDestination),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
-            colors
+            destination_field,
+            colors,
+            compact
         ),
         row![
-            Space::new().width(105),
+            Space::new().width(if compact { 0 } else { 105 }),
             column![
                 text(hint)
                     .size(13)
@@ -186,13 +215,18 @@ pub fn add<'a>(
             .spacing(2)
         ]
         .spacing(9),
-        form_field(text_for("Description", "Descripción"), description, colors),
+        form_field(
+            text_for("Description", "Descripción"),
+            description,
+            colors,
+            compact
+        ),
         row![
             picker_icons::Glyph::File
                 .text(23.0)
                 .color(color(colors.action)),
             column![
-                text(name).size(14),
+                marquee::ellipsized_label(name, 14.0, 20.0, None),
                 text(text_for(
                     "Size available once the download starts",
                     "El tamaño se consulta al iniciar la descarga"
@@ -204,9 +238,7 @@ pub fn add<'a>(
         ]
         .spacing(8)
         .align_y(Alignment::Center),
-        row![Space::new().width(Length::Fill), cancel, submit]
-            .spacing(8)
-            .align_y(Alignment::Center)
+        dialog_actions([cancel, submit])
     ]
     .spacing(10);
 
@@ -217,18 +249,21 @@ fn form_field<'a>(
     label: &'static str,
     input: Element<'a, Message>,
     colors: Colors,
+    compact: bool,
 ) -> Element<'a, Message> {
-    row![
-        text(label)
-            .size(14)
-            .line_height(Pixels(20.0))
-            .color(color(colors.muted))
-            .width(105),
-        container(input).width(Length::Fill)
-    ]
-    .spacing(9)
-    .align_y(Alignment::Center)
-    .into()
+    let label = text(label)
+        .size(14)
+        .line_height(Pixels(20.0))
+        .color(color(colors.muted));
+    let input = container(input).width(Length::Fill);
+    if compact {
+        column![label, input].spacing(3).into()
+    } else {
+        row![label.width(105), input]
+            .spacing(9)
+            .align_y(Alignment::Center)
+            .into()
+    }
 }
 
 pub fn properties(
@@ -251,13 +286,19 @@ pub fn properties(
     ]
     .spacing(12);
     for index in [0, 1, 2, 3, 5, 6] {
-        content = content.push(property(catalog.columns[index], &values[index], colors));
+        content = content.push(property(
+            catalog.columns[index],
+            &values[index],
+            colors,
+            index == 6,
+        ));
     }
     if let Some(path) = &entry.path {
         content = content.push(property(
             catalog.saved_path,
             &path.to_string_lossy(),
             colors,
+            false,
         ));
     }
     if let Some(partial) = &entry.retained {
@@ -265,6 +306,7 @@ pub fn properties(
             catalog.retained_partial,
             &partial.to_string_lossy(),
             colors,
+            false,
         ));
     }
     let hint =
@@ -331,15 +373,21 @@ fn properties_actions(
         .into()
 }
 
-fn property(label: &'static str, value: &str, colors: Colors) -> Element<'static, Message> {
+fn property(
+    label: &'static str,
+    value: &str,
+    colors: Colors,
+    multiline: bool,
+) -> Element<'static, Message> {
+    let value = if value.is_empty() { "—" } else { value }.to_owned();
+    let value = if multiline {
+        text(value).size(15).width(Length::Fill).into()
+    } else {
+        marquee::ellipsized_label(value, 15.0, 20.0, None)
+    };
     row![
         container(text(label).size(13).color(color(colors.muted))).width(Length::Fixed(128.0)),
-        text(if value.is_empty() {
-            "—".to_owned()
-        } else {
-            value.to_owned()
-        })
-        .size(15),
+        value,
     ]
     .spacing(8)
     .into()
@@ -435,6 +483,17 @@ fn picker_modal<'a>(form: Element<'a, Message>, colors: Colors) -> Element<'a, M
         .into()
 }
 
+fn dialog_actions<'a>(
+    actions: impl IntoIterator<Item = Button<'a, Message>>,
+) -> Element<'a, Message> {
+    row(actions.into_iter().map(Element::from))
+        .spacing(8)
+        .width(Length::Fill)
+        .wrap()
+        .align_x(Alignment::End)
+        .into()
+}
+
 fn dialog_button(label: &'static str, colors: Colors) -> Button<'static, Message> {
     button(container(text(label).size(15).line_height(Pixels(20.0))).center(Length::Fill))
         .width(ACTION_WIDTH)
@@ -477,6 +536,35 @@ mod tests {
     use radiance_desktop::theme::Appearance;
 
     #[test]
+    fn compact_form_fields_give_the_entire_width_to_the_input() {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        for compact in [false, true] {
+            let mut field = form_field(
+                "Descripción",
+                Space::new().height(38).into(),
+                *Appearance::Dark.colors(),
+                compact,
+            );
+            let mut tree = Tree::new(field.as_widget());
+            let node = field.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(250.0, 200.0)),
+            );
+            let input = node.children()[1].bounds();
+            if compact {
+                assert_eq!(input.width, 250.0);
+                assert!(input.y >= node.children()[0].bounds().height);
+            } else {
+                assert_eq!(input.x, 114.0);
+            }
+        }
+    }
+
+    #[test]
     fn properties_keeps_all_four_actions_reachable_at_the_panel_width() {
         let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
             .now_or_never()
@@ -485,7 +573,7 @@ mod tests {
         for language in [Language::Spanish, Language::English] {
             // The properties panel is 570 px wide including 22 px padding
             // on each side, even when the application has ample room.
-            for width in [526.0, 300.0] {
+            for width in [526.0, 300.0, 250.0] {
                 let mut footer =
                     properties_actions(language, *Appearance::Dark.colors(), true, true, true);
                 let mut tree = Tree::new(footer.as_widget());
@@ -503,6 +591,37 @@ mod tests {
                     assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= width);
                     assert!(bounds.y >= 0.0 && bounds.y + bounds.height <= node.size().height);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn modal_actions_wrap_at_200_percent_without_shrinking_buttons() {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        for (width, expected_rows) in [(250.0, 2.0), (475.0, 1.0)] {
+            let mut footer = dialog_actions([
+                dialog_button("Cerrar", *Appearance::Dark.colors()),
+                dialog_button("Iniciar descarga", *Appearance::Dark.colors()),
+            ]);
+            let mut tree = Tree::new(footer.as_widget());
+            let node = footer.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 150.0)),
+            );
+            assert_eq!(
+                node.size().height,
+                ACTION_HEIGHT * expected_rows + 8.0 * (expected_rows - 1.0)
+            );
+            assert_eq!(node.children().len(), 2);
+            for button in node.children() {
+                let bounds = button.bounds();
+                assert_eq!(bounds.width, ACTION_WIDTH);
+                assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= width);
+                assert!(bounds.y + bounds.height <= node.size().height);
             }
         }
     }

@@ -1,4 +1,4 @@
-use super::{HEADING, flat_panel, flat_scrollbar, line};
+use super::{HEADING, flat_panel, flat_scrollbar, line, short_label};
 use crate::{
     app::{App, Entry, Message, SortColumn},
     color,
@@ -15,7 +15,9 @@ use iced::{
         Clipboard, Layout, Shell, Widget, layout, mouse, renderer,
         widget::{self, Tree},
     },
-    widget::{Row, Space, button, column, container, keyed_column, responsive, scrollable, text},
+    widget::{
+        Column, Row, Space, button, column, container, keyed_column, responsive, scrollable, text,
+    },
 };
 use radiance_core::download::{DownloadId, Failure, State};
 use radiance_desktop::{
@@ -64,29 +66,47 @@ pub(super) fn view<'a>(
     app: &'a App,
     catalog: &'static Catalog,
     colors: Colors,
+    narrow: bool,
 ) -> Element<'a, Message> {
-    let header = table_header(app, catalog, colors);
+    let header = table_header(app, catalog, colors, narrow);
     let visible = app.history_order();
     let list = responsive(move |viewport| {
-        history_viewport(app, &visible, catalog, colors, viewport.height)
+        history_viewport(app, &visible, catalog, colors, viewport.height, narrow)
     });
+    let title: Element<'_, Message> = if narrow {
+        Space::new().height(0).into()
+    } else {
+        text(catalog.history)
+            .font(HEADING)
+            .size(30)
+            .line_height(Pixels(38.0))
+            .color(color(colors.text))
+            .into()
+    };
+    let decoration: Element<'_, Message> = if narrow {
+        Space::new().height(0).into()
+    } else {
+        hatched_rule(colors)
+    };
+    // Retain the title/decorator placeholders so widget state below them
+    // survives a width change even when they have no compact height.
     container(
-        column![
-            text(catalog.history)
-                .font(HEADING)
-                .size(30)
-                .line_height(Pixels(38.0))
-                .color(color(colors.text)),
-            hatched_rule(colors),
+        Column::from_vec(vec![
+            title,
+            decoration,
             dialogs::flat_input(catalog.search, &app.query, colors)
-                .on_input_maybe((!app.has_modal()).then_some(Message::Search)),
+                .padding(if narrow { [4, 6] } else { [9, 11] })
+                .on_input_maybe((!app.has_modal()).then_some(Message::Search))
+                .into(),
             header,
-            line(colors),
-            list,
-        ]
-        .spacing(5),
+            line(colors).into(),
+            list.into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .spacing(if narrow { 1 } else { 5 }),
     )
-    .padding([15, 19])
+    .padding(if narrow { [2, 3] } else { [15, 19] })
     .width(Length::Fill)
     .height(Length::Fill)
     .style(flat_panel(colors))
@@ -99,6 +119,7 @@ fn history_viewport<'a>(
     catalog: &'static Catalog,
     colors: Colors,
     height: f32,
+    narrow: bool,
 ) -> Element<'a, Message> {
     // Iced 0.14 reconciles keyed children by calling their widget diff directly.
     // Keep every child rooted in a Column so its nested widgets are type-checked
@@ -130,7 +151,7 @@ fn history_viewport<'a>(
         let cached = labels.rows.entry(id).or_default();
         cached.generation = generation;
         let values = cached.labels(app, entry, now);
-        let row = button(table_row(values))
+        let row = button(table_row(values, narrow))
             .width(Length::Fill)
             .padding(0)
             .style(move |_, state| history_row_style(colors, state, selected))
@@ -149,12 +170,9 @@ fn history_viewport<'a>(
         rows = rows.push(
             RowKey::Empty,
             column![
-                container(
-                    text(catalog.no_downloads)
-                        .size(15)
-                        .color(color(colors.muted)),
-                )
-                .padding([17, 4])
+                container(short_label(catalog.no_downloads),)
+                    .style(move |_| container::Style::default().color(color(colors.muted)))
+                    .padding([8, 4])
             ],
         );
     }
@@ -325,14 +343,27 @@ impl Widget<Message, Theme, Renderer> for VirtualScroll<'_> {
     }
 }
 
-fn table_header(app: &App, catalog: &'static Catalog, colors: Colors) -> Element<'static, Message> {
+const FULL_COLUMNS: [(usize, u16); 7] = [(0, 4), (1, 2), (2, 2), (3, 3), (4, 2), (5, 3), (6, 3)];
+const NARROW_COLUMNS: [(usize, u16); 2] = [(0, 3), (3, 2)];
+
+fn table_columns(narrow: bool) -> &'static [(usize, u16)] {
+    if narrow {
+        &NARROW_COLUMNS
+    } else {
+        &FULL_COLUMNS
+    }
+}
+
+fn table_header(
+    app: &App,
+    catalog: &'static Catalog,
+    colors: Colors,
+    narrow: bool,
+) -> Element<'static, Message> {
     let mut row = Row::new().spacing(10).width(Length::Fill);
-    for ((label, key), portions) in catalog
-        .columns
-        .into_iter()
-        .zip(SortColumn::BY_HEADER)
-        .zip([4, 2, 2, 3, 2, 3, 3])
-    {
+    for &(index, portions) in table_columns(narrow) {
+        let label = catalog.columns[index];
+        let key = SortColumn::BY_HEADER[index];
         let label = if key == Some(SortColumn::LastAttempt) {
             format!("{label} (UTC)")
         } else {
@@ -343,7 +374,7 @@ fn table_header(app: &App, catalog: &'static Catalog, colors: Colors) -> Element
         } else {
             label
         };
-        let cell = button(text(title).size(13))
+        let cell = button(short_label(&title))
             .padding(0)
             .width(Length::Fill)
             .style(move |_, state| button::Style {
@@ -357,7 +388,10 @@ fn table_header(app: &App, catalog: &'static Catalog, colors: Colors) -> Element
             .on_press_maybe(key.filter(|_| !app.has_modal()).map(Message::Sort));
         row = row.push(container(cell).width(Length::FillPortion(portions)));
     }
-    container(row).padding([9, 4]).width(Length::Fill).into()
+    container(row)
+        .padding(if narrow { [1, 4] } else { [9, 4] })
+        .width(Length::Fill)
+        .into()
 }
 
 pub(super) fn history_row_style(
@@ -377,11 +411,11 @@ pub(super) fn history_row_style(
     }
 }
 
-fn table_row(values: RowLabels) -> Element<'static, Message> {
+fn table_row(values: RowLabels, narrow: bool) -> Element<'static, Message> {
     let mut row = Row::new().spacing(10).width(Length::Fill);
-    for (value, portions) in values.into_iter().zip([4, 2, 2, 3, 2, 3, 3]) {
+    for &(index, portions) in table_columns(narrow) {
         row = row.push(
-            container(dialogs::marquee::history_cell(value))
+            container(dialogs::marquee::history_cell(Arc::clone(&values[index])))
                 .width(Length::FillPortion(portions))
                 .clip(true),
         );
@@ -847,6 +881,7 @@ mod viewport_tests {
                 app.language.catalog(),
                 app.appearance.palette(),
                 size.height,
+                false,
             );
             let widget = element.as_widget_mut();
             let mut tree = Tree::new(&*widget);
@@ -918,6 +953,7 @@ mod viewport_tests {
             app.language.catalog(),
             app.appearance.palette(),
             size.height,
+            false,
         );
         let widget = element.as_widget_mut();
         tree.diff(&*widget);

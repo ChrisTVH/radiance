@@ -1,3 +1,4 @@
+mod compact;
 mod label;
 
 use super::picker_icons::{self, Glyph};
@@ -56,6 +57,17 @@ impl fmt::Display for FileType {
 }
 
 pub fn view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, Message> {
+    responsive(move |size| {
+        if size.width < 550.0 || size.height < 350.0 {
+            compact::view(picker, language, colors, size)
+        } else {
+            roomy_view(picker, language, colors)
+        }
+    })
+    .into()
+}
+
+fn roomy_view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, Message> {
     let label = |en, es| localized(language, en, es);
     let saving = picker.purpose.shows_types();
     let title = if saving {
@@ -118,18 +130,7 @@ pub fn view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, 
     .spacing(3)
     .align_y(Alignment::Center);
 
-    let place_label = display(picker.current.as_os_str());
-    let path = pick_list(
-        picker.known.iter().cloned().map(Place).collect::<Vec<_>>(),
-        None::<Place>,
-        |place| msg(Action::Recent(place.0)),
-    )
-    .placeholder(&place_label)
-    .handle(picker_icons::handle())
-    .text_size(14)
-    .width(Length::Fill)
-    .style(move |_, status| list_style(colors, status))
-    .menu_style(move |_| menu_style(colors));
+    let path = recent_path(picker, colors);
 
     let bar = row![
         toolbar,
@@ -180,14 +181,7 @@ pub fn view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, 
         );
     }
 
-    contents = contents.push(
-        container(responsive(move |size| {
-            entry_viewport(picker, language, colors, size)
-        }))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| surface(colors)),
-    );
+    contents = contents.push(entries_panel(picker, language, colors));
     // Keep hover descriptions in the panel, outside the clipped and scrolling entries.
     let hint = match &picker.hint {
         Some(Hint::Tool(label)) => (*label).to_owned(),
@@ -257,36 +251,7 @@ pub fn view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, 
         );
     }
     if let Some(problem) = picker.problem {
-        let explanation = match problem {
-            Problem::Missing => label(
-                "The folder is no longer available.",
-                "La carpeta ya no está disponible.",
-            ),
-            Problem::Permission => label(
-                "You do not have permission to access this location.",
-                "No tienes permiso para acceder a esta ubicación.",
-            ),
-            Problem::Exists => label(
-                "That name already exists. Choose a different name.",
-                "Ese nombre ya existe. Elige otro.",
-            ),
-            Problem::InvalidName => label(
-                "Enter a single name, without slashes.",
-                "Escribe un solo nombre, sin barras.",
-            ),
-            Problem::UnsupportedPath => label(
-                "This path contains characters Radiance cannot save.",
-                "La ruta contiene caracteres que Radiance no puede guardar.",
-            ),
-            Problem::Read => label(
-                "Could not read this folder.",
-                "No se pudo leer esta carpeta.",
-            ),
-            Problem::Create => label(
-                "Could not create the folder.",
-                "No se pudo crear la carpeta.",
-            ),
-        };
+        let explanation = problem_text(problem, language);
         contents = contents.push(text(explanation).size(14).color(color(colors.error)));
     }
 
@@ -307,31 +272,10 @@ fn footer(
     let saving = picker.purpose.shows_types();
     let mut footer: Row<'_, Message> = row![].spacing(7).align_y(Alignment::Center);
     if saving {
-        let labels = language.catalog().categories;
-        let options = [FileType {
-            category: None,
-            label: label("All formats", "Todos los formatos"),
-        }]
-        .into_iter()
-        .chain(Category::ALL.into_iter().map(|category| FileType {
-            category: Some(category),
-            label: labels[category.index() + 1],
-        }))
-        .collect::<Vec<_>>();
-        let selected = options
-            .iter()
-            .find(|item| item.category == picker.filter)
-            .copied();
         footer = footer.push(
             row![
                 text(label("File type", "Tipo de archivo")).size(14),
-                pick_list(options, selected, |choice| msg(Action::Filter(
-                    choice.category
-                )))
-                .text_size(14)
-                .handle(picker_icons::handle())
-                .style(move |_, status| list_style(colors, status))
-                .menu_style(move |_| menu_style(colors)),
+                file_type(picker, language, colors),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -369,6 +313,101 @@ fn footer(
             .push(Space::new().width(Length::Fill))
             .push(controls.wrap())
             .into()
+    }
+}
+
+fn recent_path(
+    picker: &Picker,
+    colors: Colors,
+) -> pick_list::PickList<'static, Place, Vec<Place>, Place, Message> {
+    pick_list(
+        picker.known.iter().cloned().map(Place).collect::<Vec<_>>(),
+        None::<Place>,
+        |place| msg(Action::Recent(place.0)),
+    )
+    .placeholder(display(picker.current.as_os_str()))
+    .handle(picker_icons::handle())
+    .text_size(14)
+    .width(Length::Fill)
+    .style(move |_, status| list_style(colors, status))
+    .menu_style(move |_| menu_style(colors))
+}
+
+fn file_type(
+    picker: &Picker,
+    language: Language,
+    colors: Colors,
+) -> pick_list::PickList<'static, FileType, Vec<FileType>, FileType, Message> {
+    let label = |en, es| localized(language, en, es);
+    let labels = language.catalog().categories;
+    let options = [FileType {
+        category: None,
+        label: label("All formats", "Todos los formatos"),
+    }]
+    .into_iter()
+    .chain(Category::ALL.into_iter().map(|category| FileType {
+        category: Some(category),
+        label: labels[category.index() + 1],
+    }))
+    .collect::<Vec<_>>();
+    let selected = options
+        .iter()
+        .find(|item| item.category == picker.filter)
+        .copied();
+    pick_list(options, selected, |choice| {
+        msg(Action::Filter(choice.category))
+    })
+    .text_size(14)
+    .handle(picker_icons::handle())
+    .style(move |_, status| list_style(colors, status))
+    .menu_style(move |_| menu_style(colors))
+}
+
+fn entries_panel<'a>(
+    picker: &'a Picker,
+    language: Language,
+    colors: Colors,
+) -> Element<'a, Message> {
+    container(responsive(move |size| {
+        entry_viewport(picker, language, colors, size)
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| surface(colors))
+    .into()
+}
+
+fn problem_text(problem: Problem, language: Language) -> &'static str {
+    let label = |en, es| localized(language, en, es);
+    match problem {
+        Problem::Missing => label(
+            "The folder is no longer available.",
+            "La carpeta ya no está disponible.",
+        ),
+        Problem::Permission => label(
+            "You do not have permission to access this location.",
+            "No tienes permiso para acceder a esta ubicación.",
+        ),
+        Problem::Exists => label(
+            "That name already exists. Choose a different name.",
+            "Ese nombre ya existe. Elige otro.",
+        ),
+        Problem::InvalidName => label(
+            "Enter a single name, without slashes.",
+            "Escribe un solo nombre, sin barras.",
+        ),
+        Problem::UnsupportedPath => label(
+            "This path contains characters Radiance cannot save.",
+            "La ruta contiene caracteres que Radiance no puede guardar.",
+        ),
+        Problem::Read => label(
+            "Could not read this folder.",
+            "No se pudo leer esta carpeta.",
+        ),
+        Problem::Create => label(
+            "Could not create the folder.",
+            "No se pudo crear la carpeta.",
+        ),
     }
 }
 

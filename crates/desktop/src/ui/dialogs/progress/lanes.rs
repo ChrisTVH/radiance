@@ -50,6 +50,7 @@ pub(super) fn lanes_view(
     language: Language,
     units: ByteUnits,
     colors: Colors,
+    compact: bool,
 ) -> Element<'static, Message> {
     let label = |en, es| localized(language, en, es);
     let mut content = column![
@@ -61,7 +62,10 @@ pub(super) fn lanes_view(
             count,
             colors
         }),
-        lane_row(
+    ]
+    .spacing(6);
+    if !compact {
+        content = content.push(lane_row(
             [
                 label("Connection", "Conexión").to_owned(),
                 label("Byte range", "Rango de bytes").to_owned(),
@@ -70,14 +74,13 @@ pub(super) fn lanes_view(
             ],
             None,
             colors,
-        ),
-        rule::horizontal(1).style(move |theme| rule::Style {
-            color: color(colors.rule),
-            snap: true,
-            ..rule::default(theme)
-        }),
-    ]
-    .spacing(6);
+        ));
+    }
+    content = content.push(rule::horizontal(1).style(move |theme| rule::Style {
+        color: color(colors.rule),
+        snap: true,
+        ..rule::default(theme)
+    }));
     let mut rows = column![].spacing(LANE_ROW_GAP);
     for (index, sample) in lanes.into_iter().take(count).enumerate() {
         let (range, received, phase, status_color) = match sample {
@@ -102,18 +105,38 @@ pub(super) fn lanes_view(
                 color(colors.muted),
             ),
         };
-        rows = rows.push(lane_row(
-            [
-                format!("#{}", language.format_number(index as u64 + 1)),
-                range,
-                received,
-                phase.to_owned(),
-            ],
-            Some(status_color),
-            colors,
-        ));
+        let index = format!("#{}", language.format_number(index as u64 + 1));
+        rows = if compact {
+            rows.push(
+                column![
+                    row![
+                        text(index).size(13),
+                        text(phase).size(13).color(status_color),
+                    ]
+                    .spacing(6),
+                    text(format!("{}: {received}", label("Received", "Recibido")))
+                        .size(13)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(format!(
+                        "{}: {range}",
+                        label("Byte range", "Rango de bytes")
+                    ))
+                    .size(12)
+                    .color(color(colors.muted))
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(1),
+            )
+        } else {
+            rows.push(lane_row(
+                [index, range, received, phase.to_owned()],
+                Some(status_color),
+                colors,
+            ))
+        };
     }
-    content = if count > VISIBLE_LANE_ROWS {
+    // In compact mode the form already scrolls; avoid a nested viewport.
+    content = if !compact && count > VISIBLE_LANE_ROWS {
         content.push(
             scrollable(rows)
                 .height(lane_viewport_height(count))

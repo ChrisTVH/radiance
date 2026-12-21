@@ -1136,6 +1136,12 @@ fn settings_apply_and_persist_without_leaving_the_dialog() {
 
     let _ = app.update(Message::SettingsPage(SettingsPage::Graphics));
     let _ = app.update(Message::SettingsGraphics(crate::graphics::Backend::OpenGl));
+    let _ = app.update(Message::SettingsTextSize(crate::graphics::TextSize::P150));
+    assert_eq!(app.preferences.text_size.factor(), 1.5);
+    assert_eq!(
+        app.settings.as_ref().unwrap().values.text_size.factor(),
+        1.5
+    );
     assert_eq!(app.graphics, crate::graphics::Backend::Software);
     assert_eq!(app.preferences.graphics, crate::graphics::Backend::OpenGl);
     assert_eq!(app.settings.as_ref().unwrap().page, SettingsPage::Graphics);
@@ -1162,6 +1168,7 @@ fn settings_apply_and_persist_without_leaving_the_dialog() {
     assert_eq!(saved.max_connections, chosen_limit);
     assert_eq!(saved.units, ByteUnits::Si);
     assert_eq!(saved.graphics, crate::graphics::Backend::OpenGl);
+    assert_eq!(saved.text_size, crate::graphics::TextSize::P150);
     assert_eq!(saved.rule(Category::Document).folder, "/var/tmp");
     assert_eq!(saved.rule(Category::Document).extensions, "note");
 

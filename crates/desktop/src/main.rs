@@ -97,6 +97,8 @@ fn run(engine: runtime::worker::Engine, backend: Backend) -> iced::Result {
     .subscription(app::App::subscription)
     .title(|_: &app::App, _| String::from("Radiance"))
     .theme(|app: &app::App, _| app.appearance.iced_theme())
+    // Iced multiplies this factor by the compositor's native scale.
+    .scale_factor(|app: &app::App, _| app.preferences.text_size.factor())
     .run()
 }
 
