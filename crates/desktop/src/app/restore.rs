@@ -33,6 +33,14 @@ impl App {
             for row in rows {
                 let id = DownloadId(row.id);
                 let record = records.remove(&id);
+                // A fresh request may have allocated its empty checkpoint just
+                // before shutdown. No history record and no durable data means
+                // there is nothing to resume. Do not unlink files here: another
+                // instance may be between retry attempts.
+                if !row.completed && row.received == 0 && record.is_none() {
+                    next_id = next_id.max(row.id.saturating_add(1));
+                    continue;
+                }
                 if profile
                     .as_ref()
                     .is_some_and(|profile| crate::profile::history::is_hidden(profile, id))
@@ -180,6 +188,7 @@ impl App {
             worker: None,
             retry_request: None,
             retry_at: None,
+            pending_source: None,
             requested_stop: None,
             replacement_attempt: None,
             resuming_attempt: None,

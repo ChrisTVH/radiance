@@ -10,6 +10,45 @@ impl App {
     ) -> Task<Message> {
         let show_quota_warning =
             matches!(notice, Notice::QuotaWarning) && self.quota_warning_applies();
+        let awaiting_source = self.awaiting_source(id);
+        if awaiting_source {
+            let Some(entry) = self.entries.iter().find(|entry| {
+                entry.transfer.id() == id && entry.transfer.active_attempt() == Some(attempt)
+            }) else {
+                return Task::none();
+            };
+            let diagnostic = entry.telemetry.diagnostic;
+            if source_accepted(&notice) {
+                self.accept_initial_source(id);
+            } else {
+                let cancelled = self.requested_stop.is_some();
+                match notice {
+                    Notice::Paused => return self.reject_initial_source(id, None),
+                    Notice::QuotaReached => {
+                        return self.reject_initial_source(
+                            id,
+                            Some((Failure::Storage, Some(Diagnostic::QuotaReached))),
+                        );
+                    }
+                    Notice::Event(Event::Failed { reason, .. }) => {
+                        return self.reject_initial_source(
+                            id,
+                            (!cancelled).then_some((reason, diagnostic)),
+                        );
+                    }
+                    Notice::Event(Event::Interrupted(_))
+                        if cancelled
+                            || self.retries.get(&id).copied().unwrap_or(0) >= MAX_AUTO_RETRIES =>
+                    {
+                        return self.reject_initial_source(
+                            id,
+                            (!cancelled).then_some((Failure::TransientNetwork, diagnostic)),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
         let Some(entry) = self
             .entries
             .iter_mut()
@@ -200,7 +239,9 @@ impl App {
                     .event(Event::Interrupted(attempt), now)
                     .is_ok()
                 {
-                    persist_entry(self.profile.as_ref(), entry);
+                    if !awaiting_source {
+                        persist_entry(self.profile.as_ref(), entry);
+                    }
                     let (send, recv) = iced::futures::channel::oneshot::channel();
                     let _timer = std::thread::Builder::new()
                         .name("radiance-retry".into())

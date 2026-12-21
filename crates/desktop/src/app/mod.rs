@@ -114,9 +114,16 @@ pub struct Entry {
     pub category_override: Option<Category>,
 }
 
+struct PendingSource {
+    id: DownloadId,
+    draft: Draft,
+    remember_folder: bool,
+}
+
 #[derive(Default)]
 pub struct Draft {
     pub url: String,
+    pub initial_issue: Option<(Failure, Option<Diagnostic>)>,
     pub destination: String,
     pub description: String,
     pub category: Option<Category>,
@@ -209,6 +216,7 @@ pub struct App {
     worker: Option<(DownloadId, Arc<AtomicBool>)>,
     retry_request: Option<(DownloadId, Request)>,
     retry_at: Option<(DownloadId, Instant)>,
+    pending_source: Option<PendingSource>,
     requested_stop: Option<(DownloadId, PauseReason)>,
     replacement_attempt: Option<(DownloadId, String)>,
     resuming_attempt: Option<DownloadId>,
@@ -271,7 +279,8 @@ impl App {
     }
 
     fn matches_history(&self, entry: &Entry, query: &str) -> bool {
-        self.filter.matches(entry.transfer.state())
+        !self.awaiting_source(entry.transfer.id())
+            && self.filter.matches(entry.transfer.state())
             && self
                 .category
                 .is_none_or(|category| category == entry.category)
@@ -307,9 +316,10 @@ impl App {
     pub fn can_delete(&self) -> bool {
         !self.other_modal()
             && (self.showing_progress.is_none() || self.showing_progress == self.selected)
-            && self
-                .selected_entry()
-                .is_some_and(|entry| !self.completed_destination_is_superseded(entry))
+            && self.selected_entry().is_some_and(|entry| {
+                !self.awaiting_source(entry.transfer.id())
+                    && !self.completed_destination_is_superseded(entry)
+            })
     }
 
     fn completed_destination_is_superseded(&self, entry: &Entry) -> bool {

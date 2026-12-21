@@ -360,12 +360,27 @@ mod tests {
         assert_eq!(app.entries[0].transfer.state(), TransferState::Completed);
         assert_eq!(app.entries[0].transfer.progress().received(), 10);
         assert_eq!(app.showing_progress, Some(DownloadId(ID.0 + 1)));
+        let fresh = DownloadId(ID.0 + 1);
+        assert!(app.awaiting_source(fresh));
+        assert_eq!(app.history_order().len(), 1);
         server.join().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !target.is_file() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(fs::read(&target).unwrap(), b"fresh");
+        let attempt = app.entries[1].transfer.active_attempt().unwrap();
+        let _ = app.on_transfer(
+            fresh,
+            attempt,
+            super::super::Notice::Event(super::super::Event::Progress {
+                attempt,
+                received: 5,
+                total: Some(5),
+            }),
+        );
+        assert_eq!(app.history_order().len(), 2);
+        assert!(app.preferences.last_folder.is_empty());
         drop(task);
         fs::remove_dir_all(scratch).unwrap();
     }

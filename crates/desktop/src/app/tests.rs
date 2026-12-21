@@ -613,7 +613,7 @@ fn cancelling_an_active_worker_waits_for_its_acknowledgement() {
     app.worker = Some((id, stop.clone()));
 
     assert!(app.can_delete());
-    app.request_stop(PauseReason::Cancelled);
+    let _ = app.request_stop(PauseReason::Cancelled);
     assert!(stop.load(Ordering::Relaxed));
     assert!(app.active());
     assert!(app.cancel_in_progress(id));
@@ -1599,4 +1599,204 @@ fn a_pasted_description_stays_in_the_history_record_budget() {
     );
     assert!(data.ends_with(&draft.description));
     assert!(data.len() < 128 * 1024);
+}
+
+#[test]
+fn missing_http_source_stays_out_of_history_and_returns_to_add() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    let root = std::env::temp_dir().join(format!("radiance-initial-http-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let target = root.join("missing.bin");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/missing.bin", listener.local_addr().unwrap());
+    let origin = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("test origin: {e}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut first = String::new();
+        stream.read_line(&mut first).unwrap();
+        assert!(first.starts_with("GET /missing.bin HTTP/"));
+        loop {
+            let mut header = String::new();
+            stream.read_line(&mut header).unwrap();
+            if header == "\r\n" || header.is_empty() {
+                break;
+            }
+        }
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+    let id = DownloadId(500);
+    let draft = Draft {
+        url: url.clone(),
+        destination: target.to_string_lossy().into_owned(),
+        ..Draft::default()
+    };
+    let destination = draft.destination().unwrap();
+    let mut transfer = Download::new(id);
+    transfer.command(Command::Start, SystemTime::now()).unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    app.entries.push(test_entry(transfer, Some(target.clone())));
+    app.selected = Some(id);
+    app.showing_progress = Some(id);
+    app.pending_source = Some(PendingSource {
+        id,
+        draft,
+        remember_folder: true,
+    });
+    assert!(app.history_order().is_empty());
+
+    Engine::Real.run(
+        Request::New {
+            url: url.clone(),
+            destination,
+            journal: Some(profile.journal(id.0)),
+        },
+        attempt,
+        &AtomicBool::new(false),
+        &radiance_desktop::TransferOptions::default(),
+        |notice| {
+            let _ = app.on_transfer(id, attempt, notice);
+        },
+    );
+    origin.join().unwrap();
+    assert!(!target.exists());
+    assert!(app.history_order().is_empty());
+    assert!(crate::profile::history::read_all(&profile).is_empty());
+    assert!(
+        crate::profile::sources::load(&profile, id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!app.active());
+    assert!(app.replacement.is_none());
+    let draft = app.draft.as_ref().unwrap();
+    assert_eq!(draft.url, url);
+    assert_eq!(
+        draft.initial_issue,
+        Some((
+            Failure::SourceUnavailable,
+            Some(Diagnostic::HttpStatus(404))
+        ))
+    );
+    let _ = app.update(Message::UrlChanged("http://example.test/other".into()));
+    assert!(app.draft.as_ref().unwrap().initial_issue.is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_accepted_empty_file_enters_history_even_without_progress_bytes() {
+    let mut app = App::with_profile(Engine::Real, None);
+    let id = DownloadId(501);
+    let mut transfer = Download::new(id);
+    transfer.command(Command::Start, SystemTime::now()).unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    app.entries.push(test_entry(transfer, None));
+    app.pending_source = Some(PendingSource {
+        id,
+        draft: Draft::default(),
+        remember_folder: true,
+    });
+    assert!(app.history_order().is_empty());
+
+    let _ = app.on_transfer(
+        id,
+        attempt,
+        Notice::Event(Event::Progress {
+            attempt,
+            received: 0,
+            total: Some(0),
+        }),
+    );
+    assert!(app.awaiting_source(id));
+    assert!(app.history_order().is_empty());
+    let _ = app.on_transfer(id, attempt, Notice::Event(Event::Published(attempt)));
+    assert!(!app.awaiting_source(id));
+    assert_eq!(&*app.history_order(), &[0]);
+    assert_eq!(app.entries[0].transfer.state(), State::Completed);
+}
+
+#[test]
+fn headers_followed_by_an_empty_truncated_body_do_not_create_history() {
+    let mut app = App::with_profile(Engine::Real, None);
+    let id = DownloadId(502);
+    let mut transfer = Download::new(id);
+    transfer.command(Command::Start, SystemTime::now()).unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    app.entries.push(test_entry(transfer, None));
+    app.pending_source = Some(PendingSource {
+        id,
+        draft: Draft::default(),
+        remember_folder: true,
+    });
+    app.showing_progress = Some(id);
+    let _ = app.on_transfer(id, attempt, Notice::Recoverable);
+    let _ = app.on_transfer(
+        id,
+        attempt,
+        Notice::Event(Event::Progress {
+            attempt,
+            received: 0,
+            total: Some(17),
+        }),
+    );
+    let _ = app.on_transfer(id, attempt, Notice::Checkpoint(0));
+    assert!(app.history_order().is_empty());
+    app.retries.insert(id, MAX_AUTO_RETRIES);
+    let _ = app.on_transfer(id, attempt, Notice::Event(Event::Interrupted(attempt)));
+    assert!(app.entries.is_empty());
+    assert!(!app.recoverable.contains(&id));
+    assert!(app.draft.as_ref().unwrap().initial_issue.is_some());
+}
+
+#[test]
+fn startup_does_not_restore_a_provisional_empty_checkpoint_as_history() {
+    let root = std::env::temp_dir().join(format!(
+        "radiance-unadmitted-checkpoint-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let target = root.join("truncated.zip");
+    let journal = profile.journal(75);
+    drop(
+        radiance_storage::PartialFile::create(&target)
+            .unwrap()
+            .enroll(
+                &journal,
+                "https://example.test/truncated.zip",
+                "\"fixture\"",
+                10,
+            )
+            .unwrap(),
+    );
+    let app = App::with_profile(Engine::Real, Some(profile));
+    assert!(app.entries.is_empty());
+    assert!(!app.has_checkpoint(DownloadId(75)));
+    assert!(
+        journal.is_file(),
+        "startup does not discard another process's retries"
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

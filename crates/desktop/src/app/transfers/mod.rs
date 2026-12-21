@@ -3,6 +3,20 @@ mod launch;
 
 use super::*;
 
+// Headers and a zero-offset checkpoint can precede a truncated body. A
+// retained unverified partial is emitted only for a nonempty file; a valid
+// zero-byte download is admitted once publication succeeds.
+fn source_accepted(notice: &Notice) -> bool {
+    match notice {
+        Notice::RetainedPartial(_) | Notice::Event(Event::Published(_)) => true,
+        Notice::NetworkProgress { received, .. }
+        | Notice::DurableOffset { received, .. }
+        | Notice::Checkpoint(received)
+        | Notice::Event(Event::Progress { received, .. }) => *received > 0,
+        _ => false,
+    }
+}
+
 impl App {
     pub(super) fn start(&mut self) -> Task<Message> {
         if self.active() {
@@ -41,7 +55,9 @@ impl App {
         let category = draft
             .category
             .unwrap_or_else(|| self.preferences.classify(&preview));
+        let provisional = self.engine == Engine::Real;
         if remember_folder
+            && !provisional
             && let Some(folder) = preview.parent().filter(|candidate| candidate.is_dir())
         {
             self.note_folder(folder.to_owned());
@@ -55,29 +71,124 @@ impl App {
             transfer,
             name: filename(&preview),
             category,
-            description: draft.description,
+            description: draft.description.clone(),
             path: Some(preview),
             retained: None,
             telemetry: Telemetry::default(),
             category_override: draft.category,
         });
-        self.filter = StatusFilter::All;
-        self.category = None;
+        if !provisional {
+            self.filter = StatusFilter::All;
+            self.category = None;
+        }
         self.selected = Some(id);
         self.selected_by_click = false;
         let journal = self.profile.as_ref().map(|profile| profile.journal(id.0));
         self.remember_source(id, &draft.url);
         self.original_sources
             .insert(id, draft.url.trim().to_owned());
+        let url = draft.url.trim().to_owned();
+        if provisional {
+            self.pending_source = Some(PendingSource {
+                id,
+                draft,
+                remember_folder,
+            });
+            self.showing_progress = Some(id);
+            self.show_progress_details = false;
+        }
         self.launch(
             id,
             attempt,
             Request::New {
-                url: draft.url.trim().to_owned(),
+                url,
                 destination,
                 journal,
             },
         )
+    }
+
+    pub(in crate::app) fn awaiting_source(&self, id: DownloadId) -> bool {
+        self.pending_source
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+    }
+
+    fn accept_initial_source(&mut self, id: DownloadId) {
+        let Some(PendingSource {
+            draft,
+            remember_folder,
+            ..
+        }) = self.pending_source.take()
+        else {
+            return;
+        };
+        let folder = self
+            .entries
+            .iter()
+            .find(|entry| entry.transfer.id() == id)
+            .and_then(|entry| Some((entry.path.as_ref()?.parent()?.to_owned(), entry.category)));
+        if remember_folder && let Some((folder, category)) = folder {
+            self.note_folder(folder.clone());
+            self.remember_destination(
+                &folder,
+                draft.destination_user_set,
+                draft.remember_category_folder.then_some(category),
+            );
+        }
+        self.filter = StatusFilter::All;
+        self.category = None;
+        *self.history_projection.borrow_mut() = Default::default();
+    }
+
+    fn reject_initial_source(
+        &mut self,
+        id: DownloadId,
+        issue: Option<(Failure, Option<Diagnostic>)>,
+    ) -> Task<Message> {
+        let Some(PendingSource { mut draft, .. }) = self.pending_source.take() else {
+            return Task::none();
+        };
+        let reopen = self.showing_progress == Some(id);
+        self.showing_progress = self.showing_progress.filter(|open| *open != id);
+        if self.selected == Some(id) {
+            self.selected = None;
+        }
+        if self.recoverable.remove(&id)
+            && let Some(profile) = &self.profile
+            && let Some(target) = self
+                .entries
+                .iter()
+                .find(|entry| entry.transfer.id() == id)
+                .and_then(|entry| entry.path.clone())
+        {
+            let journal = profile.journal(id.0);
+            // This branch is reached only after the worker terminates or while
+            // waiting to retry. Never delete a nonempty or published download.
+            let _cleanup = std::thread::Builder::new()
+                .name("radiance-empty-checkpoint".into())
+                .spawn(move || {
+                    let _ = radiance_storage::discard_empty_checkpoint(&journal, &target);
+                });
+        }
+        self.resuming_attempt = self.resuming_attempt.filter(|pending| *pending != id);
+        self.entries.retain(|entry| entry.transfer.id() != id);
+        self.worker = None;
+        self.retry_at = None;
+        self.retry_request = None;
+        self.requested_stop = None;
+        self.retries.remove(&id);
+        self.sources.remove(&id);
+        self.original_sources.remove(&id);
+        if reopen && !self.other_modal() {
+            draft.initial_issue = issue;
+            self.draft = Some(draft);
+            return Task::batch([
+                self.refresh_draft_destination_preview(),
+                iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD),
+            ]);
+        }
+        Task::none()
     }
 
     pub(super) fn resume(&mut self, id: DownloadId) -> Task<Message> {
@@ -138,6 +249,12 @@ impl App {
         if self.recoverable.contains(&id) {
             return Some(Request::Resume(self.profile.as_ref()?.journal(id.0)));
         }
+        if self.awaiting_source(id) {
+            // A known Content-Length without any body data is not a partial
+            // to restart. Repeat the original request, including its folder
+            // and server-derived filename policy.
+            return Some(original.clone());
+        }
         let entry = self
             .entries
             .iter()
@@ -189,14 +306,16 @@ impl App {
         self.launch(id, attempt, request)
     }
 
-    pub(super) fn request_stop(&mut self, reason: PauseReason) {
+    pub(super) fn request_stop(&mut self, reason: PauseReason) -> Task<Message> {
         let Some(id) = self.selected else {
-            return;
+            return Task::none();
         };
         self.retries.remove(&id);
         if let Some((_, stop)) = self.worker.as_ref().filter(|(running, _)| *running == id) {
             self.requested_stop = Some((id, reason));
             stop.store(true, Ordering::Relaxed);
+        } else if self.awaiting_source(id) {
+            return self.reject_initial_source(id, None);
         } else if let Some(entry) = self
             .entries
             .iter_mut()
@@ -217,5 +336,6 @@ impl App {
             }
             persist_entry(self.profile.as_ref(), entry);
         }
+        Task::none()
     }
 }

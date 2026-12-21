@@ -201,6 +201,7 @@ impl App {
         };
         draft.clipboard_request = None;
         draft.url = value;
+        draft.initial_issue = None;
         refresh_draft_folder(draft, &self.preferences, self.category);
         self.refresh_draft_destination_preview()
     }
@@ -617,7 +618,7 @@ impl App {
                             State::Downloading | State::WaitingToRetry
                         )
                     {
-                        self.request_stop(PauseReason::Cancelled);
+                        let _ = self.request_stop(PauseReason::Cancelled);
                     }
                     return self.finish_delete_if_ready();
                 }
@@ -636,7 +637,7 @@ impl App {
             }
             Message::OfferReplacement => {}
             Message::SubmitReplacement => return self.submit_replacement(),
-            Message::Pause if self.can_pause() => self.request_stop(PauseReason::User),
+            Message::Pause if self.can_pause() => return self.request_stop(PauseReason::User),
             Message::Resume if self.can_resume() => {
                 if let Some(id) = self.selected {
                     self.retries.remove(&id);

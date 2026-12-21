@@ -47,26 +47,43 @@ impl App {
             Request::New { url, .. }
             | Request::Restart { url, .. }
             | Request::Replace { url, .. } => Some(url.trim().to_owned()),
-            Request::Resume(_) => None,
+            Request::Resume(_) => self
+                .pending_source
+                .as_ref()
+                .filter(|pending| pending.id == id)
+                .map(|pending| pending.draft.url.trim().to_owned()),
         };
         let fresh = matches!(&request, Request::New { .. });
+        let awaiting_source = self.awaiting_source(id);
         let profile = self.profile.clone();
         self.worker = Some((id, stop.clone()));
         let _worker = std::thread::Builder::new()
             .name("radiance-download".into())
             .spawn(move || {
-                if let Some(profile) = &profile {
-                    if fresh && let Some(url) = &source {
-                        let _ = crate::profile::sources::save(profile, id, url);
+                let write_start = || {
+                    if let Some(profile) = &profile {
+                        if (fresh || awaiting_source)
+                            && let Some(url) = &source
+                        {
+                            let _ = crate::profile::sources::save(profile, id, url);
+                        }
+                        if let Some(history) = &history {
+                            let _ = crate::profile::history::write_encoded(profile, id, history);
+                        }
                     }
-                    if let Some(history) = &history {
-                        let _ = crate::profile::history::write_encoded(profile, id, history);
-                    }
+                };
+                if !awaiting_source {
+                    write_start();
                 }
+                let mut awaiting_source = awaiting_source;
                 let mut batcher = NoticeBatcher::default();
                 let mut quota = crate::profile::quota::Writer::new(profile.as_ref());
                 let mut sent_terminal = false;
                 engine.run(request, attempt, &stop, &options, |notice| {
+                    if awaiting_source && source_accepted(&notice) {
+                        awaiting_source = false;
+                        write_start();
+                    }
                     if matches!(&notice, Notice::Restarted | Notice::VerifiedNewLink)
                         && let (Some(profile), Some(url)) = (&profile, &source)
                     {

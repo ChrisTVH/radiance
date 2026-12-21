@@ -173,6 +173,49 @@ fn add_form<'a>(
         .id(URL_FIELD)
         .on_input(Message::UrlChanged)
         .on_submit_maybe(submit_message.clone());
+    let url_field = if let Some((failure, diagnostic)) = draft.initial_issue {
+        use crate::runtime::Diagnostic;
+        use radiance_core::download::Failure;
+        let error = match (failure, diagnostic) {
+            (_, Some(Diagnostic::HttpStatus(code))) => format!(
+                "{} (HTTP {code}).",
+                text_for(
+                    "The link did not provide a download",
+                    "El enlace no ofreció una descarga"
+                )
+            ),
+            (_, Some(Diagnostic::QuotaReached)) => text_for(
+                "The download quota was reached. Try again when it resets.",
+                "Se alcanzó la cuota de descarga. Vuelve a intentarlo cuando se renueve.",
+            )
+            .into(),
+            (Failure::DestinationExists, _) => text_for(
+                "A file already exists at this destination.",
+                "Ya existe un archivo en este destino.",
+            )
+            .into(),
+            (Failure::Storage, _) => text_for(
+                "Could not start the download. Check the destination.",
+                "No se pudo iniciar la descarga. Comprueba el destino.",
+            )
+            .into(),
+            (Failure::TransientNetwork, _) => text_for(
+                "Could not connect. Check your connection and try again.",
+                "No se pudo conectar. Comprueba tu conexión e inténtalo de nuevo.",
+            )
+            .into(),
+            _ => text_for(
+                "The link did not provide a download. Check it and try again.",
+                "El enlace no ofreció una descarga. Revísalo e inténtalo de nuevo.",
+            )
+            .into(),
+        };
+        column![url, text(error).size(13).color(color(colors.error))]
+            .spacing(4)
+            .into()
+    } else {
+        url.into()
+    };
     let form = column![
         text(text_for(
             "Download information",
@@ -182,7 +225,7 @@ fn add_form<'a>(
         .size(28)
         .line_height(Pixels(34.0)),
         hatched_rule(colors),
-        form_field("URL", url.into(), colors, compact),
+        form_field("URL", url_field, colors, compact),
         form_field(
             text_for("Category", "Categoría"),
             categories.into(),
