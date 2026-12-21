@@ -7,7 +7,7 @@ mod response;
 
 pub use client::{
     BUILD_VERSION, DEFAULT_USER_AGENT, MAX_USER_AGENT_BYTES, RangeClient, UserAgent, get,
-    get_range, get_range_with_user_agent, get_with_user_agent,
+    get_range, get_range_with_user_agent, get_with_user_agent, probe_filename,
 };
 pub use error::Error;
 pub use protocol::filename::suggested_filename;

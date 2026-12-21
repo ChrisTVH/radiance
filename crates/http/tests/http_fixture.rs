@@ -23,13 +23,17 @@ fn origin_with_expected(
 }
 
 fn serve(listener: &TcpListener, reply: &[u8], expected_headers: &[&str]) {
+    serve_method(listener, reply, expected_headers, "GET");
+}
+
+fn serve_method(listener: &TcpListener, reply: &[u8], expected_headers: &[&str], method: &str) {
     let (mut stream, _) = listener.accept().unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     stream.set_write_timeout(Some(TIMEOUT)).unwrap();
     let mut request = BufReader::new(&mut stream);
     let mut line = String::new();
     request.read_line(&mut line).unwrap();
-    assert_eq!(line, "GET /fixture HTTP/1.1\r\n");
+    assert_eq!(line, format!("{method} /fixture HTTP/1.1\r\n"));
     let mut headers = Vec::new();
     for _ in 0..32 {
         line.clear();
@@ -384,4 +388,64 @@ fn reads_optional_modification_date_from_full_and_validated_range_responses() {
         assert_eq!(get(&url).unwrap().last_modified(), None);
         server.join().unwrap();
     }
+}
+
+#[test]
+fn filename_probe_requests_headers_only_and_uses_the_server_hint() {
+    use radiance_http::{UserAgent, probe_filename};
+
+    for (reply, expected) in [
+        (&b"HTTP/1.1 200 OK\r\nContent-Length: 800\r\nContent-Disposition: attachment; filename=legacy.zip; filename*=UTF-8''edici%C3%B3n.zip\r\n\r\n"[..], Ok(Some("edición.zip"))),
+        (&b"HTTP/1.1 200 OK\r\nContent-Length: 800\r\nContent-Disposition: attachment; filename*=UTF-8''broken%ZZ.zip\r\n\r\n"[..], Ok(None)),
+        (&b"HTTP/1.1 200 OK\r\nContent-Length: 800\r\n\r\n"[..], Ok(None)),
+        (&b"HTTP/1.1 405 Method Not Allowed\r\nContent-Disposition: attachment; filename=not-a-file.zip\r\n\r\n"[..], Err(())),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            serve_method(&listener, reply, &["user-agent: TestProbe/1"], "HEAD");
+            // Hold the listener open while the client processes the response.
+            // No second request is needed, even if HEAD is unsupported.
+            listener.set_nonblocking(true).unwrap();
+            listener
+        });
+        let result = probe_filename(
+            &format!("http://{addr}/fixture"),
+            &UserAgent::parse("TestProbe/1").unwrap(),
+        );
+        assert_eq!(result.as_ref().map(|name| name.as_deref()).map_err(|_| ()), expected);
+        assert!(matches!(
+            server.join().unwrap().accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+}
+
+#[test]
+fn filename_probe_keeps_head_and_uses_only_the_final_origin_hint() {
+    use radiance_http::{UserAgent, probe_filename};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}/fixture", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let headers = &["user-agent: TestProbe/1", "accept-encoding: identity"];
+        serve_method(
+            &listener,
+            b"HTTP/1.1 303 See Other\r\nLocation: /fixture\r\nContent-Disposition: attachment; filename=intermediate.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            headers,
+            "HEAD",
+        );
+        serve_method(
+            &listener,
+            b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=final.zip\r\nContent-Length: 800\r\nConnection: close\r\n\r\n",
+            headers,
+            "HEAD",
+        );
+    });
+    let agent = UserAgent::parse("TestProbe/1").unwrap();
+    assert_eq!(
+        probe_filename(&url, &agent).unwrap().as_deref(),
+        Some("final.zip")
+    );
+    server.join().unwrap();
 }

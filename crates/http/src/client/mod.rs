@@ -74,6 +74,35 @@ pub fn get_with_user_agent(url: &str, user_agent: &UserAgent) -> Result<Response
     get_using(url, client_builder().user_agent(user_agent.0.clone()))
 }
 
+/// Read a server-supplied filename using HEAD only. A response without a valid
+/// Content-Disposition filename has no hint; no transfer is started.
+pub fn probe_filename(url: &str, user_agent: &UserAgent) -> Result<Option<String>, Error> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+    let url = parse_url(url)?;
+    let client = client_builder()
+        .connect_timeout(PROBE_TIMEOUT)
+        .timeout(PROBE_TIMEOUT)
+        .user_agent(user_agent.0.clone())
+        .redirect(Policy::custom(|attempt| {
+            if redirect_allowed(attempt.previous(), attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("redirect rejected")
+            }
+        }))
+        .build()
+        .map_err(|_| Error::ClientSetup)?;
+    let response = client
+        .head(url)
+        .header(header::ACCEPT_ENCODING, "identity")
+        .send()
+        .map_err(request_error)?;
+    if response.status() != StatusCode::OK {
+        return Err(response_status(&response));
+    }
+    Ok(response_filename(response.headers()))
+}
+
 fn client_builder() -> ClientBuilder {
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
