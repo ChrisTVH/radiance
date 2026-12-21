@@ -17,5 +17,9 @@ radiance-http = { path = "../http" }
 radiance-storage = { path = "../storage" }
 unicode-segmentation = "=1.14.0"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt", "sync", "time"] }
+zbus = { version = "=6.8.0", default-features = false, features = ["tokio", "proxy", "service"] }
+
 [build-dependencies]
 toml = { version = "=0.8.23", default-features = false, features = ["parse"] }
