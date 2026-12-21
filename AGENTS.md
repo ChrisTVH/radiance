@@ -18,10 +18,19 @@ These rules apply throughout the repository.
 - Distinguish Linux, the Unix family, and CPU architectures. Do not use `cfg(unix)` for Linux-only code or create CPU-specific folders to handle OS differences. Do not add empty directories or stub implementations for unsupported systems.
 - Share code across systems only when their contracts match and have been verified. An unavailable capability must not report success.
 
+## Developer tools
+
+- Start with the [tools catalog](tools/README.md). Reuse the existing entry point: build, version, and application verification utilities belong in `tools/utils/`; icon generators belong in `tools/icons/`. Keep one executable entry point per utility. A standalone `--help` must print usage without building, generating files, or requiring optional runtime dependencies.
+- Validate uncommitted code in the working tree with Cargo. For [Linux ARM64 verification](tools/utils/arm64-testing.md), use `tools/utils/test-linux-arm64.sh`; on a foreign host, supply `--runner` to run tests. Report `--build-only` as a build check, not a test run.
+- Use `tools/utils/build-release.sh` for a clean, committed snapshot, not to validate pending edits. When choosing a target explicitly, use a supported `--system` and `--arch` pair or a documented `--target`. Use `tools/utils/release-version.sh --commit <ref>` for the version of a specific commit.
+- When adding or moving a tool, update the catalog and its callers. Document required host tools and supported targets; do not install missing dependencies automatically. Verify the entry point and check that the repository's directory-level Git allowlists include new scripts, documentation, and intended assets, but not generated scratch files.
+- Keep tracked icons reproducible: change the generator or its inputs, regenerate the corresponding assets, then run that generator with `--check`. Verification must not rewrite assets.
+
 ## Changes, data, and validation
 
 - Keep changes within scope. A reorganization must not change behavior, public imports, formats, or compatibility with existing data unless the task requires it. Do not add or change external dependencies without authorization.
 - Preserve persistence guarantees: private permissions, file identity checks, publication without overwriting where required, and recovery after interruption. Do not store passwords in profiles or include them in logs. Use temporary profiles and isolated services when testing the keyring, D-Bus, or the tray.
 - Run checks that match the change. For code changes, start with `cargo fmt --all -- --check`, Clippy, and the relevant tests with `--locked`. For changes to system integration, also verify the real entry point in an isolated session. Do not claim support for an OS or architecture based on a partial build.
+- For interactive UI changes, exercise the control in its real dialog with synthetic data and an isolated profile or clipboard. Check the resulting action as well as its appearance; include a compact window or enlarged text when layout changes.
 - For commits and versions, follow `.agents/skills/commit-standard` and `.agents/skills/version-standard`. Derive the version from Git rather than editing it by hand. Do not publish or push without authorization.
 - Write all project documentation in English. Document current behavior and what is needed to maintain it. Report incident diagnoses, review findings, and debugging notes separately.
