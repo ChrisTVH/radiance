@@ -593,7 +593,7 @@ fn read(path: &Path) -> io::Result<Vec<Entry>> {
             category: (!directory).then(|| crate::profile::formats::category(&path)),
             path,
             directory,
-            hidden: filename.as_encoded_bytes().first() == Some(&b'.'),
+            hidden: radiance_platform::dirs::is_hidden_name(&filename),
         });
     }
     entries.sort_by_cached_key(|entry| {

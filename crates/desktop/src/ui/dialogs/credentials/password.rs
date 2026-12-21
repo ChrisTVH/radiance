@@ -345,19 +345,33 @@ mod tests {
                 )
                 .expect("tooltip on hover");
             let tooltip = overlay.as_overlay_mut().layout(&renderer, viewport.size());
-            fn contains_box(node: &layout::Node, to_the_left_of: f32) -> bool {
+            fn contains_box(node: &layout::Node, viewport: Rectangle, eye_x: f32) -> bool {
                 let bounds = node.bounds();
-                (bounds.width > 70.0
-                    && bounds.width < 150.0
-                    && bounds.height > 20.0
-                    && bounds.x >= 28.0
-                    && bounds.x + bounds.width <= to_the_left_of)
+                let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+                // Text metrics depend on the available fonts. Assert the
+                // geometry of the padded box, not a fixed label width.
+                (bounds.x >= viewport.x
+                    && bounds.y >= viewport.y
+                    && bounds.y + bounds.height <= viewport.y + viewport.height
+                    && near(bounds.x + bounds.width + 5.0, eye_x)
+                    && node.children().iter().any(|child| {
+                        let text = child.bounds();
+                        text.width > 0.0
+                            && text.height > 0.0
+                            && near(text.x, 6.0)
+                            && near(text.y, 6.0)
+                            && near(bounds.width, text.width + 12.0)
+                            && near(bounds.height, text.height + 12.0)
+                    }))
                     || node
                         .children()
                         .iter()
-                        .any(|child| contains_box(child, to_the_left_of))
+                        .any(|child| contains_box(child, viewport, eye_x))
             }
-            assert!(contains_box(&tooltip, eye.x + translate_x), "{tooltip:?}");
+            assert!(
+                contains_box(&tooltip, viewport, eye.x + translate_x),
+                "{tooltip:?}"
+            );
         }
     }
 

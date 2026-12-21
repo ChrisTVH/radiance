@@ -1,8 +1,19 @@
-use super::*;
-use iced::{
-    Color,
-    widget::{Button, tooltip},
+use super::super::picker_icons::Glyph;
+use super::{
+    NAME_FIELD, NEW_FOLDER_FIELD, file_type, localized, msg, problem_text, recent_path, surface,
+    viewport::entries_panel,
 };
+use crate::{
+    app::Message,
+    color,
+    ui::picker::{Action, Layout, Picker, Purpose},
+    ui::views::{HEADING, control_style},
+};
+use iced::{
+    Alignment, Color, Element, Length, Pixels, Size,
+    widget::{Button, button, container, row, text, tooltip},
+};
+use radiance_desktop::{i18n::Language, theme::Colors};
 
 pub(super) fn view(
     picker: &Picker,
@@ -272,9 +283,13 @@ fn icon(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::picker::Problem;
     use iced::{
-        Font, Point,
-        advanced::{clipboard, renderer::Headless},
+        Event, Font, Point, Rectangle, Renderer,
+        advanced::{
+            Layout as WidgetLayout, Shell, clipboard, layout, mouse, renderer::Headless,
+            widget::Tree,
+        },
         futures::FutureExt,
     };
     use radiance_desktop::theme::Appearance;

@@ -1,0 +1,90 @@
+//! Shared controls and styling for desktop dialogs.
+
+use crate::{app::Message, color, ui::views::control_style};
+use iced::{
+    Alignment, Border, Element, Length, Pixels,
+    widget::{Button, Space, button, container, row, text, text_input},
+};
+use radiance_desktop::theme::Colors;
+
+pub(super) const ACTION_WIDTH: f32 = 132.0;
+pub(super) const ACTION_HEIGHT: f32 = 38.0;
+const CHECKBOX_SIZE: f32 = 12.0;
+const CHECKBOX_MARK: f32 = 6.0;
+
+pub(super) fn checkbox(
+    label: &'static str,
+    checked: bool,
+    action: Message,
+    colors: Colors,
+) -> Button<'static, Message> {
+    let fill =
+        container(Space::new().width(CHECKBOX_MARK).height(CHECKBOX_MARK)).style(move |_| {
+            container::Style {
+                background: checked.then_some(color(colors.action).into()),
+                snap: true,
+                ..container::Style::default()
+            }
+        });
+    let mark = container(fill)
+        .center(CHECKBOX_SIZE)
+        .style(move |_| container::Style {
+            border: Border {
+                color: color(colors.action),
+                width: 1.0,
+                radius: 0.0.into(),
+            },
+            snap: true,
+            ..container::Style::default()
+        });
+    button(
+        row![mark, text(label).size(14).line_height(Pixels(20.0))]
+            .spacing(9)
+            .align_y(Alignment::Center),
+    )
+    .padding([5, 2])
+    .style(move |_, state| control_style(colors, state, false))
+    .on_press(action)
+}
+
+pub(super) fn dialog_actions<'a>(
+    actions: impl IntoIterator<Item = Button<'a, Message>>,
+) -> Element<'a, Message> {
+    row(actions.into_iter().map(Element::from))
+        .spacing(8)
+        .width(Length::Fill)
+        .wrap()
+        .align_x(Alignment::End)
+        .into()
+}
+
+pub(super) fn dialog_button(label: &'static str, colors: Colors) -> Button<'static, Message> {
+    button(container(text(label).size(15).line_height(Pixels(20.0))).center(Length::Fill))
+        .width(ACTION_WIDTH)
+        .height(ACTION_HEIGHT)
+        .padding(0)
+        .style(move |_, state| control_style(colors, state, false))
+}
+
+pub(crate) fn flat_input<'a>(
+    placeholder: &str,
+    value: &str,
+    colors: Colors,
+) -> text_input::TextInput<'a, Message> {
+    text_input(placeholder, value)
+        .line_height(Pixels(20.0))
+        .padding([9, 11])
+        .style(move |theme, state| {
+            let mut style = text_input::default(theme, state);
+            style.background = color(colors.background).into();
+            style.border.radius = 0.0.into();
+            style.border.color = color(match state {
+                text_input::Status::Focused { .. } => colors.bar,
+                text_input::Status::Hovered => colors.muted,
+                _ => colors.rule,
+            });
+            style.placeholder = color(colors.muted);
+            style.value = color(colors.text);
+            style
+        })
+}

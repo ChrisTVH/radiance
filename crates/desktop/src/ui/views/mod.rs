@@ -193,12 +193,18 @@ fn toolbar_actions(
     for (index, label) in labels.into_iter().enumerate() {
         let message = toolbar_message(index, app);
         if layout.action(index) {
-            buttons.push(
+            let button = if narrow {
+                // Preserve room for history at compact widths even when
+                // the system font makes a translated action label wider.
+                button(short_label(label))
+                    .width(Length::FillPortion(1))
+                    .height(24)
+                    .padding([2, 5])
+                    .style(move |_, state| control_style(colors, state, false))
+            } else {
                 action(label, colors, false)
-                    .padding(if narrow { [2, 5] } else { [6, 10] })
-                    .on_press_maybe(message)
-                    .into(),
-            );
+            };
+            buttons.push(button.on_press_maybe(message).into());
         } else if message.is_some() {
             hidden.push(CompactChoice(index, label));
         }
@@ -222,6 +228,11 @@ fn toolbar_actions(
             })
             .text_size(15)
             .padding([2, 5])
+            .width(if narrow {
+                Length::FillPortion(1)
+            } else {
+                Length::Shrink
+            })
             .into(),
         );
     }
@@ -411,10 +422,7 @@ fn narrow_toolbar(
     .align_y(Alignment::Center)
     .spacing(6);
 
-    let actions = row(toolbar_actions(app, catalog, colors, true))
-        .spacing(3)
-        .wrap()
-        .vertical_spacing(0);
+    let actions = row(toolbar_actions(app, catalog, colors, true)).spacing(3);
     column![heading, actions].spacing(1).into()
 }
 
@@ -744,6 +752,13 @@ mod tests {
                 let footer = sections.next().unwrap();
                 let title_row = toolbar.children().next().unwrap();
                 let add = title_row.children().nth(2).unwrap().bounds();
+                let actions = toolbar.children().nth(1).unwrap();
+                assert_eq!(actions.children().count(), 4);
+                assert!(actions.bounds().height <= 24.01, "{:?}", actions.bounds());
+                for action in actions.children() {
+                    assert!(action.bounds().width >= 48.0, "{:?}", action.bounds());
+                    assert_eq!(action.bounds().y, actions.bounds().y);
+                }
                 let filters = body.children().next().unwrap();
                 let main = body.children().nth(1).unwrap();
                 let history = main.children().last().expect("history pane");
