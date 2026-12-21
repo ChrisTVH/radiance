@@ -4,19 +4,19 @@ import argparse
 import io
 from pathlib import Path
 
-import cairo
-import gi
-from PIL import Image
-
-gi.require_version("Rsvg", "2.0")
-from gi.repository import Rsvg
-
 SIZES = (16, 22, 24)
 COLORS = (None, "#85D8B2", "#F5918D", "#86B6FF", "#F2C46D", "#B697E5")
-ASSET = Path(__file__).resolve().parents[1] / "crates/desktop/assets/tray-icons.rgba"
+ASSET = Path(__file__).resolve().parents[2] / "crates/desktop/assets/tray-icons.rgba"
 
 
 def pixels(size, indicator):
+    import cairo
+    import gi
+    from PIL import Image
+
+    gi.require_version("Rsvg", "2.0")
+    from gi.repository import Rsvg
+
     small = size == 16
     units = 16 if small else 24
     stroke = 2 if small else 2.5
@@ -48,8 +48,8 @@ def pixels(size, indicator):
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--check", action="store_true")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="verify the atlas without writing it")
     args = parser.parse_args()
     data = b"".join(pixels(size, state) for state in COLORS for size in SIZES)
     if args.check:

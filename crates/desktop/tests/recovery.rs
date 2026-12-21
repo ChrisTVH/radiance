@@ -142,7 +142,16 @@ fn a_new_process_requests_the_checkpoint_and_publishes_identical_bytes() {
         second.write_all(&BODY[CUT..]).unwrap();
     });
     for phase in ["start", "resume", "reconcile"] {
-        let output = Command::new(std::env::current_exe().unwrap())
+        let executable = std::env::current_exe().unwrap();
+        // An opt-in runner can execute the test binary again without host binfmt.
+        let mut child = if let Some(runner) = std::env::var_os("RADIANCE_TEST_EXEC_RUNNER") {
+            let mut command = Command::new(runner);
+            command.arg(&executable);
+            command
+        } else {
+            Command::new(&executable)
+        };
+        let output = child
             .args(["--exact", "recovery_child", "--nocapture"])
             .env("RADIANCE_TEST_RECOVERY_PHASE", phase)
             .env("RADIANCE_TEST_RECOVERY_ROOT", &root)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Generate the geometric explorer icon font with Python's standard library."""
 
+import argparse
 from pathlib import Path
 from struct import pack
 
@@ -130,6 +131,19 @@ def font():
     return output
 
 
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check', action='store_true', help='verify the font without writing it')
+    args = parser.parse_args()
+    assets = Path(__file__).resolve().parents[2] / 'crates' / 'desktop' / 'assets'
+    path = assets / 'picker-icons.ttf'
+    data = font()
+    if args.check:
+        if path.read_bytes() != data:
+            parser.error('picker icon font is out of date')
+    else:
+        path.write_bytes(data)
+
+
 if __name__ == '__main__':
-    assets = Path(__file__).resolve().parents[1] / 'crates' / 'desktop' / 'assets'
-    (assets / 'picker-icons.ttf').write_bytes(font())
+    main()

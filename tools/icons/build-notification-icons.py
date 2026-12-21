@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the four Radiance notification icons as a 64 px RGBA atlas.
+"""Build the Radiance notification icons as a 64 px RGBA atlas.
 
 Run from any directory with Python 3 and Pillow. Pass --check to verify the
 tracked atlas without writing it. Pillow is not needed to build or run Radiance.
@@ -8,10 +8,7 @@ tracked atlas without writing it. Pillow is not needed to build or run Radiance.
 import argparse
 from pathlib import Path
 
-from PIL import Image, ImageDraw
-
-
-ASSETS = Path(__file__).resolve().parents[1] / "crates" / "desktop" / "assets"
+ASSETS = Path(__file__).resolve().parents[2] / "crates" / "desktop" / "assets"
 SIDE = 64
 SUPERSAMPLE = 6
 ARTBOARD = 100
@@ -30,6 +27,8 @@ VARIANTS = [
 
 
 def render(base, variant, accent):
+    from PIL import Image, ImageDraw
+
     scale = SUPERSAMPLE
     art = Image.new("RGBA", (ARTBOARD * scale,) * 2)
     art.alpha_composite(base, (2 * scale, 2 * scale))
@@ -79,8 +78,11 @@ def render(base, variant, accent):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--check", action="store_true", help="verify the atlas without writing it")
     args = parser.parse_args()
+
+    from PIL import Image
+
     base = Image.frombytes("RGBA", (128, 128), (ASSETS / "radiance.rgba").read_bytes()).resize(
         (86 * SUPERSAMPLE,) * 2, Image.Resampling.LANCZOS
     )

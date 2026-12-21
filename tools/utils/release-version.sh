@@ -2,24 +2,41 @@
 # Compute the repository's YY.M.N release version using UTC.
 set -euo pipefail
 export LC_ALL=C TZ=UTC
-root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+
+usage() {
+    cat <<'HELP'
+Usage: release-version.sh [--commit REF]
+
+Print the repository's UTC release version. With --commit, use that
+commit's date rather than the current date. Exact release tags take precedence.
+HELP
+}
 
 ref=HEAD
 case $# in
     0) ;;
+    1)
+        if [[ $1 == --help || $1 == -h ]]; then
+            usage
+            exit 0
+        fi
+        usage >&2
+        exit 2
+        ;;
     2)
-        if [[ $1 != --commit ]]; then
-            printf 'Usage: %s [--commit REF]\n' "$0" >&2
+        if [[ $1 != --commit || -z $2 ]]; then
+            usage >&2
             exit 2
         fi
         ref=$2
         ;;
     *)
-        printf 'Usage: %s [--commit REF]\n' "$0" >&2
+        usage >&2
         exit 2
         ;;
 esac
 
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 commit=$(git -C "$root" rev-parse --verify --quiet --end-of-options "$ref^{commit}") || {
     printf 'Cannot compute a release version: no readable commit for %s.\n' "$ref" >&2
     exit 1
