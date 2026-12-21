@@ -546,14 +546,29 @@ pub fn display(value: &OsStr) -> String {
     value
         .to_string_lossy()
         .chars()
-        .map(|c| if c.is_control() { '�' } else { c })
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+            {
+                '�'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
 fn read(path: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(path)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         let kind = match entry.file_type() {
             Ok(kind) => kind,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -622,6 +637,13 @@ mod tests {
             result: read(path).map_err(|e| problem(e, false)),
             created: false,
         })
+    }
+
+    #[test]
+    fn labels_preserve_natural_scripts_without_directional_controls() {
+        let name = OsStr::new("café · العربية\u{200e}\n");
+        assert_eq!(display(name), "café · العربية��");
+        assert!(name.as_encoded_bytes().ends_with("\u{200e}\n".as_bytes()));
     }
 
     #[test]

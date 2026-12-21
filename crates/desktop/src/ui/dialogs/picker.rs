@@ -373,6 +373,10 @@ fn entries_panel<'a>(
     }))
     .width(Length::Fill)
     .height(Length::Fill)
+    // The scroll rail is painted after the panel; keep it and the entries
+    // inside the one-pixel frame, including at the top and bottom.
+    .padding(Pixels(border(colors.rule).width))
+    .clip(true)
     .style(move |_| surface(colors))
     .into()
 }
@@ -960,6 +964,92 @@ mod tests {
                 .iter()
                 .all(|button| button.bounds().y == 0.0 && button.size().width == 132.0)
         );
+    }
+
+    #[test]
+    fn scroll_rail_and_entries_do_not_cover_the_picker_frame() {
+        use iced::{
+            Color, Font,
+            advanced::{
+                Renderer as _, clipboard,
+                renderer::{Headless, Style},
+            },
+            futures::FutureExt,
+        };
+        use radiance_desktop::theme::Appearance;
+
+        let mut renderer =
+            <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+                .now_or_never()
+                .flatten()
+                .expect("headless software renderer");
+        for (width, height, appearance, layout) in [
+            (540, 201, Appearance::Dark, Layout::Large),
+            (290, 141, Appearance::Light, Layout::List),
+        ] {
+            let size = Size::new(width as f32, height as f32);
+            let bounds = Rectangle::with_size(size);
+            let colors = *appearance.colors();
+            let mut picker = Picker::with_test_entries(168);
+            picker.layout = layout;
+            let mut panel = entries_panel(&picker, Language::Spanish, colors);
+            let mut tree = Tree::new(panel.as_widget());
+            let widget = panel.as_widget_mut();
+            let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let cursor = mouse::Cursor::Available(Point::new(30.0, 30.0));
+            let mut messages = Vec::new();
+            widget.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -18.0 },
+                }),
+                WidgetLayout::new(&node),
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            assert_eq!(picker.scroll_y.get(), 18.0);
+            renderer.reset(bounds);
+            widget.draw(
+                &tree,
+                &mut renderer,
+                &Theme::Dark,
+                &Style {
+                    text_color: color(colors.text),
+                },
+                WidgetLayout::new(&node),
+                cursor,
+                &bounds,
+            );
+
+            for scale in [1, 2] {
+                let w = width * scale;
+                let h = height * scale;
+                let pixels = renderer.screenshot(Size::new(w, h), scale as f32, Color::TRANSPARENT);
+                let pixel = |x, y| {
+                    let offset = ((y * w + x) * 4) as usize;
+                    &pixels[offset..offset + 3]
+                };
+                // Tiny-skia blends the two strokes at the exact corner.
+                for x in (w - 12 * scale)..(w - scale) {
+                    assert_eq!(pixel(x, 0), colors.rule, "top edge at x={x}, scale={scale}");
+                    assert_eq!(
+                        pixel(x, h - 1),
+                        colors.rule,
+                        "bottom edge at x={x}, scale={scale}"
+                    );
+                }
+                for y in scale..(h - scale) {
+                    assert_eq!(
+                        pixel(w - 1, y),
+                        colors.rule,
+                        "right edge at y={y}, scale={scale}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
