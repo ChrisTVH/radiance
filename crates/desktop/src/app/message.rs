@@ -584,7 +584,13 @@ impl App {
                 self.edit_preferences(|prefs, _| prefs.partial_directory = None);
             }
             Message::SettingsNotification(kind, enabled) => {
-                self.edit_preferences(|prefs, _| prefs.notifications[kind.index()] = enabled);
+                self.edit_preferences(|prefs, _| {
+                    if kind == NotificationKind::Started {
+                        prefs.notification_started = enabled;
+                    } else {
+                        prefs.notifications[kind.index()] = enabled;
+                    }
+                });
             }
             Message::SettingsUserAgent(value) => {
                 self.edit_preferences(|prefs, _| prefs.user_agent.clone_from(&value));

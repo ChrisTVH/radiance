@@ -12,7 +12,7 @@ gi.require_version("Rsvg", "2.0")
 from gi.repository import Rsvg
 
 SIZES = (16, 22, 24)
-COLORS = (None, "#85D8B2", "#F5918D", "#86B6FF", "#F2C46D")
+COLORS = (None, "#85D8B2", "#F5918D", "#86B6FF", "#F2C46D", "#B697E5")
 ASSET = Path(__file__).resolve().parents[1] / "crates/desktop/assets/tray-icons.rgba"
 
 

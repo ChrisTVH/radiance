@@ -20,6 +20,15 @@ impl App {
             let diagnostic = entry.telemetry.diagnostic;
             if source_accepted(&notice) {
                 self.accept_initial_source(id);
+                // An accepted zero-byte publication is already complete. A
+                // final retained-partial notice is evidence of data, not a
+                // transfer that is still starting.
+                if !matches!(
+                    notice,
+                    Notice::Event(Event::Published(_)) | Notice::RetainedPartial(_)
+                ) {
+                    self.notify_background(NotificationKind::Started);
+                }
             } else {
                 let cancelled = self.requested_stop.is_some();
                 match notice {

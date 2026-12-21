@@ -56,7 +56,8 @@ impl App {
             }
         }
         let tray_changed = self.preferences.language != updated.language
-            || self.preferences.notifications != updated.notifications;
+            || self.preferences.notifications != updated.notifications
+            || self.preferences.notification_started != updated.notification_started;
         self.preferences = updated;
         if editor.values == self.preferences {
             editor.write_error = false;

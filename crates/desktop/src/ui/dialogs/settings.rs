@@ -883,8 +883,13 @@ fn notifications(
             NotificationKind::NetworkFailed => catalog.notification_network_failed_setting,
             NotificationKind::Restarted => catalog.notification_restarted_setting,
             NotificationKind::ActionRequired => catalog.notification_action_required_setting,
+            NotificationKind::Started => catalog.notification_started_setting,
         };
-        let enabled = editor.values.notifications[kind.index()];
+        let enabled = if kind == NotificationKind::Started {
+            editor.values.notification_started
+        } else {
+            editor.values.notifications[kind.index()]
+        };
         form = form.push(checkbox(
             name,
             enabled,
@@ -1269,6 +1274,27 @@ mod tests {
             assert_eq!(height(230.0), 29.0);
             assert!(height(115.0) > 29.0);
         }
+    }
+
+    #[test]
+    fn started_notice_is_independent_and_reflected_when_reopening_settings() {
+        use crate::{app::App, runtime::worker::Engine};
+
+        let mut app = App::with_profile(Engine::Real, None);
+        let initially_enabled = app.preferences.notification_started;
+        let original = app.preferences.notifications;
+        let _ = app.update(Message::Preferences);
+        let _ = app.update(Message::SettingsPage(Page::Notifications));
+        let _ = app.update(Message::SettingsNotification(
+            NotificationKind::Started,
+            !initially_enabled,
+        ));
+        assert_eq!(app.preferences.notifications, original);
+        assert_eq!(app.preferences.notification_started, !initially_enabled);
+        let _ = app.update(Message::CloseAdd);
+        let _ = app.update(Message::Preferences);
+        let editor = app.settings.as_ref().unwrap();
+        assert_eq!(editor.values.notification_started, !initially_enabled);
     }
 
     #[test]

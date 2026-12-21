@@ -19,12 +19,13 @@ CENTER = 73
 INK = "#1F1921"
 HALO = "#2B242B"
 
-# Order matches NotificationKind::ALL, and the four colours are the approved set.
+# Order matches NotificationKind::ALL.
 VARIANTS = [
     ("completed", "#A5D5BA"),
     ("network", "#EFA7A4"),
     ("restart", "#A8CCDF"),
     ("link", "#EFCC90"),
+    ("start", "#C1A3F6"),
 ]
 
 
@@ -66,6 +67,11 @@ def render(base, variant, accent):
         draw.rounded_rectangle(bounds(-10, -4, 1, 4), radius=4 * scale, outline=INK, width=2 * scale)
         draw.rounded_rectangle(bounds(-1, -4, 10, 4), radius=4 * scale, outline=INK, width=2 * scale)
         line([(-4, 0), (4, 0)], 2)
+    elif variant == "start":
+        draw.polygon(
+            [((CENTER + x) * scale, (CENTER + y) * scale) for x, y in [(-6, -9), (10, 0), (-6, 9)]],
+            fill=INK,
+        )
     else:
         raise ValueError(f"Unknown variant: {variant}")
     return art.resize((SIDE,) * 2, Image.Resampling.LANCZOS).tobytes()

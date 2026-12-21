@@ -59,6 +59,7 @@ pub struct Preferences {
     pub quota_hours: u16,
     pub quota_warn: bool,
     pub notifications: [bool; 4],
+    pub notification_started: bool,
     pub minimize_to_tray: bool,
 }
 
@@ -125,6 +126,7 @@ impl Default for Preferences {
             quota_hours: DEFAULT_QUOTA_HOURS,
             quota_warn: true,
             notifications: [true; 4],
+            notification_started: true,
             minimize_to_tray: DEFAULT_MINIMIZE_TO_TRAY,
         }
     }
@@ -142,7 +144,7 @@ impl Preferences {
                 ConnectionLimit::default(),
                 ByteUnits::default(),
             ),
-            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" => {
+            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" => {
                 let theme = match v.next()? {
                     "dark" => Appearance::Dark,
                     "light" => Appearance::Light,
@@ -170,13 +172,16 @@ impl Preferences {
         };
         let graphics = if matches!(
             version,
-            "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12"
+            "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13"
         ) {
             Backend::parse(v.next()?).unwrap_or_default()
         } else {
             Backend::default()
         };
-        let user_agent = if matches!(version, "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12") {
+        let user_agent = if matches!(
+            version,
+            "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13"
+        ) {
             let stored = v.next()?;
             if radiance_http::UserAgent::parse(stored).is_some() {
                 stored.to_owned()
@@ -186,15 +191,16 @@ impl Preferences {
         } else {
             String::new()
         };
-        let clipboard_autofill = if matches!(version, "6" | "7" | "8" | "9" | "10" | "11" | "12") {
-            match v.next()? {
-                "0" => false,
-                "1" => true,
-                _ => return None,
-            }
-        } else {
-            true
-        };
+        let clipboard_autofill =
+            if matches!(version, "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13") {
+                match v.next()? {
+                    "0" => false,
+                    "1" => true,
+                    _ => return None,
+                }
+            } else {
+                true
+            };
         let default = *Category::ALL.get(v.next()?.parse::<usize>().ok()?)?;
         let remember = match v.next()? {
             "0" => false,
@@ -215,7 +221,7 @@ impl Preferences {
             quota_mb,
             quota_hours,
             quota_warn,
-        ) = if matches!(version, "7" | "8" | "9" | "10" | "11" | "12") {
+        ) = if matches!(version, "7" | "8" | "9" | "10" | "11" | "12" | "13") {
             (
                 parse_flag(v.next()?)?,
                 v.next()?.parse().ok()?,
@@ -235,18 +241,18 @@ impl Preferences {
             )
         };
         let mut notifications = [true; 4];
-        if matches!(version, "8" | "9" | "10" | "11" | "12") {
+        if matches!(version, "8" | "9" | "10" | "11" | "12" | "13") {
             // Order: completed, network failed, restarted, action required.
             for enabled in &mut notifications {
                 *enabled = parse_flag(v.next()?)?;
             }
         }
-        let minimize_to_tray = if matches!(version, "9" | "10" | "11" | "12") {
+        let minimize_to_tray = if matches!(version, "9" | "10" | "11" | "12" | "13") {
             parse_flag(v.next()?)?
         } else {
             DEFAULT_MINIMIZE_TO_TRAY
         };
-        let text_size = if matches!(version, "10" | "11" | "12") {
+        let text_size = if matches!(version, "10" | "11" | "12" | "13") {
             // An unknown display scale must not reset unrelated settings,
             // especially bandwidth quotas and notification preferences.
             TextSize::parse(v.next()?).unwrap_or_default()
@@ -254,7 +260,7 @@ impl Preferences {
             TextSize::default()
         };
         let (history_layout, partial_directory, preserve_remote_modified) =
-            if matches!(version, "11" | "12") {
+            if matches!(version, "11" | "12" | "13") {
                 // Require all fields to be present, but a bad optional setting must
                 // not disable valid bandwidth limits or reset unrelated preferences.
                 let defaults = HistoryLayout::default();
@@ -282,10 +288,15 @@ impl Preferences {
             } else {
                 (HistoryLayout::default(), None, false)
             };
-        let clock_format = if version == "12" {
+        let clock_format = if matches!(version, "12" | "13") {
             ClockFormat::parse(v.next()?).unwrap_or_default()
         } else {
             ClockFormat::default()
+        };
+        let notification_started = if version == "13" {
+            parse_flag(v.next()?).unwrap_or(true)
+        } else {
+            true
         };
         if v.next().is_some() {
             return None;
@@ -314,6 +325,7 @@ impl Preferences {
             quota_hours,
             quota_warn,
             notifications,
+            notification_started,
             minimize_to_tray,
         };
         prefs.valid().then_some(prefs)
@@ -428,10 +440,10 @@ impl Preferences {
             .open(&path)?;
         let result = (|| {
             // Keep the older record layouts when the new setting is at its default.
-            let version = if self.clock_format == ClockFormat::System {
-                11
-            } else {
-                12
+            let version = match (self.notification_started, self.clock_format) {
+                (false, _) => 13,
+                (true, ClockFormat::System) => 11,
+                (true, _) => 12,
             };
             writeln!(
                 temp,
@@ -488,6 +500,9 @@ impl Preferences {
             )?;
             if version >= 12 {
                 writeln!(temp, "{}", self.clock_format.id())?;
+            }
+            if version >= 13 {
+                writeln!(temp, "{}", u8::from(self.notification_started))?;
             }
             temp.sync_all()?;
             fs::rename(&path, profile.directory().join("categories"))?;
@@ -855,6 +870,44 @@ mod tests {
         assert!(Preferences::load(&profile).is_none());
         system.save(&profile).unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), legacy);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn started_notification_migrates_independently_of_existing_flags_and_clock() {
+        let root = std::env::temp_dir().join(format!(
+            "radiance-started-notification-{}",
+            std::process::id()
+        ));
+        let profile = Profile::open(&root).unwrap();
+        let path = profile.directory().join("categories");
+        for (clock_format, version) in [(ClockFormat::System, "11"), (ClockFormat::H24, "12")] {
+            let enabled = Preferences {
+                clock_format,
+                notifications: [false, true, false, true],
+                quota_enabled: true,
+                ..Preferences::default()
+            };
+            enabled.save(&profile).unwrap();
+            let before = fs::read_to_string(&path).unwrap();
+            assert_eq!(before.lines().next(), Some(version));
+            assert!(Preferences::load(&profile).unwrap() == enabled);
+
+            let disabled = Preferences {
+                notification_started: false,
+                ..enabled.clone()
+            };
+            disabled.save(&profile).unwrap();
+            let saved = fs::read_to_string(&path).unwrap();
+            assert!(saved.starts_with("13\n") && saved.ends_with("0\n"));
+            assert!(Preferences::load(&profile).unwrap() == disabled);
+
+            let base = saved.strip_suffix("0\n").unwrap();
+            fs::write(&path, format!("{base}unknown\n")).unwrap();
+            assert!(Preferences::load(&profile).unwrap() == enabled);
+            enabled.save(&profile).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

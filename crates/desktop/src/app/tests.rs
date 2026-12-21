@@ -187,12 +187,20 @@ fn background_notices_respect_focus_preferences_and_demo_mode() {
     }
     assert_eq!(
         app.notifications.observed,
-        [Kind::Completed, Kind::NetworkFailed, Kind::ActionRequired]
+        [
+            Kind::Completed,
+            Kind::NetworkFailed,
+            Kind::ActionRequired,
+            Kind::Started
+        ]
     );
+    app.preferences.notification_started = false;
+    app.notify_background(Kind::Started);
+    assert_eq!(app.notifications.observed.len(), 4);
 
     let _ = app.update(Message::NotificationFocus(true));
     app.notify_background(Kind::Completed);
-    assert_eq!(app.notifications.observed.len(), 3);
+    assert_eq!(app.notifications.observed.len(), 4);
 
     let mut demo = App::with_profile(Engine::Demo(crate::runtime::worker::Demo::Complete), None);
     let _ = demo.update(Message::NotificationFocus(false));
@@ -1705,6 +1713,7 @@ fn missing_http_source_stays_out_of_history_and_returns_to_add() {
 #[test]
 fn an_accepted_empty_file_enters_history_even_without_progress_bytes() {
     let mut app = App::with_profile(Engine::Real, None);
+    app.notification_focus(false);
     let id = DownloadId(501);
     let mut transfer = Download::new(id);
     transfer.command(Command::Start, SystemTime::now()).unwrap();
@@ -1732,6 +1741,10 @@ fn an_accepted_empty_file_enters_history_even_without_progress_bytes() {
     assert!(!app.awaiting_source(id));
     assert_eq!(&*app.history_order(), &[0]);
     assert_eq!(app.entries[0].transfer.state(), State::Completed);
+    assert_eq!(
+        app.notifications.observed,
+        [crate::runtime::notifications::NotificationKind::Completed]
+    );
 }
 
 #[test]
@@ -1837,4 +1850,49 @@ fn download_file_settings_save_selected_folder_and_support_reset() {
     assert!(saved.partial_directory.is_none());
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn started_notice_only_fires_once_when_a_new_transfer_receives_data() {
+    use crate::runtime::notifications::NotificationKind as Kind;
+    let mut app = App::with_profile(Engine::Real, None);
+    let _ = app.update(Message::NotificationFocus(false));
+    let id = DownloadId(9_101);
+    let mut transfer = Download::new(id);
+    transfer.command(Command::Start, SystemTime::now()).unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    app.entries.push(test_entry(transfer, None));
+    app.pending_source = Some(PendingSource {
+        id,
+        draft: Draft::default(),
+        remember_folder: false,
+    });
+
+    for notice in [
+        Notice::Recoverable,
+        Notice::Destination(PathBuf::from("/tmp/radiance-start-fixture")),
+        Notice::Event(Event::Progress {
+            attempt,
+            received: 0,
+            total: Some(3),
+        }),
+    ] {
+        let _ = app.on_transfer(id, attempt, notice);
+    }
+    assert!(app.notifications.observed.is_empty());
+
+    for received in [1, 2, 3] {
+        let _ = app.on_transfer(
+            id,
+            attempt,
+            Notice::Event(Event::Progress {
+                attempt,
+                received,
+                total: Some(3),
+            }),
+        );
+    }
+    assert_eq!(app.notifications.observed, [Kind::Started]);
+    let _ = app.on_transfer(id, attempt, Notice::Event(Event::Published(attempt)));
+    assert_eq!(app.notifications.observed, [Kind::Started, Kind::Completed]);
 }

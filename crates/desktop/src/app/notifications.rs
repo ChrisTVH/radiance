@@ -91,10 +91,18 @@ impl App {
         }
     }
 
+    pub(super) fn notification_enabled(&self, kind: NotificationKind) -> bool {
+        if kind == NotificationKind::Started {
+            self.preferences.notification_started
+        } else {
+            self.preferences.notifications[kind.index()]
+        }
+    }
+
     pub(super) fn notify_background(&mut self, kind: NotificationKind) {
         if self.engine != Engine::Real
             || self.notifications.focused
-            || !self.preferences.notifications[kind.index()]
+            || !self.notification_enabled(kind)
         {
             return;
         }
@@ -181,6 +189,13 @@ impl App {
 pub(super) fn message(kind: NotificationKind, language: Language) -> (&'static str, &'static str) {
     use NotificationKind::*;
     match (language, kind) {
+        (_, Started) => {
+            let catalog = language.catalog();
+            (
+                catalog.notification_started_title,
+                catalog.notification_started_body,
+            )
+        }
         (Language::Spanish, Completed) => (
             "Descarga completa",
             "El archivo está listo en la ubicación que elegiste.",

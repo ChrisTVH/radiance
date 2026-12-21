@@ -1,12 +1,15 @@
 use super::{App, Duration, Engine, Message, Subscription, Task, mpsc};
 use crate::runtime::{
-    notifications::NotificationKind::{self, ActionRequired, Completed, NetworkFailed, Restarted},
+    notifications::NotificationKind::{
+        self, ActionRequired, Completed, NetworkFailed, Restarted, Started,
+    },
     tray::{Event, Tray},
     tray_icons,
 };
 use iced::{Point, Size, window};
 
-const PRIORITY: [NotificationKind; 4] = [ActionRequired, NetworkFailed, Restarted, Completed];
+const PRIORITY: [NotificationKind; NotificationKind::ALL.len()] =
+    [ActionRequired, NetworkFailed, Restarted, Completed, Started];
 
 #[derive(Default)]
 pub(super) struct State {
@@ -214,7 +217,7 @@ impl App {
 
     pub(super) fn refresh_tray_icon(&self) {
         if let Some(backend) = &self.tray.backend {
-            let enabled = self.preferences.notifications;
+            let enabled = NotificationKind::ALL.map(|kind| self.notification_enabled(kind));
             let pending = self.tray.pending.urgent(enabled);
             let title = pending.map_or("Radiance", |kind| {
                 super::notifications::message(kind, self.language).0
@@ -230,7 +233,7 @@ impl App {
 }
 
 #[derive(Default)]
-struct PendingNotices([u16; 4]);
+struct PendingNotices([u16; NotificationKind::ALL.len()]);
 
 impl PendingNotices {
     fn add(&mut self, kind: NotificationKind) -> bool {
@@ -244,14 +247,14 @@ impl PendingNotices {
     }
 
     fn clear(&mut self) -> bool {
-        if self.0 == [0; 4] {
+        if self.0 == [0; NotificationKind::ALL.len()] {
             return false;
         }
-        self.0 = [0; 4];
+        self.0 = [0; NotificationKind::ALL.len()];
         true
     }
 
-    fn count(&self, enabled: [bool; 4]) -> u16 {
+    fn count(&self, enabled: [bool; NotificationKind::ALL.len()]) -> u16 {
         self.0
             .into_iter()
             .zip(enabled)
@@ -259,7 +262,7 @@ impl PendingNotices {
             .fold(0, u16::saturating_add)
     }
 
-    fn urgent(&self, enabled: [bool; 4]) -> Option<NotificationKind> {
+    fn urgent(&self, enabled: [bool; NotificationKind::ALL.len()]) -> Option<NotificationKind> {
         PRIORITY.into_iter().find(|kind| {
             let index = kind.index();
             enabled[index] && self.0[index] != 0
@@ -286,12 +289,25 @@ mod tests {
     #[test]
     fn chooses_the_pending_notice_that_most_needs_attention() {
         let empty = PendingNotices::default();
-        let all = PendingNotices([1; 4]);
-        assert_eq!(empty.urgent([true; 4]), None);
-        assert_eq!(all.urgent([true; 4]), Some(ActionRequired));
-        assert_eq!(all.urgent([true, true, true, false]), Some(NetworkFailed));
-        assert_eq!(all.urgent([true, false, true, false]), Some(Restarted));
-        assert_eq!(all.urgent([true, false, false, false]), Some(Completed));
+        let all = PendingNotices([1; 5]);
+        assert_eq!(empty.urgent([true; 5]), None);
+        assert_eq!(all.urgent([true; 5]), Some(ActionRequired));
+        assert_eq!(
+            all.urgent([true, true, true, false, true]),
+            Some(NetworkFailed)
+        );
+        assert_eq!(
+            all.urgent([true, false, true, false, true]),
+            Some(Restarted)
+        );
+        assert_eq!(
+            all.urgent([true, false, false, false, true]),
+            Some(Completed)
+        );
+        assert_eq!(
+            all.urgent([false, false, false, false, true]),
+            Some(Started)
+        );
     }
 
     #[test]
@@ -301,12 +317,12 @@ mod tests {
         app.notify_background(Completed);
         app.notify_background(Completed);
         app.notify_background(ActionRequired);
-        assert_eq!(app.tray.pending.count([true; 4]), 3);
-        assert_eq!(app.tray.pending.count([true, true, true, false]), 2);
-        assert_eq!(app.tray.pending.urgent([true; 4]), Some(ActionRequired));
+        assert_eq!(app.tray.pending.count([true; 5]), 3);
+        assert_eq!(app.tray.pending.count([true, true, true, false, true]), 2);
+        assert_eq!(app.tray.pending.urgent([true; 5]), Some(ActionRequired));
         let _ = app.update(Message::NotificationFocus(true));
         app.notify_background(Completed);
-        assert_eq!(app.tray.pending.count([true; 4]), 0);
+        assert_eq!(app.tray.pending.count([true; 5]), 0);
         assert!(!app.tray.pending.clear());
     }
 
@@ -318,22 +334,22 @@ mod tests {
         app.tray.window = Some(current);
         let _ = app.tray_window_event(retired, window::Event::Unfocused);
         app.notify_background(Completed);
-        assert_eq!(app.tray.pending.count([true; 4]), 0);
+        assert_eq!(app.tray.pending.count([true; 5]), 0);
 
         let _ = app.tray_window_event(current, window::Event::Unfocused);
         app.notify_background(Completed);
         let _ = app.tray_window_event(retired, window::Event::Focused);
-        assert_eq!(app.tray.pending.count([true; 4]), 1);
+        assert_eq!(app.tray.pending.count([true; 5]), 1);
 
         let _ = app.tray_window_event(current, window::Event::Focused);
-        assert_eq!(app.tray.pending.count([true; 4]), 0);
+        assert_eq!(app.tray.pending.count([true; 5]), 0);
     }
 
     #[test]
     fn does_not_wrap_an_extremely_large_count() {
-        let mut notices = PendingNotices([u16::MAX, 2, 0, 0]);
+        let mut notices = PendingNotices([u16::MAX, 2, 0, 0, 0]);
         assert!(!notices.add(Completed));
-        assert_eq!(notices.count([true; 4]), u16::MAX);
-        assert_eq!(notices.count([false, true, true, true]), 2);
+        assert_eq!(notices.count([true; 5]), u16::MAX);
+        assert_eq!(notices.count([false, true, true, true, true]), 2);
     }
 }

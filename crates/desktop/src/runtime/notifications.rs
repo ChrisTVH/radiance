@@ -12,14 +12,16 @@ pub(crate) enum NotificationKind {
     NetworkFailed,
     Restarted,
     ActionRequired,
+    Started,
 }
 
 impl NotificationKind {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Completed,
         Self::NetworkFailed,
         Self::Restarted,
         Self::ActionRequired,
+        Self::Started,
     ];
 
     pub(crate) const fn index(self) -> usize {
@@ -176,11 +178,12 @@ mod tests {
                 NotificationKind::NetworkFailed,
                 NotificationKind::Restarted,
                 NotificationKind::ActionRequired,
+                NotificationKind::Started,
             ]
         );
         assert_eq!(
             NotificationKind::ALL.map(NotificationKind::index),
-            [0, 1, 2, 3]
+            [0, 1, 2, 3, 4]
         );
     }
 
@@ -250,6 +253,7 @@ mod tests {
             [0xef, 0xa7, 0xa4],
             [0xa8, 0xcc, 0xdf],
             [0xef, 0xcc, 0x90],
+            [0xc1, 0xa3, 0xf6],
         ];
         let plain = notification_icon(None);
         for (index, kind) in NotificationKind::ALL.into_iter().enumerate() {
