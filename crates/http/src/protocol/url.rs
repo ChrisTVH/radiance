@@ -16,10 +16,23 @@ pub(crate) fn parse_url(input: &str) -> Result<Url, Error> {
     allowed_url(&url).then_some(url).ok_or(Error::InvalidUrl)
 }
 
+// URL parsing already normalizes HTTP domain names (including IDNA), IPv4
+// and IPv6 literals. The DNS root marker is not a server by itself.
+fn normalized_host(url: &Url) -> Option<&str> {
+    url.host_str()
+        .map(|host| host.trim_end_matches('.'))
+        .filter(|host| !host.is_empty())
+}
+
+/// Canonical host for per-server download limits, independent of scheme or port.
+pub fn server_key(input: &str) -> Option<String> {
+    normalized_host(&parse_url(input).ok()?).map(str::to_owned)
+}
+
 fn allowed_url(url: &Url) -> bool {
     url.as_str().len() <= MAX_SOURCE_BYTES
         && matches!(url.scheme(), "http" | "https")
-        && url.has_host()
+        && normalized_host(url).is_some()
         && url.username().is_empty()
         && url.password().is_none()
 }
@@ -35,6 +48,28 @@ pub(crate) fn redirect_allowed(previous: &[Url], next: &Url) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_server_key_is_stable_across_url_spellings() {
+        for (left, right) in [
+            ("http://Example.Test.:8080/a", "https://example.test/b"),
+            (
+                "https://bücher.example/one",
+                "http://xn--bcher-kva.example:81/two",
+            ),
+            ("http://127.0.0.1:80/", "https://127.0.0.1/"),
+            ("https://[0:0:0:0:0:0:0:1]:42/", "http://[::1]/"),
+        ] {
+            let key = server_key(left).expect("a nonempty host");
+            assert!(!key.is_empty());
+            assert_eq!(Some(key), server_key(right));
+        }
+        assert_ne!(server_key("https://a.test"), server_key("https://b.test"));
+        for input in ["https://./file", "http://...:8080/file"] {
+            assert_eq!(parse_url(input), Err(Error::InvalidUrl));
+            assert_eq!(server_key(input), None);
+        }
+    }
 
     #[test]
     fn rejects_unsavable_sources_before_requesting_them() {

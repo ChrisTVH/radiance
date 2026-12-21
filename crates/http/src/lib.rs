@@ -10,5 +10,5 @@ pub use client::{
     get_range, get_range_with_user_agent, get_with_user_agent, probe_filename,
 };
 pub use error::Error;
-pub use protocol::filename::suggested_filename;
+pub use protocol::{filename::suggested_filename, url::server_key};
 pub use response::Response;
