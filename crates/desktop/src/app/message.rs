@@ -1,7 +1,7 @@
 use super::destination::refresh_draft_folder;
 use super::*;
 use crate::runtime::notifications::NotificationKind;
-use crate::ui::dialogs::settings::ConnectionField;
+use crate::ui::dialogs::settings::{Concurrency, ConnectionField};
 use std::sync::atomic::AtomicU64;
 
 #[path = "visual_clock.rs"]
@@ -25,6 +25,13 @@ static NEXT_CLIPBOARD_REQUEST: AtomicU64 = AtomicU64::new(0);
 pub enum Message {
     ShowAdd,
     ToggleSchedule,
+    ToggleBatch,
+    BatchChanged(String),
+    BatchPaste,
+    BatchPasted(u64, Option<String>),
+    BatchAddLink,
+    RemoveBatchLink(u64),
+    ScheduleRecurrence(super::schedule_time::Recurrence),
     EditScheduleTime,
     ApplyScheduleTime,
     CancelScheduleTime,
@@ -83,6 +90,7 @@ pub enum Message {
     SettingsClockFormat(super::schedule_time::ClockFormat),
     SettingsAppearance(Appearance),
     SettingsConnections(ConnectionLimit),
+    SettingsConcurrency(Concurrency, u8),
     SettingsConnectionNumber(ConnectionField, String),
     SettingsSpeedLimitEnabled(bool),
     SettingsQuotaEnabled(bool),
@@ -127,6 +135,13 @@ impl fmt::Debug for Message {
         f.write_str(match self {
             Self::ShowAdd => "ShowAdd",
             Self::ToggleSchedule => "ToggleSchedule",
+            Self::ToggleBatch => "ToggleBatch",
+            Self::BatchChanged(_) => "BatchChanged",
+            Self::BatchPaste => "BatchPaste",
+            Self::BatchPasted(..) => "BatchPasted",
+            Self::BatchAddLink => "BatchAddLink",
+            Self::RemoveBatchLink(_) => "RemoveBatchLink",
+            Self::ScheduleRecurrence(_) => "ScheduleRecurrence",
             Self::EditScheduleTime => "EditScheduleTime",
             Self::ApplyScheduleTime => "ApplyScheduleTime",
             Self::CancelScheduleTime => "CancelScheduleTime",
@@ -185,6 +200,7 @@ impl fmt::Debug for Message {
             Self::SettingsClockFormat(_) => "SettingsClockFormat",
             Self::SettingsAppearance(_) => "SettingsAppearance",
             Self::SettingsConnections(_) => "SettingsConnections",
+            Self::SettingsConcurrency(..) => "SettingsConcurrency",
             Self::SettingsConnectionNumber(..) => "SettingsConnectionNumber",
             Self::SettingsSpeedLimitEnabled(_) => "SettingsSpeedLimitEnabled",
             Self::SettingsQuotaEnabled(_) => "SettingsQuotaEnabled",
@@ -251,6 +267,15 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ToggleSchedule => return self.toggle_schedule(),
+            Message::ToggleBatch => return self.toggle_batch(),
+            Message::BatchChanged(value) => self.change_batch_input(value),
+            Message::BatchPaste => return self.request_batch_paste(),
+            Message::BatchPasted(token, text) => return self.finish_batch_paste(token, text),
+            Message::BatchAddLink => return self.add_batch_input(),
+            Message::RemoveBatchLink(id) => return self.remove_batch_link(id),
+            Message::ScheduleRecurrence(value) => {
+                self.edit_schedule(|form| form.set_recurrence(value))
+            }
             Message::EditScheduleTime => return self.open_schedule_editor(),
             Message::ApplyScheduleTime => return self.apply_schedule_editor(),
             Message::CancelScheduleTime => return self.close_schedule_editor(),
@@ -290,7 +315,7 @@ impl App {
             Message::SettingsMinimizeToTray(value) => {
                 self.edit_preferences(|prefs, _| prefs.minimize_to_tray = value);
             }
-            Message::Quit => return iced::exit(),
+            Message::Quit => return self.request_shutdown(),
             Message::TrayEvent(event) => return self.tray_event(event),
             Message::TrayWindow(id, event) => return self.tray_window_event(id, event),
             Message::TrayProbe => return self.tray_probe(),
@@ -302,7 +327,7 @@ impl App {
             Message::TestNotificationFinished(serial, sent) => {
                 self.finish_notification_test(serial, sent);
             }
-            Message::ShowAdd if !self.has_modal() && !self.active() => {
+            Message::ShowAdd if !self.has_modal() && !self.shutdown_requested => {
                 let clipboard_request = self
                     .preferences
                     .clipboard_autofill
@@ -352,8 +377,12 @@ impl App {
                     return picker.apply(PickerAction::CancelFolder);
                 }
                 if self.picker.take().is_some() {
-                    return if self.draft.is_some() {
-                        iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD)
+                    return if let Some(draft) = &self.draft {
+                        iced::widget::operation::focus(if draft.batch.is_some() {
+                            crate::ui::dialogs::BATCH_LINK_FIELD
+                        } else {
+                            crate::ui::dialogs::URL_FIELD
+                        })
                     } else {
                         Task::none()
                     };
@@ -387,6 +416,7 @@ impl App {
                 {
                     draft.clipboard_request = None;
                     if self.picker.is_none()
+                        && draft.batch.is_none()
                         && draft.url.is_empty()
                         && let Some(url) = value.as_deref().and_then(clipboard_url)
                     {
@@ -433,6 +463,20 @@ impl App {
                     && self.schedule_editor.is_none()
                     && self.draft.as_ref().is_some_and(Draft::can_submit) =>
             {
+                if self
+                    .draft
+                    .as_ref()
+                    .is_some_and(Draft::requires_queue_folder)
+                {
+                    if self
+                        .draft
+                        .as_ref()
+                        .is_none_or(|draft| !Path::new(&draft.destination).is_dir())
+                    {
+                        return self.open_picker(Purpose::Destination);
+                    }
+                    return self.queue_draft();
+                }
                 if self.draft.as_ref().is_some_and(|draft| {
                     draft.destination.is_empty()
                         || (draft.configured_destination && draft.destination().is_none())
@@ -445,7 +489,9 @@ impl App {
                 if self.picker.is_none() && self.schedule_editor.is_none() =>
             {
                 if let Some(draft) = &self.draft {
-                    let purpose = if draft.destination.is_empty() {
+                    let purpose = if draft.requires_queue_folder() {
+                        Purpose::Destination
+                    } else if draft.destination.is_empty() {
                         Purpose::Save { start_after: false }
                     } else {
                         Purpose::Destination
@@ -550,6 +596,20 @@ impl App {
             }
             Message::SettingsAppearance(value) => {
                 self.edit_preferences(|prefs, _| prefs.theme = value);
+            }
+            Message::SettingsConcurrency(limit, value) => {
+                if (1..=crate::profile::preferences::MAX_ACTIVE_DOWNLOADS).contains(&value)
+                    && self
+                        .settings
+                        .as_ref()
+                        .is_some_and(|editor| editor.page == SettingsPage::Connection)
+                {
+                    self.edit_preferences(|prefs, _| match limit {
+                        Concurrency::Global => prefs.max_active_downloads = value,
+                        Concurrency::Host => prefs.max_active_per_host = value,
+                        Concurrency::Queue => prefs.max_active_queued = value,
+                    });
+                }
             }
             Message::SettingsConnections(value) => {
                 self.edit_preferences(|prefs, _| prefs.max_connections = value);
@@ -663,12 +723,18 @@ impl App {
                 }
             }
             Message::RestartChanged => {}
-            Message::Transfer(id, attempt, notice) => return self.on_transfer(id, attempt, notice),
+            Message::Transfer(id, attempt, notice) => {
+                let old_next_id = self.next_id;
+                let transfer = self.on_transfer(id, attempt, notice);
+                return Task::batch([transfer, self.after_transfer_batch(old_next_id)]);
+            }
             Message::TransferBatch(id, attempt, notices) => {
-                let tasks: Vec<_> = notices
+                let old_next_id = self.next_id;
+                let mut tasks: Vec<_> = notices
                     .into_iter()
                     .map(|notice| self.on_transfer(id, attempt, notice))
                     .collect();
+                tasks.push(self.after_transfer_batch(old_next_id));
                 return Task::batch(tasks);
             }
 

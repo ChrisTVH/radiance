@@ -153,13 +153,15 @@ fn scheduled_labels(app: &App, job: &Scheduled) -> RowLabels {
     let language = app.language;
     let status = match (
         language,
-        app.schedule_running == Some(DownloadId(job.id)),
+        app.schedule_running.contains(&DownloadId(job.id)),
         job.launched,
     ) {
         (Language::Spanish, true, _) => "Iniciando",
         (Language::English, true, _) => "Starting",
         (Language::Spanish, false, true) => "Requiere intervención",
         (Language::English, false, true) => "Needs attention",
+        (Language::Spanish, false, false) if job.when == 0 => "En cola",
+        (Language::English, false, false) if job.when == 0 => "Queued",
         (Language::Spanish, false, false) => "Programada",
         (Language::English, false, false) => "Scheduled",
     };
@@ -170,7 +172,7 @@ fn scheduled_labels(app: &App, job: &Scheduled) -> RowLabels {
         &job.description
     };
     [
-        Arc::from(dialogs::schedule::queue_name(job, language)),
+        Arc::from(app.scheduled_name(job)),
         Arc::from(category),
         Arc::from("—"),
         Arc::from(status),
@@ -986,6 +988,7 @@ mod viewport_tests {
             }
         }));
         let pending = Scheduled {
+            recurrence: crate::app::schedule_time::Recurrence::Once,
             id: 9001,
             when: 1_800_000_000,
             url: "https://example.invalid/pendiente.zip".into(),

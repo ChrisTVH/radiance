@@ -28,6 +28,7 @@ use radiance_desktop::{
 };
 
 pub const URL_FIELD: &str = "add-download-url";
+pub(crate) const BATCH_LINK_FIELD: &str = "add-batch-url";
 const ACTION_WIDTH: f32 = 132.0;
 const ACTION_HEIGHT: f32 = 38.0;
 const CHECKBOX_SIZE: f32 = 12.0;
@@ -60,6 +61,7 @@ pub fn add<'a>(
             language,
             colors,
             size.width < 500.0,
+            size.height,
         )
     })
     .into()
@@ -72,6 +74,7 @@ fn add_form<'a>(
     language: Language,
     colors: Colors,
     compact: bool,
+    viewport_height: f32,
 ) -> Element<'a, Message> {
     let catalog = language.catalog();
     let text_for = |en, es| {
@@ -117,30 +120,78 @@ fn add_form<'a>(
     .style(move |_, status| picker::list_style(colors, status))
     .menu_style(move |_| picker::menu_style(colors));
     let destination = preview.destination;
-    let submit_message = (preview.can_submit
-        && draft
-            .schedule
-            .as_ref()
-            .is_none_or(|schedule| schedule.valid_fields()))
+    let batch = draft
+        .batch
+        .as_ref()
+        .map(|content| (content, draft.batch_summary()));
+    let submit_message = (batch.as_ref().map_or(preview.can_submit, |(_, summary)| {
+        draft.schedule_available
+            && summary.valid > 0
+            && draft.valid_description()
+            && destination
+                .as_ref()
+                .is_some_and(|choice| choice.is_folder())
+    }) && draft
+        .schedule
+        .as_ref()
+        .is_none_or(|schedule| schedule.valid_fields()))
     .then_some(Message::Start);
-    let submit = dialog_button(
-        if draft.schedule.is_some() {
-            text_for("Schedule", "Programar")
+    // Only the dedicated queue button may submit a batch. Enter in the
+    // batch link field only adds a row; destination and description do not submit.
+    let field_submit = if batch.is_some() {
+        None
+    } else {
+        submit_message.clone()
+    };
+    let submit = if let Some((_, summary)) = &batch {
+        let label = if language == Language::Spanish {
+            format!("Añadir {} a la cola", summary.valid)
         } else {
-            text_for("Start download", "Iniciar descarga")
-        },
-        colors,
-    )
-    .on_press_maybe(submit_message.clone());
+            format!("Add {} to queue", summary.valid)
+        };
+        iced::widget::button(container(text(label).size(15)).center_y(Length::Fill))
+            .padding([0, 12])
+            .width(Length::Shrink)
+            .height(ACTION_HEIGHT)
+            .style(move |_, status| control_style(colors, status, false))
+            .on_press_maybe(submit_message.clone())
+    } else {
+        dialog_button(
+            if draft.schedule.is_some() {
+                text_for("Schedule", "Programar")
+            } else {
+                text_for("Start download", "Iniciar descarga")
+            },
+            colors,
+        )
+        .on_press_maybe(submit_message.clone())
+    };
     let cancel = dialog_button(catalog.close, colors).on_press(Message::CloseAdd);
-    let hint = match destination.as_ref() {
-        Some(choice) if choice.is_folder() => catalog.automatic_filename,
-        Some(_) => text_for(
-            "The path includes an explicit file name.",
-            "La ruta incluye un nombre de archivo explícito.",
-        ),
-        None if draft.destination.is_empty() => catalog.browse_download_hint,
-        None => catalog.valid_destination,
+    let hint = if batch.is_some() {
+        if destination
+            .as_ref()
+            .is_some_and(|choice| choice.is_folder())
+        {
+            text_for(
+                "All links use this folder.",
+                "Todos los enlaces usan esta carpeta.",
+            )
+        } else {
+            text_for(
+                "Choose a folder, not a file.",
+                "Elige una carpeta, no un archivo.",
+            )
+        }
+    } else {
+        match destination.as_ref() {
+            Some(choice) if choice.is_folder() => catalog.automatic_filename,
+            Some(_) => text_for(
+                "The path includes an explicit file name.",
+                "La ruta incluye un nombre de archivo explícito.",
+            ),
+            None if draft.destination.is_empty() => catalog.browse_download_hint,
+            None => catalog.valid_destination,
+        }
     };
     let name = destination
         .and_then(|choice| choice.explicit_file())
@@ -151,7 +202,7 @@ fn add_form<'a>(
         );
     let description = flat_input(catalog.description, &draft.description, colors)
         .on_input(Message::DescriptionChanged)
-        .on_submit_maybe(submit_message.clone());
+        .on_submit_maybe(field_submit.clone());
     let description = if draft.valid_description() {
         description.into()
     } else {
@@ -170,7 +221,7 @@ fn add_form<'a>(
     let destination_input = marquee::destination_input(
         catalog.destination,
         &draft.destination,
-        submit_message.clone(),
+        field_submit.clone(),
         colors,
     );
     let browse = dialog_button(catalog.browse_folder, colors).on_press(Message::BrowseDestination);
@@ -185,8 +236,68 @@ fn add_form<'a>(
     let url = flat_input(catalog.url, &draft.url, colors)
         .id(URL_FIELD)
         .on_input(Message::UrlChanged)
-        .on_submit_maybe(submit_message.clone());
-    let url_field = if let Some((failure, diagnostic)) = draft.initial_issue {
+        .on_submit_maybe(field_submit.clone());
+    let url_field = if let Some((content, summary)) = &batch {
+        let mut counts = if language == Language::Spanish {
+            format!(
+                "Válidos: {} · No válidos: {} · Duplicados: {}",
+                summary.valid, summary.invalid, summary.duplicates
+            )
+        } else {
+            format!(
+                "Valid: {} · Invalid: {} · Duplicates: {}",
+                summary.valid, summary.invalid, summary.duplicates
+            )
+        };
+        if summary.limited > 0 {
+            counts.push_str(&format!(
+                " · {}: {}",
+                text_for("Over the limit", "Exceden el límite"),
+                summary.limited
+            ));
+        }
+        let add = button(text(text_for("Add", "Añadir")).size(14))
+            .padding([6, 8])
+            .style(move |_, status| control_style(colors, status, false))
+            .on_press_maybe((!content.trim().is_empty()).then_some(Message::BatchAddLink));
+        let paste = button(text(text_for("Paste", "Pegar")).size(14))
+            .padding([6, 8])
+            .style(move |_, status| control_style(colors, status, false))
+            .on_press(Message::BatchPaste);
+        let draft_field = flat_input(
+            text_for("Paste or type links", "Pega o escribe enlaces"),
+            content,
+            colors,
+        )
+        .id(BATCH_LINK_FIELD)
+        .padding([6, 8])
+        .on_input(Message::BatchChanged)
+        .on_paste(|_| Message::BatchPaste)
+        .on_submit_maybe((!content.trim().is_empty()).then_some(Message::BatchAddLink));
+        let mut fields = column![
+            row![draft_field, paste, add]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            text(counts).size(13).color(color(colors.muted)),
+        ]
+        .spacing(5);
+        if summary.valid > 0 {
+            let rows = iced::widget::keyed_column(
+                draft
+                    .batch_links()
+                    .map(|(id, url)| (id, batch_link_row(id, url, language, colors))),
+            )
+            .width(Length::Fill)
+            .spacing(2);
+            let rows_height = summary.valid.min(if compact { 3 } else { 4 }) as f32 * 28.0;
+            fields = fields.push(
+                scrollable(rows)
+                    .height(rows_height)
+                    .style(flat_scrollbar(colors)),
+            );
+        }
+        fields.into()
+    } else if let Some((failure, diagnostic)) = draft.initial_issue {
         use crate::runtime::Diagnostic;
         use radiance_core::download::Failure;
         let error = match (failure, diagnostic) {
@@ -230,15 +341,31 @@ fn add_form<'a>(
         url.into()
     };
     let form = column![
-        text(text_for(
-            "Download information",
-            "Información de la descarga"
-        ))
+        text(if batch.is_some() {
+            text_for("Batch downloads", "Descargas por lote")
+        } else {
+            text_for("Download information", "Información de la descarga")
+        })
         .font(HEADING)
         .size(28)
         .line_height(Pixels(34.0)),
         hatched_rule(colors),
-        form_field("URL", url_field, colors, compact),
+        draft.schedule_available.then(|| checkbox(
+            text_for("Add multiple links", "Agregar varios enlaces"),
+            batch.is_some(),
+            Message::ToggleBatch,
+            colors,
+        )),
+        form_field(
+            if batch.is_some() {
+                text_for("Links", "Enlaces")
+            } else {
+                "URL"
+            },
+            url_field,
+            colors,
+            compact
+        ),
         form_field(
             text_for("Category", "Categoría"),
             categories.into(),
@@ -246,7 +373,11 @@ fn add_form<'a>(
             compact
         ),
         form_field(
-            text_for("Save as", "Guardar como"),
+            if batch.is_some() {
+                text_for("Folder", "Carpeta")
+            } else {
+                text_for("Save as", "Guardar como")
+            },
             destination_field,
             colors,
             compact
@@ -277,7 +408,7 @@ fn add_form<'a>(
             colors,
             compact
         ),
-        row![
+        batch.is_none().then(|| row![
             picker_icons::Glyph::File
                 .text(23.0)
                 .color(color(colors.action)),
@@ -293,7 +424,7 @@ fn add_form<'a>(
             .spacing(3)
         ]
         .spacing(8)
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)),
         if draft.schedule_available {
             Some(checkbox(
                 text_for("Schedule download", "Programar descarga"),
@@ -322,12 +453,82 @@ fn add_form<'a>(
             })
             .size(13)
             .color(color(colors.error))
-        }),
-        dialog_actions([cancel, submit])
+        })
     ]
     .spacing(10);
 
-    modal_with_width(form.into(), colors, 650)
+    let actions = dialog_actions([cancel, submit]);
+    // The row list's measured maximum, stacked fields and optional schedule
+    // each add height. Reserve an always-visible footer when they'll compete
+    // with the window height; otherwise let the modal shrink to its content.
+    let pinned_footer = batch.as_ref().is_some_and(|(_, summary)| {
+        let rows = summary.valid.min(if compact { 3 } else { 4 }) as f32;
+        let compact_fields = if compact { 65.0 } else { 0.0 };
+        let schedule = if draft.schedule.is_some() { 58.0 } else { 0.0 };
+        let error = if draft.schedule_issue.is_some() {
+            46.0
+        } else {
+            0.0
+        };
+        viewport_height < 500.0 + rows * 28.0 + compact_fields + schedule + error
+    });
+    if pinned_footer {
+        modal_with_footer(form.into(), actions, colors, 650)
+    } else {
+        modal_with_width(form.push(actions).into(), colors, 650)
+    }
+}
+
+/// Keep the request URL intact, but omit credentials, query and fragment in
+/// the compact label. A signed URL should not be exposed in a screenshot.
+fn batch_link_label(url: &str) -> String {
+    let bare = url.split(['?', '#']).next().unwrap_or(url);
+    let Some((scheme, rest)) = bare.split_once("://") else {
+        return crate::ui::picker::display(bare.as_ref());
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    crate::ui::picker::display(format!("{scheme}://{host}{path}").as_ref())
+}
+
+fn batch_link_row(
+    id: u64,
+    url: &str,
+    language: Language,
+    colors: Colors,
+) -> Element<'static, Message> {
+    use iced::widget::{Tooltip, tooltip};
+    let remove = if language == Language::Spanish {
+        "Quitar enlace"
+    } else {
+        "Remove link"
+    };
+    let remove = Tooltip::new(
+        button(container(text("×").size(16)).center(Length::Fill))
+            .width(26)
+            .height(26)
+            .padding(0)
+            .style(move |_, status| control_style(colors, status, false))
+            .on_press(Message::RemoveBatchLink(id)),
+        container(text(remove).size(13)).padding([3, 6]),
+        tooltip::Position::Top,
+    );
+    row![
+        container(marquee::ellipsized_label(
+            batch_link_label(url),
+            13.0,
+            19.0,
+            None
+        ))
+        .width(Length::Fill),
+        remove,
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn form_field<'a>(
@@ -714,6 +915,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn batch_row_label_does_not_disclose_credentials_or_query() {
+        assert_eq!(
+            batch_link_label("https://user:pass@example.test/releases/file.zip?token=abc#download"),
+            "https://example.test/releases/file.zip",
+        );
+        assert_eq!(
+            batch_link_label("https://example.test/notes\u{2066}-2026"),
+            "https://example.test/notes�-2026"
+        );
+        assert_eq!(
+            batch_link_label("https://example.test/path@name"),
+            "https://example.test/path@name",
+        );
+    }
+
+    #[test]
+    fn batch_editor_preserves_the_confirmation_footer_in_a_compact_dialog() {
+        use iced::{
+            Font, Renderer, Size,
+            advanced::{Layout, layout, renderer::Headless, widget::Tree},
+            futures::FutureExt,
+        };
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        let mut draft = Draft::default();
+        draft.url =
+            "https://example.test/alpha.zip\nnot a link\nhttps://example.test/alpha.zip".into();
+        draft.schedule_available = true;
+        draft.enable_batch();
+        let counts = draft.batch_summary();
+        assert_eq!((counts.valid, counts.invalid, counts.duplicates), (1, 1, 1));
+        let prefs = Preferences::default();
+        let size = Size::new(330.0, 220.0);
+        let mut element = add_form(
+            &draft,
+            &prefs,
+            None,
+            Language::Spanish,
+            *radiance_desktop::theme::Appearance::Dark.colors(),
+            true,
+            size.height,
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let geometry = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        let modal = Layout::new(&geometry);
+        let panel = modal.children().next().unwrap();
+        let bounded = panel.children().next().unwrap();
+        let column = bounded.children().next().unwrap();
+        let footer = column.children().nth(1).unwrap().bounds();
+        assert!(
+            footer.height >= 25.0 && footer.y + footer.height <= size.height,
+            "{footer:?}"
+        );
+
+        let desktop = Size::new(1120.0, 900.0);
+        let mut element = add_form(
+            &draft,
+            &prefs,
+            None,
+            Language::Spanish,
+            *radiance_desktop::theme::Appearance::Dark.colors(),
+            false,
+            desktop.height,
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let geometry = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, desktop),
+        );
+        let modal = Layout::new(&geometry);
+        let height = modal.children().next().unwrap().bounds().height;
+        assert!(height > 250.0 && height < 540.0, "{height}");
     }
 
     #[test]

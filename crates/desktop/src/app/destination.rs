@@ -45,7 +45,7 @@ impl Draft {
         preferences: &Preferences,
         fallback: Option<Category>,
     ) -> DraftPreview<'_> {
-        let name = crate::profile::sources::source_name(self.url.trim());
+        let name = crate::profile::sources::source_name(self.preview_url());
         let destination = name.as_ref().and_then(|_| {
             let path = absolute_destination(&self.destination)?;
             let is_dir = self.destination_probe.as_ref().and_then(|probe| {
@@ -88,7 +88,8 @@ impl App {
         let Some(draft) = &mut self.draft else {
             return Task::none();
         };
-        let Some(path) = absolute_destination(&draft.destination).filter(|_| draft.valid_url())
+        let Some(path) = absolute_destination(&draft.destination)
+            .filter(|_| crate::profile::sources::valid_url(draft.preview_url()))
         else {
             return Task::none();
         };
@@ -137,6 +138,7 @@ impl App {
     pub(super) fn open_picker(&mut self, purpose: Purpose) -> Task<Message> {
         if let Some(draft) = &mut self.draft {
             draft.clipboard_request = None;
+            draft.cancel_batch_paste();
         }
         let home = std::env::home_dir()
             .filter(|path| path.is_absolute())
@@ -224,7 +226,7 @@ impl App {
             }
             Purpose::Destination | Purpose::Save { .. } => {
                 if let Some(draft) = &mut self.draft {
-                    draft.configured_destination = false;
+                    draft.configured_destination = draft.requires_queue_folder();
                     draft.destination = path;
                     draft.destination_user_set = true;
                     self.remember_destination(&folder, true, None);
@@ -300,7 +302,7 @@ pub(super) fn refresh_draft_folder(
 ) {
     if !draft.destination_user_set {
         let inferred = draft.category.or_else(|| {
-            radiance_http::suggested_filename(draft.url.trim())
+            radiance_http::suggested_filename(draft.preview_url())
                 .ok()
                 .map(|name| preferences.classify(Path::new(&name)))
         });

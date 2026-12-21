@@ -7,6 +7,19 @@ impl App {
         attempt: AttemptId,
         request: Request,
     ) -> Task<Message> {
+        let host = match &request {
+            Request::New { url, .. }
+            | Request::Replace { url, .. }
+            | Request::Restart { url, .. } => radiance_http::server_key(url),
+            Request::Resume(_) => self
+                .source_for(id)
+                .as_deref()
+                .and_then(radiance_http::server_key),
+        };
+        if let Some(host) = host {
+            self.transfer_hosts.insert(id, host);
+        }
+        self.faulted_workers.remove(&id);
         let (send, receive) = mpsc::unbounded();
         let engine = self.engine;
         let limit = self
@@ -22,11 +35,14 @@ impl App {
                 .unwrap_or_default(),
         };
         let stop: Arc<AtomicBool> = Arc::default();
-        self.requested_stop = None;
-        self.resuming_attempt =
-            matches!(&request, Request::Resume(_) | Request::Replace { .. }).then_some(id);
-        self.retry_at = None;
-        self.retry_request = Some((id, request.clone()));
+        self.requested_stop.remove(&id);
+        if matches!(&request, Request::Resume(_) | Request::Replace { .. }) {
+            self.resuming_attempt.insert(id);
+        } else {
+            self.resuming_attempt.remove(&id);
+        }
+        self.retry_at.remove(&id);
+        self.retry_request.insert(id, request.clone());
         let history = self
             .entries
             .iter_mut()
@@ -51,14 +67,13 @@ impl App {
             | Request::Replace { url, .. } => Some(url.trim().to_owned()),
             Request::Resume(_) => self
                 .pending_source
-                .as_ref()
-                .filter(|pending| pending.id == id)
+                .get(&id)
                 .map(|pending| pending.draft.url.trim().to_owned()),
         };
         let fresh = matches!(&request, Request::New { .. });
         let awaiting_source = self.awaiting_source(id);
         let profile = self.profile.clone();
-        self.worker = Some((id, stop.clone()));
+        self.worker.insert(id, stop.clone());
         let _worker = std::thread::Builder::new()
             .name("radiance-download".into())
             .spawn(move || {

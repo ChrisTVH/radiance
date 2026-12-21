@@ -30,7 +30,7 @@ impl App {
             let id = entry.transfer.id();
             match entry.transfer.state() {
                 State::WaitingToRetry => {
-                    let (_, when) = self.retry_at.filter(|(active, _)| *active == id)?;
+                    let when = *self.retry_at.get(&id)?;
                     retry_boundary(when, now)
                 }
                 State::Downloading

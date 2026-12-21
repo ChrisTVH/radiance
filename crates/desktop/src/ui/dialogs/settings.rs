@@ -7,7 +7,9 @@ use crate::{
     graphics::{Backend, TextSize},
     profile::formats::Category,
     profile::formats::built_in_extensions,
-    profile::preferences::{MAX_QUOTA_HOURS, MAX_QUOTA_MB, MAX_SPEED_LIMIT_KBPS, Preferences},
+    profile::preferences::{
+        MAX_ACTIVE_DOWNLOADS, MAX_QUOTA_HOURS, MAX_QUOTA_MB, MAX_SPEED_LIMIT_KBPS, Preferences,
+    },
     runtime::notifications::NotificationKind,
     ui::components::hatched_rule,
     ui::views::{HEADING, control_style, flat_panel, flat_scrollbar},
@@ -26,6 +28,13 @@ use radiance_desktop::{
     i18n::{ByteUnits, Catalog, Language},
     theme::{Appearance, Colors},
 };
+
+#[derive(Clone, Copy)]
+pub enum Concurrency {
+    Global,
+    Host,
+    Queue,
+}
 
 #[derive(Clone)]
 pub struct Editor {
@@ -852,9 +861,46 @@ fn connection<'a>(
         quota = quota.push(invalid(catalog.connection_quota_invalid));
     }
 
+    let spanish = std::ptr::eq(catalog, Language::Spanish.catalog());
+    let caption = |en, es| if spanish { es } else { en };
+    let concurrency = |label: &'static str, limit, value: u8| {
+        let update = |value| Message::SettingsConcurrency(limit, value);
+        column![
+            text(label).size(14),
+            row![
+                step_button("−", (value > 1).then(|| update(value - 1)), colors),
+                text(value.to_string())
+                    .size(15)
+                    .width(26)
+                    .align_x(Alignment::Center),
+                step_button(
+                    "+",
+                    (value < MAX_ACTIVE_DOWNLOADS).then(|| update(value + 1)),
+                    colors
+                ),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(3)
+    };
     column![
-        heading(catalog.max_connections),
-        info(catalog.max_connections_hint),
+        heading(caption("Files at a time", "Archivos a la vez")),
+        info(caption(
+            "The queue cannot exceed the total or per-server limit. The server is taken from the original link.",
+            "La cola no puede superar el límite total ni el del mismo servidor, que se determina por el enlace original.",
+        )),
+        row![
+            concurrency(caption("Total", "En total"), Concurrency::Global, editor.values.max_active_downloads),
+            concurrency(caption("Same server", "Mismo servidor"), Concurrency::Host, editor.values.max_active_per_host),
+            concurrency(caption("From queue", "Desde la cola"), Concurrency::Queue, editor.values.max_active_queued),
+        ].spacing(18).wrap(),
+        hatched_rule(colors),
+        heading(caption("Connections per file", "Conexiones por archivo")),
+        info(caption(
+            "A single file can use several connections. Changes apply to new transfers.",
+            "Un mismo archivo puede usar varias conexiones. Los cambios se aplican a las transferencias nuevas.",
+        )),
         limits.wrap(),
         hatched_rule(colors),
         speed,

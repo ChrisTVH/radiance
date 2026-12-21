@@ -300,10 +300,11 @@ fn background_transfer_notices_match_terminal_events_and_actual_restarts() {
                         reason: Failure::SourceUnavailable,
                     }),
                 ));
+                // The other failure notifies without replacing the open prompt.
                 assert!(
                     app.replacement
                         .as_ref()
-                        .is_some_and(|prompt| prompt.id == id)
+                        .is_some_and(|prompt| prompt.id == DownloadId(90))
                 );
             }
         }
@@ -587,7 +588,7 @@ fn quota_warning_does_not_stop_and_reaching_it_keeps_the_checkpoint() {
         Some(Diagnostic::QuotaReached)
     );
     assert_eq!(app.entries[0].telemetry.checkpoint, Some(45));
-    assert!(app.retry_at.is_none() && app.retry_request.is_none());
+    assert!(app.retry_at.is_empty() && app.retry_request.is_empty());
     assert!(app.can_resume());
 
     let _ = app.update(Message::Transfer(id, attempt, Notice::QuotaWarning));
@@ -618,7 +619,7 @@ fn cancelling_an_active_worker_waits_for_its_acknowledgement() {
     app.entries.push(test_entry(transfer, None));
     app.selected = Some(id);
     let stop = Arc::new(AtomicBool::new(false));
-    app.worker = Some((id, stop.clone()));
+    app.worker.insert(id, stop.clone());
 
     assert!(app.can_delete());
     let _ = app.request_stop(PauseReason::Cancelled);
@@ -751,7 +752,7 @@ fn initial_and_unverified_link_failures_use_the_same_bounded_budget() {
         transfer.command(Command::Start, now).unwrap();
         if replacement {
             app.recoverable.insert(id);
-            app.replacement_attempt = Some((id, url.into()));
+            app.replacement_attempt.insert(id, url.into());
         }
         let request = if replacement {
             Request::Replace {
@@ -765,7 +766,7 @@ fn initial_and_unverified_link_failures_use_the_same_bounded_budget() {
                 journal: None,
             }
         };
-        app.retry_request = Some((id, request));
+        app.retry_request.insert(id, request);
         app.entries.push(test_entry(transfer, Some(path)));
         app.selected = Some(id);
         for n in 1..=MAX_AUTO_RETRIES {
@@ -818,9 +819,9 @@ fn a_failed_replacement_keeps_progress_and_asks_before_restarting() {
         )
         .unwrap();
     app.entries.push(test_entry(transfer, None));
-    app.resuming_attempt = Some(id);
+    app.resuming_attempt.insert(id);
     let candidate = "http://example.test/new";
-    app.replacement_attempt = Some((id, candidate.into()));
+    app.replacement_attempt.insert(id, candidate.into());
     let _ = app.update(Message::Transfer(
         id,
         attempt,
@@ -976,7 +977,7 @@ fn paused_history_click_reopens_the_durable_progress_without_starting_work() {
         assert_eq!(entry.telemetry.checkpoint, Some(4));
         assert!(entry.telemetry.display_lanes().iter().all(Option::is_none));
         assert!(app.can_resume());
-        assert!(!app.active() && app.worker.is_none());
+        assert!(!app.active() && app.worker.is_empty());
         let _ = app.update(Message::CloseAdd);
         let _ = app.update(Message::Select(id));
         assert!(app.selected.is_none() && app.progress_entry().is_none());
@@ -1665,11 +1666,14 @@ fn missing_http_source_stays_out_of_history_and_returns_to_add() {
     app.entries.push(test_entry(transfer, Some(target.clone())));
     app.selected = Some(id);
     app.showing_progress = Some(id);
-    app.pending_source = Some(PendingSource {
+    app.pending_source.insert(
         id,
-        draft,
-        remember_folder: true,
-    });
+        PendingSource {
+            id,
+            draft,
+            remember_folder: true,
+        },
+    );
     assert!(app.history_order().is_empty());
 
     Engine::Real.run(
@@ -1719,11 +1723,14 @@ fn an_accepted_empty_file_enters_history_even_without_progress_bytes() {
     transfer.command(Command::Start, SystemTime::now()).unwrap();
     let attempt = transfer.active_attempt().unwrap();
     app.entries.push(test_entry(transfer, None));
-    app.pending_source = Some(PendingSource {
+    app.pending_source.insert(
         id,
-        draft: Draft::default(),
-        remember_folder: true,
-    });
+        PendingSource {
+            id,
+            draft: Draft::default(),
+            remember_folder: true,
+        },
+    );
     assert!(app.history_order().is_empty());
 
     let _ = app.on_transfer(
@@ -1755,11 +1762,14 @@ fn headers_followed_by_an_empty_truncated_body_do_not_create_history() {
     transfer.command(Command::Start, SystemTime::now()).unwrap();
     let attempt = transfer.active_attempt().unwrap();
     app.entries.push(test_entry(transfer, None));
-    app.pending_source = Some(PendingSource {
+    app.pending_source.insert(
         id,
-        draft: Draft::default(),
-        remember_folder: true,
-    });
+        PendingSource {
+            id,
+            draft: Draft::default(),
+            remember_folder: true,
+        },
+    );
     app.showing_progress = Some(id);
     let _ = app.on_transfer(id, attempt, Notice::Recoverable);
     let _ = app.on_transfer(
@@ -1862,11 +1872,14 @@ fn started_notice_only_fires_once_when_a_new_transfer_receives_data() {
     transfer.command(Command::Start, SystemTime::now()).unwrap();
     let attempt = transfer.active_attempt().unwrap();
     app.entries.push(test_entry(transfer, None));
-    app.pending_source = Some(PendingSource {
+    app.pending_source.insert(
         id,
-        draft: Draft::default(),
-        remember_folder: false,
-    });
+        PendingSource {
+            id,
+            draft: Draft::default(),
+            remember_folder: false,
+        },
+    );
 
     for notice in [
         Notice::Recoverable,
@@ -1895,4 +1908,172 @@ fn started_notice_only_fires_once_when_a_new_transfer_receives_data() {
     assert_eq!(app.notifications.observed, [Kind::Started]);
     let _ = app.on_transfer(id, attempt, Notice::Event(Event::Published(attempt)));
     assert_eq!(app.notifications.observed, [Kind::Started, Kind::Completed]);
+}
+
+#[test]
+fn independent_transfers_count_servers_and_ignore_stale_stop_notices() {
+    let mut app = App::with_profile(Engine::Real, None);
+    app.preferences.max_active_downloads = 2;
+    app.preferences.max_active_per_host = 1;
+    let first = DownloadId(600);
+    let second = DownloadId(601);
+    let a = Arc::new(AtomicBool::new(false));
+    let b = Arc::new(AtomicBool::new(false));
+    for (id, url, stop) in [
+        (first, "https://EXAMPLE.test:8443/first.zip", a.clone()),
+        (second, "https://elsewhere.test/second.zip", b.clone()),
+    ] {
+        if id == second {
+            assert!(!app.has_transfer_slot("http://example.test./different.zip"));
+            assert!(app.has_transfer_slot(url));
+        }
+        let mut transfer = Download::new(id);
+        transfer.command(Command::Start, SystemTime::now()).unwrap();
+        app.entries.push(test_entry(transfer, None));
+        app.remember_source(id, url);
+        app.worker.insert(id, stop);
+    }
+    assert!(!app.has_transfer_slot("https://another.test/third.zip"));
+    let first_attempt = app.entries[0].transfer.active_attempt().unwrap();
+    let second_attempt = app.entries[1].transfer.active_attempt().unwrap();
+    app.selected = Some(first);
+    let _ = app.request_stop(PauseReason::User);
+    assert!(a.load(Ordering::Relaxed));
+    assert!(!b.load(Ordering::Relaxed));
+    let mut later = Download::new(first);
+    later.command(Command::Start, SystemTime::now()).unwrap();
+    later.command(Command::Pause, SystemTime::now()).unwrap();
+    later.command(Command::Resume, SystemTime::now()).unwrap();
+    let _ = app.on_transfer(first, later.active_attempt().unwrap(), Notice::Paused);
+    assert_eq!(app.requested_stop.get(&first), Some(&PauseReason::User));
+    assert!(!app.requested_stop.contains_key(&second));
+    let _ = app.on_transfer(first, first_attempt, Notice::Paused);
+    assert!(!app.worker.contains_key(&first));
+    assert!(app.worker.contains_key(&second));
+    assert!(app.has_transfer_slot("https://example.test/first.zip"));
+
+    let _ = app.request_shutdown();
+    assert!(b.load(Ordering::Relaxed));
+    assert_eq!(
+        app.requested_stop.get(&second),
+        Some(&PauseReason::Shutdown)
+    );
+    assert!(!app.has_transfer_slot("https://another.test/third.zip"));
+    let _ = app.on_transfer(second, second_attempt, Notice::Paused);
+    assert_eq!(
+        app.entries[0].transfer.state(),
+        State::Paused(PauseReason::User)
+    );
+    assert_eq!(
+        app.entries[1].transfer.state(),
+        State::Paused(PauseReason::Shutdown)
+    );
+    assert!(!app.active());
+}
+
+#[test]
+fn invalid_durable_offset_keeps_worker_slot_until_acknowledged() {
+    let mut app = App::with_profile(Engine::Real, None);
+    let id = DownloadId(607);
+    let mut transfer = Download::new(id);
+    transfer.command(Command::Start, SystemTime::now()).unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    app.entries.push(test_entry(transfer, None));
+    let stop = Arc::new(AtomicBool::new(false));
+    app.worker.insert(id, stop.clone());
+    app.schedule_running.insert(id);
+    let _ = app.on_transfer(
+        id,
+        attempt,
+        Notice::DurableOffset {
+            received: 5,
+            total: 4,
+        },
+    );
+    assert!(app.active() && app.worker.contains_key(&id));
+    assert!(app.schedule_running.contains(&id));
+    assert!(stop.load(Ordering::Relaxed));
+    let _ = app.on_transfer(id, attempt, Notice::Paused);
+    assert!(!app.active() && !app.worker.contains_key(&id));
+    assert!(!app.schedule_running.contains(&id));
+    assert_eq!(
+        app.entries[0].transfer.state(),
+        State::Failed(Failure::InvalidResponse)
+    );
+}
+
+#[test]
+fn invalid_initial_progress_keeps_a_queue_slot_without_admitting_the_row() {
+    let mut app = App::with_profile(Engine::Real, None);
+    app.notification_focus(false);
+    app.preferences.max_active_downloads = 1;
+    let id = DownloadId(608);
+    let mut transfer = Download::new(id);
+    transfer.command(Command::Start, SystemTime::now()).unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    app.entries.push(test_entry(transfer, None));
+    app.pending_source.insert(
+        id,
+        PendingSource {
+            id,
+            draft: Draft::default(),
+            remember_folder: false,
+        },
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    app.worker.insert(id, stop.clone());
+    app.schedule_running.insert(id);
+    let _ = app.update(Message::Transfer(
+        id,
+        attempt,
+        Notice::Event(Event::Progress {
+            attempt,
+            received: 5,
+            total: Some(4),
+        }),
+    ));
+    assert!(stop.load(Ordering::Relaxed));
+    assert!(app.history_order().is_empty());
+    assert!(!app.has_transfer_slot("https://example.test/next"));
+    let _ = app.update(Message::Transfer(id, attempt, Notice::Paused));
+    assert!(app.has_transfer_slot("https://example.test/next"));
+    assert!(app.entries.is_empty() && app.notifications.observed.is_empty());
+}
+
+#[test]
+fn queued_network_failure_before_first_byte_notifies_only_once_without_history() {
+    let mut app = App::with_profile(Engine::Real, None);
+    app.notification_focus(false);
+    let id = DownloadId(609);
+    let mut transfer = Download::new(id);
+    transfer.command(Command::Start, SystemTime::now()).unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    app.entries.push(test_entry(transfer, None));
+    app.pending_source.insert(
+        id,
+        PendingSource {
+            id,
+            draft: Draft::default(),
+            remember_folder: false,
+        },
+    );
+    app.schedule_running.insert(id);
+    let _ = app.update(Message::Transfer(
+        id,
+        attempt,
+        Notice::Diagnostic(Diagnostic::Timeout),
+    ));
+    app.retries.insert(id, MAX_AUTO_RETRIES);
+    for _ in 0..2 {
+        let _ = app.update(Message::Transfer(
+            id,
+            attempt,
+            Notice::Event(Event::Interrupted(attempt)),
+        ));
+    }
+    assert!(app.history_order().is_empty());
+    assert_eq!(
+        app.notifications.observed,
+        [crate::runtime::notifications::NotificationKind::NetworkFailed]
+    );
 }

@@ -94,8 +94,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
             base,
             opaque(dialogs::schedule::queue(
                 &app.schedule_queue,
-                app.schedule_running.map(|id| id.0),
+                &app.schedule_running,
                 &app.schedule_labels,
+                |job| app.scheduled_name(job),
                 app.schedule_write_error,
                 app.language,
                 colors,
@@ -233,7 +234,7 @@ fn download_toolbar<'a>(
     let mut actions = toolbar_actions(app, catalog, colors, false);
     actions.push(
         action(catalog.add_url, colors, true)
-            .on_press_maybe((!app.active() && !app.has_modal()).then_some(Message::ShowAdd))
+            .on_press_maybe((!app.has_modal()).then_some(Message::ShowAdd))
             .into(),
     );
     if compact {
@@ -289,9 +290,9 @@ fn download_layout<'a>(
     } else {
         action(
             if app.language == Language::Spanish {
-                "Programadas"
+                "Cola"
             } else {
-                "Scheduled"
+                "Queue"
             },
             colors,
             false,
@@ -383,7 +384,7 @@ fn narrow_toolbar(
             .style(move |_| container::Style::default().color(color(colors.muted))),
         action(catalog.add_url, colors, false)
             .padding([3, 7])
-            .on_press_maybe((!app.active() && !app.has_modal()).then_some(Message::ShowAdd)),
+            .on_press_maybe((!app.has_modal()).then_some(Message::ShowAdd)),
     ]
     .align_y(Alignment::Center)
     .spacing(6);

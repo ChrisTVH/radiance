@@ -1,6 +1,9 @@
 use super::{flat_input, marquee::ellipsized_label};
 use crate::{
-    app::{Message, schedule_time::ScheduleForm},
+    app::{
+        Message,
+        schedule_time::{Recurrence, ScheduleForm},
+    },
     color,
     ui::views::control_style,
 };
@@ -15,6 +18,14 @@ fn tr(language: Language, en: &'static str, es: &'static str) -> &'static str {
         es
     } else {
         en
+    }
+}
+
+fn recurrence_label(recurrence: Recurrence, language: Language) -> &'static str {
+    match recurrence {
+        Recurrence::Once => tr(language, "Once", "Una vez"),
+        Recurrence::Daily => tr(language, "Daily", "Cada día"),
+        Recurrence::Weekly => tr(language, "Weekly", "Cada semana"),
     }
 }
 
@@ -133,9 +144,22 @@ pub(super) fn controls<'a>(
         }
     }
 
+    let recurrence = [Recurrence::Once, Recurrence::Daily, Recurrence::Weekly]
+        .into_iter()
+        .fold(row![].spacing(4), |row, option| {
+            let selected = option == form.recurrence();
+            row.push(
+                button(text(recurrence_label(option, language)).size(13))
+                    .padding([4, 6])
+                    .style(move |_, status| control_style(colors, status, selected))
+                    .on_press(Message::ScheduleRecurrence(option)),
+            )
+        });
+
     column![
         calendar,
         container(clock.wrap().align_x(Alignment::Center)).center_x(Length::Fill),
+        container(recurrence.wrap().align_x(Alignment::Center)).center_x(Length::Fill),
         text(summary(form, language))
             .size(13)
             .width(Length::Fill)
@@ -189,9 +213,13 @@ pub(super) fn selected<'a>(
     colors: Colors,
 ) -> Element<'a, Message> {
     row![
-        text(summary(form, language))
-            .size(13)
-            .color(color(colors.muted)),
+        text(format!(
+            "{} · {}",
+            summary(form, language),
+            recurrence_label(form.recurrence(), language)
+        ))
+        .size(13)
+        .color(color(colors.muted)),
         super::dialog_button(tr(language, "Change", "Cambiar"), colors)
             .on_press(Message::EditScheduleTime),
     ]
@@ -264,10 +292,11 @@ pub(crate) fn queue_name(job: &crate::profile::scheduled::Scheduled, language: L
     }
     job.name_probe
         .as_ref()
-        .and_then(|name| name.as_deref())
+        .and_then(|name| name.clone())
+        .or_else(|| radiance_http::suggested_filename(&job.url).ok())
         .map_or_else(
             || tr(language, "File name pending", "Nombre pendiente").to_owned(),
-            |name| crate::ui::picker::display(OsStr::new(name)),
+            |name| crate::ui::picker::display(OsStr::new(&name)),
         )
 }
 
@@ -287,18 +316,42 @@ const QUEUE_CLOSE: (&str, &str) = ("Close", "Cerrar");
 
 pub(crate) fn queue<'a>(
     jobs: &'a [crate::profile::scheduled::Scheduled],
-    running: Option<u64>,
-    labels: &std::collections::HashMap<u64, String>,
+    running: &'a std::collections::HashSet<radiance_core::download::DownloadId>,
+    labels: &'a std::collections::HashMap<u64, String>,
+    name: impl Fn(&crate::profile::scheduled::Scheduled) -> String + 'a,
     write_error: bool,
     language: Language,
     colors: Colors,
 ) -> Element<'a, Message> {
-    use super::{dialog_actions, dialog_button, modal_with_footer};
+    iced::widget::responsive(move |viewport| {
+        queue_content(
+            jobs,
+            running,
+            labels,
+            &name,
+            write_error,
+            (language, colors),
+            viewport.height,
+        )
+    })
+    .into()
+}
+
+fn queue_content<'a>(
+    jobs: &'a [crate::profile::scheduled::Scheduled],
+    running: &std::collections::HashSet<radiance_core::download::DownloadId>,
+    labels: &std::collections::HashMap<u64, String>,
+    name: impl Fn(&crate::profile::scheduled::Scheduled) -> String,
+    write_error: bool,
+    (language, colors): (Language, Colors),
+    viewport_height: f32,
+) -> Element<'a, Message> {
+    use super::{ACTION_HEIGHT, dialog_actions, dialog_button, flat_scrollbar, modal_panel};
     use crate::ui::{components::hatched_rule, views::HEADING};
     let mut content = column![
         text(format!(
             "{} ({})",
-            tr(language, "Scheduled downloads", "Descargas programadas"),
+            tr(language, "Download queue", "Cola de descargas"),
             jobs.len()
         ))
         .font(HEADING)
@@ -322,8 +375,8 @@ pub(crate) fn queue<'a>(
         content = content.push(
             text(tr(
                 language,
-                "No scheduled downloads.",
-                "No hay descargas programadas.",
+                "The download queue is empty.",
+                "La cola de descargas está vacía.",
             ))
             .size(15),
         );
@@ -332,7 +385,7 @@ pub(crate) fn queue<'a>(
         if index > 0 {
             content = content.push(hatched_rule(colors));
         }
-        let active = running == Some(job.id);
+        let active = running.contains(&radiance_core::download::DownloadId(job.id));
         let target = crate::ui::picker::display(std::ffi::OsStr::new(&job.destination));
         let when = labels.get(&job.id).cloned().unwrap_or_else(|| {
             i64::try_from(job.when)
@@ -348,19 +401,26 @@ pub(crate) fn queue<'a>(
         } else if job.launched {
             tr(language, "Needs attention", "Requiere atención")
         } else {
-            tr(language, "Pending", "Pendiente")
+            tr(language, "Queued", "En cola")
+        };
+        let details = if job.when == 0 {
+            status.to_owned()
+        } else {
+            format!(
+                "{} · {} · {status}",
+                queue_deadline(&when, language),
+                recurrence_label(job.recurrence, language)
+            )
         };
         let mut item = column![
-            ellipsized_label(queue_name(job, language), 16.0, 23.0, None),
+            ellipsized_label(name(job), 16.0, 23.0, None),
             ellipsized_label(
                 format!("{}: {target}", tr(language, "Destination", "Destino")),
                 13.0,
                 19.0,
                 Some(color(colors.muted)),
             ),
-            text(format!("{} · {status}", queue_deadline(&when, language)))
-                .size(13)
-                .color(color(colors.muted)),
+            text(details).size(13).color(color(colors.muted)),
         ]
         .spacing(3);
         if !active {
@@ -379,15 +439,26 @@ pub(crate) fn queue<'a>(
         }
         content = content.push(item);
     }
-    modal_with_footer(
-        content.into(),
-        container(
-            dialog_button(tr(language, QUEUE_CLOSE.0, QUEUE_CLOSE.1), colors)
-                .on_press(Message::CloseScheduled),
-        )
-        .align_x(Alignment::End)
-        .width(Length::Fill)
-        .into(),
+    const FOOTER_GAP: f32 = 8.0;
+    // Match modal_panel's inner padding (22) and outer inset (16). A capped
+    // Shrink scrollable keeps short queues compact without stealing space from
+    // the close action when the body actually needs to scroll.
+    const FRAME_HEIGHT: f32 = 2.0 * (22.0 + 16.0);
+    let available = (viewport_height - FRAME_HEIGHT - ACTION_HEIGHT - FOOTER_GAP).max(0.0);
+    let body = container(
+        iced::widget::scrollable(content)
+            .width(Length::Fill)
+            .style(flat_scrollbar(colors)),
+    )
+    .max_height(available.min(500.0));
+    let footer = container(
+        dialog_button(tr(language, QUEUE_CLOSE.0, QUEUE_CLOSE.1), colors)
+            .on_press(Message::CloseScheduled),
+    )
+    .align_x(Alignment::End)
+    .width(Length::Fill);
+    modal_panel(
+        column![body, footer].spacing(FOOTER_GAP).into(),
         colors,
         570,
     )
@@ -404,11 +475,90 @@ mod tests {
     use radiance_desktop::theme::Appearance;
 
     #[test]
+    fn queue_shrinks_for_two_items_and_keeps_close_reachable_in_a_small_window() {
+        use crate::profile::scheduled::Scheduled;
+        use iced::{
+            Event, Point, Rectangle,
+            advanced::{Layout, Shell, clipboard, mouse},
+        };
+
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        let jobs = (0..12)
+            .map(|id| Scheduled {
+                id,
+                when: 0,
+                recurrence: Recurrence::Once,
+                url: "https://example.test/test.zip".into(),
+                destination: "/downloads".into(),
+                description: String::new(),
+                category: None,
+                configured_destination: true,
+                launched: false,
+                name_probe: None,
+            })
+            .collect::<Vec<_>>();
+        let running = std::collections::HashSet::new();
+        let labels = std::collections::HashMap::new();
+        for (count, size) in [(2, Size::new(1120.0, 900.0)), (12, Size::new(330.0, 220.0))] {
+            let mut element = queue(
+                &jobs[..count],
+                &running,
+                &labels,
+                |_| "test.zip".to_owned(),
+                false,
+                Language::Spanish,
+                *Appearance::Dark.colors(),
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let widget = element.as_widget_mut();
+            let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let outer = Layout::new(&node).children().next().unwrap();
+            let panel = outer.children().next().unwrap();
+            let column = panel.children().next().unwrap();
+            let mut sections = column.children();
+            let body = sections.next().unwrap().bounds();
+            let footer = sections.next().unwrap();
+            let close = footer.children().next().unwrap().bounds();
+            assert!(
+                close.height >= 25.0 && close.y + close.height <= size.height,
+                "{close:?}"
+            );
+            assert!((close.y - (body.y + body.height) - 8.0).abs() < 0.1);
+            if count == 2 {
+                assert!(panel.bounds().height < 400.0, "{:?}", panel.bounds());
+            }
+            let mut messages = Vec::new();
+            let cursor = mouse::Cursor::Available(Point::new(close.x + 8.0, close.y + 8.0));
+            let viewport = Rectangle::with_size(size);
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                widget.update(
+                    &mut tree,
+                    &Event::Mouse(event),
+                    Layout::new(&node),
+                    cursor,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+            }
+            assert!(matches!(messages.as_slice(), [Message::CloseScheduled]));
+        }
+    }
+
+    #[test]
     fn scheduled_row_names_and_actions_are_unambiguous() {
         use crate::profile::scheduled::Scheduled;
         let mut item = Scheduled {
             id: 1,
             when: 5,
+            recurrence: Recurrence::Once,
             url: "https://example.test/manual.pdf?token=sensitive-fixture".into(),
             destination: "/downloads".into(),
             description: String::new(),
@@ -417,11 +567,11 @@ mod tests {
             launched: false,
             name_probe: None,
         };
-        assert_eq!(queue_name(&item, Language::Spanish), "Nombre pendiente");
-        item.name_probe = Some(None);
-        assert_eq!(queue_name(&item, Language::Spanish), "Nombre pendiente");
-        item.name_probe = Some(Some("manual.pdf".into()));
         assert_eq!(queue_name(&item, Language::Spanish), "manual.pdf");
+        item.name_probe = Some(None);
+        assert_eq!(queue_name(&item, Language::Spanish), "manual.pdf");
+        item.name_probe = Some(Some("server.pdf".into()));
+        assert_eq!(queue_name(&item, Language::Spanish), "server.pdf");
         item.configured_destination = false;
         item.destination = "/downloads/guide.pdf".into();
         assert_eq!(queue_name(&item, Language::English), "guide.pdf");

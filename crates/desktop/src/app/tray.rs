@@ -87,7 +87,7 @@ impl App {
                 }
             }
             Event::Available(true) => self.refresh_tray_icon(),
-            Event::Quit => return iced::exit(),
+            Event::Quit => return self.request_shutdown(),
             Event::Toggle if self.tray.window.is_some() => return self.minimize_to_tray(),
             Event::Activate | Event::Toggle => {
                 if let Some(id) = self.tray.window {
@@ -112,10 +112,10 @@ impl App {
                 return if self.tray_available() {
                     self.minimize_to_tray()
                 } else {
-                    iced::exit()
+                    self.request_shutdown()
                 };
             }
-            window::Event::Closed => return iced::exit(),
+            window::Event::Closed => return self.request_shutdown(),
             window::Event::Moved(position) => {
                 let scale = self.preferences.text_size.factor();
                 self.tray.position = Some(Point::new(position.x * scale, position.y * scale));

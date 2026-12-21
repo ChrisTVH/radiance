@@ -57,7 +57,8 @@ impl App {
 
     pub(crate) fn can_redownload_completed(&self, entry: &Entry) -> bool {
         self.is_missing_completed(entry)
-            && !self.active()
+            && !self.shutdown_requested
+            && (!self.active() || self.schedule_owner.is_some())
             && !self.source_action_pending()
             && self.delete_prompt.is_none()
             && self.replacement.is_none()
@@ -195,6 +196,10 @@ impl App {
                     // A fresh transfer gets a new history ID and no partial or
                     // checkpoint from the old successful download. Publication
                     // retains the normal no-overwrite guarantee.
+                    if !self.has_transfer_slot(&draft.url) || self.has_waiting_downloads() {
+                        self.draft = Some(draft);
+                        return self.queue_draft();
+                    }
                     let task = self.start_with_destination(
                         Draft {
                             destination_user_set: false,
@@ -266,6 +271,60 @@ mod tests {
         assert_eq!(draft.destination, target.to_str().unwrap());
         assert!(draft.url.is_empty());
         assert!(draft.clipboard_request.is_none());
+    }
+
+    #[test]
+    fn redownloading_a_missing_file_joins_the_queue_when_another_is_active() {
+        use radiance_desktop::resume::Profile;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let root = std::env::temp_dir().join(format!(
+            "radiance-redownload-queue-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile = Profile::open(&root).unwrap();
+        let (mut app, target) = missing_completed();
+        app.schedule_owner = Some(crate::profile::scheduled::acquire_owner(&profile).unwrap());
+        app.profile = Some(profile.clone());
+        app.preferences.max_active_downloads = 1;
+        let mut active = Download::new(DownloadId(42));
+        active
+            .command(radiance_core::download::Command::Start, SystemTime::now())
+            .unwrap();
+        let active_entry = Entry {
+            transfer: active,
+            name: "other".into(),
+            description: String::new(),
+            category: Category::Archive,
+            category_override: None,
+            path: None,
+            retained: None,
+            telemetry: Telemetry::default(),
+        };
+        app.entries.push(active_entry);
+        assert!(app.can_redownload_completed(&app.entries[0]));
+        app.source_actions.pending = Some((1, ID, Action::Download));
+        let url = "http://127.0.0.1:9/fixture.zip";
+        let _ = app.finish_source_action(
+            1,
+            Resolution::Download {
+                availability: Availability::Missing,
+                destination: super::super::resolve_destination(url, target.to_str().unwrap()),
+                url: Some(url.into()),
+                target: target.clone(),
+            },
+        );
+        let saved = crate::profile::scheduled::load(&profile).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].url, url);
+        assert_eq!(saved[0].destination, target.to_str().unwrap());
+        assert!(!saved[0].launched && !saved[0].configured_destination);
+        assert!(app.showing_scheduled && app.entries.len() == 2);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

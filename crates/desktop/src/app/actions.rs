@@ -26,13 +26,7 @@ impl App {
     }
 
     pub(super) fn offer_replacement_after_failure(&mut self, id: DownloadId) -> Task<Message> {
-        if self
-            .replacement_attempt
-            .as_ref()
-            .is_some_and(|(pending, _)| *pending == id)
-        {
-            self.replacement_attempt = None;
-        }
+        self.replacement_attempt.remove(&id);
         self.open_replacement(id)
     }
 
@@ -45,6 +39,19 @@ impl App {
                     .replacement
                     .as_ref()
                     .is_none_or(|prompt| prompt.id != id);
+            if self.shutdown_requested
+                || (self.has_modal()
+                    && self.showing_progress != Some(id)
+                    && self
+                        .replacement
+                        .as_ref()
+                        .is_none_or(|prompt| prompt.id != id))
+            {
+                if new_intervention && !self.shutdown_requested {
+                    self.notify_background(NotificationKind::ActionRequired);
+                }
+                return Task::none();
+            }
             self.selected = Some(id);
             self.selected_by_click = false;
             self.replacement = Some(ReplacementPrompt {
@@ -67,14 +74,16 @@ impl App {
     }
 
     pub(super) fn submit_replacement(&mut self) -> Task<Message> {
-        if self.active() {
-            return Task::none();
-        }
-        let Some(prompt) = &mut self.replacement else {
+        let Some(prompt) = &self.replacement else {
             return Task::none();
         };
         if !crate::profile::sources::valid_url(prompt.url.trim()) {
-            prompt.invalid = true;
+            if let Some(prompt) = &mut self.replacement {
+                prompt.invalid = true;
+            }
+            return Task::none();
+        }
+        if !self.has_transfer_slot(prompt.url.trim()) {
             return Task::none();
         }
         let (id, url, confirmed_restart) = (
@@ -91,7 +100,7 @@ impl App {
         if confirmed_restart {
             self.restart_from_zero(id, url)
         } else if self.recoverable.contains(&id) {
-            self.replacement_attempt = Some((id, url));
+            self.replacement_attempt.insert(id, url);
             self.resume(id)
         } else {
             self.confirm_restart_from_zero(id, url)
@@ -109,6 +118,16 @@ impl App {
         if self.engine != Engine::Real || entry.transfer.progress().received() == 0 {
             return self.restart_from_zero(id, url);
         }
+        if self.shutdown_requested
+            || (self.has_modal()
+                && self.showing_progress != Some(id)
+                && self
+                    .replacement
+                    .as_ref()
+                    .is_none_or(|prompt| prompt.id != id))
+        {
+            return Task::none();
+        }
         self.selected = Some(id);
         self.selected_by_click = false;
         self.replacement = Some(ReplacementPrompt {
@@ -123,6 +142,9 @@ impl App {
     }
 
     pub(super) fn restart_from_zero(&mut self, id: DownloadId, url: String) -> Task<Message> {
+        if !self.has_transfer_slot(&url) {
+            return Task::none();
+        }
         let Some(entry) = self
             .entries
             .iter_mut()
@@ -159,7 +181,7 @@ impl App {
         let request = if real {
             // Keep the old source, partial, and progress until the worker can get
             // a full response and safely replace the matching partial.
-            self.replacement_attempt = Some((id, url.clone()));
+            self.replacement_attempt.insert(id, url.clone());
             Request::Restart {
                 url,
                 path: path.clone(),
@@ -240,13 +262,7 @@ impl App {
         self.retries.remove(&id);
         self.sources.remove(&id);
         self.original_sources.remove(&id);
-        if self
-            .replacement_attempt
-            .as_ref()
-            .is_some_and(|(pending, _)| *pending == id)
-        {
-            self.replacement_attempt = None;
-        }
+        self.replacement_attempt.remove(&id);
         Task::none()
     }
 }

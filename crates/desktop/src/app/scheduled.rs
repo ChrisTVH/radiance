@@ -1,5 +1,6 @@
 use super::*;
 use crate::profile::scheduled::{self, Scheduled};
+use schedule_time::Recurrence;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ScheduledIssue {
@@ -14,9 +15,23 @@ pub(super) fn now_seconds() -> u64 {
 }
 
 impl App {
+    pub(crate) fn scheduled_name(&self, job: &Scheduled) -> String {
+        if job.launched
+            && let Some(name) = self
+                .entries
+                .iter()
+                .find(|entry| entry.transfer.id() == DownloadId(job.id))
+                .and_then(|entry| entry.path.as_deref())
+                .and_then(Path::file_name)
+        {
+            return crate::ui::picker::display(name);
+        }
+        crate::ui::dialogs::schedule::queue_name(job, self.language)
+    }
+
     pub(crate) fn scheduled_category(&self, job: &Scheduled) -> Category {
         job.category.unwrap_or_else(|| {
-            let name = crate::ui::dialogs::schedule::queue_name(job, self.language);
+            let name = self.scheduled_name(job);
             self.preferences.classify(Path::new(&name))
         })
     }
@@ -39,26 +54,33 @@ impl App {
                         .category
                         .is_none_or(|category| category == self.scheduled_category(job))
                     && (query.is_empty()
-                        || crate::ui::dialogs::schedule::queue_name(job, self.language)
-                            .to_lowercase()
-                            .contains(&query)
+                        || self.scheduled_name(job).to_lowercase().contains(&query)
                         || job.description.to_lowercase().contains(&query))
             })
             .collect()
     }
 
+    fn needs_schedule_name_probe(&self, job: &Scheduled) -> bool {
+        job.configured_destination
+            && !job.launched
+            && job.name_probe.is_none()
+            && !self.schedule_name_attempted.contains(&job.id)
+    }
+
     pub(super) fn probe_next_schedule_name(&mut self) -> Task<Message> {
-        if self.schedule_owner.is_none() || self.schedule_name_in_flight.is_some() {
+        if self.shutdown_requested
+            || self.schedule_owner.is_none()
+            || self.schedule_name_in_flight.is_some()
+        {
             return Task::none();
         }
-        let soon = now_seconds().saturating_add(4);
-        let Some(job) = self.schedule_queue.iter().find(|job| {
-            job.configured_destination
-                && !job.launched
-                && job.name_probe.is_none()
-                && job.when > soon
-                && !self.schedule_name_attempted.contains(&job.id)
-        }) else {
+        let now = now_seconds();
+        let Some(job) = self
+            .schedule_queue
+            .iter()
+            .filter(|job| self.needs_schedule_name_probe(job))
+            .min_by_key(|job| (if job.when == 0 { now } else { job.when }, job.id))
+        else {
             return Task::none();
         };
         let id = job.id;
@@ -105,7 +127,10 @@ impl App {
                 self.schedule_name_attempted.remove(&id);
             }
         }
-        self.probe_next_schedule_name()
+        Task::batch([
+            self.run_scheduled_due_at(now_seconds()),
+            self.probe_next_schedule_name(),
+        ])
     }
 
     pub(super) fn open_scheduled(&mut self) -> Task<Message> {
@@ -117,12 +142,13 @@ impl App {
         ])
     }
 
-    fn refresh_schedule_labels(&mut self) -> Task<Message> {
+    pub(super) fn refresh_schedule_labels(&mut self) -> Task<Message> {
         self.schedule_label_generation = self.schedule_label_generation.wrapping_add(1);
         let generation = self.schedule_label_generation;
         let times = self
             .schedule_queue
             .iter()
+            .filter(|job| job.when != 0)
             .map(|job| (job.id, job.when))
             .collect();
         let format = self.preferences.clock_format;
@@ -161,6 +187,7 @@ impl App {
             return Task::none();
         };
         draft.clipboard_request = None;
+        draft.cancel_batch_paste();
         let format = self.preferences.clock_format;
         self.schedule_editor = Some(if let Some(mut form) = draft.schedule.clone() {
             form.reformat(format);
@@ -206,8 +233,13 @@ impl App {
     pub(super) fn close_schedule_editor(&mut self) -> Task<Message> {
         self.schedule_editor = None;
         self.schedule_editor_invalid = false;
-        if self.draft.is_some() {
-            iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD)
+        if let Some(draft) = &self.draft {
+            let field = if draft.batch.is_some() {
+                crate::ui::dialogs::BATCH_LINK_FIELD
+            } else {
+                crate::ui::dialogs::URL_FIELD
+            };
+            iced::widget::operation::focus(field)
         } else {
             Task::none()
         }
@@ -217,41 +249,92 @@ impl App {
         let Some(draft) = &self.draft else {
             return Task::none();
         };
-        if !draft.schedule_available || !draft.valid_description() || !draft.valid_url() {
-            return Task::none();
+        if let Some(form) = &draft.schedule {
+            let Some(when) = form.unix_seconds() else {
+                if let Some(draft) = &mut self.draft {
+                    draft.schedule_issue = Some(ScheduledIssue::InvalidTime);
+                }
+                return Task::none();
+            };
+            self.queue_draft_at(when, now_seconds())
+        } else {
+            self.queue_draft_at(0, now_seconds())
         }
-        let when = draft.schedule.as_ref().and_then(|form| form.unix_seconds());
-        let Some(when) = when else {
-            if let Some(draft) = &mut self.draft {
-                draft.schedule_issue = Some(ScheduledIssue::InvalidTime);
-            }
-            return Task::none();
-        };
-        self.queue_draft_at(when, now_seconds())
     }
 
     pub(super) fn queue_draft_at(&mut self, when: u64, now: u64) -> Task<Message> {
         let Some(draft) = &self.draft else {
             return Task::none();
         };
-        if when <= now || !draft.valid_description() || !draft.valid_url() {
+        if (when != 0 && when <= now) || !draft.valid_description() {
             return Task::none();
         }
-        let Some(resolved) = draft.destination() else {
+        let urls: Vec<&str> = if draft.batch.is_some() {
+            draft.batch_links().map(|(_, url)| url).collect()
+        } else if draft.valid_url() {
+            vec![draft.url.trim()]
+        } else {
+            Vec::new()
+        };
+        let Some(&first_url) = urls.first() else {
             return Task::none();
         };
-        let mut next = self.schedule_queue.clone();
-        next.push(Scheduled {
-            id: self.next_id,
-            when,
-            url: draft.url.trim().to_owned(),
-            destination: draft.destination.clone(),
-            description: draft.description.clone(),
-            category: draft.category,
-            configured_destination: resolved.explicit_file().is_none(),
-            launched: false,
-            name_probe: None,
+        let recurrence = draft
+            .schedule
+            .as_ref()
+            .map_or(Recurrence::Once, |form| form.recurrence());
+        let folder_required = draft.requires_queue_folder();
+        let can_write =
+            self.schedule_queue.len().saturating_add(urls.len()) <= scheduled::MAX_SCHEDULED;
+        let Some(next_id) = self
+            .next_id
+            .checked_add(urls.len() as u64)
+            .filter(|_| can_write)
+        else {
+            if let Some(draft) = &mut self.draft {
+                draft.schedule_issue = Some(ScheduledIssue::Storage);
+            }
+            return Task::none();
+        };
+        // A batch has one destination. Resolve its type once, not once per URL.
+        if draft.destination.is_empty() {
+            return Task::none();
+        }
+        let resolved_path = if folder_required || draft.configured_destination {
+            format!("{}/", draft.destination.trim_end_matches('/'))
+        } else {
+            draft.destination.clone()
+        };
+        let Some(resolved) = resolve_destination(first_url, &resolved_path) else {
+            return Task::none();
+        };
+        let folder = resolved.explicit_file().is_none();
+        if folder_required && !folder {
+            return Task::none();
+        }
+        let preview = resolved.preview();
+        let remembered_folder = preview.parent().map(Path::to_owned);
+        let remember_category = draft.remember_category_folder.then(|| {
+            draft
+                .category
+                .unwrap_or_else(|| self.preferences.classify(&preview))
         });
+        let free_choice = draft.destination_user_set;
+        let mut next = self.schedule_queue.clone();
+        for (id, url) in (self.next_id..next_id).zip(urls) {
+            next.push(Scheduled {
+                id,
+                when,
+                recurrence,
+                url: url.to_owned(),
+                destination: draft.destination.clone(),
+                description: draft.description.clone(),
+                category: draft.category,
+                configured_destination: folder,
+                launched: false,
+                name_probe: None,
+            });
+        }
         next.sort_unstable_by_key(|job| (job.when, job.id));
         if !self.write_schedule(next) {
             if let Some(draft) = &mut self.draft {
@@ -259,17 +342,26 @@ impl App {
             }
             return Task::none();
         }
-        self.next_id = self.next_id.saturating_add(1);
+        if let Some(folder) = remembered_folder {
+            self.note_folder(folder.clone());
+            self.remember_destination(&folder, free_choice, remember_category);
+        }
+        self.next_id = next_id;
         self.draft = None;
         self.open_scheduled()
     }
 
+    pub(super) fn has_waiting_downloads(&self) -> bool {
+        let now = now_seconds();
+        !self.schedule_write_error
+            && self
+                .schedule_queue
+                .iter()
+                .any(|job| !job.launched && job.when <= now)
+    }
+
     pub(super) fn schedule_timer(&self) -> Subscription<Message> {
-        if self.active()
-            || (self.has_modal() && !self.showing_scheduled)
-            || self.schedule_owner.is_none()
-            || self.schedule_write_error
-        {
+        if self.shutdown_requested || self.schedule_owner.is_none() || self.schedule_write_error {
             return Subscription::none();
         }
         let Some(when) = self
@@ -290,58 +382,70 @@ impl App {
     }
 
     pub(super) fn run_scheduled_due_at(&mut self, now: u64) -> Task<Message> {
-        if self.active()
-            || (self.has_modal() && !self.showing_scheduled)
+        if self.shutdown_requested
             || self.schedule_owner.is_none()
+            || self.schedule_write_error
             || self.connection.check_quota().is_err()
         {
             return Task::none();
         }
-        let Some(job) = self
-            .schedule_queue
-            .iter()
-            .filter(|job| !job.launched && job.when <= now)
-            .min_by_key(|job| (job.when, job.id))
-            .cloned()
-        else {
-            return Task::none();
-        };
-        let mut next = self.schedule_queue.clone();
-        if let Some(current) = next.iter_mut().find(|current| current.id == job.id) {
-            current.launched = true;
-        }
-        if !self.write_schedule(next) {
-            return Task::none();
-        }
+        // The HEAD worker is independent of the transfer limit. Even when all
+        // download slots are busy, it keeps resolving names for waiting rows.
+        let mut starts = vec![self.probe_next_schedule_name()];
+        // A queue slot remains reserved during automatic retries. Global and
+        // host caps also include transfers started outside the queue.
+        while self.schedule_running.len() < usize::from(self.preferences.max_active_queued)
+            && let Some(job) = self
+                .schedule_queue
+                .iter()
+                .filter(|job| !job.launched && job.when <= now && self.has_transfer_slot(&job.url))
+                .min_by_key(|job| (if job.when == 0 { now } else { job.when }, job.id))
+                .cloned()
+        {
+            let waiting_for_headers = self.schedule_name_in_flight == Some(job.id)
+                || self.needs_schedule_name_probe(&job);
+            let draft = Draft {
+                url: job.url,
+                destination: job.destination,
+                description: job.description,
+                category: job.category,
+                configured_destination: job.configured_destination,
+                ..Draft::default()
+            };
+            // Do not reinterpret a missing folder as a filename.
+            let destination = draft
+                .destination()
+                .filter(|choice| choice.explicit_file().is_none() == job.configured_destination);
+            if destination.is_some() && waiting_for_headers {
+                break;
+            }
 
-        let draft = Draft {
-            url: job.url,
-            destination: job.destination,
-            description: job.description,
-            category: job.category,
-            configured_destination: job.configured_destination,
-            ..Draft::default()
-        };
-        // Keep the attempted item in Programadas if the destination is no
-        // longer available; never reinterpret a missing folder as a file.
-        let Some(destination) = draft
-            .destination()
-            .filter(|choice| choice.explicit_file().is_none() == job.configured_destination)
-        else {
-            return Task::none();
-        };
-        let destination = if let Some(Some(filename)) = job.name_probe {
-            destination.with_filename_hint(&filename)
-        } else {
-            destination
-        };
-        let id = DownloadId(job.id);
-        self.schedule_running = Some(id);
-        self.start_with_id(id, draft, destination, false, false)
+            let mut next = self.schedule_queue.clone();
+            let Some(current) = next.iter_mut().find(|current| current.id == job.id) else {
+                break;
+            };
+            current.launched = true;
+            if !self.write_schedule(next) {
+                break;
+            }
+            let Some(mut destination) = destination else {
+                continue;
+            };
+            if let Some(Some(filename)) = job.name_probe {
+                destination = destination.with_filename_hint(&filename);
+            }
+            if job.recurrence != Recurrence::Once {
+                destination = destination.with_unique_name();
+            }
+            let id = DownloadId(job.id);
+            self.schedule_running.insert(id);
+            starts.push(self.start_with_id(id, draft, destination, false, false));
+        }
+        Task::batch(starts)
     }
 
     pub(super) fn change_scheduled(&mut self, id: u64, retry: bool) -> Task<Message> {
-        if !self.showing_scheduled || self.schedule_running == Some(DownloadId(id)) {
+        if !self.showing_scheduled || self.schedule_running.contains(&DownloadId(id)) {
             return Task::none();
         }
         let mut next = self.schedule_queue.clone();
@@ -353,8 +457,12 @@ impl App {
                 return Task::none();
             }
             // A new transfer ID avoids any empty journal from a prior attempt.
+            if self.next_id == u64::MAX {
+                return Task::none();
+            }
             next[index].id = self.next_id;
             next[index].launched = false;
+            next[index].name_probe = None;
         } else {
             next.remove(index);
         }
@@ -374,19 +482,29 @@ impl App {
     }
 
     pub(in crate::app) fn finish_scheduled(&mut self, id: DownloadId, admitted: bool) {
-        if self.schedule_running != Some(id) {
+        if !self.schedule_running.remove(&id) || !admitted {
             return;
         }
-        self.schedule_running = None;
-        if admitted {
-            let next = self
-                .schedule_queue
-                .iter()
-                .filter(|job| job.id != id.0)
-                .cloned()
-                .collect();
-            let _ = self.write_schedule(next);
+        let Some(index) = self.schedule_queue.iter().position(|job| job.id == id.0) else {
+            return;
+        };
+        let mut next = self.schedule_queue.clone();
+        let mut next_id = self.next_id;
+        complete_job(&mut next, index, &mut next_id, now_seconds());
+        if self.write_schedule(next) {
+            self.next_id = next_id;
+            self.schedule_labels.remove(&id.0);
         }
+    }
+
+    pub(super) fn after_transfer_batch(&mut self, previous_id: u64) -> Task<Message> {
+        if self.shutdown_requested {
+            return self.finish_shutdown();
+        }
+        if self.showing_scheduled && previous_id != self.next_id {
+            return self.refresh_schedule_labels();
+        }
+        Task::none()
     }
 
     pub(super) fn write_schedule(&mut self, next: Vec<Scheduled>) -> bool {
@@ -410,6 +528,39 @@ impl App {
             }
         }
     }
+}
+
+/// Reconcile admitted rows on restart without replaying a completed occurrence.
+pub(super) fn reconcile_scheduled(
+    items: &mut Vec<Scheduled>,
+    entries: &[Entry],
+    next_id: &mut u64,
+) {
+    let now = now_seconds();
+    for index in (0..items.len()).rev() {
+        let item = &items[index];
+        if item.launched && entries.iter().any(|entry| entry.transfer.id().0 == item.id) {
+            complete_job(items, index, next_id, now);
+        }
+    }
+    items.sort_unstable_by_key(|job| (job.when, job.id));
+}
+
+fn complete_job(items: &mut Vec<Scheduled>, index: usize, next_id: &mut u64, now: u64) {
+    let job = &mut items[index];
+    if job.recurrence == Recurrence::Once {
+        items.remove(index);
+    } else if *next_id != u64::MAX
+        && let Some(when) = schedule_time::next_occurrence(job.when, now, job.recurrence)
+    {
+        job.id = *next_id;
+        job.when = when;
+        job.launched = false;
+        // A recurring URL may serve a different filename for its next edition.
+        job.name_probe = None;
+        *next_id += 1;
+    }
+    // An unresolvable recurrence remains visible as needing intervention.
 }
 
 #[cfg(test)]
@@ -440,6 +591,133 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn batch_is_explicit_and_pending_members_survive_reopening() {
+        let root = Scratch::new("batch");
+        let profile = Profile::open(&root.0).unwrap();
+        let output = root.0.join("output");
+        fs::create_dir(&output).unwrap();
+        {
+            let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+            let _ = app.update(Message::ShowAdd);
+            let _ = app.update(Message::DestinationChanged(
+                output.to_string_lossy().into_owned(),
+            ));
+            let _ = app.update(Message::ToggleBatch);
+            let _ = app.update(Message::BatchChanged("http://127.0.0.1:9/a.zip".into()));
+            let _ = app.update(Message::BatchAddLink);
+            let remove = app.draft.as_ref().unwrap().batch_links().next().unwrap().0;
+            let _ = app.update(Message::RemoveBatchLink(remove));
+            let _ = app.update(Message::BatchChanged("http://127.0.0.1:9/a.zip".into()));
+            let _ = app.update(Message::BatchAddLink);
+            let _ = app.update(Message::BatchChanged("http://127.0.0.1:9/b.zip".into()));
+            let _ = app.update(Message::BatchAddLink);
+            assert!(app.schedule_queue.is_empty() && !app.active());
+            assert_eq!(app.draft.as_ref().unwrap().batch_summary().valid, 2);
+            let _ = app.update(Message::RememberDraftCategoryFolder);
+            let _ = app.update(Message::Start);
+            assert!(app.draft.is_none());
+            assert_eq!(app.schedule_queue.len(), 2);
+            assert_eq!(app.schedule_name_in_flight, Some(app.schedule_queue[0].id));
+            let _ = app.run_scheduled_due_at(now_seconds());
+            assert!(!app.active(), "the first GET must wait for its HEAD result");
+            assert!(
+                app.schedule_queue
+                    .iter()
+                    .all(|job| job.when == 0 && !job.launched)
+            );
+        }
+        let app = App::with_profile(Engine::Real, Some(profile));
+        assert_eq!(app.scheduled_rows().len(), 2);
+        assert_eq!(
+            Path::new(&app.preferences.rule(Category::Archive).folder),
+            output
+        );
+        assert_eq!(app.schedule_queue[0].url, "http://127.0.0.1:9/a.zip");
+        assert_eq!(app.schedule_queue[1].url, "http://127.0.0.1:9/b.zip");
+    }
+
+    #[test]
+    fn queue_skips_a_saturated_host_without_exceeding_the_global_limit() {
+        let root = Scratch::new("slots");
+        let profile = Profile::open(&root.0).unwrap();
+        let first = TcpListener::bind("127.0.0.1:0").unwrap();
+        let same = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.2:0").unwrap();
+        let last = TcpListener::bind("127.0.0.3:0").unwrap();
+        let mut app = App::with_profile(Engine::Real, Some(profile));
+        app.preferences.max_active_downloads = 2;
+        app.preferences.max_active_per_host = 1;
+        let jobs: Vec<_> = [&first, &same, &other, &last]
+            .into_iter()
+            .enumerate()
+            .map(|(offset, origin)| Scheduled {
+                id: (offset + 1) as u64,
+                when: 0,
+                recurrence: Recurrence::Once,
+                url: format!("http://{}/file-{offset}", origin.local_addr().unwrap()),
+                destination: root
+                    .0
+                    .join(format!("file-{offset}"))
+                    .to_string_lossy()
+                    .into_owned(),
+                description: String::new(),
+                category: None,
+                configured_destination: false,
+                launched: false,
+                name_probe: None,
+            })
+            .collect();
+        assert!(app.write_schedule(jobs));
+        app.next_id = 5;
+        let _ = app.run_scheduled_due_at(now_seconds());
+        let _ = app.run_scheduled_due_at(now_seconds());
+        assert_eq!(app.schedule_running, HashSet::from([DownloadId(1)]));
+        assert!(app.schedule_queue.iter().skip(1).all(|job| !job.launched));
+        app.preferences.max_active_queued = 2;
+        let _ = app.run_scheduled_due_at(now_seconds());
+        assert_eq!(
+            app.schedule_running,
+            HashSet::from([DownloadId(1), DownloadId(3)])
+        );
+        assert!(!app.schedule_queue[1].launched);
+        assert!(!app.schedule_queue[3].launched);
+        drop(first);
+        drop(other);
+    }
+
+    #[test]
+    fn a_recurring_occurrence_keeps_the_rule_but_reserves_a_fresh_id() {
+        let root = Scratch::new("recur");
+        let profile = Profile::open(&root.0).unwrap();
+        let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+        let due = now_seconds().saturating_sub(120);
+        let id = DownloadId(41);
+        app.next_id = 42;
+        assert!(app.write_schedule(vec![Scheduled {
+            id: id.0,
+            when: due,
+            recurrence: Recurrence::Daily,
+            url: "http://127.0.0.1:9/a.zip".to_owned(),
+            destination: root.0.to_string_lossy().into_owned(),
+            description: String::new(),
+            category: None,
+            configured_destination: true,
+            launched: true,
+            name_probe: Some(Some("a.zip".to_owned())),
+        }]));
+        app.schedule_running.insert(id);
+        app.finish_scheduled(id, true);
+        assert!(app.schedule_running.is_empty());
+        assert_eq!(app.schedule_queue.len(), 1);
+        let next = &app.schedule_queue[0];
+        assert_eq!(next.id, 42);
+        assert_eq!(next.recurrence, Recurrence::Daily);
+        assert!(next.when > now_seconds() && !next.launched);
+        assert!(next.name_probe.is_none());
+        assert!(scheduled::load(&profile).unwrap() == app.schedule_queue);
     }
 
     #[test]
@@ -518,7 +796,7 @@ mod tests {
         app.selected = Some(DownloadId(900));
         let _task = app.run_scheduled_due_at(when);
         assert_eq!(app.selected, Some(DownloadId(900)));
-        assert_eq!(app.schedule_running, Some(id));
+        assert!(app.schedule_running.contains(&id));
         assert!(app.schedule_queue[0].launched);
         assert!(app.showing_progress.is_none());
         worker.join().unwrap();
@@ -678,6 +956,7 @@ mod projection_tests {
         let mut app = App::with_profile(Engine::Real, None);
         let id = DownloadId(41);
         app.schedule_queue.push(Scheduled {
+            recurrence: Recurrence::Once,
             id: id.0,
             when: 123,
             url: "https://example.test/manual.pdf".into(),
@@ -702,12 +981,15 @@ mod projection_tests {
         app.filter = StatusFilter::Unfinished;
 
         app.schedule_queue[0].launched = true;
-        app.schedule_running = Some(id);
-        app.pending_source = Some(PendingSource {
+        app.schedule_running.insert(id);
+        app.pending_source.insert(
             id,
-            draft: Draft::default(),
-            remember_folder: false,
-        });
+            PendingSource {
+                id,
+                draft: Draft::default(),
+                remember_folder: false,
+            },
+        );
         let mut transfer = Download::new(id);
         transfer.command(Command::Start, SystemTime::now()).unwrap();
         let attempt = transfer.active_attempt().unwrap();
@@ -723,6 +1005,20 @@ mod projection_tests {
         });
         assert_eq!(app.scheduled_rows().len(), 1);
         assert!(app.history_order().is_empty());
+        assert_eq!(app.scheduled_name(app.scheduled_rows()[0]), "manual.pdf");
+        let _ = app.on_transfer(
+            id,
+            attempt,
+            Notice::Destination(PathBuf::from("/downloads/chosen (2).pdf")),
+        );
+        app.query = "chosen".into();
+        assert_eq!(app.scheduled_rows().len(), 1);
+        assert_eq!(
+            app.scheduled_name(app.scheduled_rows()[0]),
+            "chosen (2).pdf"
+        );
+        assert!(app.history_order().is_empty());
+        app.query = "reference".into();
         let _ = app.on_transfer(
             id,
             attempt,

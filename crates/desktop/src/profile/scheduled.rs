@@ -1,4 +1,4 @@
-//! Private, bounded queue for one-shot download schedules.
+//! Private, bounded queue for immediate, one-shot and recurring downloads.
 
 use std::{
     collections::HashSet,
@@ -11,17 +11,20 @@ use std::{
 
 use radiance_desktop::resume::Profile;
 
+use crate::app::schedule_time::Recurrence;
+
 use super::{formats::Category, history::MAX_DESCRIPTION_BYTES, sources};
 
 const NAME: &str = "scheduled-downloads";
 const V1: &str = "1\n";
 const V2: &str = "2\n";
+const V3: &str = "3\n";
 const MAX_BASENAME: usize = 255;
 const MAX_PATH: usize = 4096;
 const MAX_HEADER: usize = 128;
 const MAX_URL: usize = 64 * 1024;
 pub(crate) const MAX_SCHEDULED: usize = 128;
-const MAX_RECORD: usize = V2.len()
+const MAX_RECORD: usize = V3.len()
     + MAX_SCHEDULED * (MAX_HEADER + 2 + MAX_URL + MAX_PATH + MAX_DESCRIPTION_BYTES + MAX_BASENAME);
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -29,6 +32,7 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Scheduled {
     pub id: u64,
     pub when: u64,
+    pub recurrence: Recurrence,
     pub url: String,
     pub destination: String,
     pub description: String,
@@ -130,7 +134,7 @@ pub(crate) fn save(
     let result = (|| {
         file.set_permissions(Permissions::from_mode(0o600))?;
         let mut out = BufWriter::new(&file);
-        out.write_all(V2.as_bytes())?;
+        out.write_all(V3.as_bytes())?;
         for record in next {
             let category = record.category.map_or(Category::ALL.len(), Category::index);
             let name_bytes = record.name_probe.as_ref().and_then(Option::as_deref);
@@ -140,14 +144,15 @@ pub(crate) fn save(
             );
             writeln!(
                 out,
-                "{} {} {category} {} {} {} {} {} {name_len}",
+                "{} {} {category} {} {} {} {} {} {name_len} {}",
                 record.id,
                 record.when,
                 u8::from(record.configured_destination),
                 u8::from(record.launched),
                 record.url.len(),
                 record.destination.len(),
-                record.description.len()
+                record.description.len(),
+                recurrence_code(record.recurrence)
             )?;
             out.write_all(record.url.as_bytes())?;
             out.write_all(record.destination.as_bytes())?;
@@ -203,10 +208,12 @@ fn read(path: &Path) -> io::Result<Vec<Scheduled>> {
 }
 
 fn decode(text: &str) -> Option<Vec<Scheduled>> {
-    let (mut rest, has_name_probe) = if let Some(rest) = text.strip_prefix(V2) {
-        (rest, true)
+    let (mut rest, version) = if let Some(rest) = text.strip_prefix(V3) {
+        (rest, 3)
+    } else if let Some(rest) = text.strip_prefix(V2) {
+        (rest, 2)
     } else {
-        (text.strip_prefix(V1)?, false)
+        (text.strip_prefix(V1)?, 1)
     };
     let mut queue = Vec::new();
     while !rest.is_empty() {
@@ -229,7 +236,7 @@ fn decode(text: &str) -> Option<Vec<Scheduled>> {
         let (url, payload) = take_field(payload, fields.next()?, MAX_URL)?;
         let (destination, payload) = take_field(payload, fields.next()?, MAX_PATH)?;
         let (description, tail) = take_field(payload, fields.next()?, MAX_DESCRIPTION_BYTES)?;
-        let (name_probe, tail) = if has_name_probe {
+        let (name_probe, tail) = if version >= 2 {
             match fields.next()? {
                 "-" => (None, tail),
                 "0" => (Some(None), tail),
@@ -245,6 +252,11 @@ fn decode(text: &str) -> Option<Vec<Scheduled>> {
         } else {
             (None, tail)
         };
+        let recurrence = if version == 3 {
+            parse_recurrence(fields.next()?)?
+        } else {
+            Recurrence::Once
+        };
         if fields.next().is_some() {
             return None;
         }
@@ -252,6 +264,7 @@ fn decode(text: &str) -> Option<Vec<Scheduled>> {
         queue.push(Scheduled {
             id,
             when,
+            recurrence,
             url: url.into(),
             destination: destination.into(),
             description: description.into(),
@@ -271,6 +284,23 @@ fn take_field<'a>(payload: &'a str, length: &str, max: usize) -> Option<(&'a str
         .flatten()
 }
 
+fn recurrence_code(recurrence: Recurrence) -> &'static str {
+    match recurrence {
+        Recurrence::Once => "0",
+        Recurrence::Daily => "1",
+        Recurrence::Weekly => "2",
+    }
+}
+
+fn parse_recurrence(value: &str) -> Option<Recurrence> {
+    match value {
+        "0" => Some(Recurrence::Once),
+        "1" => Some(Recurrence::Daily),
+        "2" => Some(Recurrence::Weekly),
+        _ => None,
+    }
+}
+
 fn flag(value: &str) -> Option<bool> {
     match value {
         "0" => Some(false),
@@ -285,6 +315,8 @@ fn valid(queue: &[Scheduled]) -> bool {
         && queue.iter().all(|entry| {
             entry.id != 0
                 && ids.insert(entry.id)
+                && (entry.recurrence == Recurrence::Once
+                    || (entry.when != 0 && entry.configured_destination))
                 && i64::try_from(entry.when)
                     .ok()
                     .and_then(chrono::DateTime::from_timestamp_secs)
@@ -343,6 +375,7 @@ mod tests {
         Scheduled {
             id: 8,
             when: 1893456000,
+            recurrence: Recurrence::Once,
             url: "https://example.test/zip?q=token%20here".into(),
             destination: "/tmp/Próxima descarga/".into(),
             description: "Hola\nSegunda línea.".into(),
@@ -392,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_v1_as_untried_and_roundtrips_v2_probe_states() {
+    fn loads_v1_as_untried_and_roundtrips_v3_probe_states() {
         let fixture = Fixture::new();
         let profile = &fixture.0;
         let path = profile.directory().join(NAME);
@@ -417,10 +450,66 @@ mod tests {
             let mut next = expected.clone();
             next[0].name_probe = probe;
             save(profile, &expected, &next).unwrap();
-            assert!(fs::read_to_string(&path).unwrap().starts_with(V2));
+            assert!(fs::read_to_string(&path).unwrap().starts_with(V3));
             assert!(load(profile).unwrap() == next);
             expected = next;
         }
+    }
+
+    #[test]
+    fn migrates_v2_and_persists_mixed_queue_without_losing_probe_state() {
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        let path = profile.directory().join(NAME);
+        let mut legacy = sample();
+        let pending = [legacy.clone()];
+        save(profile, &[], &pending).unwrap();
+
+        let name = "Álbum.zip";
+        let v2 = format!(
+            "{V2}{} {} 0 1 0 {} {} {} {}\n{}{}{}{name}\n",
+            legacy.id,
+            legacy.when,
+            legacy.url.len(),
+            legacy.destination.len(),
+            legacy.description.len(),
+            name.len(),
+            legacy.url,
+            legacy.destination,
+            legacy.description
+        );
+        fs::write(&path, v2).unwrap();
+        legacy.name_probe = Some(Some(name.into()));
+        let loaded = load(profile).unwrap();
+        assert!(loaded == [legacy.clone()]);
+
+        let mut queued = sample();
+        queued.id += 1;
+        queued.when = 0;
+        let mut daily = legacy.clone();
+        daily.recurrence = Recurrence::Daily;
+        let mut weekly = legacy;
+        weekly.id += 2;
+        weekly.recurrence = Recurrence::Weekly;
+        let mixed = [queued, daily, weekly];
+        save(profile, &loaded, &mixed).unwrap();
+        assert!(load(profile).unwrap() == mixed);
+
+        let mut invalid = mixed.clone();
+        invalid[0].recurrence = Recurrence::Daily;
+        assert_eq!(
+            save(profile, &mixed, &invalid).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(load(profile).unwrap() == mixed);
+    }
+
+    #[test]
+    fn recurring_downloads_require_a_folder_destination() {
+        let mut job = sample();
+        job.recurrence = Recurrence::Weekly;
+        job.configured_destination = false;
+        assert!(!valid(&[job]));
     }
 
     #[test]

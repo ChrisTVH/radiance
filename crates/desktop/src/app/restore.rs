@@ -165,10 +165,7 @@ impl App {
                         next_id = next_id.max(job.id.saturating_add(1));
                     }
                     let mut pending = items.clone();
-                    pending.retain(|job| {
-                        !(job.launched
-                            && entries.iter().any(|entry| entry.transfer.id().0 == job.id))
-                    });
+                    super::scheduled::reconcile_scheduled(&mut pending, &entries, &mut next_id);
                     if pending != items {
                         if crate::profile::scheduled::save(profile, &items, &pending).is_ok() {
                             items = pending;
@@ -199,7 +196,7 @@ impl App {
             schedule_labels: HashMap::new(),
             schedule_label_generation: 0,
             schedule_owner,
-            schedule_running: None,
+            schedule_running: HashSet::new(),
             schedule_name_in_flight: None,
             schedule_name_attempted: HashSet::new(),
             entries,
@@ -226,13 +223,16 @@ impl App {
             profile,
             recoverable,
             retries: HashMap::new(),
-            worker: None,
-            retry_request: None,
-            retry_at: None,
-            pending_source: None,
-            requested_stop: None,
-            replacement_attempt: None,
-            resuming_attempt: None,
+            shutdown_requested: false,
+            worker: HashMap::new(),
+            transfer_hosts: HashMap::new(),
+            faulted_workers: HashSet::new(),
+            retry_request: HashMap::new(),
+            retry_at: HashMap::new(),
+            pending_source: HashMap::new(),
+            requested_stop: HashMap::new(),
+            replacement_attempt: HashMap::new(),
+            resuming_attempt: HashSet::new(),
             sources: HashMap::new(),
             original_sources: HashMap::new(),
             source_actions: source_actions::State::default(),

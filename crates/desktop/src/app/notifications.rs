@@ -39,7 +39,7 @@ pub(super) struct State {
     worker: Option<mpsc::SyncSender<Dispatch>>,
     test_serial: u64,
     test_pending: Option<u64>,
-    last_restart: Option<(DownloadId, AttemptId)>,
+    last_restart: std::collections::HashMap<DownloadId, AttemptId>,
     #[cfg(test)]
     pub(super) observed: Vec<NotificationKind>,
 }
@@ -55,7 +55,7 @@ impl Default for State {
             worker: None,
             test_serial: 0,
             test_pending: None,
-            last_restart: None,
+            last_restart: Default::default(),
             #[cfg(test)]
             observed: Vec::new(),
         }
@@ -63,9 +63,14 @@ impl Default for State {
 }
 
 pub(super) fn network_failure(entry: &Entry) -> bool {
-    entry.transfer.state() == super::State::Failed(Failure::TransientNetwork)
+    matches!(entry.transfer.state(), super::State::Failed(reason)
+        if transport_failure(reason, entry.telemetry.diagnostic))
+}
+
+pub(super) fn transport_failure(reason: Failure, diagnostic: Option<Diagnostic>) -> bool {
+    reason == Failure::TransientNetwork
         && matches!(
-            entry.telemetry.diagnostic,
+            diagnostic,
             Some(Diagnostic::Timeout | Diagnostic::ConnectionInterrupted)
         )
 }
@@ -85,8 +90,7 @@ impl App {
     }
 
     pub(super) fn notify_restart(&mut self, id: DownloadId, attempt: AttemptId) {
-        if self.notifications.last_restart != Some((id, attempt)) {
-            self.notifications.last_restart = Some((id, attempt));
+        if self.notifications.last_restart.insert(id, attempt) != Some(attempt) {
             self.notify_background(NotificationKind::Restarted);
         }
     }

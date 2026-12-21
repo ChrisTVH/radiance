@@ -9,32 +9,107 @@ use super::*;
 fn source_accepted(notice: &Notice) -> bool {
     match notice {
         Notice::RetainedPartial(_) | Notice::Event(Event::Published(_)) => true,
-        Notice::NetworkProgress { received, .. }
-        | Notice::DurableOffset { received, .. }
-        | Notice::Checkpoint(received)
-        | Notice::Event(Event::Progress { received, .. }) => *received > 0,
+        Notice::NetworkProgress { received, .. } | Notice::Checkpoint(received) => *received > 0,
+        Notice::DurableOffset { received, total } => *received > 0 && received <= total,
+        Notice::Event(Event::Progress {
+            received, total, ..
+        }) => *received > 0 && total.is_none_or(|limit| *received <= limit),
         _ => false,
     }
 }
 
 impl App {
+    pub(in crate::app) fn has_transfer_slot(&self, url: &str) -> bool {
+        radiance_http::server_key(url).is_some_and(|host| self.has_capacity_for(Some(&host)))
+    }
+
+    pub(super) fn has_capacity_for(&self, host: Option<&str>) -> bool {
+        if self.shutdown_requested {
+            return false;
+        }
+        let mut active = 0;
+        let mut server = 0;
+        for entry in &self.entries {
+            if !matches!(
+                entry.transfer.state(),
+                State::Downloading | State::WaitingToRetry
+            ) {
+                continue;
+            }
+            active += 1;
+            let id = entry.transfer.id();
+            let reserved = self.transfer_hosts.get(&id);
+            if let Some(host) = host
+                && reserved.map_or_else(
+                    || {
+                        self.replacement_attempt
+                            .get(&id)
+                            .or_else(|| self.sources.get(&id))
+                            .and_then(|source| radiance_http::server_key(source))
+                            .as_deref()
+                            == Some(host)
+                    },
+                    |reserved| reserved == host,
+                )
+            {
+                server += 1;
+            }
+        }
+        active < self.preferences.max_active_downloads
+            && server < self.preferences.max_active_per_host
+    }
+
+    pub(super) fn request_shutdown(&mut self) -> Task<Message> {
+        self.shutdown_requested = true;
+        let ids: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.transfer.state(),
+                    State::Downloading | State::WaitingToRetry
+                )
+            })
+            .map(|entry| entry.transfer.id())
+            .collect();
+        let mut tasks: Vec<_> = ids
+            .into_iter()
+            .map(|id| self.request_stop_id(id, PauseReason::Shutdown))
+            .collect();
+        tasks.push(self.finish_shutdown());
+        Task::batch(tasks)
+    }
+
+    pub(super) fn finish_shutdown(&self) -> Task<Message> {
+        if self.shutdown_requested && !self.active() {
+            iced::exit()
+        } else {
+            Task::none()
+        }
+    }
+
     pub(super) fn start(&mut self) -> Task<Message> {
-        if self.active() {
+        if self.shutdown_requested {
             return Task::none();
         }
-        let Some(destination) = self
-            .draft
-            .as_ref()
-            .filter(|draft| draft.valid_description() && draft.valid_url())
-            .and_then(Draft::destination)
-        else {
-            return Task::none();
-        };
         if self
             .draft
             .as_ref()
-            .is_some_and(|draft| draft.schedule.is_some())
+            .is_some_and(|draft| draft.batch.is_some() || draft.schedule.is_some())
         {
+            return self.queue_draft();
+        }
+        let Some(draft) = self
+            .draft
+            .as_ref()
+            .filter(|draft| draft.valid_description() && draft.valid_url())
+        else {
+            return Task::none();
+        };
+        let Some(destination) = draft.destination() else {
+            return Task::none();
+        };
+        if !self.has_transfer_slot(draft.url.trim()) || self.has_waiting_downloads() {
             return self.queue_draft();
         }
         let Some(draft) = self.draft.take() else {
@@ -62,6 +137,9 @@ impl App {
         remember_folder: bool,
         show_progress: bool,
     ) -> Task<Message> {
+        if !self.has_transfer_slot(draft.url.trim()) {
+            return Task::none();
+        }
         let mut transfer = Download::new(id);
         if transfer.command(Command::Start, SystemTime::now()).is_err() {
             return Task::none();
@@ -109,11 +187,14 @@ impl App {
             .insert(id, draft.url.trim().to_owned());
         let url = draft.url.trim().to_owned();
         if provisional {
-            self.pending_source = Some(PendingSource {
+            self.pending_source.insert(
                 id,
-                draft,
-                remember_folder,
-            });
+                PendingSource {
+                    id,
+                    draft,
+                    remember_folder,
+                },
+            );
             if show_progress {
                 self.showing_progress = Some(id);
                 self.show_progress_details = false;
@@ -131,20 +212,19 @@ impl App {
     }
 
     pub(in crate::app) fn awaiting_source(&self, id: DownloadId) -> bool {
-        self.pending_source
-            .as_ref()
-            .is_some_and(|pending| pending.id == id)
+        self.pending_source.contains_key(&id)
     }
 
     fn accept_initial_source(&mut self, id: DownloadId) {
         let Some(PendingSource {
+            id: admitted,
             draft,
             remember_folder,
-            ..
-        }) = self.pending_source.take()
+        }) = self.pending_source.remove(&id)
         else {
             return;
         };
+        debug_assert_eq!(admitted, id);
         let folder = self
             .entries
             .iter()
@@ -158,7 +238,7 @@ impl App {
                 draft.remember_category_folder.then_some(category),
             );
         }
-        if self.schedule_running != Some(id) {
+        if !self.schedule_running.contains(&id) {
             self.filter = StatusFilter::All;
             self.category = None;
         }
@@ -170,10 +250,12 @@ impl App {
         id: DownloadId,
         issue: Option<(Failure, Option<Diagnostic>)>,
     ) -> Task<Message> {
-        let Some(PendingSource { mut draft, .. }) = self.pending_source.take() else {
+        let Some(PendingSource { mut draft, .. }) = self.pending_source.remove(&id) else {
             return Task::none();
         };
-        let reopen = self.showing_progress == Some(id);
+        let reopen = !self.shutdown_requested
+            && !self.schedule_running.contains(&id)
+            && self.showing_progress == Some(id);
         self.showing_progress = self.showing_progress.filter(|open| *open != id);
         if self.selected == Some(id) {
             self.selected = None;
@@ -195,16 +277,27 @@ impl App {
                     let _ = radiance_storage::discard_empty_checkpoint(&journal, &target);
                 });
         }
-        self.resuming_attempt = self.resuming_attempt.filter(|pending| *pending != id);
+        self.resuming_attempt.remove(&id);
         self.entries.retain(|entry| entry.transfer.id() != id);
-        self.worker = None;
-        self.retry_at = None;
-        self.retry_request = None;
-        self.requested_stop = None;
+        self.worker.remove(&id);
+        self.transfer_hosts.remove(&id);
+        self.faulted_workers.remove(&id);
+        self.retry_at.remove(&id);
+        self.retry_request.remove(&id);
+        self.requested_stop.remove(&id);
         self.retries.remove(&id);
         self.sources.remove(&id);
         self.original_sources.remove(&id);
         self.finish_scheduled(id, false);
+        // A network outage before the first byte still warrants its background
+        // notice. It does not turn the rejected source into a history entry.
+        if !self.shutdown_requested
+            && issue.is_some_and(|(reason, diagnostic)| {
+                super::notifications::transport_failure(reason, diagnostic)
+            })
+        {
+            self.notify_background(crate::runtime::notifications::NotificationKind::NetworkFailed);
+        }
         if reopen && !self.other_modal() {
             draft.initial_issue = issue;
             self.draft = Some(draft);
@@ -217,6 +310,15 @@ impl App {
     }
 
     pub(super) fn resume(&mut self, id: DownloadId) -> Task<Message> {
+        let url = self
+            .replacement_attempt
+            .get(&id)
+            .cloned()
+            .or_else(|| self.source_for(id));
+        let host = url.as_deref().and_then(radiance_http::server_key);
+        if !self.has_capacity_for(host.as_deref()) {
+            return Task::none();
+        }
         let Some(profile) = &self.profile else {
             return Task::none();
         };
@@ -240,9 +342,8 @@ impl App {
         };
         let request = self
             .replacement_attempt
-            .as_ref()
-            .filter(|(origin, _)| *origin == id)
-            .map(|(_, url)| Request::Replace {
+            .get(&id)
+            .map(|url| Request::Replace {
                 journal: journal.clone(),
                 url: url.clone(),
             })
@@ -251,7 +352,7 @@ impl App {
     }
 
     pub(crate) fn retry_feedback(&self, id: DownloadId) -> Option<(u8, u64)> {
-        let (_, when) = self.retry_at.filter(|(active, _)| *active == id)?;
+        let when = *self.retry_at.get(&id)?;
         let remaining = when.saturating_duration_since(Instant::now());
         Some((
             *self.retries.get(&id)?,
@@ -260,15 +361,8 @@ impl App {
     }
 
     pub(super) fn next_retry_request(&self, id: DownloadId) -> Option<Request> {
-        let (owner, original) = self.retry_request.as_ref()?;
-        if *owner != id {
-            return None;
-        }
-        if self
-            .replacement_attempt
-            .as_ref()
-            .is_some_and(|(pending, _)| *pending == id)
-        {
+        let original = self.retry_request.get(&id)?;
+        if self.replacement_attempt.contains_key(&id) {
             return Some(original.clone());
         }
         if self.recoverable.contains(&id) {
@@ -326,7 +420,7 @@ impl App {
             return Task::none();
         };
         if let Request::Restart { url, .. } = &request {
-            self.replacement_attempt = Some((id, url.clone()));
+            self.replacement_attempt.insert(id, url.clone());
         }
         self.launch(id, attempt, request)
     }
@@ -335,9 +429,13 @@ impl App {
         let Some(id) = self.selected else {
             return Task::none();
         };
+        self.request_stop_id(id, reason)
+    }
+
+    fn request_stop_id(&mut self, id: DownloadId, reason: PauseReason) -> Task<Message> {
         self.retries.remove(&id);
-        if let Some((_, stop)) = self.worker.as_ref().filter(|(running, _)| *running == id) {
-            self.requested_stop = Some((id, reason));
+        if let Some(stop) = self.worker.get(&id) {
+            self.requested_stop.insert(id, reason);
             stop.store(true, Ordering::Relaxed);
         } else if self.awaiting_source(id) {
             return self.reject_initial_source(id, None);
@@ -350,16 +448,13 @@ impl App {
                 .command(stop_command(reason), SystemTime::now())
                 .is_ok()
         {
-            self.retry_at = None;
-            self.retry_request = None;
-            if self
-                .replacement_attempt
-                .as_ref()
-                .is_some_and(|(pending, _)| *pending == id)
-            {
-                self.replacement_attempt = None;
-            }
+            self.retry_at.remove(&id);
+            self.retry_request.remove(&id);
+            self.replacement_attempt.remove(&id);
             persist_entry(self.profile.as_ref(), entry);
+            self.transfer_hosts.remove(&id);
+            self.resuming_attempt.remove(&id);
+            self.finish_scheduled(id, true);
         }
         Task::none()
     }

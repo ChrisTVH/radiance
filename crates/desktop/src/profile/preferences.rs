@@ -34,6 +34,11 @@ pub struct Rule {
     pub folder: String,
 }
 
+pub(crate) const DEFAULT_MAX_ACTIVE_DOWNLOADS: u8 = 3;
+pub(crate) const DEFAULT_MAX_ACTIVE_PER_HOST: u8 = 2;
+const DEFAULT_MAX_ACTIVE_QUEUED: u8 = 1;
+pub(crate) const MAX_ACTIVE_DOWNLOADS: u8 = 16;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Preferences {
     pub rules: [Rule; 6],
@@ -43,6 +48,9 @@ pub struct Preferences {
     pub theme: Appearance,
     pub language: Option<Language>,
     pub max_connections: ConnectionLimit,
+    pub max_active_downloads: u8,
+    pub max_active_per_host: u8,
+    pub max_active_queued: u8,
     pub units: ByteUnits,
     pub graphics: Backend,
     pub text_size: TextSize,
@@ -110,6 +118,9 @@ impl Default for Preferences {
             theme: Appearance::default(),
             language: None,
             max_connections: ConnectionLimit::default(),
+            max_active_downloads: DEFAULT_MAX_ACTIVE_DOWNLOADS,
+            max_active_per_host: DEFAULT_MAX_ACTIVE_PER_HOST,
+            max_active_queued: DEFAULT_MAX_ACTIVE_QUEUED,
             units: ByteUnits::default(),
             graphics: Backend::default(),
             text_size: TextSize::default(),
@@ -144,7 +155,8 @@ impl Preferences {
                 ConnectionLimit::default(),
                 ByteUnits::default(),
             ),
-            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" => {
+            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14"
+            | "15" => {
                 let theme = match v.next()? {
                     "dark" => Appearance::Dark,
                     "light" => Appearance::Light,
@@ -172,7 +184,7 @@ impl Preferences {
         };
         let graphics = if matches!(
             version,
-            "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13"
+            "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15"
         ) {
             Backend::parse(v.next()?).unwrap_or_default()
         } else {
@@ -180,7 +192,7 @@ impl Preferences {
         };
         let user_agent = if matches!(
             version,
-            "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13"
+            "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15"
         ) {
             let stored = v.next()?;
             if radiance_http::UserAgent::parse(stored).is_some() {
@@ -191,16 +203,18 @@ impl Preferences {
         } else {
             String::new()
         };
-        let clipboard_autofill =
-            if matches!(version, "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13") {
-                match v.next()? {
-                    "0" => false,
-                    "1" => true,
-                    _ => return None,
-                }
-            } else {
-                true
-            };
+        let clipboard_autofill = if matches!(
+            version,
+            "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15"
+        ) {
+            match v.next()? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            }
+        } else {
+            true
+        };
         let default = *Category::ALL.get(v.next()?.parse::<usize>().ok()?)?;
         let remember = match v.next()? {
             "0" => false,
@@ -221,7 +235,10 @@ impl Preferences {
             quota_mb,
             quota_hours,
             quota_warn,
-        ) = if matches!(version, "7" | "8" | "9" | "10" | "11" | "12" | "13") {
+        ) = if matches!(
+            version,
+            "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15"
+        ) {
             (
                 parse_flag(v.next()?)?,
                 v.next()?.parse().ok()?,
@@ -241,18 +258,18 @@ impl Preferences {
             )
         };
         let mut notifications = [true; 4];
-        if matches!(version, "8" | "9" | "10" | "11" | "12" | "13") {
+        if matches!(version, "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15") {
             // Order: completed, network failed, restarted, action required.
             for enabled in &mut notifications {
                 *enabled = parse_flag(v.next()?)?;
             }
         }
-        let minimize_to_tray = if matches!(version, "9" | "10" | "11" | "12" | "13") {
+        let minimize_to_tray = if matches!(version, "9" | "10" | "11" | "12" | "13" | "14" | "15") {
             parse_flag(v.next()?)?
         } else {
             DEFAULT_MINIMIZE_TO_TRAY
         };
-        let text_size = if matches!(version, "10" | "11" | "12" | "13") {
+        let text_size = if matches!(version, "10" | "11" | "12" | "13" | "14" | "15") {
             // An unknown display scale must not reset unrelated settings,
             // especially bandwidth quotas and notification preferences.
             TextSize::parse(v.next()?).unwrap_or_default()
@@ -260,7 +277,7 @@ impl Preferences {
             TextSize::default()
         };
         let (history_layout, partial_directory, preserve_remote_modified) =
-            if matches!(version, "11" | "12" | "13") {
+            if matches!(version, "11" | "12" | "13" | "14" | "15") {
                 // Require all fields to be present, but a bad optional setting must
                 // not disable valid bandwidth limits or reset unrelated preferences.
                 let defaults = HistoryLayout::default();
@@ -288,15 +305,34 @@ impl Preferences {
             } else {
                 (HistoryLayout::default(), None, false)
             };
-        let clock_format = if matches!(version, "12" | "13") {
+        let clock_format = if matches!(version, "12" | "13" | "14" | "15") {
             ClockFormat::parse(v.next()?).unwrap_or_default()
         } else {
             ClockFormat::default()
         };
-        let notification_started = if version == "13" {
+        let notification_started = if matches!(version, "13" | "14" | "15") {
             parse_flag(v.next()?).unwrap_or(true)
         } else {
             true
+        };
+        let concurrency = |value: Option<&str>, default| {
+            value
+                .and_then(|value| value.parse::<u8>().ok())
+                .filter(|value| (1..=MAX_ACTIVE_DOWNLOADS).contains(value))
+                .unwrap_or(default)
+        };
+        let (max_active_downloads, max_active_per_host) = if matches!(version, "14" | "15") {
+            (
+                concurrency(v.next(), DEFAULT_MAX_ACTIVE_DOWNLOADS),
+                concurrency(v.next(), DEFAULT_MAX_ACTIVE_PER_HOST),
+            )
+        } else {
+            (DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST)
+        };
+        let max_active_queued = if version == "15" {
+            concurrency(v.next(), DEFAULT_MAX_ACTIVE_QUEUED)
+        } else {
+            DEFAULT_MAX_ACTIVE_QUEUED
         };
         if v.next().is_some() {
             return None;
@@ -309,6 +345,9 @@ impl Preferences {
             theme,
             language,
             max_connections,
+            max_active_downloads,
+            max_active_per_host,
+            max_active_queued,
             units,
             graphics,
             text_size,
@@ -340,7 +379,10 @@ impl Preferences {
     }
 
     pub fn valid(&self) -> bool {
-        self.valid_categories()
+        (1..=MAX_ACTIVE_DOWNLOADS).contains(&self.max_active_downloads)
+            && (1..=MAX_ACTIVE_DOWNLOADS).contains(&self.max_active_per_host)
+            && (1..=MAX_ACTIVE_DOWNLOADS).contains(&self.max_active_queued)
+            && self.valid_categories()
             && self.valid_user_agent()
             && self.partial_directory.as_ref().is_none_or(|path| {
                 path.to_str()
@@ -440,10 +482,18 @@ impl Preferences {
             .open(&path)?;
         let result = (|| {
             // Keep the older record layouts when the new setting is at its default.
-            let version = match (self.notification_started, self.clock_format) {
-                (false, _) => 13,
-                (true, ClockFormat::System) => 11,
-                (true, _) => 12,
+            let version = if self.max_active_queued != DEFAULT_MAX_ACTIVE_QUEUED {
+                15
+            } else if self.max_active_downloads != DEFAULT_MAX_ACTIVE_DOWNLOADS
+                || self.max_active_per_host != DEFAULT_MAX_ACTIVE_PER_HOST
+            {
+                14
+            } else {
+                match (self.notification_started, self.clock_format) {
+                    (false, _) => 13,
+                    (true, ClockFormat::System) => 11,
+                    (true, _) => 12,
+                }
             };
             writeln!(
                 temp,
@@ -503,6 +553,16 @@ impl Preferences {
             }
             if version >= 13 {
                 writeln!(temp, "{}", u8::from(self.notification_started))?;
+            }
+            if version >= 14 {
+                writeln!(
+                    temp,
+                    "{}\n{}",
+                    self.max_active_downloads, self.max_active_per_host
+                )?;
+            }
+            if version >= 15 {
+                writeln!(temp, "{}", self.max_active_queued)?;
             }
             temp.sync_all()?;
             fs::rename(&path, profile.directory().join("categories"))?;
@@ -870,6 +930,61 @@ mod tests {
         assert!(Preferences::load(&profile).is_none());
         system.save(&profile).unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), legacy);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn concurrency_migrates_and_bad_fields_fall_back_independently() {
+        let root =
+            std::env::temp_dir().join(format!("radiance-concurrency-{}", std::process::id()));
+        let profile = Profile::open(&root).unwrap();
+        let path = profile.directory().join("categories");
+        let legacy = Preferences {
+            notification_started: false,
+            speed_limit_enabled: true,
+            ..Preferences::default()
+        };
+        legacy.save(&profile).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().starts_with("13\n"));
+        assert!(Preferences::load(&profile).unwrap() == legacy);
+        let changed = Preferences {
+            max_active_downloads: 7,
+            max_active_per_host: 12,
+            ..legacy.clone()
+        };
+        changed.save(&profile).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("14\n"));
+        assert!(Preferences::load(&profile).unwrap() == changed);
+        let base = text.strip_suffix("7\n12\n").unwrap();
+        for (suffix, global, host) in [
+            ("bad\n12\n", DEFAULT_MAX_ACTIVE_DOWNLOADS, 12),
+            ("7\n17\n", 7, DEFAULT_MAX_ACTIVE_PER_HOST),
+            ("7\n", 7, DEFAULT_MAX_ACTIVE_PER_HOST),
+        ] {
+            fs::write(&path, format!("{base}{suffix}")).unwrap();
+            assert!(
+                Preferences::load(&profile).unwrap()
+                    == Preferences {
+                        max_active_downloads: global,
+                        max_active_per_host: host,
+                        ..legacy.clone()
+                    }
+            );
+        }
+        let queued = Preferences {
+            max_active_queued: 4,
+            ..changed.clone()
+        };
+        queued.save(&profile).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("15\n"));
+        assert!(Preferences::load(&profile).unwrap() == queued);
+        let base = text.strip_suffix("4\n").unwrap();
+        for suffix in ["0\n", "17\n", ""] {
+            fs::write(&path, format!("{base}{suffix}")).unwrap();
+            assert!(Preferences::load(&profile).unwrap() == changed);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

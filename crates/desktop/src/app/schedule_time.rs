@@ -1,6 +1,6 @@
-//! Local civil-time input for one-shot downloads on Linux.
+//! Local civil-time input for scheduled downloads on Linux.
 
-use chrono::{DateTime, Datelike, Months, NaiveDate, NaiveDateTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike, Utc};
 use std::{
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -38,6 +38,33 @@ impl ClockFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Recurrence {
+    #[default]
+    Once,
+    Daily,
+    Weekly,
+}
+
+#[cfg(test)]
+impl Recurrence {
+    pub(crate) const ALL: [Self; 3] = [Self::Once, Self::Daily, Self::Weekly];
+
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|recurrence| recurrence.id() == value)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScheduleForm {
     month: NaiveDate,
@@ -46,6 +73,7 @@ pub(crate) struct ScheduleForm {
     twelve_hour: bool,
     format: ClockFormat,
     pm: bool,
+    recurrence: Recurrence,
 }
 
 const LOCAL_FORMAT: &str = "%Y-%m-%d %H:%M";
@@ -74,6 +102,7 @@ impl ScheduleForm {
             twelve_hour,
             format,
             pm,
+            recurrence: Recurrence::default(),
         }
     }
 
@@ -186,6 +215,14 @@ impl ScheduleForm {
         self.pm = pm;
     }
 
+    pub(crate) fn recurrence(&self) -> Recurrence {
+        self.recurrence
+    }
+
+    pub(crate) fn set_recurrence(&mut self, recurrence: Recurrence) {
+        self.recurrence = recurrence;
+    }
+
     pub(crate) fn valid_fields(&self) -> bool {
         self.selected_local_time().is_some()
     }
@@ -213,6 +250,45 @@ impl ScheduleForm {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         (target > now).then_some(target)
     }
+}
+
+/// Returns the next calendar occurrence strictly after both supplied times.
+pub(crate) fn next_occurrence(previous: u64, after: u64, recurrence: Recurrence) -> Option<u64> {
+    next_occurrence_in(previous, after, recurrence, None)
+}
+
+fn next_occurrence_in(
+    previous: u64,
+    after: u64,
+    recurrence: Recurrence,
+    zone: Option<&str>,
+) -> Option<u64> {
+    let period = match recurrence {
+        Recurrence::Once => return None,
+        Recurrence::Daily => 1,
+        Recurrence::Weekly => 7,
+    };
+    let cutoff = after.max(previous);
+    let anchor = local_at_in(previous, zone)?;
+    let today = local_at_in(cutoff, zone)?.date();
+    let elapsed_days = (today - anchor.date()).num_days().max(0) as u64;
+    // Start at the calendar occurrence at or before today's date, or the
+    // first repeat if it has not arrived yet. Do not replay missed work.
+    let first = (elapsed_days / period).max(1);
+    for repeats in (first..).take(8) {
+        let day = anchor
+            .date()
+            .checked_add_days(Days::new(repeats.checked_mul(period)?))?;
+        if !(1..=9998).contains(&day.year()) {
+            return None;
+        }
+        if let Some(epoch) = resolve_local(day.and_time(anchor.time()), zone)
+            && epoch > cutoff
+        {
+            return Some(epoch);
+        }
+    }
+    None
 }
 
 fn valid_clock_input(text: &str) -> bool {
@@ -283,7 +359,11 @@ fn date(input: &str, format: &str, zone: Option<&str>) -> Option<String> {
 }
 
 fn local_at(epoch: u64) -> Option<NaiveDateTime> {
-    let local = date(&format!("@{epoch}"), "+%Y-%m-%d %H:%M", None)?;
+    local_at_in(epoch, None)
+}
+
+fn local_at_in(epoch: u64, zone: Option<&str>) -> Option<NaiveDateTime> {
+    let local = date(&format!("@{epoch}"), "+%Y-%m-%d %H:%M", zone)?;
     NaiveDateTime::parse_from_str(&local, LOCAL_FORMAT).ok()
 }
 
@@ -504,5 +584,36 @@ mod tests {
             resolve_local(at("2026-11-01 02:30"), zone),
             Some(at("2026-11-01 07:30").and_utc().timestamp() as u64)
         );
+    }
+    #[test]
+    fn recurring_schedules_skip_dst_gaps_and_overlaps_without_drifting() {
+        let zone = Some("EST5EDT,M3.2.0/2,M11.1.0/2");
+        for (before, next) in [
+            ("2026-03-07 02:30", "2026-03-09 02:30"),
+            ("2026-10-31 01:30", "2026-11-02 01:30"),
+        ] {
+            let previous = resolve_local(at(before), zone).unwrap();
+            assert_eq!(
+                next_occurrence_in(previous, previous, Recurrence::Daily, zone),
+                resolve_local(at(next), zone)
+            );
+        }
+    }
+
+    #[test]
+    fn weekly_schedules_skip_missed_occurrences_and_keep_the_selected_weekday() {
+        let zone = Some("EST5EDT,M3.2.0/2,M11.1.0/2");
+        let previous = resolve_local(at("2025-12-07 10:30"), zone).unwrap();
+        let after = resolve_local(at("2026-08-02 10:30"), zone).unwrap();
+        assert_eq!(
+            next_occurrence_in(previous, after, Recurrence::Weekly, zone),
+            resolve_local(at("2026-08-09 10:30"), zone)
+        );
+        assert_eq!(next_occurrence(previous, after, Recurrence::Once), None);
+        assert_eq!(next_occurrence(previous, u64::MAX, Recurrence::Daily), None);
+        for value in Recurrence::ALL {
+            assert_eq!(Recurrence::parse(value.id()), Some(value));
+        }
+        assert_eq!(Recurrence::parse("monthly"), None);
     }
 }

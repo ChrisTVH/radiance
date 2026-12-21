@@ -1,4 +1,5 @@
 mod actions;
+mod batch;
 pub(crate) mod completed_files;
 mod destination;
 mod history_projection;
@@ -126,6 +127,8 @@ struct PendingSource {
 #[derive(Default)]
 pub struct Draft {
     pub url: String,
+    pub(crate) batch: Option<String>,
+    batch_input: batch::BatchInput,
     pub initial_issue: Option<(Failure, Option<Diagnostic>)>,
     pub(crate) schedule: Option<schedule_time::ScheduleForm>,
     pub(crate) schedule_available: bool,
@@ -160,14 +163,19 @@ impl Draft {
 
     pub fn can_submit(&self) -> bool {
         self.valid_description()
-            && self.valid_url()
             && self
                 .schedule
                 .as_ref()
                 .is_none_or(|form| form.valid_fields())
-            && (self.destination.is_empty()
-                || self.configured_destination
-                || self.destination().is_some())
+            && if self.batch.is_some() {
+                self.batch_summary().valid > 0
+            } else {
+                self.valid_url()
+                    && (self.destination.is_empty()
+                        || self.configured_destination
+                        || self.requires_queue_folder()
+                        || self.destination().is_some())
+            }
     }
 }
 
@@ -207,7 +215,7 @@ pub struct App {
     pub(crate) schedule_labels: HashMap<u64, String>,
     schedule_label_generation: u64,
     schedule_owner: Option<std::fs::File>,
-    pub(crate) schedule_running: Option<DownloadId>,
+    pub(crate) schedule_running: HashSet<DownloadId>,
     schedule_name_in_flight: Option<u64>,
     schedule_name_attempted: HashSet<u64>,
     pub entries: Vec<Entry>,
@@ -234,13 +242,16 @@ pub struct App {
     profile: Option<Profile>,
     recoverable: HashSet<DownloadId>,
     retries: HashMap<DownloadId, u8>,
-    worker: Option<(DownloadId, Arc<AtomicBool>)>,
-    retry_request: Option<(DownloadId, Request)>,
-    retry_at: Option<(DownloadId, Instant)>,
-    pending_source: Option<PendingSource>,
-    requested_stop: Option<(DownloadId, PauseReason)>,
-    replacement_attempt: Option<(DownloadId, String)>,
-    resuming_attempt: Option<DownloadId>,
+    pub(crate) shutdown_requested: bool,
+    worker: HashMap<DownloadId, Arc<AtomicBool>>,
+    transfer_hosts: HashMap<DownloadId, String>,
+    faulted_workers: HashSet<DownloadId>,
+    retry_request: HashMap<DownloadId, Request>,
+    retry_at: HashMap<DownloadId, Instant>,
+    pending_source: HashMap<DownloadId, PendingSource>,
+    requested_stop: HashMap<DownloadId, PauseReason>,
+    replacement_attempt: HashMap<DownloadId, String>,
+    resuming_attempt: HashSet<DownloadId>,
     sources: HashMap<DownloadId, String>,
     original_sources: HashMap<DownloadId, String>,
     source_actions: source_actions::State,
@@ -283,9 +294,7 @@ impl App {
     }
 
     pub fn verifying_replacement(&self, id: DownloadId) -> bool {
-        self.replacement_attempt
-            .as_ref()
-            .is_some_and(|(current, _)| *current == id)
+        self.replacement_attempt.contains_key(&id)
             && self.entries.iter().any(|entry| {
                 entry.transfer.id() == id && entry.transfer.state() == State::Downloading
             })
@@ -326,7 +335,9 @@ impl App {
     pub fn can_pause(&self) -> bool {
         !self.other_modal()
             && (self.showing_progress.is_none() || self.showing_progress == self.selected)
-            && self.requested_stop.is_none()
+            && self
+                .selected
+                .is_none_or(|id| !self.requested_stop.contains_key(&id))
             && self.selected_entry().is_some_and(|entry| {
                 matches!(
                     entry.transfer.state(),
@@ -362,18 +373,22 @@ impl App {
     }
 
     pub fn cancel_in_progress(&self, id: DownloadId) -> bool {
-        self.requested_stop == Some((id, PauseReason::Cancelled))
+        self.requested_stop.get(&id) == Some(&PauseReason::Cancelled)
     }
 
     pub(crate) fn connection_notice(&self) -> Option<Diagnostic> {
-        let entry = self
-            .worker
-            .as_ref()
-            .and_then(|(id, _)| self.entries.iter().find(|entry| entry.transfer.id() == *id))
-            .or_else(|| self.selected_entry())?;
-        entry.telemetry.diagnostic.filter(|&diagnostic| {
-            diagnostic != Diagnostic::QuotaWarning || self.quota_warning_applies()
-        })
+        // This footer describes the shared budget, not one worker. All the
+        // workers may already have paused when the quota has been reached.
+        let limits = connection_limits(&self.preferences);
+        let limit = limits.quota_bytes?;
+        let used = self.connection.quota_snapshot()?.bytes;
+        if used >= limit {
+            Some(Diagnostic::QuotaReached)
+        } else if limits.warn && used >= limit - limit / 10 {
+            Some(Diagnostic::QuotaWarning)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn quota_warning_applies(&self) -> bool {
@@ -405,17 +420,21 @@ impl App {
     pub fn can_offer_replacement(&self) -> bool {
         self.engine == Engine::Real
             && !self.other_modal()
-            && !self.active()
             && self.progress_entry().is_some_and(should_offer_replacement)
     }
 
     pub fn can_resume(&self) -> bool {
         !self.other_modal()
             && (self.showing_progress.is_none() || self.showing_progress == self.selected)
-            && !self.active()
-            && self
-                .selected_entry()
-                .is_some_and(|entry| is_manually_resumable(entry.transfer.state()))
+            && self.selected_entry().is_some_and(|entry| {
+                is_manually_resumable(entry.transfer.state())
+                    && self.has_capacity_for(
+                        self.sources
+                            .get(&entry.transfer.id())
+                            .and_then(|url| radiance_http::server_key(url))
+                            .as_deref(),
+                    )
+            })
     }
 }
 
@@ -487,4 +506,34 @@ fn filename(path: &Path) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod shared_quota_tests {
+    use super::*;
+
+    #[test]
+    fn footer_uses_the_shared_quota_without_a_selected_or_active_row() {
+        let mut app = App::with_profile(Engine::Real, None);
+        app.preferences.quota_enabled = true;
+        app.preferences.quota_warn = true;
+        app.preferences.quota_mb = 1;
+        app.configure_connection();
+        for (used, expected) in [
+            (1, None),
+            (900_000, Some(Diagnostic::QuotaWarning)),
+            (1_000_000, Some(Diagnostic::QuotaReached)),
+        ] {
+            app.connection
+                .restore_quota(Some(radiance_desktop::QuotaSnapshot {
+                    started_at: SystemTime::now(),
+                    bytes: used,
+                    warned: false,
+                }));
+            assert_eq!(app.connection_notice(), expected);
+        }
+        app.preferences.quota_enabled = false;
+        app.configure_connection();
+        assert_eq!(app.connection_notice(), None);
+    }
 }
