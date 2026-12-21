@@ -67,12 +67,36 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ])
         .into()
     } else if let Some(draft) = &app.draft {
+        let add = opaque(dialogs::add(
+            draft,
+            &app.preferences,
+            app.category,
+            app.language,
+            colors,
+        ));
+        if let Some(form) = &app.schedule_editor {
+            stack([
+                base,
+                add,
+                opaque(dialogs::schedule::editor(
+                    form,
+                    app.schedule_editor_invalid,
+                    app.language,
+                    colors,
+                )),
+            ])
+            .into()
+        } else {
+            stack([base, add]).into()
+        }
+    } else if app.showing_scheduled {
         stack([
             base,
-            opaque(dialogs::add(
-                draft,
-                &app.preferences,
-                app.category,
+            opaque(dialogs::schedule::queue(
+                &app.schedule_queue,
+                app.schedule_running.map(|id| id.0),
+                &app.schedule_labels,
+                app.schedule_write_error,
                 app.language,
                 colors,
             )),
@@ -260,6 +284,22 @@ fn download_layout<'a>(
             catalog.session
         }
     });
+    let scheduled: Element<'static, Message> = if app.schedule_queue.is_empty() {
+        Space::new().width(0).into()
+    } else {
+        action(
+            if app.language == Language::Spanish {
+                "Programadas"
+            } else {
+                "Scheduled"
+            },
+            colors,
+            false,
+        )
+        .padding(if narrow { [2, 4] } else { [6, 10] })
+        .on_press_maybe((!app.has_modal()).then_some(Message::ShowScheduled))
+        .into()
+    };
     let footer = row![
         container(short_label(status))
             .width(Length::Fill)
@@ -271,6 +311,7 @@ fn download_layout<'a>(
                 })),
                 ..container::Style::default()
             }),
+        scheduled,
         action(catalog.settings, colors, false)
             .padding(if narrow { [2, 6] } else { [6, 10] })
             .on_press_maybe((!app.has_modal()).then_some(Message::Preferences)),

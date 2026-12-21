@@ -192,6 +192,7 @@ impl App {
                     .map_or(PauseReason::User, |(_, reason)| reason);
                 if entry.transfer.command(stop_command(reason), now).is_ok() {
                     persist_entry(self.profile.as_ref(), entry);
+                    self.finish_scheduled(id, true);
                 }
             }
             Notice::Event(Event::Interrupted(_)) => {
@@ -202,6 +203,7 @@ impl App {
                     self.replacement_attempt = None;
                     let _ = entry.transfer.command(stop_command(reason), now);
                     persist_entry(self.profile.as_ref(), entry);
+                    self.finish_scheduled(id, true);
                     return self.finish_delete_if_ready();
                 }
                 let retries = self.retries.entry(id).or_default();
@@ -222,7 +224,9 @@ impl App {
                         persist_entry(self.profile.as_ref(), entry);
                         let offer_link =
                             self.engine == Engine::Real && should_offer_replacement(entry);
-                        if super::notifications::network_failure(entry) {
+                        let network_failure = super::notifications::network_failure(entry);
+                        self.finish_scheduled(id, true);
+                        if network_failure {
                             self.notify_background(NotificationKind::NetworkFailed);
                         }
                         if offer_link {
@@ -271,6 +275,7 @@ impl App {
                 if let Some((_, reason)) = self.requested_stop.take() {
                     let _ = entry.transfer.command(stop_command(reason), now);
                     persist_entry(self.profile.as_ref(), entry);
+                    self.finish_scheduled(id, true);
                 }
             }
             Notice::Event(event) => {
@@ -330,6 +335,7 @@ impl App {
                     let offer_link = self.engine == Engine::Real && should_offer_replacement(entry);
                     let source_changed = self.resuming_attempt == Some(id)
                         && entry.transfer.state() == State::Failed(Failure::SourceChanged);
+                    self.finish_scheduled(id, true);
                     if let Some(kind) = event {
                         self.notify_background(kind);
                     }

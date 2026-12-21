@@ -2,7 +2,7 @@ use std::{sync::LazyLock, time::Instant};
 
 use super::{checkbox, dialog_button, flat_input};
 use crate::{
-    app::Message,
+    app::{Message, schedule_time::ClockFormat},
     color,
     graphics::{Backend, TextSize},
     profile::formats::Category,
@@ -588,6 +588,30 @@ fn general<'a>(
     column![
         heading(catalog.language),
         container(options).max_width(295),
+        hatched_rule(colors),
+        heading(title("Clock format", "Formato del reloj")),
+        row(ClockFormat::ALL.into_iter().map(|format| {
+            let label = match format {
+                ClockFormat::System => title("System", "Del sistema"),
+                ClockFormat::H12 => title("12 hours", "12 horas"),
+                ClockFormat::H24 => title("24 hours", "24 horas"),
+            };
+            item(
+                label,
+                editor.values.clock_format == format,
+                Message::SettingsClockFormat(format),
+                colors,
+            )
+            .into()
+        }))
+        .spacing(5)
+        .wrap(),
+        text(title(
+            "Used for scheduled downloads. Does not change the scheduled time.",
+            "Se usa en descargas programadas. No cambia la hora ya programada.",
+        ))
+        .size(13)
+        .color(color(colors.muted)),
         hatched_rule(colors),
         heading(catalog.tray_settings),
         checkbox(

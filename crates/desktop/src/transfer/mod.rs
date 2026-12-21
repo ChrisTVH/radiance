@@ -29,6 +29,23 @@ impl Destination {
         }
     }
 
+    /// Change only the fallback for a directory destination. A filename in
+    /// the actual download response still takes priority over this hint.
+    pub fn with_filename_hint(mut self, filename: &str) -> Self {
+        if let DestinationKind::Folder { fallback, .. } = &mut self.0
+            && !filename.is_empty()
+            && filename.len() <= 255
+            && filename.trim() == filename
+            && !filename.starts_with('.')
+            && !filename
+                .chars()
+                .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+        {
+            *fallback = filename.to_owned();
+        }
+        self
+    }
+
     pub fn explicit_file(&self) -> Option<&Path> {
         match &self.0 {
             DestinationKind::File(path) => Some(path),

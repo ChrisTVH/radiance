@@ -5,6 +5,7 @@ pub(crate) mod picker_icons;
 pub mod progress;
 #[cfg(test)]
 mod progress_perf;
+pub(crate) mod schedule;
 pub mod settings;
 
 use crate::{
@@ -116,9 +117,21 @@ fn add_form<'a>(
     .style(move |_, status| picker::list_style(colors, status))
     .menu_style(move |_| picker::menu_style(colors));
     let destination = preview.destination;
-    let submit_message = preview.can_submit.then_some(Message::Start);
-    let submit = dialog_button(text_for("Start download", "Iniciar descarga"), colors)
-        .on_press_maybe(submit_message.clone());
+    let submit_message = (preview.can_submit
+        && draft
+            .schedule
+            .as_ref()
+            .is_none_or(|schedule| schedule.valid_fields()))
+    .then_some(Message::Start);
+    let submit = dialog_button(
+        if draft.schedule.is_some() {
+            text_for("Schedule", "Programar")
+        } else {
+            text_for("Start download", "Iniciar descarga")
+        },
+        colors,
+    )
+    .on_press_maybe(submit_message.clone());
     let cancel = dialog_button(catalog.close, colors).on_press(Message::CloseAdd);
     let hint = match destination.as_ref() {
         Some(choice) if choice.is_folder() => catalog.automatic_filename,
@@ -281,6 +294,35 @@ fn add_form<'a>(
         ]
         .spacing(8)
         .align_y(Alignment::Center),
+        if draft.schedule_available {
+            Some(checkbox(
+                text_for("Schedule download", "Programar descarga"),
+                draft.schedule.is_some(),
+                Message::ToggleSchedule,
+                colors,
+            ))
+        } else {
+            None
+        },
+        draft
+            .schedule
+            .as_ref()
+            .map(|form| schedule::selected(form, language, colors)),
+        draft.schedule_issue.map(|issue| {
+            use crate::app::ScheduledIssue;
+            text(match issue {
+                ScheduledIssue::InvalidTime => text_for(
+                    "Choose a future local time that exists and is not ambiguous.",
+                    "Elige una hora local futura que exista y no sea ambigua.",
+                ),
+                ScheduledIssue::Storage => text_for(
+                    "Radiance could not save the scheduled download. Try again.",
+                    "Radiance no pudo guardar la descarga programada. Inténtalo de nuevo.",
+                ),
+            })
+            .size(13)
+            .color(color(colors.error))
+        }),
         dialog_actions([cancel, submit])
     ]
     .spacing(10);
@@ -480,7 +522,43 @@ fn modal_with_width<'a>(
     colors: Colors,
     width: u16,
 ) -> Element<'a, Message> {
-    let panel = container(scrollable(form).style(flat_scrollbar(colors)))
+    modal_panel(
+        scrollable(form).style(flat_scrollbar(colors)).into(),
+        colors,
+        width,
+    )
+}
+
+/// Reserve room for the modal actions before laying out the scrollable body.
+fn modal_with_footer<'a>(
+    body: Element<'a, Message>,
+    footer: Element<'a, Message>,
+    colors: Colors,
+    width: u16,
+) -> Element<'a, Message> {
+    modal_panel(
+        container(
+            column![
+                scrollable(body)
+                    .height(Length::Fill)
+                    .style(flat_scrollbar(colors)),
+                footer
+            ]
+            .spacing(8),
+        )
+        .max_height(560)
+        .into(),
+        colors,
+        width,
+    )
+}
+
+fn modal_panel<'a>(
+    content: Element<'a, Message>,
+    colors: Colors,
+    width: u16,
+) -> Element<'a, Message> {
+    let panel = container(content)
         .padding(22)
         .width(Length::Fill)
         .max_width(f32::from(width))

@@ -153,6 +153,36 @@ impl App {
             });
         }
         entries.sort_unstable_by_key(|entry| entry.transfer.id().0);
+        let mut schedule_owner = profile
+            .as_ref()
+            .and_then(|profile| crate::profile::scheduled::acquire_owner(profile).ok());
+        let mut schedule_queue = Vec::new();
+        let mut schedule_write_error = false;
+        if let (Some(profile), Some(_)) = (&profile, &schedule_owner) {
+            match crate::profile::scheduled::load(profile) {
+                Ok(mut items) => {
+                    for job in &items {
+                        next_id = next_id.max(job.id.saturating_add(1));
+                    }
+                    let mut pending = items.clone();
+                    pending.retain(|job| {
+                        !(job.launched
+                            && entries.iter().any(|entry| entry.transfer.id().0 == job.id))
+                    });
+                    if pending != items {
+                        if crate::profile::scheduled::save(profile, &items, &pending).is_ok() {
+                            items = pending;
+                        } else {
+                            schedule_write_error = true;
+                        }
+                    }
+                    schedule_queue = items;
+                }
+                Err(_) => {
+                    schedule_owner = None;
+                }
+            }
+        }
         Self {
             engine,
             graphics: crate::graphics::Backend::Software,
@@ -161,6 +191,17 @@ impl App {
             filter: StatusFilter::All,
             category: None,
             draft: None,
+            schedule_editor: None,
+            schedule_editor_invalid: false,
+            showing_scheduled: false,
+            schedule_queue,
+            schedule_write_error,
+            schedule_labels: HashMap::new(),
+            schedule_label_generation: 0,
+            schedule_owner,
+            schedule_running: None,
+            schedule_name_in_flight: None,
+            schedule_name_attempted: HashSet::new(),
             entries,
             selected: None,
             selected_by_click: false,

@@ -5,7 +5,10 @@ mod history_projection;
 mod message;
 mod notifications;
 mod restore;
+pub(crate) mod schedule_time;
+mod scheduled;
 mod settings;
+pub(crate) use scheduled::ScheduledIssue;
 mod source_actions;
 #[cfg(test)]
 mod tests;
@@ -124,6 +127,9 @@ struct PendingSource {
 pub struct Draft {
     pub url: String,
     pub initial_issue: Option<(Failure, Option<Diagnostic>)>,
+    pub(crate) schedule: Option<schedule_time::ScheduleForm>,
+    pub(crate) schedule_available: bool,
+    pub(crate) schedule_issue: Option<ScheduledIssue>,
     pub destination: String,
     pub description: String,
     pub category: Option<Category>,
@@ -155,6 +161,10 @@ impl Draft {
     pub fn can_submit(&self) -> bool {
         self.valid_description()
             && self.valid_url()
+            && self
+                .schedule
+                .as_ref()
+                .is_none_or(|form| form.valid_fields())
             && (self.destination.is_empty()
                 || self.configured_destination
                 || self.destination().is_some())
@@ -189,6 +199,17 @@ pub struct App {
     pub filter: StatusFilter,
     pub category: Option<Category>,
     pub draft: Option<Draft>,
+    pub(crate) schedule_editor: Option<schedule_time::ScheduleForm>,
+    pub(crate) schedule_editor_invalid: bool,
+    pub(crate) showing_scheduled: bool,
+    pub(crate) schedule_queue: Vec<crate::profile::scheduled::Scheduled>,
+    pub(crate) schedule_write_error: bool,
+    pub(crate) schedule_labels: HashMap<u64, String>,
+    schedule_label_generation: u64,
+    schedule_owner: Option<std::fs::File>,
+    pub(crate) schedule_running: Option<DownloadId>,
+    schedule_name_in_flight: Option<u64>,
+    schedule_name_attempted: HashSet<u64>,
     pub entries: Vec<Entry>,
     pub selected: Option<DownloadId>,
     selected_by_click: bool,
@@ -238,6 +259,7 @@ impl App {
 
     fn other_modal(&self) -> bool {
         self.draft.is_some()
+            || self.showing_scheduled
             || self.showing_properties
             || self.settings.is_some()
             || self.picker.is_some()

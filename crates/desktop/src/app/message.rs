@@ -24,6 +24,21 @@ static NEXT_CLIPBOARD_REQUEST: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 pub enum Message {
     ShowAdd,
+    ToggleSchedule,
+    EditScheduleTime,
+    ApplyScheduleTime,
+    CancelScheduleTime,
+    ScheduleMonth(i32),
+    ScheduleDay(u32),
+    ScheduleClock(String),
+    ScheduleMeridiem(bool),
+    ShowScheduled,
+    CloseScheduled,
+    CancelScheduled(u64),
+    RetryScheduled(u64),
+    ScheduleTick,
+    ScheduleLabels(u64, Vec<(u64, String)>),
+    ScheduleNameChecked(u64, Option<String>),
     CloseAdd,
     BrowseDestination,
     BrowseCategory,
@@ -65,6 +80,7 @@ pub enum Message {
     Preferences,
     SettingsPage(SettingsPage),
     SettingsLanguage(Option<Language>),
+    SettingsClockFormat(super::schedule_time::ClockFormat),
     SettingsAppearance(Appearance),
     SettingsConnections(ConnectionLimit),
     SettingsConnectionNumber(ConnectionField, String),
@@ -110,6 +126,21 @@ impl fmt::Debug for Message {
         // Never include form values, which may contain signed download URLs.
         f.write_str(match self {
             Self::ShowAdd => "ShowAdd",
+            Self::ToggleSchedule => "ToggleSchedule",
+            Self::EditScheduleTime => "EditScheduleTime",
+            Self::ApplyScheduleTime => "ApplyScheduleTime",
+            Self::CancelScheduleTime => "CancelScheduleTime",
+            Self::ScheduleMonth(_) => "ScheduleMonth",
+            Self::ScheduleDay(_) => "ScheduleDay",
+            Self::ScheduleClock(_) => "ScheduleClock",
+            Self::ScheduleMeridiem(_) => "ScheduleMeridiem",
+            Self::ShowScheduled => "ShowScheduled",
+            Self::CloseScheduled => "CloseScheduled",
+            Self::CancelScheduled(_) => "CancelScheduled",
+            Self::RetryScheduled(_) => "RetryScheduled",
+            Self::ScheduleTick => "ScheduleTick",
+            Self::ScheduleLabels(..) => "ScheduleLabels",
+            Self::ScheduleNameChecked(..) => "ScheduleNameChecked",
             Self::CloseAdd => "CloseAdd",
             Self::BrowseDestination => "BrowseDestination",
             Self::BrowseCategory => "BrowseCategory",
@@ -151,6 +182,7 @@ impl fmt::Debug for Message {
             Self::Preferences => "Preferences",
             Self::SettingsPage(_) => "SettingsPage",
             Self::SettingsLanguage(_) => "SettingsLanguage",
+            Self::SettingsClockFormat(_) => "SettingsClockFormat",
             Self::SettingsAppearance(_) => "SettingsAppearance",
             Self::SettingsConnections(_) => "SettingsConnections",
             Self::SettingsConnectionNumber(..) => "SettingsConnectionNumber",
@@ -218,6 +250,36 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::ToggleSchedule => return self.toggle_schedule(),
+            Message::EditScheduleTime => return self.open_schedule_editor(),
+            Message::ApplyScheduleTime => return self.apply_schedule_editor(),
+            Message::CancelScheduleTime => return self.close_schedule_editor(),
+            Message::ScheduleMonth(value) => self.edit_schedule(|form| form.move_month(value)),
+            Message::ScheduleDay(value) => self.edit_schedule(|form| form.select_day(value)),
+            Message::ScheduleClock(value) => self.edit_schedule(|form| form.set_clock(value)),
+            Message::ScheduleMeridiem(value) => self.edit_schedule(|form| form.set_pm(value)),
+            Message::ShowScheduled => {
+                if !self.has_modal() && !self.schedule_queue.is_empty() {
+                    return self.open_scheduled();
+                }
+            }
+            Message::ScheduleLabels(generation, labels) => {
+                if self.showing_scheduled && generation == self.schedule_label_generation {
+                    self.schedule_labels = labels.into_iter().collect();
+                }
+            }
+            Message::ScheduleNameChecked(id, name) => {
+                return self.finish_schedule_name_probe(id, name);
+            }
+            Message::CloseScheduled => {
+                self.showing_scheduled = false;
+                self.schedule_write_error = false;
+            }
+            Message::CancelScheduled(id) => return self.change_scheduled(id, false),
+            Message::RetryScheduled(id) => return self.change_scheduled(id, true),
+            Message::ScheduleTick => {
+                return self.run_scheduled_due_at(super::scheduled::now_seconds());
+            }
             Message::CopyOriginalLink => return self.copy_original_link(),
             Message::RedownloadMissing => return self.redownload_missing(),
             Message::SourceActionResolved(serial, result) => {
@@ -233,7 +295,9 @@ impl App {
             Message::TrayWindow(id, event) => return self.tray_window_event(id, event),
             Message::TrayProbe => return self.tray_probe(),
             Message::TrayMinimized(id, minimized) => return self.tray_minimized(id, minimized),
-            Message::TrayWindowReady(id) => return self.tray_window_ready(id),
+            Message::TrayWindowReady(id) => {
+                return Task::batch([self.tray_window_ready(id), self.probe_next_schedule_name()]);
+            }
             Message::TestNotification => return self.test_notification(),
             Message::TestNotificationFinished(serial, sent) => {
                 self.finish_notification_test(serial, sent);
@@ -248,6 +312,7 @@ impl App {
                     configured_destination: !destination.is_empty(),
                     destination,
                     clipboard_request,
+                    schedule_available: self.schedule_owner.is_some(),
                     ..Draft::default()
                 });
                 let focus = iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD);
@@ -262,6 +327,14 @@ impl App {
             }
             Message::ShowAdd => {}
             Message::CloseAdd => {
+                if self.schedule_editor.is_some() {
+                    return self.close_schedule_editor();
+                }
+                if self.showing_scheduled {
+                    self.showing_scheduled = false;
+                    self.schedule_write_error = false;
+                    return Task::none();
+                }
                 self.cancel_source_action();
                 if self
                     .delete_prompt
@@ -293,6 +366,7 @@ impl App {
             }
             Message::MoveFormFocus(previous)
                 if self.draft.is_some()
+                    || self.showing_scheduled
                     || self.settings.is_some()
                     || self.replacement.is_some() =>
             {
@@ -303,7 +377,10 @@ impl App {
                 };
             }
             Message::MoveFormFocus(_) => {}
-            Message::UrlChanged(value) => return self.set_draft_url(value),
+            Message::UrlChanged(value) if self.schedule_editor.is_none() => {
+                return self.set_draft_url(value);
+            }
+            Message::UrlChanged(_) => {}
             Message::ClipboardUrlRead(request, value) => {
                 if let Some(draft) = self.draft.as_mut()
                     && draft.clipboard_request == Some(request)
@@ -317,7 +394,7 @@ impl App {
                     }
                 }
             }
-            Message::DestinationChanged(value) => {
+            Message::DestinationChanged(value) if self.schedule_editor.is_none() => {
                 if let Some(draft) = &mut self.draft {
                     draft.clipboard_request = None;
                     draft.configured_destination = false;
@@ -329,26 +406,32 @@ impl App {
             Message::DraftDestinationProbed(epoch, is_dir) => {
                 return self.finish_draft_destination_probe(epoch, is_dir);
             }
-            Message::DescriptionChanged(value) => {
+            Message::DescriptionChanged(value) if self.schedule_editor.is_none() => {
                 if let Some(draft) = &mut self.draft {
                     draft.description = value;
                 }
             }
-            Message::DraftCategory(category) if self.picker.is_none() => {
+            Message::DraftCategory(category)
+                if self.picker.is_none() && self.schedule_editor.is_none() =>
+            {
                 if let Some(draft) = &mut self.draft {
                     draft.category = category;
                     refresh_draft_folder(draft, &self.preferences, self.category);
                     return self.refresh_draft_destination_preview();
                 }
             }
-            Message::RememberDraftCategoryFolder if self.picker.is_none() => {
+            Message::RememberDraftCategoryFolder
+                if self.picker.is_none() && self.schedule_editor.is_none() =>
+            {
                 if let Some(draft) = &mut self.draft {
                     draft.remember_category_folder = !draft.remember_category_folder;
                 }
             }
             Message::DraftCategory(_) | Message::RememberDraftCategoryFolder => {}
             Message::Start
-                if self.picker.is_none() && self.draft.as_ref().is_some_and(Draft::can_submit) =>
+                if self.picker.is_none()
+                    && self.schedule_editor.is_none()
+                    && self.draft.as_ref().is_some_and(Draft::can_submit) =>
             {
                 if self.draft.as_ref().is_some_and(|draft| {
                     draft.destination.is_empty()
@@ -358,7 +441,9 @@ impl App {
                 }
                 return self.start();
             }
-            Message::BrowseDestination if self.picker.is_none() => {
+            Message::BrowseDestination
+                if self.picker.is_none() && self.schedule_editor.is_none() =>
+            {
                 if let Some(draft) = &self.draft {
                     let purpose = if draft.destination.is_empty() {
                         Purpose::Save { start_after: false }
@@ -434,6 +519,15 @@ impl App {
                         crate::ui::dialogs::settings::OPTIONS_SCROLL,
                         iced::widget::scrollable::RelativeOffset::START,
                     );
+                }
+            }
+            Message::SettingsClockFormat(format) => {
+                if self
+                    .settings
+                    .as_ref()
+                    .is_some_and(|editor| editor.page == SettingsPage::General)
+                {
+                    self.edit_preferences(|prefs, _| prefs.clock_format = format);
                 }
             }
             Message::SettingsLanguage(value) => {
@@ -720,7 +814,9 @@ impl App {
             | Message::Category(_)
             | Message::BrowsePartialDirectory
             | Message::SettingsPreserveRemoteModified(_)
-            | Message::SettingsResetPartialDirectory => {}
+            | Message::SettingsResetPartialDirectory
+            | Message::DestinationChanged(_)
+            | Message::DescriptionChanged(_) => {}
         }
         Task::none()
     }
@@ -746,8 +842,9 @@ impl App {
         let progress = self.visual_clock(Instant::now());
         let completed_files = self.completed_file_monitor();
         let tray = self.tray_subscription();
+        let schedule = self.schedule_timer();
         if !self.has_modal() {
-            return Subscription::batch([animation, progress, completed_files, tray]);
+            return Subscription::batch([animation, progress, completed_files, tray, schedule]);
         }
         let modal = iced::event::listen_with(|event, state, _window| match event {
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -779,6 +876,7 @@ impl App {
             completed_files,
             graphics_notice,
             tray,
+            schedule,
         ])
     }
 }

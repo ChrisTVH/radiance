@@ -1,4 +1,5 @@
 use crate::{
+    app::schedule_time::ClockFormat,
     graphics::{Backend, TextSize},
     profile::formats::Category,
 };
@@ -48,6 +49,7 @@ pub struct Preferences {
     pub history_layout: HistoryLayout,
     pub partial_directory: Option<PathBuf>,
     pub preserve_remote_modified: bool,
+    pub clock_format: ClockFormat,
     pub user_agent: String,
     pub clipboard_autofill: bool,
     pub speed_limit_enabled: bool,
@@ -113,6 +115,7 @@ impl Default for Preferences {
             history_layout: HistoryLayout::default(),
             partial_directory: None,
             preserve_remote_modified: false,
+            clock_format: ClockFormat::default(),
             user_agent: String::new(),
             clipboard_autofill: true,
             speed_limit_enabled: false,
@@ -139,7 +142,7 @@ impl Preferences {
                 ConnectionLimit::default(),
                 ByteUnits::default(),
             ),
-            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" => {
+            "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" => {
                 let theme = match v.next()? {
                     "dark" => Appearance::Dark,
                     "light" => Appearance::Light,
@@ -165,12 +168,15 @@ impl Preferences {
             }
             _ => return None,
         };
-        let graphics = if matches!(version, "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11") {
+        let graphics = if matches!(
+            version,
+            "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12"
+        ) {
             Backend::parse(v.next()?).unwrap_or_default()
         } else {
             Backend::default()
         };
-        let user_agent = if matches!(version, "5" | "6" | "7" | "8" | "9" | "10" | "11") {
+        let user_agent = if matches!(version, "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12") {
             let stored = v.next()?;
             if radiance_http::UserAgent::parse(stored).is_some() {
                 stored.to_owned()
@@ -180,7 +186,7 @@ impl Preferences {
         } else {
             String::new()
         };
-        let clipboard_autofill = if matches!(version, "6" | "7" | "8" | "9" | "10" | "11") {
+        let clipboard_autofill = if matches!(version, "6" | "7" | "8" | "9" | "10" | "11" | "12") {
             match v.next()? {
                 "0" => false,
                 "1" => true,
@@ -209,7 +215,7 @@ impl Preferences {
             quota_mb,
             quota_hours,
             quota_warn,
-        ) = if matches!(version, "7" | "8" | "9" | "10" | "11") {
+        ) = if matches!(version, "7" | "8" | "9" | "10" | "11" | "12") {
             (
                 parse_flag(v.next()?)?,
                 v.next()?.parse().ok()?,
@@ -229,51 +235,57 @@ impl Preferences {
             )
         };
         let mut notifications = [true; 4];
-        if matches!(version, "8" | "9" | "10" | "11") {
+        if matches!(version, "8" | "9" | "10" | "11" | "12") {
             // Order: completed, network failed, restarted, action required.
             for enabled in &mut notifications {
                 *enabled = parse_flag(v.next()?)?;
             }
         }
-        let minimize_to_tray = if matches!(version, "9" | "10" | "11") {
+        let minimize_to_tray = if matches!(version, "9" | "10" | "11" | "12") {
             parse_flag(v.next()?)?
         } else {
             DEFAULT_MINIMIZE_TO_TRAY
         };
-        let text_size = if matches!(version, "10" | "11") {
+        let text_size = if matches!(version, "10" | "11" | "12") {
             // An unknown display scale must not reset unrelated settings,
             // especially bandwidth quotas and notification preferences.
             TextSize::parse(v.next()?).unwrap_or_default()
         } else {
             TextSize::default()
         };
-        let (history_layout, partial_directory, preserve_remote_modified) = if version == "11" {
-            // Require all fields to be present, but a bad optional setting must
-            // not disable valid bandwidth limits or reset unrelated preferences.
-            let defaults = HistoryLayout::default();
-            let columns = v
-                .next()?
-                .parse::<u8>()
-                .ok()
-                .filter(|n| *n <= defaults.columns)
-                .unwrap_or(defaults.columns);
-            let actions = v
-                .next()?
-                .parse::<u8>()
-                .ok()
-                .filter(|n| *n <= defaults.actions)
-                .unwrap_or(defaults.actions);
-            let path = v.next()?;
-            (
-                HistoryLayout {
-                    columns: columns | 1,
-                    actions,
-                },
-                (!path.is_empty() && valid_path(path)).then(|| PathBuf::from(path)),
-                parse_flag(v.next()?).unwrap_or(false),
-            )
+        let (history_layout, partial_directory, preserve_remote_modified) =
+            if matches!(version, "11" | "12") {
+                // Require all fields to be present, but a bad optional setting must
+                // not disable valid bandwidth limits or reset unrelated preferences.
+                let defaults = HistoryLayout::default();
+                let columns = v
+                    .next()?
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| *n <= defaults.columns)
+                    .unwrap_or(defaults.columns);
+                let actions = v
+                    .next()?
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| *n <= defaults.actions)
+                    .unwrap_or(defaults.actions);
+                let path = v.next()?;
+                (
+                    HistoryLayout {
+                        columns: columns | 1,
+                        actions,
+                    },
+                    (!path.is_empty() && valid_path(path)).then(|| PathBuf::from(path)),
+                    parse_flag(v.next()?).unwrap_or(false),
+                )
+            } else {
+                (HistoryLayout::default(), None, false)
+            };
+        let clock_format = if version == "12" {
+            ClockFormat::parse(v.next()?).unwrap_or_default()
         } else {
-            (HistoryLayout::default(), None, false)
+            ClockFormat::default()
         };
         if v.next().is_some() {
             return None;
@@ -292,6 +304,7 @@ impl Preferences {
             history_layout,
             partial_directory,
             preserve_remote_modified,
+            clock_format,
             user_agent,
             clipboard_autofill,
             speed_limit_enabled,
@@ -414,9 +427,15 @@ impl Preferences {
             .mode(0o600)
             .open(&path)?;
         let result = (|| {
+            // Keep the older record layouts when the new setting is at its default.
+            let version = if self.clock_format == ClockFormat::System {
+                11
+            } else {
+                12
+            };
             writeln!(
                 temp,
-                "11\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                "{version}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 match self.theme {
                     Appearance::Dark => "dark",
                     Appearance::Light => "light",
@@ -467,6 +486,9 @@ impl Preferences {
                     .unwrap_or(""),
                 u8::from(self.preserve_remote_modified)
             )?;
+            if version >= 12 {
+                writeln!(temp, "{}", self.clock_format.id())?;
+            }
             temp.sync_all()?;
             fs::rename(&path, profile.directory().join("categories"))?;
             File::open(profile.directory())?.sync_all()
@@ -796,6 +818,43 @@ mod tests {
             }
             assert!(Preferences::load(&profile).unwrap() == expected);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clock_format_roundtrips_and_unknown_override_keeps_other_settings() {
+        let root =
+            std::env::temp_dir().join(format!("radiance-clock-format-{}", std::process::id()));
+        let profile = Profile::open(&root).unwrap();
+        let path = profile.directory().join("categories");
+        let system = Preferences {
+            quota_enabled: true,
+            quota_mb: 543,
+            preserve_remote_modified: true,
+            ..Preferences::default()
+        };
+        system.save(&profile).unwrap();
+        let legacy = fs::read_to_string(&path).unwrap();
+        assert!(legacy.starts_with("11\n"));
+        assert!(Preferences::load(&profile).unwrap() == system);
+        for clock_format in [ClockFormat::H12, ClockFormat::H24] {
+            let prefs = Preferences {
+                clock_format,
+                ..system.clone()
+            };
+            prefs.save(&profile).unwrap();
+            let raw = fs::read_to_string(&path).unwrap();
+            assert!(raw.starts_with("12\n"));
+            assert!(Preferences::load(&profile).unwrap() == prefs);
+        }
+
+        let raw = legacy.replacen("11\n", "12\n", 1);
+        fs::write(&path, format!("{raw}unknown\n")).unwrap();
+        assert!(Preferences::load(&profile).unwrap() == system);
+        fs::write(&path, raw).unwrap();
+        assert!(Preferences::load(&profile).is_none());
+        system.save(&profile).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), legacy);
         fs::remove_dir_all(root).unwrap();
     }
 

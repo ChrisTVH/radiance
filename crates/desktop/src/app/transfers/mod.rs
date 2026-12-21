@@ -30,6 +30,13 @@ impl App {
         else {
             return Task::none();
         };
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.schedule.is_some())
+        {
+            return self.queue_draft();
+        }
         let Some(draft) = self.draft.take() else {
             return Task::none();
         };
@@ -44,6 +51,17 @@ impl App {
     ) -> Task<Message> {
         let id = DownloadId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
+        self.start_with_id(id, draft, destination, remember_folder, true)
+    }
+
+    pub(in crate::app) fn start_with_id(
+        &mut self,
+        id: DownloadId,
+        draft: Draft,
+        destination: Destination,
+        remember_folder: bool,
+        show_progress: bool,
+    ) -> Task<Message> {
         let mut transfer = Download::new(id);
         if transfer.command(Command::Start, SystemTime::now()).is_err() {
             return Task::none();
@@ -81,8 +99,10 @@ impl App {
             self.filter = StatusFilter::All;
             self.category = None;
         }
-        self.selected = Some(id);
-        self.selected_by_click = false;
+        if show_progress {
+            self.selected = Some(id);
+            self.selected_by_click = false;
+        }
         let journal = self.profile.as_ref().map(|profile| profile.journal(id.0));
         self.remember_source(id, &draft.url);
         self.original_sources
@@ -94,8 +114,10 @@ impl App {
                 draft,
                 remember_folder,
             });
-            self.showing_progress = Some(id);
-            self.show_progress_details = false;
+            if show_progress {
+                self.showing_progress = Some(id);
+                self.show_progress_details = false;
+            }
         }
         self.launch(
             id,
@@ -136,8 +158,10 @@ impl App {
                 draft.remember_category_folder.then_some(category),
             );
         }
-        self.filter = StatusFilter::All;
-        self.category = None;
+        if self.schedule_running != Some(id) {
+            self.filter = StatusFilter::All;
+            self.category = None;
+        }
         *self.history_projection.borrow_mut() = Default::default();
     }
 
@@ -180,6 +204,7 @@ impl App {
         self.retries.remove(&id);
         self.sources.remove(&id);
         self.original_sources.remove(&id);
+        self.finish_scheduled(id, false);
         if reopen && !self.other_modal() {
             draft.initial_issue = issue;
             self.draft = Some(draft);

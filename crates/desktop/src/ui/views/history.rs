@@ -2,7 +2,7 @@ use super::{HEADING, flat_panel, flat_scrollbar, line, short_label};
 use crate::{
     app::{App, Entry, Message, SortColumn},
     color,
-    profile::formats::Category,
+    profile::{formats::Category, scheduled::Scheduled},
     ui::{
         components::hatched_rule,
         dialogs,
@@ -41,6 +41,7 @@ const VIRTUALIZE_AFTER: usize = 64;
 enum RowKey {
     Before,
     Entry(DownloadId),
+    Scheduled(u64),
     After,
     Empty,
 }
@@ -70,8 +71,17 @@ pub(super) fn view<'a>(
 ) -> Element<'a, Message> {
     let header = table_header(app, catalog, colors, narrow);
     let visible = app.history_order();
+    let scheduled = app.scheduled_rows();
     let list = responsive(move |viewport| {
-        history_viewport(app, &visible, catalog, colors, viewport.height, narrow)
+        history_viewport(
+            app,
+            &visible,
+            &scheduled,
+            catalog,
+            colors,
+            viewport.height,
+            narrow,
+        )
     });
     let title: Element<'_, Message> = if narrow {
         Space::new().height(0).into()
@@ -139,9 +149,41 @@ fn search_and_sort<'a>(
     }
 }
 
+fn scheduled_labels(app: &App, job: &Scheduled) -> RowLabels {
+    let language = app.language;
+    let status = match (
+        language,
+        app.schedule_running == Some(DownloadId(job.id)),
+        job.launched,
+    ) {
+        (Language::Spanish, true, _) => "Iniciando",
+        (Language::English, true, _) => "Starting",
+        (Language::Spanish, false, true) => "Requiere intervención",
+        (Language::English, false, true) => "Needs attention",
+        (Language::Spanish, false, false) => "Programada",
+        (Language::English, false, false) => "Scheduled",
+    };
+    let category = language.catalog().categories[app.scheduled_category(job).index() + 1];
+    let description = if job.description.is_empty() {
+        "—"
+    } else {
+        &job.description
+    };
+    [
+        Arc::from(dialogs::schedule::queue_name(job, language)),
+        Arc::from(category),
+        Arc::from("—"),
+        Arc::from(status),
+        Arc::from("—"),
+        Arc::from("—"),
+        Arc::from(description),
+    ]
+}
+
 fn history_viewport<'a>(
     app: &'a App,
     visible: &[usize],
+    scheduled: &[&Scheduled],
     catalog: &'static Catalog,
     colors: Colors,
     height: f32,
@@ -154,11 +196,12 @@ fn history_viewport<'a>(
         keyed_column(std::iter::empty::<(RowKey, Element<'static, Message>)>()).width(Length::Fill);
     // Small histories can let Scrollable handle wheel motion entirely within
     // the widget without publishing viewport messages to the application.
-    let virtualized = visible.len() > VIRTUALIZE_AFTER;
+    let count = visible.len() + scheduled.len();
+    let virtualized = count > VIRTUALIZE_AFTER;
     let window = if virtualized {
-        window_for(visible.len(), app.history_scroll_y.get(), height)
+        window_for(count, app.history_scroll_y.get(), height)
     } else {
-        0..visible.len()
+        0..count
     };
     if window.start != 0 {
         rows = rows.push(
@@ -166,11 +209,27 @@ fn history_viewport<'a>(
             column![Space::new().height(window.start as f32 * ROW_STRIDE)],
         );
     }
+    // Pending jobs are pinned above the transfer history, with virtual
+    // indices shared by both groups. Only mounted jobs get labels.
+    for job in &scheduled[window.start.min(scheduled.len())..window.end.min(scheduled.len())] {
+        let row = button(table_row(
+            scheduled_labels(app, job),
+            narrow,
+            app.preferences.history_layout,
+        ))
+        .width(Length::Fill)
+        .padding(0)
+        .style(move |_, state| history_row_style(colors, state, false))
+        .on_press_maybe((!app.has_modal()).then_some(Message::ShowScheduled));
+        rows = rows.push(RowKey::Scheduled(job.id), column![row, line(colors)]);
+    }
     let now = Instant::now();
     let mut labels = app.history_labels.borrow_mut();
     labels.generation = labels.generation.wrapping_add(1);
     let generation = labels.generation;
-    for &index in &visible[window.clone()] {
+    for &index in &visible
+        [window.start.saturating_sub(scheduled.len())..window.end.saturating_sub(scheduled.len())]
+    {
         let entry = &app.entries[index];
         let id = entry.transfer.id();
         let selected = app.selected == Some(id);
@@ -185,14 +244,14 @@ fn history_viewport<'a>(
         rows = rows.push(RowKey::Entry(id), column![row, line(colors)]);
     }
     labels.rows.retain(|_, row| row.generation == generation);
-    let remaining = visible.len() - window.end;
+    let remaining = count - window.end;
     if remaining != 0 {
         rows = rows.push(
             RowKey::After,
             column![Space::new().height(remaining as f32 * ROW_STRIDE)],
         );
     }
-    if visible.is_empty() {
+    if count == 0 {
         rows = rows.push(
             RowKey::Empty,
             column![
@@ -216,7 +275,7 @@ fn history_viewport<'a>(
     Element::new(VirtualScroll {
         child,
         offset: &app.history_scroll_y,
-        count: visible.len(),
+        count,
         window: virtualized.then_some(window),
     })
 }
@@ -926,6 +985,20 @@ mod viewport_tests {
                 category_override: None,
             }
         }));
+        let pending = Scheduled {
+            id: 9001,
+            when: 1_800_000_000,
+            url: "https://example.invalid/pendiente.zip".into(),
+            destination: "/tmp".into(),
+            description: String::new(),
+            category: Some(Category::Archive),
+            configured_destination: false,
+            launched: false,
+            name_probe: None,
+        };
+        let labels = scheduled_labels(&app, &pending);
+        assert_eq!(&*labels[5], "—", "a queued job has no previous attempt");
+        let queued = [&pending];
         let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
             .now_or_never()
             .flatten()
@@ -937,6 +1010,7 @@ mod viewport_tests {
             let mut element = history_viewport(
                 &app,
                 &visible,
+                &queued,
                 app.language.catalog(),
                 app.appearance.palette(),
                 size.height,
@@ -948,7 +1022,7 @@ mod viewport_tests {
                 widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
             assert_eq!(
                 geometry.children()[0].size().height,
-                count as f32 * ROW_STRIDE
+                (count + 1) as f32 * ROW_STRIDE
             );
             let wheel = Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0 },
@@ -1009,6 +1083,7 @@ mod viewport_tests {
         let mut element = history_viewport(
             &app,
             &visible,
+            &queued,
             app.language.catalog(),
             app.appearance.palette(),
             size.height,
@@ -1019,7 +1094,7 @@ mod viewport_tests {
         let geometry = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
         assert_eq!(
             geometry.children()[0].size().height,
-            count as f32 * ROW_STRIDE
+            (count + 1) as f32 * ROW_STRIDE
         );
     }
 }

@@ -157,7 +157,9 @@ fn an_existing_folder_uses_the_server_filename_and_does_not_overwrite() {
         Some(choice)
     );
 
-    let choice = resolve_destination(&url, &folder.to_string_lossy()).unwrap();
+    let choice = resolve_destination(&url, &folder.to_string_lossy())
+        .unwrap()
+        .with_filename_hint("name-from-head.zip");
     let (destination, result) = download_to(&url, choice);
     assert_eq!(destination, folder.join("café.zip"));
     assert_eq!(result.unwrap(), body.len() as u64);
