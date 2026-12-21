@@ -99,6 +99,28 @@ fn journal_requires_a_file_spelling() {
 }
 
 #[test]
+fn empty_checkpoint_cleanup_preserves_written_bytes_and_published_empty_files() {
+    let scratch = Scratch::new();
+    let cleanup = || discard_empty_checkpoint(&scratch.journal(), &scratch.destination());
+    let part = scratch.enroll(8);
+    assert_eq!(cleanup().unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(part);
+    assert!(cleanup().unwrap());
+    assert!(!cleanup().unwrap());
+
+    let mut part = scratch.enroll(8);
+    part.write_all(b"x").unwrap();
+    drop(part);
+    assert!(!cleanup().unwrap());
+    assert!(scratch.journal().exists());
+    assert!(discard_checkpoint(&scratch.journal(), &scratch.destination(), false).unwrap());
+
+    scratch.enroll(0).publish().unwrap();
+    assert!(!cleanup().unwrap());
+    assert!(scratch.destination().is_file());
+}
+
+#[test]
 fn discard_finishes_when_only_the_journal_remains() {
     let scratch = Scratch::new();
     let data_dir = scratch.0.join("downloads");

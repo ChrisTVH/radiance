@@ -61,6 +61,12 @@ pub fn discard_checkpoint(
     discard(journal, expected_destination, published)
 }
 
+/// Remove an abandoned, unpublished checkpoint only if neither the journal
+/// nor the locked partial contains any download data. Never remove a final file.
+pub fn discard_empty_checkpoint(journal: &Path, expected_destination: &Path) -> io::Result<bool> {
+    discard(journal, expected_destination, PublishedRemoval::EmptyOnly)
+}
+
 /// Discard a checkpoint, requiring a matching confirmation snapshot if its
 /// published download still exists. The journal and destination parents must be trusted.
 pub fn discard_confirmed_checkpoint(
@@ -78,6 +84,7 @@ pub fn discard_confirmed_checkpoint(
 enum PublishedRemoval<'a> {
     Allow,
     Forbid,
+    EmptyOnly,
     Confirm(Option<&'a ConfirmedFile>),
 }
 
@@ -107,19 +114,29 @@ fn discard(
         return Err(invalid("checkpoint destination changed"));
     }
 
+    let empty_only = matches!(policy, PublishedRemoval::EmptyOnly);
+    if empty_only && (record.committed != 0 || record.publishing) {
+        return Ok(false);
+    }
     let has_publication = || match published(&record) {
         Ok(result) => Ok(result.is_some()),
         // A different file can occupy the intended name. A discard that was
         // only allowed to remove the partial must leave that file untouched.
         Err(error)
             if error.kind() == ErrorKind::AlreadyExists
-                && matches!(policy, PublishedRemoval::Forbid) =>
+                && matches!(
+                    policy,
+                    PublishedRemoval::Forbid | PublishedRemoval::EmptyOnly
+                ) =>
         {
             Ok(false)
         }
         Err(error) => Err(error),
     };
     let published_file = has_publication()?;
+    if published_file && empty_only {
+        return Ok(false);
+    }
     if published_file && matches!(policy, PublishedRemoval::Forbid) {
         return Err(io::Error::new(
             ErrorKind::AlreadyExists,
@@ -140,8 +157,12 @@ fn discard(
     };
     if let Some(file) = &transfer {
         file.try_lock()?;
-        if Identity::from_metadata(&file.metadata()?) != record.identity {
+        let metadata = file.metadata()?;
+        if Identity::from_metadata(&metadata) != record.identity {
             return Err(invalid("partial or published identity changed"));
+        }
+        if empty_only && metadata.len() != 0 {
+            return Ok(false);
         }
     }
     if !manifest_identity.matches(&journal)
