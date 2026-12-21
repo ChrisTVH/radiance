@@ -66,6 +66,23 @@ pub fn is_private(metadata: &Metadata) -> bool {
     unix_mode(metadata) & 0o077 == 0
 }
 
+/// Open a regular file for reading without following its final symlink or
+/// waiting for a writer if the selected entry is now a FIFO.
+#[cfg(feature = "desktop")]
+pub fn open_regular_readonly(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
+    let file = File::from(open(path, flags, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 pub fn private_open_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.mode(0o600);
@@ -126,6 +143,35 @@ pub fn output_file_name(path: &Path) -> Option<&OsStr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn regular_reader_accepts_files_but_rejects_directories_and_symlinks() {
+        use std::{io::Read, os::unix::fs::symlink, time::SystemTime};
+
+        let serial = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "radiance-regular-reader-{}-{serial}",
+            std::process::id()
+        ));
+        DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let path = root.join("regular");
+        let link = root.join("link");
+        fs::write(&path, b"data").unwrap();
+        symlink(&path, &link).unwrap();
+        let mut bytes = Vec::new();
+        open_regular_readonly(&path)
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"data");
+        assert!(open_regular_readonly(&root).is_err());
+        assert!(open_regular_readonly(&link).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn directory_operations_require_a_directory() {
