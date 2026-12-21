@@ -17,7 +17,10 @@ pub(super) fn modal_with_width<'a>(
     width: u16,
 ) -> Element<'a, Message> {
     modal_panel(
-        scrollable(form).style(flat_scrollbar(colors)).into(),
+        scrollable(form)
+            .spacing(4)
+            .style(flat_scrollbar(colors))
+            .into(),
         colors,
         width,
     )
@@ -35,6 +38,7 @@ pub(super) fn modal_with_footer<'a>(
             column![
                 scrollable(body)
                     .height(Length::Fill)
+                    .spacing(4)
                     .style(flat_scrollbar(colors)),
                 footer
             ]
@@ -52,8 +56,18 @@ pub(super) fn modal_panel<'a>(
     colors: Colors,
     width: u16,
 ) -> Element<'a, Message> {
+    modal_panel_with_insets(content, colors, width, 22, 16)
+}
+
+pub(super) fn modal_panel_with_insets<'a>(
+    content: Element<'a, Message>,
+    colors: Colors,
+    width: u16,
+    panel_padding: u16,
+    window_padding: u16,
+) -> Element<'a, Message> {
     let panel = container(content)
-        .padding(22)
+        .padding(panel_padding)
         .width(Length::Fill)
         .max_width(f32::from(width))
         .style(move |_| container::Style {
@@ -69,7 +83,7 @@ pub(super) fn modal_panel<'a>(
 
     container(panel)
         .center(Length::Fill)
-        .padding(16)
+        .padding(window_padding)
         .style(|_| container::Style::default().background(Color::from_rgba(0.0, 0.0, 0.0, 0.52)))
         .into()
 }

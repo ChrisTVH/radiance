@@ -3,7 +3,12 @@ use crate::{
     app::Message,
     color,
     ui::{
-        dialogs::{flat_input, picker_icons::Glyph, settings::focusable_button},
+        dialogs::{
+            flat_input,
+            picker_icons::Glyph,
+            settings::focusable_button,
+            text_context::{Access, text_context},
+        },
         views::control_style,
     },
 };
@@ -33,10 +38,21 @@ pub(super) fn username_field(
         .id(USERNAME_FIELD)
         .on_input_maybe(editable.then_some(Message::SiteUsernameChanged))
         .on_submit_maybe(editable.then_some(Message::SiteFocusPassword));
-    Element::new(CredentialInput {
-        inner: input.into(),
-        password: false,
-    })
+    text_context(
+        Element::new(CredentialInput {
+            inner: input.into(),
+            password: false,
+            notify_site_focus: true,
+        }),
+        username,
+        language,
+        colors,
+        if editable {
+            Access::Editable
+        } else {
+            Access::ReadOnly
+        },
+    )
 }
 
 pub(super) fn field(
@@ -80,10 +96,21 @@ pub(super) fn field(
         .padding(6.0)
         .style(move |_| password_hint_style(colors));
     stack![
-        Element::new(CredentialInput {
-            inner: input.into(),
-            password: true,
-        }),
+        text_context(
+            Element::new(CredentialInput {
+                inner: input.into(),
+                password: true,
+                notify_site_focus: true,
+            }),
+            password,
+            language,
+            colors,
+            if editable {
+                Access::Private
+            } else {
+                Access::PrivateReadOnly
+            },
+        ),
         container(toggle)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -115,9 +142,10 @@ fn visibility_glyph(revealed: bool) -> Glyph {
 
 /// Revealing is a display choice only. Preserve the secure IME hint and never
 /// let the inner editor export the value via either system clipboard.
-struct CredentialInput {
-    inner: Element<'static, Message>,
+struct CredentialInput<'a> {
+    inner: Element<'a, Message>,
     password: bool,
+    notify_site_focus: bool,
 }
 
 struct ReadOnlyClipboard<'a>(&'a dyn Clipboard);
@@ -130,7 +158,7 @@ impl Clipboard for ReadOnlyClipboard<'_> {
     fn write(&mut self, _kind: clipboard::Kind, _contents: String) {}
 }
 
-impl Widget<Message, Theme, Renderer> for CredentialInput {
+impl Widget<Message, Theme, Renderer> for CredentialInput<'_> {
     fn size(&self) -> Size<Length> {
         self.inner.as_widget().size()
     }
@@ -208,7 +236,7 @@ impl Widget<Message, Theme, Renderer> for CredentialInput {
                     | Event::Touch(touch::Event::FingerPressed { .. })
             );
         shell.merge(local, std::convert::identity);
-        if chose_input {
+        if chose_input && self.notify_site_focus {
             // A sibling later in the column may not see an already-captured
             // click, so clear its focus without disturbing the chosen input.
             shell.publish(Message::SiteFieldPressed {

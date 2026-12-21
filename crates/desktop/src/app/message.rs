@@ -50,6 +50,7 @@ pub enum Message {
     ToggleBatch,
     BatchChanged(String),
     BatchPaste,
+    BatchPasteFromMenu(String),
     BatchPasted(u64, Option<String>),
     BatchAddLink,
     RemoveBatchLink(u64),
@@ -177,6 +178,7 @@ impl fmt::Debug for Message {
             Self::BatchChanged(_) => "BatchChanged",
             Self::BatchPaste => "BatchPaste",
             Self::BatchPasted(..) => "BatchPasted",
+            Self::BatchPasteFromMenu(..) => "BatchPasteFromMenu",
             Self::BatchAddLink => "BatchAddLink",
             Self::RemoveBatchLink(_) => "RemoveBatchLink",
             Self::ScheduleRecurrence(_) => "ScheduleRecurrence",
@@ -313,6 +315,7 @@ impl App {
             | Message::ScheduleDay(..)
             | Message::ScheduleClock(..)
             | Message::ScheduleMeridiem(..)
+            | Message::BatchPasteFromMenu(..)
             | Message::ShowScheduled
             | Message::ScheduleLabels(..)
             | Message::ScheduleNameChecked(..)
@@ -427,7 +430,7 @@ impl App {
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
-            }) => Some(Message::CloseAdd),
+            }) if state == iced::event::Status::Ignored => Some(Message::CloseAdd),
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Tab),
                 modifiers,

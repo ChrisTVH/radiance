@@ -41,13 +41,27 @@ pub(super) fn view(
     if let Some(name) = &picker.new_folder {
         contents = contents.push(
             row![
-                super::super::flat_input(label("Folder name", "Nombre de carpeta"), name, colors)
+                super::super::text_context::text_context(
+                    super::super::flat_input(
+                        label("Folder name", "Nombre de carpeta"),
+                        name,
+                        colors
+                    )
                     .padding([4, 6])
                     .id(NEW_FOLDER_FIELD)
                     .on_input_maybe(
                         (!picker.busy()).then_some(|value| msg(Action::FolderName(value)))
                     )
                     .on_submit_maybe((!picker.busy()).then_some(msg(Action::Create))),
+                    name,
+                    language,
+                    colors,
+                    if picker.busy() {
+                        super::super::text_context::Access::ReadOnly
+                    } else {
+                        super::super::text_context::Access::Editable
+                    },
+                ),
                 compact_button(label("Create", "Crear"), colors)
                     .width(65)
                     .on_press_maybe((!picker.busy()).then_some(msg(Action::Create))),
@@ -61,15 +75,20 @@ pub(super) fn view(
     } else if picker.purpose.shows_types() {
         contents = contents.push(
             row![
-                super::super::flat_input(
-                    label("Automatic name", "Nombre automático"),
+                super::super::editable_text(
+                    super::super::flat_input(
+                        label("Automatic name", "Nombre automático"),
+                        &picker.filename,
+                        colors,
+                    )
+                    .padding([4, 6])
+                    .id(NAME_FIELD)
+                    .on_input(|value| msg(Action::Name(value)))
+                    .on_submit_maybe(picker.ready().then_some(msg(Action::Confirm))),
                     &picker.filename,
+                    language,
                     colors,
-                )
-                .padding([4, 6])
-                .id(NAME_FIELD)
-                .on_input(|value| msg(Action::Name(value)))
-                .on_submit_maybe(picker.ready().then_some(msg(Action::Confirm))),
+                ),
                 container(
                     file_type(picker, language, colors)
                         .padding([4, 5])

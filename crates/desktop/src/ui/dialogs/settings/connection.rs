@@ -31,9 +31,14 @@ pub(super) fn connection<'a>(
     let number = |field: ConnectionField, label: &'static str| {
         column![
             text(label).size(14),
-            flat_input("", &editor.connection_draft[field as usize], colors)
-                .width(150)
-                .on_input(move |value| Message::SettingsConnectionNumber(field, value)),
+            super::super::editable_text(
+                flat_input("", &editor.connection_draft[field as usize], colors)
+                    .width(150)
+                    .on_input(move |value| Message::SettingsConnectionNumber(field, value)),
+                &editor.connection_draft[field as usize],
+                super::super::menu_language(catalog),
+                colors,
+            ),
         ]
         .spacing(3)
         .width(150)

@@ -10,6 +10,7 @@ impl App {
             Message::ToggleBatch => return self.toggle_batch(),
             Message::BatchChanged(value) => self.change_batch_input(value),
             Message::BatchPaste => return self.request_batch_paste(),
+            Message::BatchPasteFromMenu(text) => return self.paste_batch_from_menu(&text),
             Message::BatchPasted(token, text) => return self.finish_batch_paste(token, text),
             Message::BatchAddLink => return self.add_batch_input(),
             Message::RemoveBatchLink(id) => return self.remove_batch_link(id),

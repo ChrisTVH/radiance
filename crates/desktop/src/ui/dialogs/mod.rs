@@ -16,13 +16,38 @@ pub(crate) mod schedule;
 pub mod settings;
 #[cfg(test)]
 mod tests;
+pub(crate) mod text_context;
 
 use crate::ui::views::flat_scrollbar;
 use controls::{ACTION_HEIGHT, checkbox, dialog_actions, dialog_button};
-use modal::{modal, modal_panel, modal_with_footer, picker_modal};
+use modal::{modal, modal_panel, picker_modal};
 
 pub(crate) use add_download::BATCH_LINK_FIELD;
 pub use add_download::URL_FIELD;
 pub use add_download::add;
 pub(crate) use controls::flat_input;
 pub use properties::properties;
+
+pub(crate) fn editable_text<'a>(
+    input: impl Into<iced::Element<'a, crate::app::Message>>,
+    value: &str,
+    language: radiance_desktop::i18n::Language,
+    colors: radiance_desktop::theme::Colors,
+) -> iced::Element<'a, crate::app::Message> {
+    text_context::text_context(
+        input,
+        value,
+        language,
+        colors,
+        text_context::Access::Editable,
+    )
+}
+
+fn menu_language(catalog: &radiance_desktop::i18n::Catalog) -> radiance_desktop::i18n::Language {
+    use radiance_desktop::i18n::Language;
+    if std::ptr::eq(catalog, Language::Spanish.catalog()) {
+        Language::Spanish
+    } else {
+        Language::English
+    }
+}

@@ -11,7 +11,7 @@ use iced::{
     time::{Duration, Instant},
     widget::text_input,
 };
-use radiance_desktop::theme::Colors;
+use radiance_desktop::{i18n::Language, theme::Colors};
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -23,17 +23,23 @@ pub(super) fn destination_input<'a>(
     placeholder: &'static str,
     value: &str,
     submit: Option<Message>,
+    language: Language,
     colors: Colors,
 ) -> Element<'a, Message> {
-    Element::new(Marquee {
-        child: flat_input("", value, colors)
-            .on_input(Message::DestinationChanged)
-            .on_submit_maybe(submit)
-            .into(),
-        label: if value.is_empty() { placeholder } else { value }.to_owned(),
-        is_placeholder: value.is_empty(),
+    super::editable_text(
+        Element::new(Marquee {
+            child: flat_input("", value, colors)
+                .on_input(Message::DestinationChanged)
+                .on_submit_maybe(submit)
+                .into(),
+            label: if value.is_empty() { placeholder } else { value }.to_owned(),
+            is_placeholder: value.is_empty(),
+            colors,
+        }),
+        value,
+        language,
         colors,
-    })
+    )
 }
 
 pub(crate) const HISTORY_CELL_HEIGHT: f32 = 18.0;

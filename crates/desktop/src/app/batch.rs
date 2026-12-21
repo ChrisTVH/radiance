@@ -195,14 +195,32 @@ impl App {
         }
         draft.batch_input.clipboard_request = None;
         if can_edit && let Some(text) = text {
-            let first = draft.batch_input.entries.first().map(|row| row.0);
-            draft.batch_input.add(&text);
-            draft.schedule_issue = None;
-            if draft.batch_input.entries.first().map(|row| row.0) != first {
-                return self.refresh_batch_destination();
-            }
+            return self.add_batch_clipboard_text(&text);
         }
         Task::none()
+    }
+
+    pub(super) fn paste_batch_from_menu(&mut self, text: &str) -> Task<Message> {
+        let Some(draft) = self.editable_batch() else {
+            return Task::none();
+        };
+        // A newer, direct paste supersedes a pending paste read.
+        draft.batch_input.clipboard_request = None;
+        self.add_batch_clipboard_text(text)
+    }
+
+    fn add_batch_clipboard_text(&mut self, text: &str) -> Task<Message> {
+        let Some(draft) = self.editable_batch() else {
+            return Task::none();
+        };
+        let first = draft.batch_input.entries.first().map(|row| row.0);
+        draft.batch_input.add(text);
+        draft.schedule_issue = None;
+        if draft.batch_input.entries.first().map(|row| row.0) != first {
+            self.refresh_batch_destination()
+        } else {
+            Task::none()
+        }
     }
 
     pub(super) fn remove_batch_link(&mut self, id: u64) -> Task<Message> {
@@ -226,6 +244,44 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_paste_preserves_lines_and_supersedes_a_pending_clipboard_read() {
+        use crate::runtime::worker::Engine;
+        let mut app = App::with_profile(Engine::Real, None);
+        let mut draft = Draft::default();
+        draft.enable_batch();
+        app.draft = Some(draft);
+        let _ = app.update(Message::BatchPaste);
+        let token = app
+            .draft
+            .as_ref()
+            .unwrap()
+            .batch_input
+            .clipboard_request
+            .unwrap();
+        let _ = app.update(Message::BatchPasteFromMenu(
+            "https://example.test/one.zip\nhttps://example.test/two.zip".into(),
+        ));
+        let _ = app.update(Message::BatchPasted(
+            token,
+            Some("https://example.test/late.zip".into()),
+        ));
+        let urls = app
+            .draft
+            .as_ref()
+            .unwrap()
+            .batch_links()
+            .map(|(_, url)| url)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            [
+                "https://example.test/one.zip",
+                "https://example.test/two.zip"
+            ]
+        );
+    }
 
     #[test]
     fn paste_keeps_first_valid_url_and_removes_by_stable_id() {

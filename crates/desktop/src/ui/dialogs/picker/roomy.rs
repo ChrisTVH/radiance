@@ -112,13 +112,23 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
     if let Some(value) = &picker.new_folder {
         contents = contents.push(
             row![
-                flat_input(label("Folder name", "Nombre de la carpeta"), value, colors)
-                    .id(NEW_FOLDER_FIELD)
-                    .width(290)
-                    .on_input_maybe(
-                        (!picker.busy()).then_some(|value| msg(Action::FolderName(value)))
-                    )
-                    .on_submit_maybe((!picker.busy()).then_some(msg(Action::Create))),
+                super::super::text_context::text_context(
+                    flat_input(label("Folder name", "Nombre de la carpeta"), value, colors)
+                        .id(NEW_FOLDER_FIELD)
+                        .width(290)
+                        .on_input_maybe(
+                            (!picker.busy()).then_some(|value| msg(Action::FolderName(value)))
+                        )
+                        .on_submit_maybe((!picker.busy()).then_some(msg(Action::Create))),
+                    value,
+                    language,
+                    colors,
+                    if picker.busy() {
+                        super::super::text_context::Access::ReadOnly
+                    } else {
+                        super::super::text_context::Access::Editable
+                    },
+                ),
                 dialog_button(label("Create", "Crear"), colors)
                     .on_press_maybe((!picker.busy()).then_some(msg(Action::Create))),
                 dialog_button(label("Cancel", "Cancelar"), colors)
@@ -186,14 +196,19 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
                     .size(14)
                     .wrapping(text::Wrapping::None)
                     .width(142),
-                flat_input(
-                    label("Automatic name", "Nombre automático"),
+                super::super::editable_text(
+                    flat_input(
+                        label("Automatic name", "Nombre automático"),
+                        &picker.filename,
+                        colors
+                    )
+                    .id(NAME_FIELD)
+                    .on_input(|value| msg(Action::Name(value)))
+                    .on_submit_maybe(picker.ready().then_some(msg(Action::Confirm))),
                     &picker.filename,
-                    colors
-                )
-                .id(NAME_FIELD)
-                .on_input(|value| msg(Action::Name(value)))
-                .on_submit_maybe(picker.ready().then_some(msg(Action::Confirm))),
+                    language,
+                    colors,
+                ),
             ]
             .spacing(8)
             .align_y(Alignment::Center),

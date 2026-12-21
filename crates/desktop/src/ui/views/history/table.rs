@@ -30,13 +30,23 @@ pub(super) fn search_and_sort<'a>(
     colors: Colors,
     narrow: bool,
 ) -> Element<'a, Message> {
-    let search = dialogs::flat_input(catalog.search, &app.query, colors)
-        .padding(if narrow { [4, 6] } else { [9, 11] })
-        .on_input_maybe((!app.has_modal()).then_some(Message::Search));
+    let search = dialogs::text_context::text_context(
+        dialogs::flat_input(catalog.search, &app.query, colors)
+            .padding(if narrow { [4, 6] } else { [9, 11] })
+            .on_input_maybe((!app.has_modal()).then_some(Message::Search)),
+        &app.query,
+        app.language,
+        colors,
+        if app.has_modal() {
+            dialogs::text_context::Access::ReadOnly
+        } else {
+            dialogs::text_context::Access::Editable
+        },
+    );
     // Compact mode already offers a sort picker above the table. At regular
     // width add it only when a sortable header is no longer available.
     if narrow || !has_hidden_sort_column(app.preferences.history_layout) {
-        search.into()
+        search
     } else {
         let [order, direction] = history_sort_controls(app, colors);
         iced::widget::row![search, container(order).width(108), direction]

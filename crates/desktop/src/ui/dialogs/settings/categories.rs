@@ -37,24 +37,40 @@ pub(super) fn categories<'a>(
         ));
     }
     let rule = editor.values.rule(editor.active);
+    let language = super::super::menu_language(catalog);
     column![
         heading(catalog.category_settings),
         categories.wrap(),
         hatched_rule(colors),
         label(catalog.category_name),
-        flat_input(catalog.category_name, &rule.name, colors).on_input(Message::CategoryName),
+        super::super::editable_text(
+            flat_input(catalog.category_name, &rule.name, colors).on_input(Message::CategoryName),
+            &rule.name,
+            language,
+            colors
+        ),
         label(catalog.built_in_extensions),
         text(BUILT_IN_LABELS[editor.active.index()].as_str())
             .size(13)
             .line_height(Pixels(19.0))
             .color(color(colors.muted)),
         label(catalog.category_extensions),
-        flat_input(catalog.extensions_hint, &rule.extensions, colors)
-            .on_input(Message::CategoryExtensions),
+        super::super::editable_text(
+            flat_input(catalog.extensions_hint, &rule.extensions, colors)
+                .on_input(Message::CategoryExtensions),
+            &rule.extensions,
+            language,
+            colors
+        ),
         label(catalog.category_folder),
         row![
-            flat_input(catalog.category_folder, &rule.folder, colors)
-                .on_input(Message::CategoryFolder),
+            super::super::editable_text(
+                flat_input(catalog.category_folder, &rule.folder, colors)
+                    .on_input(Message::CategoryFolder),
+                &rule.folder,
+                language,
+                colors
+            ),
             dialog_button(catalog.browse_folder, colors).on_press(Message::BrowseCategory),
         ]
         .spacing(6)

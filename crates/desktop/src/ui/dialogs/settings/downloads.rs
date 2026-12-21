@@ -58,13 +58,18 @@ pub(super) fn downloads<'a>(
         ),
         hatched_rule(colors),
         heading(catalog.download_user_agent),
-        flat_input(
-            radiance_http::DEFAULT_USER_AGENT,
+        super::super::editable_text(
+            flat_input(
+                radiance_http::DEFAULT_USER_AGENT,
+                &editor.values.user_agent,
+                colors
+            )
+            .width(Length::Fill)
+            .on_input(Message::SettingsUserAgent),
             &editor.values.user_agent,
-            colors
-        )
-        .width(Length::Fill)
-        .on_input(Message::SettingsUserAgent),
+            super::super::menu_language(catalog),
+            colors,
+        ),
         text(catalog.download_user_agent_hint)
             .size(13)
             .color(color(colors.muted)),

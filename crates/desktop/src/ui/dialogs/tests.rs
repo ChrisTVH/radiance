@@ -134,6 +134,30 @@ fn batch_editor_preserves_the_confirmation_footer_in_a_compact_dialog() {
         "{footer:?}"
     );
 
+    use iced::advanced::widget::{Id, Operation, operation::TextInput};
+    #[derive(Default)]
+    struct BatchInput(Option<iced::Rectangle>);
+    impl Operation for BatchInput {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text_input(&mut self, id: Option<&Id>, bounds: iced::Rectangle, _: &mut dyn TextInput) {
+            if id == Some(&Id::new(super::BATCH_LINK_FIELD)) {
+                self.0 = Some(bounds);
+            }
+        }
+    }
+    let body = column.children().next().unwrap().bounds();
+    let mut input = BatchInput::default();
+    element
+        .as_widget_mut()
+        .operate(&mut tree, modal, &renderer, &mut input);
+    let input = input.0.expect("batch link field");
+    assert!(
+        input.y >= body.y && input.y + input.height <= body.y + body.height,
+        "the first batch field must be visible: {input:?} in {body:?}"
+    );
+
     let desktop = Size::new(1120.0, 900.0);
     let mut element = add_form(
         &draft,

@@ -2,8 +2,8 @@
 
 use super::{
     controls::{ACTION_HEIGHT, checkbox, dialog_actions, dialog_button, flat_input},
-    marquee,
-    modal::{modal_with_footer, modal_with_width},
+    editable_text, marquee,
+    modal::{modal_panel_with_insets, modal_with_footer, modal_with_width},
     picker, picker_icons, schedule,
 };
 use crate::{
@@ -67,6 +67,7 @@ pub(super) fn add_form<'a>(
     viewport_height: f32,
 ) -> Element<'a, Message> {
     let catalog = language.catalog();
+    let short = compact && viewport_height < 360.0;
     let text_for = |en, es| {
         if language == Language::Spanish {
             es
@@ -133,18 +134,27 @@ pub(super) fn add_form<'a>(
     } else {
         submit_message.clone()
     };
-    let submit = if let Some((_, summary)) = &batch {
-        let label = if language == Language::Spanish {
+    let submit_label = if let Some((_, summary)) = &batch {
+        if language == Language::Spanish {
             format!("Añadir {} a la cola", summary.valid)
         } else {
             format!("Add {} to queue", summary.valid)
-        };
-        iced::widget::button(container(text(label).size(15)).center_y(Length::Fill))
+        }
+    } else if draft.schedule.is_some() {
+        text_for("Schedule", "Programar").to_owned()
+    } else {
+        text_for("Start download", "Iniciar descarga").to_owned()
+    };
+    let submit = if short {
+        button(text(submit_label).size(14).line_height(Pixels(18.0)))
+            .padding([5, 8])
+            .style(move |_, status| control_style(colors, status, false))
+    } else if batch.is_some() {
+        button(container(text(submit_label).size(15)).center_y(Length::Fill))
             .padding([0, 12])
             .width(Length::Shrink)
             .height(ACTION_HEIGHT)
             .style(move |_, status| control_style(colors, status, false))
-            .on_press_maybe(submit_message.clone())
     } else {
         dialog_button(
             if draft.schedule.is_some() {
@@ -154,9 +164,16 @@ pub(super) fn add_form<'a>(
             },
             colors,
         )
-        .on_press_maybe(submit_message.clone())
-    };
-    let cancel = dialog_button(catalog.close, colors).on_press(Message::CloseAdd);
+    }
+    .on_press_maybe(submit_message.clone());
+    let cancel = if short {
+        button(text(catalog.close).size(14).line_height(Pixels(18.0)))
+            .padding([5, 8])
+            .style(move |_, status| control_style(colors, status, false))
+    } else {
+        dialog_button(catalog.close, colors)
+    }
+    .on_press(Message::CloseAdd);
     let hint = if batch.is_some() {
         if destination
             .as_ref()
@@ -190,11 +207,16 @@ pub(super) fn add_form<'a>(
             || text_for("Automatic file name", "Nombre de archivo automático").to_owned(),
             |name| name.to_string_lossy().into_owned(),
         );
-    let description = flat_input(catalog.description, &draft.description, colors)
-        .on_input(Message::DescriptionChanged)
-        .on_submit_maybe(field_submit.clone());
+    let description = editable_text(
+        flat_input(catalog.description, &draft.description, colors)
+            .on_input(Message::DescriptionChanged)
+            .on_submit_maybe(field_submit.clone()),
+        &draft.description,
+        language,
+        colors,
+    );
     let description = if draft.valid_description() {
-        description.into()
+        description
     } else {
         column![
             description,
@@ -212,6 +234,7 @@ pub(super) fn add_form<'a>(
         catalog.destination,
         &draft.destination,
         field_submit.clone(),
+        language,
         colors,
     );
     let browse = dialog_button(catalog.browse_folder, colors).on_press(Message::BrowseDestination);
@@ -223,10 +246,15 @@ pub(super) fn add_form<'a>(
             .align_y(Alignment::Center)
             .into()
     };
-    let url = flat_input(catalog.url, &draft.url, colors)
-        .id(URL_FIELD)
-        .on_input(Message::UrlChanged)
-        .on_submit_maybe(field_submit.clone());
+    let url = editable_text(
+        flat_input(catalog.url, &draft.url, colors)
+            .id(URL_FIELD)
+            .on_input(Message::UrlChanged)
+            .on_submit_maybe(field_submit.clone()),
+        &draft.url,
+        language,
+        colors,
+    );
     let url_field = if let Some((content, summary)) = &batch {
         let mut counts = if language == Language::Spanish {
             format!(
@@ -265,9 +293,13 @@ pub(super) fn add_form<'a>(
         .on_paste(|_| Message::BatchPaste)
         .on_submit_maybe((!content.trim().is_empty()).then_some(Message::BatchAddLink));
         let mut fields = column![
-            row![draft_field, paste, add]
-                .spacing(6)
-                .align_y(Alignment::Center),
+            row![
+                super::text_context::batch_link_context(draft_field, content, language, colors),
+                paste,
+                add
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
             text(counts).size(13).color(color(colors.muted)),
         ]
         .spacing(5);
@@ -328,17 +360,19 @@ pub(super) fn add_form<'a>(
             .spacing(4)
             .into()
     } else {
-        url.into()
+        url
     };
     let form = column![
         text(if batch.is_some() {
             text_for("Batch downloads", "Descargas por lote")
+        } else if short {
+            text_for("Add URL", "Agregar URL")
         } else {
             text_for("Download information", "Información de la descarga")
         })
         .font(HEADING)
-        .size(28)
-        .line_height(Pixels(34.0)),
+        .size(if short { 20 } else { 28 })
+        .line_height(Pixels(if short { 24.0 } else { 34.0 })),
         hatched_rule(colors),
         draft.schedule_available.then(|| checkbox(
             text_for("Add multiple links", "Agregar varios enlaces"),
@@ -445,9 +479,30 @@ pub(super) fn add_form<'a>(
             .color(color(colors.error))
         })
     ]
-    .spacing(10);
+    .spacing(if short { 5 } else { 10 });
 
     let actions = dialog_actions([cancel, submit]);
+    if short {
+        // Keep both the initial URL field and the actions within reach at
+        // the smallest supported logical viewport.
+        return modal_panel_with_insets(
+            container(
+                column![
+                    scrollable(form)
+                        .height(Length::Fill)
+                        .spacing(4)
+                        .style(flat_scrollbar(colors)),
+                    actions,
+                ]
+                .spacing(5),
+            )
+            .into(),
+            colors,
+            650,
+            10,
+            8,
+        );
+    }
     // The row list's measured maximum, stacked fields and optional schedule
     // each add height. Reserve an always-visible footer when they'll compete
     // with the window height; otherwise let the modal shrink to its content.

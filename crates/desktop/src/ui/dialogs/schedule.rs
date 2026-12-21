@@ -234,19 +234,42 @@ pub(crate) fn editor(
     language: Language,
     colors: Colors,
 ) -> Element<'_, Message> {
-    use super::{dialog_button, modal_with_footer};
+    iced::widget::responsive(move |viewport| {
+        editor_content(form, invalid_time, language, colors, viewport)
+    })
+    .into()
+}
+
+fn editor_content(
+    form: &ScheduleForm,
+    invalid_time: bool,
+    language: Language,
+    colors: Colors,
+    viewport: iced::Size,
+) -> Element<'_, Message> {
+    use super::{
+        ACTION_HEIGHT, controls::ACTION_WIDTH, dialog_button, flat_scrollbar,
+        modal::modal_panel_with_insets,
+    };
     use crate::ui::{components::hatched_rule, views::HEADING};
+
+    const PANEL_WIDTH: u16 = 460;
+    const GAP: f32 = 8.0;
+    let compact = viewport.width < 400.0 || viewport.height < 350.0;
+    let (panel_padding, window_padding) = if compact { (10, 8) } else { (22, 16) };
+    let frame_inset = 2.0 * f32::from(panel_padding + window_padding);
+    let action_width = if compact { 108.0 } else { ACTION_WIDTH };
 
     let mut content = column![
         text(tr(language, "Schedule download", "Programar descarga"))
             .font(HEADING)
-            .size(28)
+            .size(if compact { 21 } else { 28 })
             .width(Length::Fill)
             .align_x(Alignment::Center),
         hatched_rule(colors),
         container(controls(form, language, colors)).center_x(Length::Fill),
     ]
-    .spacing(10);
+    .spacing(if compact { 6 } else { 10 });
     if invalid_time {
         content = content.push(
             text(tr(
@@ -260,23 +283,42 @@ pub(crate) fn editor(
             .color(color(colors.error)),
         );
     }
-    modal_with_footer(
-        content.into(),
-        container(
-            row![
-                dialog_button(tr(language, "Cancel", "Cancelar"), colors)
-                    .on_press(Message::CancelScheduleTime),
-                dialog_button(tr(language, "Apply", "Aplicar"), colors)
-                    .on_press_maybe(form.valid_fields().then_some(Message::ApplyScheduleTime)),
-            ]
-            .spacing(8)
-            .wrap()
-            .align_x(Alignment::Center),
-        )
-        .center_x(Length::Fill)
-        .into(),
+
+    let cancel = dialog_button(tr(language, "Cancel", "Cancelar"), colors)
+        .on_press(Message::CancelScheduleTime)
+        .width(action_width);
+    let apply = dialog_button(tr(language, "Apply", "Aplicar"), colors)
+        .on_press_maybe(form.valid_fields().then_some(Message::ApplyScheduleTime))
+        .width(action_width);
+    let stacked = viewport.width < frame_inset + action_width * 2.0 + GAP;
+    let footer_height = if stacked {
+        ACTION_HEIGHT * 2.0 + GAP
+    } else {
+        ACTION_HEIGHT
+    };
+    let footer: Element<'_, Message> = if stacked {
+        column![cancel, apply].spacing(GAP).into()
+    } else {
+        row![cancel, apply].spacing(GAP).into()
+    };
+    let available = (viewport.height - frame_inset - footer_height - GAP).max(0.0);
+    // The calendar shrinks to its content until the viewport needs scrolling.
+    // Keep the actions outside the scroll area even at short window heights.
+    let body = container(
+        iced::widget::scrollable(content)
+            .width(Length::Fill)
+            .spacing(4)
+            .style(flat_scrollbar(colors)),
+    )
+    .max_height(available);
+    modal_panel_with_insets(
+        column![body, container(footer).center_x(Length::Fill)]
+            .spacing(GAP)
+            .into(),
         colors,
-        460,
+        PANEL_WIDTH,
+        panel_padding,
+        window_padding,
     )
 }
 
@@ -334,7 +376,7 @@ pub(crate) fn queue<'a>(
             &name,
             write_error,
             (language, colors),
-            viewport.height,
+            viewport,
         )
     })
     .into()
@@ -349,10 +391,11 @@ fn queue_content<'a>(
     ) -> (String, Option<crate::app::SiteCredentialStatus>),
     write_error: bool,
     (language, colors): (Language, Colors),
-    viewport_height: f32,
+    viewport: iced::Size,
 ) -> Element<'a, Message> {
     use super::{ACTION_HEIGHT, dialog_actions, dialog_button, flat_scrollbar, modal_panel};
     use crate::ui::{components::hatched_rule, views::HEADING};
+    let compact = viewport.width < 400.0 || viewport.height < 350.0;
     let mut content = column![
         text(format!(
             "{} ({})",
@@ -360,11 +403,11 @@ fn queue_content<'a>(
             jobs.len()
         ))
         .font(HEADING)
-        .size(28),
+        .size(if compact { 21 } else { 28 }),
         hatched_rule(colors),
     ]
     .width(Length::Fill)
-    .spacing(10);
+    .spacing(if compact { 6 } else { 10 });
     if write_error {
         content = content.push(
             text(tr(
@@ -459,10 +502,11 @@ fn queue_content<'a>(
     // Shrink scrollable keeps short queues compact without stealing space from
     // the close action when the body actually needs to scroll.
     const FRAME_HEIGHT: f32 = 2.0 * (22.0 + 16.0);
-    let available = (viewport_height - FRAME_HEIGHT - ACTION_HEIGHT - FOOTER_GAP).max(0.0);
+    let available = (viewport.height - FRAME_HEIGHT - ACTION_HEIGHT - FOOTER_GAP).max(0.0);
     let body = container(
         iced::widget::scrollable(content)
             .width(Length::Fill)
+            .spacing(4)
             .style(flat_scrollbar(colors)),
     )
     .max_height(available.min(500.0));
@@ -603,6 +647,70 @@ mod tests {
     }
 
     #[test]
+    fn schedule_editor_shrinks_to_calendar_and_keeps_actions_when_scrolling() {
+        use iced::{
+            Event, Point, Rectangle,
+            advanced::{Layout, Shell, clipboard, mouse},
+        };
+
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        let form = ScheduleForm::new(crate::app::schedule_time::ClockFormat::H12);
+        for (size, compact) in [
+            (Size::new(1120.0, 900.0), false),
+            (Size::new(330.0, 220.0), true),
+        ] {
+            let mut element = editor(&form, false, Language::Spanish, *Appearance::Dark.colors());
+            let mut tree = Tree::new(element.as_widget());
+            let widget = element.as_widget_mut();
+            let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let outer = Layout::new(&node).children().next().unwrap();
+            let panel = outer.children().next().unwrap();
+            let column = panel.children().next().unwrap();
+            let mut sections = column.children();
+            let body = sections.next().unwrap();
+            let scroll = body.children().next().unwrap();
+            let content = scroll.children().next().unwrap().bounds();
+            let footer = sections.next().unwrap();
+            let actions = footer.children().next().unwrap();
+            let cancel = actions.children().next().unwrap().bounds();
+            assert!(
+                (footer.bounds().y - (body.bounds().y + body.bounds().height) - 8.0).abs() < 0.1
+            );
+            assert!(footer.bounds().y + footer.bounds().height <= size.height);
+            if compact {
+                assert!(scroll.bounds().height >= 90.0);
+                let apply = actions.children().nth(1).unwrap().bounds();
+                assert!((apply.y - cancel.y).abs() < 0.1);
+                assert!(content.height > scroll.bounds().height);
+            } else {
+                assert!((content.height - scroll.bounds().height).abs() < 0.1);
+                assert!(panel.bounds().height < 560.0, "{:?}", panel.bounds());
+            }
+            let mut messages = Vec::new();
+            let cursor = mouse::Cursor::Available(Point::new(cancel.x + 10.0, cancel.y + 10.0));
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                widget.update(
+                    &mut tree,
+                    &Event::Mouse(event),
+                    Layout::new(&node),
+                    cursor,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &Rectangle::with_size(size),
+                );
+            }
+            assert!(matches!(messages.as_slice(), [Message::CancelScheduleTime]));
+        }
+    }
+
+    #[test]
     fn calendar_cells_stay_inside_a_compact_modal() {
         let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
             .now_or_never()
@@ -637,10 +745,12 @@ mod tests {
             );
             assert!(dialog_node.size().width <= size.width);
             assert!(dialog_node.size().height <= size.height);
-            let modal = iced::advanced::Layout::new(&dialog_node);
-            let panel = modal.children().next().unwrap();
-            let bounded = panel.children().next().unwrap();
-            let column = bounded.children().next().unwrap();
+            let outer = iced::advanced::Layout::new(&dialog_node)
+                .children()
+                .next()
+                .unwrap();
+            let panel = outer.children().next().unwrap();
+            let column = panel.children().next().unwrap();
             let footer = column.children().nth(1).unwrap().bounds();
             assert!(footer.height >= 25.0, "{footer:?}");
             assert!(footer.y + footer.height <= size.height, "{footer:?}");

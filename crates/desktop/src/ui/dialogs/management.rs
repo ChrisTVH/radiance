@@ -112,10 +112,15 @@ pub fn replacement<'a>(
         })
         .size(14)
         .line_height(Pixels(20.0)),
-        flat_input(tr("New download link", "Nuevo enlace de descarga"), &prompt.url, colors)
-            .id(REPLACEMENT_FIELD)
-            .on_input(Message::ReplacementChanged)
-            .on_submit_maybe(if prompt.restart_required { None } else { submit.clone() }),
+        super::editable_text(
+            flat_input(tr("New download link", "Nuevo enlace de descarga"), &prompt.url, colors)
+                .id(REPLACEMENT_FIELD)
+                .on_input(Message::ReplacementChanged)
+                .on_submit_maybe(if prompt.restart_required { None } else { submit.clone() }),
+            &prompt.url,
+            language,
+            colors,
+        ),
     ]
     .spacing(10);
     if prompt.connection_problem {
