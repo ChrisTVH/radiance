@@ -452,3 +452,91 @@ fn retained_external_partial_records_do_not_allow_deleting_a_replaced_file() {
         assert!(!journal.with_extension("retained").exists());
     }
 }
+
+#[test]
+fn recurring_folder_transfer_uses_get_filename_and_skips_occupied_paths() {
+    use std::os::unix::fs::symlink;
+
+    let root = Scratch::new();
+    fs::write(root.0.join("report.zip"), b"first").unwrap();
+    let dangling = root.0.join("report (2).zip");
+    symlink("unrelated-missing-file", &dangling).unwrap();
+    let (url, origin) =
+        serve_with_disposition(b"third", 5, Some("attachment; filename=report.zip"));
+    let destination = resolve_destination(&url, root.0.to_str().unwrap())
+        .unwrap()
+        .with_filename_hint("head-hint.zip")
+        .with_unique_name();
+    let (path, result) = download_to(&url, destination);
+    origin.join().unwrap();
+    assert_eq!(result.unwrap(), 5);
+    assert_eq!(path, root.0.join("report (3).zip"));
+    assert_eq!(fs::read(path).unwrap(), b"third");
+    assert_eq!(fs::read(root.0.join("report.zip")).unwrap(), b"first");
+    assert_eq!(
+        fs::read_link(dangling).unwrap(),
+        PathBuf::from("unrelated-missing-file")
+    );
+}
+
+#[test]
+fn recurring_folder_suffix_respects_utf8_filename_length() {
+    let root = Scratch::new();
+    let long_name = format!("{}x.zip", "é".repeat(125));
+    assert_eq!(long_name.len(), 255);
+    fs::write(root.0.join(&long_name), b"first").unwrap();
+    let (url, origin) = serve(b"next", 4);
+    let destination = resolve_destination(&url, root.0.to_str().unwrap())
+        .unwrap()
+        .with_filename_hint(&long_name)
+        .with_unique_name();
+    let (path, result) = download_to(&url, destination);
+    origin.join().unwrap();
+    assert_eq!(result.unwrap(), 4);
+    assert_eq!(path, root.0.join(format!("{} (2).zip", "é".repeat(123))));
+    assert_eq!(fs::read(path).unwrap(), b"next");
+}
+
+#[test]
+fn overlapping_recurring_transfers_publish_both_files() {
+    use std::{sync::mpsc, time::Duration};
+    let root = Scratch::new();
+    let (ready, seen) = mpsc::channel();
+    let mut workers = Vec::new();
+    let mut release = Vec::new();
+    for body in [&b"one"[..], &b"two"[..]] {
+        let (url, origin) =
+            serve_with_disposition(body, 3, Some("attachment; filename=report.zip"));
+        let destination = resolve_destination(&url, root.0.to_str().unwrap())
+            .unwrap()
+            .with_unique_name();
+        let (send, go) = mpsc::channel();
+        release.push(send);
+        let ready = ready.clone();
+        workers.push(std::thread::spawn(move || {
+            let (path, result) =
+                radiance_desktop::download_to_observed(&url, destination, |notice| {
+                    if matches!(notice, TransferUpdate::Destination(_)) {
+                        ready.send(()).unwrap();
+                        go.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                });
+            origin.join().unwrap();
+            assert_eq!(result.unwrap(), 3);
+            assert_eq!(fs::read(&path).unwrap(), body);
+            path
+        }));
+    }
+    for _ in 0..2 {
+        seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    for send in release {
+        send.send(()).unwrap();
+    }
+    let mut paths: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [root.0.join("report (2).zip"), root.0.join("report.zip")]
+    );
+}

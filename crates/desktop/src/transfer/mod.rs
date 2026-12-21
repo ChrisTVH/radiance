@@ -7,9 +7,10 @@ use control::MeteredResponse;
 pub use control::{ConnectionControl, ConnectionLimits, QuotaEvent, QuotaSnapshot, is_quota_error};
 
 use std::{
+    collections::HashSet,
     io,
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{LazyLock, Mutex, atomic::AtomicBool},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,14 +19,18 @@ pub struct Destination(DestinationKind);
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DestinationKind {
     File(PathBuf),
-    Folder { path: PathBuf, fallback: String },
+    Folder {
+        path: PathBuf,
+        fallback: String,
+        unique_name: bool,
+    },
 }
 
 impl Destination {
     pub fn preview(&self) -> PathBuf {
         match &self.0 {
             DestinationKind::File(path) => path.clone(),
-            DestinationKind::Folder { path, fallback } => path.join(fallback),
+            DestinationKind::Folder { path, fallback, .. } => path.join(fallback),
         }
     }
 
@@ -42,6 +47,15 @@ impl Destination {
                 .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
         {
             *fallback = filename.to_owned();
+        }
+        self
+    }
+
+    /// Use the first unoccupied automatic name for recurring folder downloads.
+    /// Explicit file destinations and the final no-overwrite check are unchanged.
+    pub fn with_unique_name(mut self) -> Self {
+        if let DestinationKind::Folder { unique_name, .. } = &mut self.0 {
+            *unique_name = true;
         }
         self
     }
@@ -65,6 +79,7 @@ pub fn resolve_destination(url: &str, destination: &str) -> Option<Destination> 
         return Some(Destination(DestinationKind::Folder {
             path: path.to_owned(),
             fallback,
+            unique_name: false,
         }));
     }
     let last = destination.rsplit('/').next()?;
@@ -72,6 +87,84 @@ pub fn resolve_destination(url: &str, destination: &str) -> Option<Destination> 
         return None;
     }
     Some(Destination(DestinationKind::File(path.to_owned())))
+}
+
+// Recurring downloads may start together before either target is published.
+// The guard coordinates live attempts; storage still publishes without
+// overwriting, including when a different process creates the destination.
+static LIVE_NAMES: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+
+struct NameReservation(PathBuf);
+
+impl NameReservation {
+    fn acquire(path: PathBuf) -> Option<Self> {
+        let inserted = LIVE_NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.clone());
+        if inserted { Some(Self(path)) } else { None }
+    }
+}
+
+impl Drop for NameReservation {
+    fn drop(&mut self) {
+        LIVE_NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+fn available_name(folder: &Path, filename: &str) -> io::Result<(PathBuf, NameReservation)> {
+    const MAX_NAME_BYTES: usize = 255;
+    fn fit(value: &str, bytes: usize) -> &str {
+        &value[..value.floor_char_boundary(bytes)]
+    }
+    let directory = folder.canonicalize()?;
+    let file = Path::new(filename);
+    let stem = file
+        .file_stem()
+        .and_then(|text| text.to_str())
+        .unwrap_or(filename);
+    let extension = file
+        .extension()
+        .and_then(|text| text.to_str())
+        .filter(|text| !text.is_empty());
+    let stem_minimum = stem.chars().next().map_or(0, char::len_utf8);
+    for number in 1..=1000 {
+        let candidate = if number == 1 {
+            folder.join(filename)
+        } else {
+            let suffix = format!(" ({number})");
+            let budget = MAX_NAME_BYTES - suffix.len();
+            let extension = extension
+                .map(|ext| fit(ext, budget - stem_minimum - 1))
+                .filter(|ext| !ext.is_empty());
+            let stem_budget = budget - extension.map_or(0, |ext| ext.len() + 1);
+            let stem = fit(stem, stem_budget);
+            if let Some(ext) = extension {
+                folder.join(format!("{stem}{suffix}.{ext}"))
+            } else {
+                folder.join(format!("{stem}{suffix}"))
+            }
+        };
+        let Some(reservation) = NameReservation::acquire(
+            directory.join(candidate.file_name().expect("validated filename")),
+        ) else {
+            continue;
+        };
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((candidate, reservation));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "automatic download names are already occupied",
+    ))
 }
 
 pub const MAX_CONNECTIONS: usize = 32;
@@ -261,7 +354,7 @@ pub fn download_with_options(
     if let Err(error) = resume::check_stop(stop).and_then(|()| options.connection.check_quota()) {
         return (destination.preview(), Err(error));
     }
-    let (path, source) = match destination.0 {
+    let (path, source, _name_reservation) = match destination.0 {
         DestinationKind::File(path) => {
             let source = radiance_storage::PartialFile::create_in(
                 &path,
@@ -274,9 +367,13 @@ pub fn download_with_options(
                 )
                 .map(|response| (response, partial))
             });
-            (path, source)
+            (path, source, None)
         }
-        DestinationKind::Folder { path, fallback } => {
+        DestinationKind::Folder {
+            path,
+            fallback,
+            unique_name,
+        } => {
             let response = match resume::checked_response(
                 radiance_http::get_with_user_agent(url, &options.user_agent),
                 stop,
@@ -284,13 +381,22 @@ pub fn download_with_options(
                 Ok(response) => response,
                 Err(error) => return (path.join(fallback), Err(error)),
             };
-            let path = path.join(response.filename().unwrap_or(&fallback));
+            let name = response.filename().unwrap_or(&fallback);
+            let preferred = path.join(name);
+            let (path, reservation) = if unique_name {
+                match available_name(&path, name) {
+                    Ok((path, reservation)) => (path, Some(reservation)),
+                    Err(error) => return (preferred, Err(error)),
+                }
+            } else {
+                (preferred, None)
+            };
             let source = radiance_storage::PartialFile::create_in(
                 &path,
                 options.partial_directory.as_deref(),
             )
             .map(|partial| (response, partial));
-            (path, source)
+            (path, source, reservation)
         }
     };
     notify(TransferUpdate::Destination(&path));
