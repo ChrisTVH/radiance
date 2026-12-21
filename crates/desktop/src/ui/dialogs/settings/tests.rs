@@ -678,3 +678,24 @@ fn proxy_write_failure_keeps_previous_mode_and_retryable_draft() {
     drop(app);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn demo_settings_do_not_change_session_autostart() {
+    use super::Autostart;
+    use crate::{
+        app::App,
+        runtime::worker::{Demo, Engine},
+    };
+
+    let mut app = App::with_profile(Engine::Demo(Demo::Complete), None);
+    let _ = app.update(Message::Preferences);
+    assert_eq!(
+        app.settings.as_ref().unwrap().autostart,
+        Autostart::Unavailable
+    );
+    let _ = app.update(Message::SettingsAutostart(true));
+    assert_eq!(
+        app.settings.as_ref().unwrap().autostart,
+        Autostart::Unavailable
+    );
+}

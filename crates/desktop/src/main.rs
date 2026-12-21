@@ -11,6 +11,8 @@ use iced::Color;
 use radiance_desktop::theme::Rgb;
 use std::process::ExitCode;
 
+const AUTOSTART_ARG: &str = "--autostart";
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
     let worker = args.peek().is_some_and(|arg| arg == WORKER_ARG);
@@ -38,15 +40,23 @@ fn main() -> ExitCode {
         println!("Radiance {}", radiance_http::BUILD_VERSION);
         return ExitCode::SUCCESS;
     }
+    let login_start = mode.as_deref().is_some_and(|arg| arg == AUTOSTART_ARG);
+    let engine_mode = if login_start { None } else { mode.as_deref() };
     let Some(engine) =
-        runtime::worker::Engine::parse(mode.as_deref()).filter(|_| args.next().is_none())
+        runtime::worker::Engine::parse(engine_mode).filter(|_| args.next().is_none())
     else {
-        eprintln!("Usage: radiance [--version | --demo | --demo=unknown | --demo=error]");
+        eprintln!(
+            "Usage: radiance [--version | --autostart | --demo | --demo=unknown | --demo=error]"
+        );
         return ExitCode::from(2);
     };
+    if !worker && engine == runtime::worker::Engine::Real {
+        // Bring older per-user launchers up to date without enabling autostart.
+        let _ = radiance_platform::autostart::refresh_registration();
+    }
 
     if let Some(backend) = backend {
-        match run(engine, backend) {
+        match run(engine, backend, login_start) {
             Ok(()) => ExitCode::SUCCESS,
             Err(iced::Error::GraphicsCreationFailed(error)) if backend.fallback().is_some() => {
                 let next = backend.fallback().expect("a fallback is available");
@@ -83,12 +93,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(engine: runtime::worker::Engine, backend: Backend) -> iced::Result {
+fn run(engine: runtime::worker::Engine, backend: Backend, login_start: bool) -> iced::Result {
     iced::daemon(
         move || {
             let mut app = app::App::new(engine);
             app.graphics = backend;
-            app.open_initial_window()
+            app.start_session(login_start)
         },
         app::App::update,
         daemon_view,

@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{io, time::Instant};
 
 use super::proxy::ProxyDraft;
 
@@ -27,6 +27,7 @@ pub struct Editor {
     pub active: Category,
     pub page: Page,
     pub write_error: bool,
+    pub(crate) autostart: Autostart,
     pub(super) categories_valid: bool,
     pub(super) user_agent_valid: bool,
     pub(super) connection_draft: [String; 3],
@@ -51,6 +52,7 @@ impl Editor {
             active,
             page: Page::General,
             write_error: false,
+            autostart: Autostart::Unavailable,
             categories_valid,
             user_agent_valid,
             connection_draft,
@@ -71,6 +73,92 @@ impl Editor {
     pub(crate) fn refresh_validation(&mut self) {
         self.categories_valid = self.values.valid_categories();
         self.user_agent_valid = self.values.valid_user_agent();
+    }
+}
+
+/// Reflect the desktop session setting; do not duplicate it in the profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Autostart {
+    Unavailable,
+    Known(bool),
+    ChangeFailed(Option<bool>),
+}
+
+impl Autostart {
+    pub(crate) fn from_status(status: io::Result<bool>) -> Self {
+        status.map_or(Self::Unavailable, Self::Known)
+    }
+
+    pub(super) fn checked(self) -> Option<bool> {
+        match self {
+            Self::Unavailable => None,
+            Self::Known(checked) => Some(checked),
+            Self::ChangeFailed(status) => status,
+        }
+    }
+
+    pub(crate) fn set(
+        &mut self,
+        enabled: bool,
+        update: impl FnOnce(bool) -> io::Result<()>,
+        read: impl FnOnce() -> io::Result<bool>,
+    ) {
+        if self.checked().is_none() {
+            return;
+        }
+        *self = match update(enabled) {
+            Ok(()) => Self::Known(enabled),
+            // Publication may have succeeded before a cleanup or sync failure.
+            Err(_) => Self::ChangeFailed(read().ok()),
+        };
+    }
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::*;
+
+    #[test]
+    fn failed_write_rereads_the_actual_status_and_can_be_retried() {
+        for actual in [false, true] {
+            let mut state = Autostart::from_status(Ok(false));
+            state.set(
+                true,
+                |enabled| {
+                    assert!(enabled);
+                    Err(io::Error::other("could not finish the update"))
+                },
+                || Ok(actual),
+            );
+            assert_eq!(state, Autostart::ChangeFailed(Some(actual)));
+            assert_eq!(state.checked(), Some(actual));
+            state.set(!actual, |_| Ok(()), || panic!("read after success"));
+            assert_eq!(state, Autostart::Known(!actual));
+        }
+    }
+
+    #[test]
+    fn unreadable_status_after_a_failed_change_does_not_claim_the_old_value() {
+        let mut state = Autostart::Known(true);
+        state.set(
+            false,
+            |_| Err(io::Error::other("write failed")),
+            || Err(io::Error::other("status unavailable")),
+        );
+        assert_eq!(state, Autostart::ChangeFailed(None));
+        assert_eq!(state.checked(), None);
+    }
+
+    #[test]
+    fn unavailable_status_does_not_allow_writes() {
+        let mut state = Autostart::from_status(Err(io::Error::from(io::ErrorKind::InvalidData)));
+        assert_eq!(state.checked(), None);
+        state.set(
+            true,
+            |_| panic!("an unavailable login setting cannot be changed"),
+            || panic!("no change was attempted"),
+        );
+        assert_eq!(state, Autostart::Unavailable);
     }
 }
 

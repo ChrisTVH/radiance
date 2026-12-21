@@ -111,6 +111,7 @@ pub enum Message {
     SettingsPage(SettingsPage),
     SettingsLanguage(Option<Language>),
     SettingsClockFormat(super::schedule_time::ClockFormat),
+    SettingsAutostart(bool),
     SettingsAppearance(Appearance),
     SettingsConnections(ConnectionLimit),
     SettingsProxy(ProxyAction),
@@ -128,6 +129,7 @@ pub enum Message {
     SettingsMinimizeToTray(bool),
     Quit,
     TrayEvent(crate::runtime::tray::Event),
+    TrayStartupTimeout,
     TrayWindow(iced::window::Id, iced::window::Event),
     TrayProbe,
     TrayMinimized(iced::window::Id, Option<bool>),
@@ -239,6 +241,7 @@ impl fmt::Debug for Message {
             Self::SettingsPage(_) => "SettingsPage",
             Self::SettingsLanguage(_) => "SettingsLanguage",
             Self::SettingsClockFormat(_) => "SettingsClockFormat",
+            Self::SettingsAutostart(_) => "SettingsAutostart",
             Self::SettingsAppearance(_) => "SettingsAppearance",
             Self::SettingsConnections(_) => "SettingsConnections",
             Self::SettingsProxy(_) => "SettingsProxy",
@@ -256,6 +259,7 @@ impl fmt::Debug for Message {
             Self::SettingsMinimizeToTray(_) => "SettingsMinimizeToTray",
             Self::Quit => "Quit",
             Self::TrayEvent(_) => "TrayEvent",
+            Self::TrayStartupTimeout => "TrayStartupTimeout",
             Self::TrayWindow(..) => "TrayWindow",
             Self::TrayProbe => "TrayProbe",
             Self::TrayMinimized(..) => "TrayMinimized",
@@ -355,6 +359,7 @@ impl App {
             | Message::Preferences
             | Message::SettingsPage(..)
             | Message::SettingsClockFormat(..)
+            | Message::SettingsAutostart(..)
             | Message::SettingsLanguage(..)
             | Message::SettingsTextSize(..)
             | Message::SettingsHistoryColumn(..)
@@ -410,6 +415,7 @@ impl App {
             Message::NotificationFocus(focused) => self.notification_focus(focused),
             Message::Quit => return self.request_shutdown(),
             Message::TrayEvent(event) => return self.tray_event(event),
+            Message::TrayStartupTimeout => return self.tray_startup_timeout(),
             Message::TrayWindow(id, event) => return self.tray_window_event(id, event),
             Message::TrayProbe => return self.tray_probe(),
             Message::TrayMinimized(id, minimized) => return self.tray_minimized(id, minimized),

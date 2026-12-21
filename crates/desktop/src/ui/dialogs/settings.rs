@@ -17,6 +17,7 @@ mod tests;
 pub(super) use controls::focusable_button;
 pub use layout::OPTIONS_SCROLL;
 pub(crate) use layout::view;
+pub(crate) use model::Autostart;
 pub use model::{Concurrency, ConnectionField, Editor, Page};
 #[cfg(test)]
 pub(super) use proxy::ProxySlot;

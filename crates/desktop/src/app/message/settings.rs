@@ -6,8 +6,12 @@ use super::{Concurrency, NotificationKind, ProxyAction};
 use crate::profile::proxy::ProxySettings;
 use crate::{
     app::proxy::ProxySession,
-    ui::dialogs::settings::{PROXY_SECTION, ProxyMode, reveal_proxy, reveal_proxy_apply},
+    runtime::worker::Engine,
+    ui::dialogs::settings::{
+        Autostart, PROXY_SECTION, ProxyMode, reveal_proxy, reveal_proxy_apply,
+    },
 };
+use radiance_platform::autostart;
 
 impl App {
     pub(super) fn update_settings(&mut self, message: Message) -> Task<Message> {
@@ -25,6 +29,7 @@ impl App {
                 editor
                     .proxy_draft
                     .set_active_credentials(&self.proxy_credentials);
+                editor.autostart = startup_status(self.engine);
                 self.settings = Some(editor);
             }
             Message::SettingsPage(page) => {
@@ -32,10 +37,26 @@ impl App {
                     && let Some(editor) = &mut self.settings
                 {
                     editor.page = page;
+                    if page == SettingsPage::General {
+                        editor.autostart = startup_status(self.engine);
+                    }
                     return iced::widget::operation::snap_to(
                         crate::ui::dialogs::settings::OPTIONS_SCROLL,
                         iced::widget::scrollable::RelativeOffset::START,
                     );
+                }
+            }
+            Message::SettingsAutostart(enabled) => {
+                if self.engine == Engine::Real
+                    && self.picker.is_none()
+                    && let Some(editor) = self
+                        .settings
+                        .as_mut()
+                        .filter(|e| e.page == SettingsPage::General)
+                {
+                    editor
+                        .autostart
+                        .set(enabled, autostart::set_enabled, autostart::is_enabled);
                 }
             }
             Message::SettingsClockFormat(format) => {
@@ -283,5 +304,13 @@ impl App {
         if let Some(editor) = &mut self.settings {
             editor.values.proxy.clone_from(&self.preferences.proxy);
         }
+    }
+}
+
+fn startup_status(engine: Engine) -> Autostart {
+    if engine == Engine::Real {
+        Autostart::from_status(autostart::is_enabled())
+    } else {
+        Autostart::Unavailable
     }
 }

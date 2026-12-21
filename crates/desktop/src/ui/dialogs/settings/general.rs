@@ -1,5 +1,5 @@
 use super::{
-    Editor,
+    Autostart, Editor,
     controls::{choice, heading, item},
 };
 use crate::{
@@ -72,7 +72,27 @@ pub(super) fn general<'a>(
             )
             .into()
         });
+    let startup_message = |message| text(message).size(13).color(color(colors.muted));
+    let mut startup = column![].spacing(5);
+    if let Some(checked) = editor.autostart.checked() {
+        startup = startup
+            .push(checkbox(
+                catalog.autostart_enabled,
+                checked,
+                Message::SettingsAutostart(!checked),
+                colors,
+            ))
+            .push(startup_message(catalog.autostart_hint));
+    } else {
+        startup = startup.push(startup_message(catalog.autostart_unavailable));
+    }
+    if matches!(editor.autostart, Autostart::ChangeFailed(_)) {
+        startup = startup.push(startup_message(catalog.autostart_change_failed));
+    }
     column![
+        heading(catalog.autostart_settings),
+        startup,
+        hatched_rule(colors),
         heading(catalog.language),
         container(options).max_width(295),
         hatched_rule(colors),

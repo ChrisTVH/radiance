@@ -8,12 +8,17 @@ use crate::runtime::{
 };
 use iced::{Point, Size, window};
 
+// The login task can run before the panel. Allow multiple watcher probes,
+// but never leave the user without a window on desktops with no tray.
+const STARTUP_TRAY_TIMEOUT: Duration = Duration::from_secs(5);
+
 const PRIORITY: [NotificationKind; NotificationKind::ALL.len()] =
     [ActionRequired, NetworkFailed, Restarted, Completed, Started];
 
 #[derive(Default)]
 pub(super) struct State {
     backend: Option<Tray>,
+    waiting_for_startup_tray: bool,
     window: Option<window::Id>,
     size: Option<Size>,
     position: Option<Point>,
@@ -22,8 +27,8 @@ pub(super) struct State {
 }
 
 impl App {
-    pub(crate) fn open_initial_window(mut self) -> (Self, Task<Message>) {
-        let window = self.open_tray_window();
+    pub(crate) fn start_session(mut self, login_start: bool) -> (Self, Task<Message>) {
+        let window = self.initial_window(login_start);
         let tray = if self.engine == Engine::Real {
             let (sender, receiver) = mpsc::unbounded();
             let backend = Tray::start(move |event| {
@@ -38,7 +43,32 @@ impl App {
         (self, Task::batch([window, tray]))
     }
 
+    fn initial_window(&mut self, login_start: bool) -> Task<Message> {
+        if login_start && self.engine == Engine::Real {
+            self.tray.waiting_for_startup_tray = true;
+            // Real transfers can start before the panel registers the icon.
+            // No window has focus during this interval.
+            self.notification_focus(false);
+            Task::none()
+        } else {
+            self.open_tray_window()
+        }
+    }
+
+    pub(super) fn tray_startup_timeout(&mut self) -> Task<Message> {
+        if !self.tray.waiting_for_startup_tray {
+            return Task::none();
+        }
+        if self.tray_registered() {
+            self.tray.waiting_for_startup_tray = false;
+            Task::none()
+        } else {
+            self.open_tray_window()
+        }
+    }
+
     fn open_tray_window(&mut self) -> Task<Message> {
+        self.tray.waiting_for_startup_tray = false;
         let mut settings = crate::window_settings();
         if let Some(size) = self.tray.size {
             settings.size = size;
@@ -92,7 +122,10 @@ impl App {
                     return self.open_tray_window();
                 }
             }
-            Event::Available(true) => self.refresh_tray_icon(),
+            Event::Available(true) => {
+                self.tray.waiting_for_startup_tray = false;
+                self.refresh_tray_icon();
+            }
             Event::Quit => return self.request_shutdown(),
             Event::Toggle if self.tray.window.is_some() => return self.hide_tray_window(),
             Event::Activate | Event::Toggle => {
@@ -212,7 +245,12 @@ impl App {
             }
             _ => None,
         });
-        Subscription::batch([windows, probes, quit])
+        let startup = if self.tray.waiting_for_startup_tray {
+            iced::time::every(STARTUP_TRAY_TIMEOUT).map(|_| Message::TrayStartupTimeout)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([windows, probes, startup, quit])
     }
 
     pub(super) fn tray_alert(&mut self, kind: NotificationKind) {
@@ -285,6 +323,51 @@ impl PendingNotices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_waits_for_the_tray_and_opens_on_activation() {
+        let mut app = App::with_profile(Engine::Real, None);
+        assert!(!app.preferences.minimize_to_tray);
+        let _ = app.initial_window(true);
+        assert!(app.tray.window.is_none());
+        assert!(app.notifications.observed.is_empty());
+        app.notify_background(Completed);
+        assert_eq!(app.notifications.observed, [Completed]);
+        let _ = app.tray_event(Event::Available(true));
+        assert_eq!(app.tray.pending.count([true; 5]), 1);
+        assert!(!app.tray.waiting_for_startup_tray);
+        assert!(app.tray.window.is_none());
+        let _ = app.tray_startup_timeout();
+        assert!(app.tray.window.is_none());
+        let _ = app.tray_event(Event::Activate);
+        let opened = app.tray.window.unwrap();
+        let _ = app.tray_window_event(opened, window::Event::Focused);
+        assert_eq!(app.tray.pending.count([true; 5]), 0);
+        app.notify_background(Completed);
+        assert_eq!(app.notifications.observed, [Completed]);
+    }
+
+    #[test]
+    fn login_without_a_tray_falls_back_to_a_window_and_never_hides_it_late() {
+        let mut app = App::with_profile(Engine::Real, None);
+        let _ = app.initial_window(true);
+        let _ = app.tray_startup_timeout();
+        assert!(!app.tray.waiting_for_startup_tray);
+        let opened = app.tray.window.unwrap();
+        let _ = app.tray_event(Event::Available(true));
+        let _ = app.tray_startup_timeout();
+        assert_eq!(app.tray.window, Some(opened));
+    }
+
+    #[test]
+    fn tray_loss_restores_the_window_after_background_login() {
+        let mut app = App::with_profile(Engine::Real, None);
+        let _ = app.initial_window(true);
+        let _ = app.tray_event(Event::Available(true));
+        assert!(app.tray.window.is_none());
+        let _ = app.tray_event(Event::Available(false));
+        assert!(app.tray.window.is_some());
+    }
 
     #[test]
     fn tray_stores_os_geometry_when_accessibility_scale_is_active() {

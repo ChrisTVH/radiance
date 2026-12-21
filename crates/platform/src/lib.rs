@@ -9,5 +9,5 @@ pub use linux::fs;
 #[cfg(feature = "desktop")]
 pub use linux::{
     dirs, locale, process, proxy,
-    session::{notifications, site_secrets, tray},
+    session::{autostart, notifications, site_secrets, tray},
 };
