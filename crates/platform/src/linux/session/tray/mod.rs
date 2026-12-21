@@ -126,6 +126,12 @@ impl State {
         }
     }
 
+    fn toggle_window(&self) {
+        if self.available.load(Ordering::Acquire) {
+            self.send(Event::Toggle);
+        }
+    }
+
     fn menu_event(&self, id: i32, event: &str) {
         if event == "clicked" && self.available.load(Ordering::Acquire) {
             match id {

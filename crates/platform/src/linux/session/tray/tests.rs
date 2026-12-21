@@ -148,11 +148,15 @@ async fn tray_round_trips_over_dbus() {
     item.call::<_, _, ()>("Activate", &(0i32, 0i32))
         .await
         .unwrap();
-    assert_eq!(next(&mut event_rx).await, Event::Activate);
+    assert_eq!(next(&mut event_rx).await, Event::Toggle);
     item.call::<_, _, ()>("SecondaryActivate", &(0i32, 0i32))
         .await
         .unwrap();
     assert_eq!(next(&mut event_rx).await, Event::Toggle);
+    menu.call::<_, _, ()>("Event", &(1i32, "clicked", Variant::from(0i32), 0u32))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut event_rx).await, Event::Activate);
     menu.call::<_, _, ()>("Event", &(2i32, "clicked", Variant::from(0i32), 0u32))
         .await
         .unwrap();

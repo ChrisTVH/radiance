@@ -59,13 +59,18 @@ impl App {
         }
     }
 
-    fn tray_available(&self) -> bool {
-        self.preferences.minimize_to_tray
-            && self.tray.backend.as_ref().is_some_and(Tray::is_available)
+    fn tray_registered(&self) -> bool {
+        self.tray.backend.as_ref().is_some_and(Tray::is_available)
     }
 
-    fn minimize_to_tray(&mut self) -> Task<Message> {
-        if !self.tray_available() {
+    fn tray_available(&self) -> bool {
+        self.preferences.minimize_to_tray && self.tray_registered()
+    }
+
+    fn hide_tray_window(&mut self) -> Task<Message> {
+        // Clicking the icon explicitly hides the window even when closing
+        // or minimizing with the window controls is not set to use the tray.
+        if !self.tray_registered() {
             return Task::none();
         }
         let Some(id) = self.tray.window.take() else {
@@ -89,7 +94,7 @@ impl App {
             }
             Event::Available(true) => self.refresh_tray_icon(),
             Event::Quit => return self.request_shutdown(),
-            Event::Toggle if self.tray.window.is_some() => return self.minimize_to_tray(),
+            Event::Toggle if self.tray.window.is_some() => return self.hide_tray_window(),
             Event::Activate | Event::Toggle => {
                 if let Some(id) = self.tray.window {
                     return window::minimize(id, false).chain(window::gain_focus(id));
@@ -111,7 +116,7 @@ impl App {
         match event {
             window::Event::CloseRequested => {
                 return if self.tray_available() {
-                    self.minimize_to_tray()
+                    self.hide_tray_window()
                 } else {
                     self.request_shutdown()
                 };
@@ -169,7 +174,12 @@ impl App {
         match minimized {
             // On Wayland Iced reports None; losing focus is not minimizing.
             None => self.tray.probes = 0,
-            Some(true) => return self.minimize_to_tray(),
+            Some(true) => {
+                if self.tray_available() {
+                    return self.hide_tray_window();
+                }
+                self.tray.probes = 0;
+            }
             Some(false) => {}
         }
         Task::none()

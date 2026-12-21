@@ -1,9 +1,6 @@
 //! StatusNotifierItem properties, icon signal delivery and image encoding.
-use super::{Event, Icons, State, menu};
-use std::{
-    collections::HashMap,
-    sync::{Arc, atomic::Ordering},
-};
+use super::{Icons, State, menu};
+use std::{collections::HashMap, sync::Arc};
 use zbus::{Connection, ObjectPath, fdo, interface};
 
 pub(super) const PATH: &str = "/StatusNotifierItem";
@@ -16,14 +13,12 @@ pub(super) struct StatusItem(pub(super) Arc<State>);
 impl StatusItem {
     #[zbus(name = "Activate")]
     fn activate(&self, _x: i32, _y: i32) {
-        self.0.menu_event(1, "clicked");
+        self.0.toggle_window();
     }
 
     #[zbus(name = "SecondaryActivate")]
     fn secondary_activate(&self, _x: i32, _y: i32) {
-        if self.0.available.load(Ordering::Acquire) {
-            self.0.send(Event::Toggle);
-        }
+        self.0.toggle_window();
     }
 
     #[zbus(name = "ContextMenu")]
