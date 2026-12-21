@@ -203,7 +203,7 @@ fn explicit_filename_overrides_the_server_hint() {
 }
 
 #[test]
-fn a_real_transfer_emits_destination_and_known_size_before_it_finishes() {
+fn a_real_transfer_emits_destination_and_positive_progress_before_it_finishes() {
     let root = Scratch::new();
     let folder = root.0.to_str().unwrap();
     let (url, origin) = serve_with_disposition(b"body", 4, Some("attachment; filename=report.pdf"));
@@ -232,7 +232,8 @@ fn a_real_transfer_emits_destination_and_known_size_before_it_finishes() {
             panic!("no journal was supplied")
         }
         TransferUpdate::Progress { received, total } => {
-            assert!(reported.is_some());
+            let destination = reported.as_ref().expect("destination precedes progress");
+            assert!(!destination.exists(), "progress precedes publication");
             totals.push((received, total));
         }
     });
@@ -240,6 +241,11 @@ fn a_real_transfer_emits_destination_and_known_size_before_it_finishes() {
     origin.join().unwrap();
     assert_eq!(reported, Some(path.clone()));
     assert_eq!(totals.first(), Some(&(0, Some(4))));
+    assert!(
+        totals
+            .iter()
+            .any(|&(received, total)| received > 0 && total == Some(4))
+    );
     assert_eq!(fs::read(path).unwrap(), b"body");
 }
 

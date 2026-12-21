@@ -330,7 +330,7 @@ pub(super) fn copy_checkpointed(
         pending: 0,
         checkpoint: &checkpoint,
     };
-    let mut last = Instant::now();
+    let mut last: Option<Instant> = None;
     let result = radiance_core::engine::copy_observed(
         response,
         &mut writer,
@@ -338,12 +338,14 @@ pub(super) fn copy_checkpointed(
         |received| {
             emit_quota_warning(options, notify);
             let committed = checkpoint.take();
-            if committed.is_some() || last.elapsed() >= Duration::from_millis(150) {
+            if committed.is_some()
+                || last.is_none_or(|sample| sample.elapsed() >= Duration::from_millis(150))
+            {
                 notify(TransferUpdate::Progress {
                     received: offset + received,
                     total: Some(total),
                 });
-                last = Instant::now();
+                last = Some(Instant::now());
             }
             if let Some(received) = committed {
                 notify(TransferUpdate::Checkpoint { received });

@@ -388,12 +388,14 @@ fn copy_response(
     }
     notify(TransferUpdate::Connections(1));
     notify(TransferUpdate::Progress { received: 0, total });
-    let mut last = std::time::Instant::now();
+    let mut last: Option<std::time::Instant> = None;
     let copy = radiance_core::engine::copy_observed(response, &mut partial, total, |received| {
         emit_quota_warning(options, notify);
-        if last.elapsed() >= std::time::Duration::from_millis(150) {
+        // Always report the first successful write, even if the body finishes
+        // before the first periodic sample.
+        if last.is_none_or(|sample| sample.elapsed() >= std::time::Duration::from_millis(150)) {
             notify(TransferUpdate::Progress { received, total });
-            last = std::time::Instant::now();
+            last = Some(std::time::Instant::now());
         }
     });
     emit_quota_warning(options, notify);
