@@ -54,6 +54,10 @@ impl ConfirmedFile {
         Ok(Some(target))
     }
 
+    pub(super) fn matches_storage_signature(&self, signature: &str) -> io::Result<bool> {
+        Ok(crate::unverified::signature(&self.file.metadata()?) == signature)
+    }
+
     pub fn remove(self) -> io::Result<()> {
         self.file.try_lock()?;
         self.verify()?;

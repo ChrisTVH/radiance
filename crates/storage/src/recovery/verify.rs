@@ -41,6 +41,22 @@ impl RecoverablePartial {
         etag: &str,
         reader: &mut impl Read,
         stop: &AtomicBool,
+        progress: impl FnMut(u64),
+    ) -> io::Result<()> {
+        let modified = (url == self.record.url && etag == self.record.etag)
+            .then_some(self.record.remote_modified)
+            .flatten();
+        self.verify_and_replace_source_with_modified(url, etag, modified, reader, stop, progress)
+    }
+
+    /// Commit the verified representation and its optional timestamp together.
+    pub fn verify_and_replace_source_with_modified(
+        &mut self,
+        url: &str,
+        etag: &str,
+        modified: Option<std::time::SystemTime>,
+        reader: &mut impl Read,
+        stop: &AtomicBool,
         mut progress: impl FnMut(u64),
     ) -> io::Result<()> {
         let offset = self.offset();
@@ -52,6 +68,7 @@ impl RecoverablePartial {
         let mut next = (*self.record).clone();
         next.url = url.to_owned();
         next.etag = etag.to_owned();
+        next.remote_modified = modified;
         next.validate()?;
         if read_record(&self.journal)? != *self.record {
             return Err(invalid("journal changed while verifying source"));

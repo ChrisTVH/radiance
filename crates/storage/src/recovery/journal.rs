@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_JOURNAL: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn journal_path(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn journal_path(path: &Path) -> io::Result<PathBuf> {
     let filename = file_name(path).ok_or_else(|| invalid("missing journal filename"))?;
     let actual_parent = parent(path)?.canonicalize()?;
     let metadata = actual_parent.metadata()?;
@@ -28,7 +28,7 @@ pub(super) fn parent(path: &Path) -> io::Result<&Path> {
         .ok_or_else(|| invalid("missing parent directory"))
 }
 
-pub(super) fn sync_parent(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     File::open(parent(path)?)?.sync_all()
 }
 
@@ -36,7 +36,7 @@ pub(super) fn private_regular(metadata: &Metadata) -> bool {
     metadata.is_file() && metadata.mode() & 0o077 == 0
 }
 
-pub(super) fn open_regular(path: &Path, writable: bool) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path, writable: bool) -> io::Result<File> {
     let expected = fs::symlink_metadata(path)?;
     if !private_regular(&expected) {
         return Err(invalid("recovery path is not a private regular file"));
@@ -66,7 +66,10 @@ pub(super) fn decode_record(file: &File) -> io::Result<Record> {
 }
 
 pub(super) fn write_record(path: &Path, record: &Record, replace: bool) -> io::Result<()> {
-    let bytes = record.encode()?;
+    write_private(path, &record.encode()?, replace)
+}
+
+pub(crate) fn write_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     let directory = parent(path)?;
     for _ in 0..128 {
         let serial = NEXT_JOURNAL.fetch_add(1, Ordering::Relaxed);
@@ -89,7 +92,7 @@ pub(super) fn write_record(path: &Path, record: &Record, replace: bool) -> io::R
         };
         let identity = Identity::from_metadata(&file.metadata()?);
         let result = (|| {
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             if !identity.matches(&temporary) {
                 return Err(invalid("journal staging path changed"));

@@ -7,7 +7,7 @@ use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-mod journal;
+pub(super) mod journal;
 mod record;
 mod verify;
 
@@ -108,6 +108,10 @@ fn discard(
     let record = decode_record(&manifest)?;
     if journal == record.temporary
         || journal == record.destination
+        || record
+            .stage
+            .as_ref()
+            .is_some_and(|(path, _)| *path == journal)
         || canonical_file_path(expected_destination)? != record.destination
         || canonical_file_path(&record.destination)? != record.destination
     {
@@ -158,7 +162,12 @@ fn discard(
     if let Some(file) = &transfer {
         file.try_lock()?;
         let metadata = file.metadata()?;
-        if Identity::from_metadata(&metadata) != record.identity {
+        let identity = if published_file {
+            record.stage.as_ref().map_or(record.identity, |(_, id)| *id)
+        } else {
+            record.identity
+        };
+        if Identity::from_metadata(&metadata) != identity {
             return Err(invalid("partial or published identity changed"));
         }
         if empty_only && metadata.len() != 0 {
@@ -193,6 +202,11 @@ fn discard(
             .ok_or_else(|| io::Error::other("file requires fresh confirmation"))?
             .verify_for_path(&record.destination)?;
     }
+    if let Some((path, identity)) = &record.stage
+        && identity.matches(path)
+    {
+        fs::remove_file(path)?;
+    }
     if remove_temporary {
         fs::remove_file(&record.temporary)?;
     }
@@ -201,6 +215,11 @@ fn discard(
     }
     // A previous discard may have unlinked the data but failed to sync its directory.
     sync_parent(&record.destination)?;
+    if record.temporary.parent() != record.destination.parent()
+        && record.temporary.parent().is_some_and(Path::is_dir)
+    {
+        sync_parent(&record.temporary)?;
+    }
     fs::remove_file(&journal)?;
     sync_parent(&journal)?;
     Ok(true)
@@ -233,6 +252,8 @@ impl PartialFile {
             committed: 0,
             identity: self.identity,
             publishing: false,
+            remote_modified: None,
+            stage: None,
         };
         record.validate()?;
         self.file.sync_all()?;
@@ -255,15 +276,25 @@ impl RecoverablePartial {
     pub fn open(journal: &Path) -> io::Result<Recovery> {
         let journal = journal_path(journal)?;
         let record = read_record(&journal)?;
-        if journal == record.destination || journal == record.temporary {
+        if journal == record.destination
+            || journal == record.temporary
+            || record
+                .stage
+                .as_ref()
+                .is_some_and(|(path, _)| *path == journal)
+        {
             return Err(invalid("journal overlaps a transfer path"));
         }
-        let parent = parent(&record.destination)?;
-        if parent.canonicalize()? != parent {
+        let destination_parent = parent(&record.destination)?;
+        if destination_parent.canonicalize()? != destination_parent {
             return Err(invalid("destination directory changed"));
         }
         if let Some(done) = reconcile_published(&record)? {
             return Ok(done);
+        }
+        let partial_parent = parent(&record.temporary)?;
+        if partial_parent.canonicalize()? != partial_parent {
+            return Err(invalid("partial directory changed"));
         }
         let file = match open_regular(&record.temporary, true) {
             Ok(file) => file,
@@ -355,13 +386,67 @@ impl RecoverablePartial {
         Ok(self.offset())
     }
 
+    pub fn set_modified(&self, modified: std::time::SystemTime) -> io::Result<()> {
+        self.partial.set_modified(modified)
+    }
+
+    pub fn remote_modified(&self) -> Option<std::time::SystemTime> {
+        self.record.remote_modified
+    }
+
+    pub fn remember_remote_modified(
+        &mut self,
+        modified: Option<std::time::SystemTime>,
+    ) -> io::Result<()> {
+        if self.remote_modified() == modified {
+            return Ok(());
+        }
+        if read_record(&self.journal)? != *self.record {
+            return Err(invalid("journal changed while writing"));
+        }
+        let mut record = self.record.as_ref().clone();
+        record.remote_modified = modified;
+        write_record(&self.journal, &record, true)?;
+        *self.record = record;
+        sync_parent(&self.journal)
+    }
+
     /// Publish only a complete partial and leave the journal for reconciliation.
     pub fn publish(mut self) -> io::Result<()> {
         if self.written != self.record.total {
             return Err(invalid("cannot publish an incomplete partial"));
         }
         self.save(true)?;
-        fs::hard_link(&self.record.temporary, &self.record.destination)?;
+        let requires_copy = if self.record.stage.is_some() {
+            true
+        } else {
+            match fs::hard_link(&self.record.temporary, &self.record.destination) {
+                Ok(()) => false,
+                Err(error) if error.kind() == io::ErrorKind::CrossesDevices => true,
+                Err(error) => return Err(error),
+            }
+        };
+        if requires_copy {
+            if let Some((path, identity)) = &self.record.stage
+                && identity.matches(path)
+            {
+                fs::remove_file(path)?;
+            }
+            let mut stage = PartialFile::create(&self.record.destination)?;
+            sync_parent(&stage.temporary)?;
+            let mut record = self.record.as_ref().clone();
+            record.stage = Some((stage.temporary.clone(), stage.identity));
+            write_record(&self.journal, &record, true)?;
+            *self.record = record;
+            stage.keep = true;
+            sync_parent(&self.journal)?;
+            // Register the exclusively created inode before starting the lengthy copy.
+            // A crash while copying leaves a staging file that can be safely discarded.
+            self.partial.copy_into_stage(&mut stage)?;
+            fs::hard_link(&stage.temporary, &self.record.destination)?;
+            sync_parent(&self.record.destination)?;
+            stage.keep = false;
+        }
         sync_parent(&self.record.destination)?;
         if self.record.identity.matches(&self.record.temporary) {
             let _ = fs::remove_file(&self.record.temporary);
@@ -427,7 +512,8 @@ fn published(record: &Record) -> io::Result<Option<Recovery>> {
         Ok(metadata)
             if record.publishing
                 && metadata.is_file()
-                && Identity::from_metadata(&metadata) == record.identity
+                && Identity::from_metadata(&metadata)
+                    == record.stage.as_ref().map_or(record.identity, |(_, id)| *id)
                 && metadata.len() == record.total =>
         {
             Ok(Some(Recovery::Published {
@@ -447,6 +533,15 @@ fn published(record: &Record) -> io::Result<Option<Recovery>> {
 fn reconcile_published(record: &Record) -> io::Result<Option<Recovery>> {
     let done = published(record)?;
     if done.is_some() {
+        if let Some((path, identity)) = &record.stage
+            && identity.matches(path)
+        {
+            sync_parent(&record.destination)?;
+            let file = open_publication_inode(path, *identity, record.total)?;
+            if file.try_lock().is_ok() && identity.matches(path) {
+                let _ = fs::remove_file(path);
+            }
+        }
         match fs::symlink_metadata(&record.temporary) {
             Ok(metadata)
                 if metadata.is_file() && Identity::from_metadata(&metadata) == record.identity =>
@@ -465,10 +560,19 @@ fn reconcile_published(record: &Record) -> io::Result<Option<Recovery>> {
 }
 
 fn open_published_file(path: &Path, record: &Record) -> io::Result<fs::File> {
+    let identity = if path == record.destination {
+        record.stage.as_ref().map_or(record.identity, |(_, id)| *id)
+    } else {
+        record.identity
+    };
+    open_publication_inode(path, identity, record.total)
+}
+
+fn open_publication_inode(path: &Path, identity: Identity, total: u64) -> io::Result<fs::File> {
     let matches = |metadata: &fs::Metadata| {
         metadata.is_file()
-            && Identity::from_metadata(metadata) == record.identity
-            && metadata.len() == record.total
+            && Identity::from_metadata(metadata) == identity
+            && metadata.len() == total
     };
     if !matches(&fs::symlink_metadata(path)?) {
         return Err(invalid("published file changed"));

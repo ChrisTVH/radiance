@@ -4,10 +4,12 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const MAGIC_V2: &[u8] = b"RADIANCE\x02";
 const MAGIC: &[u8] = b"RADIANCE\x01";
 const FIELD_LIMIT: usize = 65_536;
-pub(super) const MANIFEST_LIMIT: usize = 4 * FIELD_LIMIT + 64;
+pub(super) const MANIFEST_LIMIT: usize = 5 * FIELD_LIMIT + 96;
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct Record {
@@ -19,6 +21,8 @@ pub(super) struct Record {
     pub(super) committed: u64,
     pub(super) identity: Identity,
     pub(super) publishing: bool,
+    pub(super) remote_modified: Option<SystemTime>,
+    pub(super) stage: Option<(PathBuf, Identity)>,
 }
 
 impl Record {
@@ -32,18 +36,18 @@ impl Record {
                 && !path.components().any(|c| matches!(c, Component::ParentDir))
                 && !path.as_os_str().as_bytes().contains(&0)
         };
-        let partial_name = self
-            .temporary
-            .file_name()
-            .and_then(OsStr::to_str)
-            .and_then(|name| name.strip_prefix(".radiance-")?.strip_suffix(".part"))
-            .and_then(|name| name.split_once('-'))
-            .is_some_and(|(pid, serial)| {
-                !pid.is_empty()
-                    && pid.bytes().all(|b| b.is_ascii_digit())
-                    && serial.len() == 16
-                    && serial.bytes().all(|b| b.is_ascii_hexdigit())
-            });
+        let partial_name = |path: &Path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|name| name.strip_prefix(".radiance-")?.strip_suffix(".part"))
+                .and_then(|name| name.split_once('-'))
+                .is_some_and(|(pid, serial)| {
+                    !pid.is_empty()
+                        && pid.bytes().all(|b| b.is_ascii_digit())
+                        && serial.len() == 16
+                        && serial.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        };
         let tag = self.etag.as_bytes();
         let valid_etag = tag.len() >= 2
             && tag[0] == b'"'
@@ -53,9 +57,17 @@ impl Record {
                 .all(|b| matches!(b, 0x21 | 0x23..=0x7e));
         if !valid_path(&self.temporary)
             || !valid_path(&self.destination)
-            || self.temporary.parent() != self.destination.parent()
+            || self.stage.as_ref().is_some_and(|(path, identity)| {
+                !self.publishing
+                    || !valid_path(path)
+                    || !partial_name(path)
+                    || path.parent() != self.destination.parent()
+                    || *path == self.destination
+                    || *path == self.temporary
+                    || *identity == self.identity
+            })
             || self.temporary == self.destination
-            || !partial_name
+            || !partial_name(&self.temporary)
             || self.url.is_empty()
             || self.url.bytes().any(|byte| byte.is_ascii_control())
             || !valid_etag
@@ -77,7 +89,14 @@ impl Record {
     }
 
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
-        let mut bytes = MAGIC.to_vec();
+        let mut bytes = if self.stage.is_some()
+            || self.remote_modified.is_some()
+            || self.temporary.parent() != self.destination.parent()
+        {
+            MAGIC_V2.to_vec()
+        } else {
+            MAGIC.to_vec()
+        };
         bytes.push(u8::from(self.publishing));
         for value in [
             self.total,
@@ -92,13 +111,37 @@ impl Record {
             bytes.extend_from_slice(&(field.len() as u32).to_le_bytes());
             bytes.extend_from_slice(field);
         }
+        if bytes.starts_with(MAGIC_V2) {
+            bytes.push(
+                u8::from(self.stage.is_some()) | (u8::from(self.remote_modified.is_some()) << 1),
+            );
+        }
+        if let Some((path, identity)) = &self.stage {
+            let path = path.as_os_str().as_bytes();
+            check_field_length(path.len())?;
+            bytes.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(path);
+            bytes.extend_from_slice(&identity.device.to_le_bytes());
+            bytes.extend_from_slice(&identity.inode.to_le_bytes());
+        }
+        if let Some(modified) = self.remote_modified {
+            let nanos = modified.duration_since(UNIX_EPOCH).map_or_else(
+                |error| -(error.duration().as_nanos() as i128),
+                |elapsed| elapsed.as_nanos() as i128,
+            );
+            bytes.extend_from_slice(&nanos.to_le_bytes());
+        }
         Ok(bytes)
     }
 
     pub(super) fn decode(bytes: &[u8]) -> io::Result<Self> {
-        let mut bytes = bytes
-            .strip_prefix(MAGIC)
-            .ok_or_else(|| invalid("unknown recovery journal format"))?;
+        let (mut bytes, v2) = if let Some(bytes) = bytes.strip_prefix(MAGIC) {
+            (bytes, false)
+        } else if let Some(bytes) = bytes.strip_prefix(MAGIC_V2) {
+            (bytes, true)
+        } else {
+            return Err(invalid("unknown recovery journal format"));
+        };
         let publishing = match take::<1>(&mut bytes)? {
             [0] => false,
             [1] => true,
@@ -115,7 +158,39 @@ impl Record {
         let text = |field| String::from_utf8(field).map_err(|_| invalid("invalid journal text"));
         let url = text(take_field(&mut bytes)?)?;
         let etag = text(take_field(&mut bytes)?)?;
-        if !bytes.is_empty() {
+        let flags = if v2 { take::<1>(&mut bytes)?[0] } else { 0 };
+        if flags & !3 != 0 {
+            return Err(invalid("invalid journal flags"));
+        }
+        let stage = if flags & 1 != 0 {
+            Some((
+                PathBuf::from(OsString::from_vec(take_field(&mut bytes)?)),
+                Identity {
+                    device: u64::from_le_bytes(take(&mut bytes)?),
+                    inode: u64::from_le_bytes(take(&mut bytes)?),
+                },
+            ))
+        } else {
+            None
+        };
+        let remote_modified = if flags & 2 != 0 {
+            let nanos = i128::from_le_bytes(take(&mut bytes)?);
+            let magnitude = nanos.unsigned_abs();
+            let seconds = u64::try_from(magnitude / 1_000_000_000)
+                .map_err(|_| invalid("invalid journal timestamp"))?;
+            let duration = Duration::new(seconds, (magnitude % 1_000_000_000) as u32);
+            Some(
+                if nanos < 0 {
+                    UNIX_EPOCH.checked_sub(duration)
+                } else {
+                    UNIX_EPOCH.checked_add(duration)
+                }
+                .ok_or_else(|| invalid("invalid journal timestamp"))?,
+            )
+        } else {
+            None
+        };
+        if !bytes.is_empty() || (!v2 && temporary.parent() != destination.parent()) {
             return Err(invalid("unexpected trailing journal bytes"));
         }
         let record = Self {
@@ -127,6 +202,8 @@ impl Record {
             committed,
             identity,
             publishing,
+            remote_modified,
+            stage,
         };
         record.validate()?;
         Ok(record)

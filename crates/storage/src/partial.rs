@@ -29,10 +29,18 @@ pub struct PartialFile {
 impl PartialFile {
     /// Create a fresh temporary file next to the named destination.
     pub fn create(destination: &Path) -> io::Result<Self> {
+        Self::create_in(destination, None)
+    }
+
+    /// Place staging data in an existing trusted directory when requested.
+    pub fn create_in(destination: &Path, directory: Option<&Path>) -> io::Result<Self> {
         let destination = canonical_file_path(destination)?;
+        let chosen_directory = directory.map(Path::canonicalize).transpose()?;
         let directory = destination
             .parent()
             .expect("canonical destination has a parent");
+
+        let directory = chosen_directory.as_deref().unwrap_or(directory);
 
         match fs::symlink_metadata(&destination) {
             Ok(_) => {
@@ -105,7 +113,20 @@ impl PartialFile {
     /// or the directory cannot be synced, the destination is still visible:
     /// do not report an unpublished transfer that cannot be safely retried.
     /// A filesystem without hard links fails rather than falling back to overwrite.
-    pub fn publish(self) -> io::Result<()> {
+    pub fn publish(mut self) -> io::Result<()> {
+        let result = self.publish_in_place();
+        if result.is_err() && self.temporary.parent() != self.destination.parent() {
+            self.keep = true;
+        }
+        result
+    }
+
+    pub fn set_modified(&self, modified: std::time::SystemTime) -> io::Result<()> {
+        self.file.set_modified(modified)
+    }
+
+    /// Keep ownership of the partial after failure so callers can retain it.
+    pub fn publish_in_place(&mut self) -> io::Result<()> {
         self.file.sync_all()?;
         if !self.identity.matches(&self.temporary) {
             return Err(io::Error::new(
@@ -113,12 +134,47 @@ impl PartialFile {
                 "temporary download file changed",
             ));
         }
-        fs::hard_link(&self.temporary, &self.destination)?;
+        match fs::hard_link(&self.temporary, &self.destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                let stage = self.copy_to_destination()?;
+                fs::hard_link(&stage.temporary, &self.destination)?;
+            }
+            Err(error) => return Err(error),
+        }
         let parent = self
             .destination
             .parent()
             .expect("canonical destination has a parent");
         let _ = File::open(parent).and_then(|directory| directory.sync_all());
+        Ok(())
+    }
+
+    pub(super) fn copy_to_destination(&self) -> io::Result<Self> {
+        let mut stage = Self::create(&self.destination)?;
+        self.copy_into_stage(&mut stage)?;
+        Ok(stage)
+    }
+
+    pub(super) fn copy_into_stage(&self, stage: &mut Self) -> io::Result<()> {
+        let mut source = File::open(&self.temporary)?;
+        let meta = source.metadata()?;
+        if Identity::from_metadata(&meta) != self.identity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "temporary download file changed",
+            ));
+        }
+        use std::io::Read;
+        let count = io::copy(&mut (&mut source).take(meta.len()), stage)?;
+        if count != meta.len() || source.metadata()?.len() != count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "temporary download length changed",
+            ));
+        }
+        stage.set_modified(meta.modified()?)?;
+        stage.file.sync_all()?;
         Ok(())
     }
 }

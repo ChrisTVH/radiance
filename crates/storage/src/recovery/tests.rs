@@ -554,3 +554,108 @@ fn publication_requires_complete_bytes_and_preserves_collisions() {
     assert!(!temporary.exists());
     assert!(!scratch.journal().exists());
 }
+
+#[test]
+fn custom_partial_publication_reconciles_a_cross_device_commit() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let scratch = Scratch::new();
+    let staging_root = PathBuf::from("/dev/shm");
+    let Ok(other) = fs::metadata(&staging_root) else {
+        return;
+    };
+    if other.dev() == fs::metadata(&scratch.0).unwrap().dev() {
+        return;
+    }
+    let serial = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+    let staging =
+        Scratch(staging_root.join(format!("radiance-test-{}-{serial}", std::process::id())));
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging.0)
+        .unwrap();
+    let journal = scratch.journal();
+    let target = scratch.destination();
+    let date = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let mut transfer = PartialFile::create_in(&target, Some(&staging.0))
+        .unwrap()
+        .enroll(&journal, URL, ETAG, 3)
+        .unwrap();
+    transfer.remember_remote_modified(Some(date)).unwrap();
+    transfer.write_all(b"ab").unwrap();
+    transfer.checkpoint().unwrap();
+    drop(transfer);
+    let mut reopened = partial(&journal);
+    assert_eq!(reopened.remote_modified(), Some(date));
+    reopened.remember_remote_modified(None).unwrap();
+    reopened.write_all(b"c").unwrap();
+    reopened.set_modified(date).unwrap();
+    fs::write(&target, b"original").unwrap();
+    assert_eq!(
+        reopened.publish().unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"original");
+    fs::remove_file(&target).unwrap();
+    let reopened = partial(&journal);
+    assert!(reopened.ready_to_publish());
+    reopened.publish().unwrap();
+    assert!(matches!(
+        RecoverablePartial::open(&journal).unwrap(),
+        Recovery::Published { total: 3, .. }
+    ));
+    assert_eq!(fs::read(&target).unwrap(), b"abc");
+    assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), date);
+    assert!(fs::read_dir(&staging.0).unwrap().next().is_none());
+    let confirmed = crate::ConfirmedFile::capture(&target).unwrap();
+    assert!(discard_confirmed_checkpoint(&journal, &target, confirmed.as_ref()).unwrap());
+    assert!(!target.exists());
+
+    let mut transfer = PartialFile::create_in(&target, Some(&staging.0))
+        .unwrap()
+        .enroll(&journal, URL, ETAG, 3)
+        .unwrap();
+    transfer.write_all(b"xyz").unwrap();
+    transfer.save(true).unwrap();
+    let mut stage = transfer.partial.copy_to_destination().unwrap();
+    let temporary = transfer.record.temporary.clone();
+    let stage_path = stage.temporary.clone();
+    transfer.record.stage = Some((stage_path.clone(), stage.identity));
+    write_record(&journal, &transfer.record, true).unwrap();
+    fs::hard_link(&stage_path, &target).unwrap();
+    stage.keep = true;
+    drop(stage);
+    drop(transfer);
+    // Both staging paths still exist as they would after a crash at commit.
+    assert!(temporary.exists() && stage_path.exists());
+    assert!(matches!(
+        RecoverablePartial::open(&journal).unwrap(),
+        Recovery::Published { total: 3, .. }
+    ));
+    assert!(!temporary.exists() && !stage_path.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"xyz");
+}
+
+#[test]
+fn resuming_after_an_interrupted_publication_cleans_only_the_recorded_stage() {
+    let scratch = Scratch::new();
+    let journal = scratch.journal();
+    let target = scratch.destination();
+    let mut transfer = scratch.enroll(3);
+    transfer.write_all(b"abc").unwrap();
+    transfer.save(true).unwrap();
+    let mut stage = PartialFile::create(&target).unwrap();
+    stage.write_all(b"a").unwrap();
+    let stage_path = stage.temporary.clone();
+    transfer.record.stage = Some((stage_path.clone(), stage.identity));
+    write_record(&journal, &transfer.record, true).unwrap();
+    stage.keep = true;
+    drop(stage);
+    drop(transfer);
+    assert_eq!(fs::read(&stage_path).unwrap(), b"a");
+    partial(&journal).publish().unwrap();
+    assert!(!stage_path.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"abc");
+}
