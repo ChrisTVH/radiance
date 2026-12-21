@@ -1,4 +1,6 @@
-use std::{fmt, io};
+use std::{fmt, io, time::SystemTime};
+
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 
 use reqwest::blocking::Response as HttpResponse;
 
@@ -112,10 +114,66 @@ impl Response {
         Ok(())
     }
 
+    /// The modification date declared by the final server response, if usable.
+    /// This is optional filesystem metadata, never a resume validator.
+    pub fn last_modified(&self) -> Option<SystemTime> {
+        let mut values = self
+            .inner
+            .headers()
+            .get_all(reqwest::header::LAST_MODIFIED)
+            .iter();
+        let value = values.next()?.to_str().ok()?;
+        if values.next().is_some() {
+            return None;
+        }
+        parse_http_date(value, SystemTime::now())
+    }
+
     /// A strong validator for the exact URL requested without redirects.
     pub fn strong_etag(&self) -> Option<&str> {
         self.strong_etag.as_deref()
     }
+}
+
+fn parse_http_date(value: &str, now: SystemTime) -> Option<SystemTime> {
+    let date = match value.len() {
+        // IMF-fixdate and the obsolete asctime form, both explicitly UTC.
+        29 => NaiveDateTime::parse_from_str(value, "%a, %d %b %Y %H:%M:%S GMT").ok(),
+        24 => NaiveDateTime::parse_from_str(value, "%a %b %e %H:%M:%S %Y").ok(),
+        _ => {
+            // RFC 850: expand the two-digit year before validating the weekday.
+            let (weekday, rest) = value.split_once(", ")?;
+            let digits = rest.get(7..9)?;
+            if !digits.bytes().all(|byte| byte.is_ascii_digit()) || rest.len() != 22 {
+                return None;
+            }
+            let now = DateTime::<Utc>::from(now).naive_utc();
+            let year = now.year() + 50;
+            let mut candidate = year.div_euclid(100) * 100 + digits.parse::<i32>().ok()?;
+            if candidate > year {
+                candidate -= 100;
+            }
+            let prefix = rest.get(..7)?;
+            let suffix = rest.get(9..)?;
+            let expand = |candidate| format!("{prefix}{candidate:04}{suffix}");
+            if candidate == year {
+                // Compare month/day/time before validating the chosen century:
+                // 29 February may exist in the prior century only.
+                let calendar =
+                    NaiveDateTime::parse_from_str(&expand(2000), "%d-%b-%Y %H:%M:%S GMT").ok()?;
+                if (calendar.month(), calendar.day(), calendar.time())
+                    > (now.month(), now.day(), now.time())
+                {
+                    candidate -= 100;
+                }
+            }
+            let expanded = format!("{weekday}, {}", expand(candidate));
+            NaiveDateTime::parse_from_str(&expanded, "%A, %d-%b-%Y %H:%M:%S GMT").ok()
+        }
+    }?;
+    (1..=9999)
+        .contains(&date.year())
+        .then(|| SystemTime::from(date.and_utc()))
 }
 
 impl fmt::Debug for Response {
@@ -203,6 +261,27 @@ fn body_read_error(error: io::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obsolete_dates_resolve_the_century_before_leap_day_and_weekday_checks() {
+        let at = |value| {
+            SystemTime::from(
+                NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
+                    .unwrap()
+                    .and_utc(),
+            )
+        };
+        let date = "Tuesday, 29-Feb-00 08:49:37 GMT";
+        assert_eq!(
+            parse_http_date(date, at("2050-02-28 08:49:37")),
+            Some(at("2000-02-29 08:49:37"))
+        );
+        assert_eq!(parse_http_date(date, at("2050-03-01 08:49:37")), None);
+        assert_eq!(
+            parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT", at("2026-12-20 08:49:37")),
+            Some(at("1994-11-06 08:49:37"))
+        );
+    }
 
     #[test]
     fn body_errors_preserve_categories_but_not_transport_details() {

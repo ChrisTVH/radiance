@@ -348,3 +348,40 @@ fn rejects_invalid_bounded_arguments_without_making_a_request() {
         Error::InvalidUrl
     );
 }
+
+#[test]
+fn reads_optional_modification_date_from_full_and_validated_range_responses() {
+    use std::time::UNIX_EPOCH;
+
+    let modified = Some(UNIX_EPOCH + Duration::from_secs(784_111_777));
+    let (url, server) = origin(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\n",
+    );
+    assert_eq!(get(&url).unwrap().last_modified(), modified);
+    server.join().unwrap();
+
+    let (url, server) = origin(
+        b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 1-1/2\r\nETag: \"stable\"\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\nx",
+    );
+    assert_eq!(
+        get_range(&url, 1, "\"stable\"", 2).unwrap().last_modified(),
+        modified
+    );
+    server.join().unwrap();
+
+    let (url, server) = origin(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nLast-Modified: Sun Nov  6 08:49:37 1994\r\n\r\n",
+    );
+    assert_eq!(get(&url).unwrap().last_modified(), modified);
+    server.join().unwrap();
+
+    for reply in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nLast-Modified: Sun, 31 Feb 1994 08:49:37 GMT\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\n",
+    ] {
+        let (url, server) = origin(reply);
+        assert_eq!(get(&url).unwrap().last_modified(), None);
+        server.join().unwrap();
+    }
+}
