@@ -1,5 +1,7 @@
 use std::time::Instant;
 
+use super::proxy::ProxyDraft;
+
 use crate::{
     graphics::Backend,
     profile::{
@@ -28,6 +30,7 @@ pub struct Editor {
     pub(super) categories_valid: bool,
     pub(super) user_agent_valid: bool,
     pub(super) connection_draft: [String; 3],
+    pub(crate) proxy_draft: ProxyDraft,
 }
 
 impl Editor {
@@ -39,6 +42,7 @@ impl Editor {
             values.quota_mb.to_string(),
             values.quota_hours.to_string(),
         ];
+        let proxy_draft = ProxyDraft::new(&values.proxy);
         Self {
             values,
             graphics,
@@ -50,6 +54,7 @@ impl Editor {
             categories_valid,
             user_agent_valid,
             connection_draft,
+            proxy_draft,
         }
     }
 

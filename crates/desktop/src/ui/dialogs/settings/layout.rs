@@ -16,7 +16,9 @@ use crate::{
 };
 use iced::{
     Alignment, Element, Length, Pixels,
-    widget::{Button, button, column, container, responsive, row, rule, scrollable, text},
+    widget::{
+        Button, button, column, container, opaque, responsive, row, rule, scrollable, stack, text,
+    },
 };
 use radiance_desktop::{i18n::Catalog, theme::Colors};
 
@@ -27,11 +29,24 @@ pub(crate) fn view<'a>(
     site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
 ) -> Element<'a, Message> {
     responsive(move |size| {
-        if size.width < 620.0 || size.height < 400.0 {
+        let settings = if size.width < 620.0 || size.height < 400.0 {
             compact(editor, catalog, colors, site_rules)
         } else {
             wide(editor, catalog, colors, site_rules)
+        };
+        let authentication = editor.proxy_draft.authentication.as_ref();
+        // Keep the settings as the same first child while the modal opens and
+        // closes, so Iced retains the options scroller's widget state.
+        let layers = stack![super::super::credentials::background(
+            settings,
+            authentication.is_some()
+        )];
+        if let Some((slot, draft)) = authentication {
+            layers.push(opaque(super::proxy::dialog(*slot, draft, catalog, colors)))
+        } else {
+            layers
         }
+        .into()
     })
     .into()
 }
@@ -58,6 +73,7 @@ fn wide<'a>(
             .style(flat_scrollbar(colors)),
         scrollable(options)
             .id(OPTIONS_SCROLL)
+            .spacing(OPTIONS_SCROLL_GAP)
             .width(Length::FillPortion(2))
             .height(Length::Fill)
             .style(flat_scrollbar(colors)),
@@ -132,6 +148,7 @@ fn compact<'a>(
     content = content.push(
         scrollable(options_panel(editor, catalog, colors, true, site_rules))
             .id(OPTIONS_SCROLL)
+            .spacing(OPTIONS_SCROLL_GAP)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(flat_scrollbar(colors)),
@@ -199,3 +216,4 @@ pub(super) fn navigation_button(
 }
 
 pub const OPTIONS_SCROLL: &str = "radiance.settings.options";
+const OPTIONS_SCROLL_GAP: f32 = 4.0;

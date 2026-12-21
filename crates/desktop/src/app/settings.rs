@@ -8,8 +8,15 @@ impl App {
     }
 
     pub(super) fn edit_preferences(&mut self, change: impl Fn(&mut Preferences, Category)) {
+        self.edit_preferences_checked(change);
+    }
+
+    pub(super) fn edit_preferences_checked(
+        &mut self,
+        change: impl Fn(&mut Preferences, Category),
+    ) -> bool {
         let Some(editor) = self.settings.as_mut().filter(|_| self.picker.is_none()) else {
-            return;
+            return false;
         };
         // Keep invalid intermediate text visible for correction, but never
         // block an independent edit or persist an invalid setting.
@@ -18,7 +25,7 @@ impl App {
         editor.refresh_validation();
         change(&mut updated, editor.active);
         if !updated.valid() {
-            return;
+            return false;
         }
         if updated != self.preferences
             && self
@@ -27,7 +34,7 @@ impl App {
                 .is_some_and(|profile| updated.save(profile).is_err())
         {
             editor.write_error = true;
-            return;
+            return false;
         }
 
         if self.preferences.language != updated.language {
@@ -66,5 +73,6 @@ impl App {
         if tray_changed {
             self.refresh_tray_icon();
         }
+        true
     }
 }

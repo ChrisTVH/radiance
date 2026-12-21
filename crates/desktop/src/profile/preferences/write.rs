@@ -1,6 +1,6 @@
 //! Serialize preferences and publish the record durably in the private profile.
 
-use crate::app::schedule_time::ClockFormat;
+use crate::{app::schedule_time::ClockFormat, profile::proxy::ProxySettings};
 use radiance_desktop::{
     i18n::{ByteUnits, Language},
     resume::Profile,
@@ -36,7 +36,14 @@ impl Preferences {
         let mut temp = native_fs::create_new_private(&path)?;
         let result = (|| {
             // Keep the older record layouts when the new setting is at its default.
-            let version = if self.max_active_queued != DEFAULT_MAX_ACTIVE_QUEUED {
+            let version = if matches!(
+                self.proxy,
+                ProxySettings::Manual(_) | ProxySettings::Advanced(_) | ProxySettings::Pac(_)
+            ) {
+                17
+            } else if self.proxy != ProxySettings::Direct {
+                16
+            } else if self.max_active_queued != DEFAULT_MAX_ACTIVE_QUEUED {
                 15
             } else if self.max_active_downloads != DEFAULT_MAX_ACTIVE_DOWNLOADS
                 || self.max_active_per_host != DEFAULT_MAX_ACTIVE_PER_HOST
@@ -117,6 +124,37 @@ impl Preferences {
             }
             if version >= 15 {
                 writeln!(temp, "{}", self.max_active_queued)?;
+            }
+            if version >= 16 {
+                match &self.proxy {
+                    ProxySettings::Direct => writeln!(temp, "direct")?,
+                    ProxySettings::System => writeln!(temp, "system")?,
+                    ProxySettings::Manual(manual) => writeln!(
+                        temp,
+                        "manual\n{}\n{}\n{}\n{}",
+                        manual.endpoint,
+                        u8::from(manual.http),
+                        u8::from(manual.https),
+                        u8::from(manual.requires_auth),
+                    )?,
+                    ProxySettings::Advanced(advanced) => {
+                        writeln!(temp, "advanced")?;
+                        for route in [&advanced.http, &advanced.https] {
+                            if let Some(route) = route {
+                                let mode = if route.requires_auth {
+                                    "authenticated"
+                                } else {
+                                    "anonymous"
+                                };
+                                writeln!(temp, "{mode}\n{}", route.endpoint)?;
+                            } else {
+                                writeln!(temp, "off")?;
+                            }
+                        }
+                    }
+                    ProxySettings::Pac(url) => writeln!(temp, "pac\n{url}")?,
+                    ProxySettings::Unavailable => writeln!(temp, "unavailable")?,
+                }
             }
             temp.sync_all()?;
             fs::rename(&path, profile.directory().join(FILE_NAME))?;

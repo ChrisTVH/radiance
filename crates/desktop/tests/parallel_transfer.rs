@@ -522,10 +522,35 @@ fn throttling_preserves_only_the_contiguous_checkpoint() {
 
 #[test]
 fn pausing_parallel_ranges_resumes_only_from_the_durable_prefix() {
-    use radiance_desktop::resume::continue_transfer;
+    check_parallel_resume(false);
+}
+
+#[test]
+fn parallel_ranges_and_resumption_use_the_configured_proxy() {
+    check_parallel_resume(true);
+}
+
+fn check_parallel_resume(proxied: bool) {
+    use radiance_desktop::resume::continue_with_options;
 
     const PAUSE_AT: usize = 3 * BLOCK;
     let fixture = Fixture::new();
+    let mut options = TransferOptions::default();
+    let direct = proxied.then(|| {
+        options.proxy = radiance_http::ProxyPolicy::manual(&format!(
+            "http://{}",
+            fixture.listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        origin
+    });
+    let url = direct.as_ref().map_or_else(
+        || fixture.url.clone(),
+        |origin| format!("http://{}/sample.zip", origin.local_addr().unwrap()),
+    );
+    let expected = proxied.then(|| format!("get {url} http/"));
     let listener = fixture.listener.try_clone().unwrap();
     let server = thread::spawn(move || {
         let original = discovery(&listener);
@@ -541,6 +566,9 @@ fn pausing_parallel_ranges_resumes_only_from_the_durable_prefix() {
 
         let mut initial_resume = accept(&listener);
         let request_headers = headers(&mut initial_resume);
+        if let Some(expected) = expected {
+            assert!(request_headers.starts_with(&expected));
+        }
         assert!(request_headers.contains(&format!("\r\nrange: bytes={PAUSE_AT}-\r\n")));
         assert!(request_headers.contains("\r\nif-range: \"stable\"\r\n"));
         write!(initial_resume, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {PAUSE_AT}-{}/{SIZE}\r\nETag: \"stable\"\r\nConnection: close\r\n\r\n", SIZE - PAUSE_AT, SIZE - 1).unwrap();
@@ -553,27 +581,45 @@ fn pausing_parallel_ranges_resumes_only_from_the_durable_prefix() {
     let profile = Profile::open(&fixture.root.join("state")).unwrap();
     let journal = profile.journal(81);
     let path = fixture.root.join("sample.zip");
-    let choice = resolve_destination(&fixture.url, path.to_str().unwrap()).unwrap();
+    let choice = resolve_destination(&url, path.to_str().unwrap()).unwrap();
     let stop = AtomicBool::new(false);
-    let (_, first) = download_recoverable(&fixture.url, choice, Some(&journal), &stop, |notice| {
-        if matches!(notice, TransferUpdate::Checkpoint { received } if received == PAUSE_AT as u64)
-        {
-            stop.store(true, Ordering::Relaxed);
-        }
-    });
+    let (_, first) = download_with_options(
+        &url,
+        choice,
+        Some(&journal),
+        &stop,
+        &options,
+        |notice| {
+            if matches!(notice, TransferUpdate::Checkpoint { received } if received == PAUSE_AT as u64)
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
+        },
+    );
     assert_eq!(first.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
     assert_eq!(fixture.checkpoint(), PAUSE_AT as u64);
     assert!(!path.exists());
     let mut resumed = None;
     let mut active = Vec::new();
-    continue_transfer(&journal, &AtomicBool::new(false), |notice| match notice {
-        TransferUpdate::DurableOffset { received, .. } => resumed = Some(received),
-        TransferUpdate::Connections(count) => active.push(count),
-        _ => {}
-    })
+    continue_with_options(
+        &journal,
+        &AtomicBool::new(false),
+        &options,
+        |notice| match notice {
+            TransferUpdate::DurableOffset { received, .. } => resumed = Some(received),
+            TransferUpdate::Connections(count) => active.push(count),
+            _ => {}
+        },
+    )
     .unwrap();
     assert_eq!(resumed, Some(PAUSE_AT as u64));
     assert!(active.contains(&4));
     assert_payload(&path);
     server.join().unwrap();
+    if let Some(direct) = direct {
+        assert_eq!(
+            direct.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
 }

@@ -85,6 +85,8 @@ impl App {
         };
         let id = job.id;
         let url = job.url.clone();
+        let proxy_settings = self.preferences.proxy.clone();
+        let proxy_credentials = self.proxy_credentials.clone();
         let agent =
             radiance_http::UserAgent::parse(&self.preferences.user_agent).unwrap_or_default();
         self.schedule_name_in_flight = Some(id);
@@ -93,7 +95,10 @@ impl App {
         let _thread = std::thread::Builder::new()
             .name("radiance-schedule-filename".into())
             .spawn(move || {
-                let result = radiance_http::probe_filename(&url, &agent).ok().flatten();
+                let proxy = super::proxy::resolve(&proxy_settings, &proxy_credentials);
+                let result = radiance_http::probe_filename_with_proxy(&url, &agent, None, &proxy)
+                    .ok()
+                    .flatten();
                 let _ = sender.send(result);
             });
         Task::perform(
@@ -1040,12 +1045,26 @@ mod name_probe_tests {
     use super::*;
     use std::{
         fs,
-        io::{BufRead, BufReader, Write},
+        io::{self, BufRead, BufReader, Write},
         net::TcpListener,
     };
 
     #[test]
     fn pending_job_checks_headers_without_starting_the_transfer() {
+        check_pending_filename(false, false);
+    }
+
+    #[test]
+    fn pending_filename_probe_uses_the_configured_proxy() {
+        check_pending_filename(true, false);
+    }
+
+    #[test]
+    fn pending_filename_probe_uses_the_proxy_session_credentials() {
+        check_pending_filename(true, true);
+    }
+
+    fn check_pending_filename(proxied: bool, authenticated: bool) {
         let suffix = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -1057,7 +1076,22 @@ mod name_probe_tests {
         fs::create_dir(&output).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}/jkol9vclf9bu", listener.local_addr().unwrap());
+        let authority = listener.local_addr().unwrap();
+        let endpoint = format!("http://{authority}");
+        let direct = proxied.then(|| {
+            let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+            origin.set_nonblocking(true).unwrap();
+            origin
+        });
+        let origin_address = direct
+            .as_ref()
+            .map_or(authority, |origin| origin.local_addr().unwrap());
+        let url = format!("http://{origin_address}/jkol9vclf9bu");
+        let request_target = if proxied {
+            url.clone()
+        } else {
+            "/jkol9vclf9bu".into()
+        };
         let origin = std::thread::spawn(move || {
             let limit = Instant::now() + Duration::from_secs(5);
             let stream = loop {
@@ -1078,14 +1112,38 @@ mod name_probe_tests {
             let mut stream = BufReader::new(stream);
             let mut line = String::new();
             stream.read_line(&mut line).unwrap();
-            assert!(line.starts_with("HEAD /jkol9vclf9bu HTTP/"));
+            assert!(line.starts_with(&format!("HEAD {request_target} HTTP/")));
+            let mut proxy_auth = None;
             while !line.is_empty() && line != "\r\n" {
                 line.clear();
                 stream.read_line(&mut line).unwrap();
+                if let Some((name, value)) = line.split_once(':') {
+                    assert!(!name.eq_ignore_ascii_case("authorization"));
+                    if name.eq_ignore_ascii_case("proxy-authorization") {
+                        proxy_auth = Some(value.trim().to_owned());
+                    }
+                }
             }
+            assert_eq!(
+                proxy_auth.as_deref(),
+                authenticated.then_some("Basic dXNlcjpwYXNz")
+            );
             stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nContent-Disposition: attachment; filename=\"guide.pdf\"\r\nConnection: close\r\n\r\n").unwrap();
         });
         let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+        if proxied {
+            app.preferences.proxy =
+                crate::profile::proxy::ProxySettings::Manual(crate::profile::proxy::ManualProxy {
+                    endpoint,
+                    http: true,
+                    https: true,
+                    requires_auth: authenticated,
+                });
+            if authenticated {
+                app.proxy_credentials.shared =
+                    Some(radiance_http::ProxyCredentials::new("user", "pass").unwrap());
+            }
+        }
         app.draft = Some(Draft {
             url,
             destination: output.to_str().unwrap().into(),
@@ -1099,6 +1157,12 @@ mod name_probe_tests {
         assert!(app.schedule_queue[0].name_probe.is_none());
         assert!(!app.active());
         origin.join().unwrap();
+        if let Some(direct) = direct {
+            assert_eq!(
+                direct.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
         assert!(fs::read_dir(&output).unwrap().next().is_none());
 
         // Feed the worker's result through the actual app message handler.

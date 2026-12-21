@@ -157,11 +157,14 @@ pub(crate) fn copy_eligible(
     // Share one connection pool across the probe and all workers. Building a
     // blocking HTTP client per lane starts redundant runtimes even for an
     // origin that ultimately supports only the original stream.
-    let client =
-        match RangeClient::with_credentials(&options.user_agent, options.credentials.as_ref()) {
-            Ok(client) => client,
-            Err(_) => return copy_checkpointed(initial, part, stop, options, notify),
-        };
+    let client = match RangeClient::with_proxy(
+        &options.user_agent,
+        options.credentials.as_ref(),
+        &options.proxy,
+    ) {
+        Ok(client) => client,
+        Err(_) => return copy_checkpointed(initial, part, stop, options, notify),
+    };
 
     notify(TransferUpdate::Progress {
         received: start,

@@ -1,0 +1,399 @@
+//! Opt-in software-rendered inspection fixtures; never read a user profile.
+
+use super::settings::{Page, ProxyAction, ProxySlot};
+use crate::{
+    app::{
+        App, Draft, Entry, Message,
+        schedule_time::{ClockFormat, ScheduleForm},
+    },
+    color,
+    profile::{
+        formats::Category,
+        proxy::{AdvancedProxy, ManualProxy, ProxyEndpoint, ProxySettings},
+        scheduled::Scheduled,
+    },
+    runtime::worker::Engine,
+    ui::{
+        appearance::AppearanceState,
+        picker::{Layout as PickerLayout, Picker},
+        telemetry::Telemetry,
+        views,
+    },
+};
+use iced::{
+    Color, Event, Font, Pixels, Point, Rectangle, Renderer, Size, Theme, Vector,
+    advanced::{
+        Layout, Renderer as _, Shell, clipboard, layout,
+        renderer::{Headless, Style},
+        widget::{
+            Id, Operation, Tree,
+            operation::{
+                TextInput,
+                scrollable::{RelativeOffset, snap_to},
+            },
+        },
+    },
+    futures::FutureExt,
+    mouse,
+};
+use radiance_core::download::{Download, DownloadId, Failure, State};
+use radiance_desktop::{i18n::Language, theme::Appearance};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, UNIX_EPOCH},
+};
+
+struct FindInput {
+    id: Id,
+    bounds: Option<Rectangle>,
+}
+
+impl Operation<()> for FindInput {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<()>)) {
+        visit(self);
+    }
+
+    fn text_input(&mut self, id: Option<&Id>, bounds: Rectangle, _state: &mut dyn TextInput) {
+        if id == Some(&self.id) {
+            self.bounds = Some(bounds);
+        }
+    }
+}
+
+struct Fixture {
+    appearance: Appearance,
+    language: Language,
+    scale: f32,
+    pixels: Size<u32>,
+    label: &'static str,
+}
+
+impl Fixture {
+    fn app(&self) -> App {
+        let mut app = App::with_profile(Engine::Real, None);
+        app.language = self.language;
+        app.appearance = AppearanceState::new(self.appearance);
+        app
+    }
+
+    fn capture(
+        &self,
+        output: &Path,
+        renderer: &mut Renderer,
+        name: &str,
+        app: &App,
+        scroll_to_bottom: bool,
+    ) {
+        let size = Size::new(
+            self.pixels.width as f32 / self.scale,
+            self.pixels.height as f32 / self.scale,
+        );
+        let bounds = Rectangle::with_size(size);
+        let mut view = views::view(app);
+        let widget = view.as_widget_mut();
+        let mut tree = Tree::new(&*widget);
+        let node = widget.layout(&mut tree, renderer, &layout::Limits::new(Size::ZERO, size));
+        widget.update(
+            &mut tree,
+            &Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &bounds,
+        );
+        if scroll_to_bottom {
+            widget.operate(
+                &mut tree,
+                Layout::new(&node),
+                renderer,
+                &mut snap_to::<()>(
+                    Id::new(super::settings::OPTIONS_SCROLL),
+                    RelativeOffset {
+                        x: None,
+                        y: Some(1.0),
+                    },
+                ),
+            );
+        }
+        let pointer = if name == "add-url-context-menu" {
+            let mut input = FindInput {
+                id: Id::new(super::URL_FIELD),
+                bounds: None,
+            };
+            widget.operate(&mut tree, Layout::new(&node), renderer, &mut input);
+            let input = input.bounds.expect("add URL field");
+            let cursor = mouse::Cursor::Available(Point::new(input.x + 16.0, input.center_y()));
+            widget.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+                Layout::new(&node),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &bounds,
+            );
+            cursor
+        } else {
+            mouse::Cursor::Unavailable
+        };
+
+        renderer.reset(bounds);
+        let colors = self.appearance.colors();
+        let theme = if self.appearance == Appearance::Dark {
+            Theme::Dark
+        } else {
+            Theme::Light
+        };
+        let style = Style {
+            text_color: color(colors.text),
+        };
+        widget.draw(
+            &tree,
+            renderer,
+            &theme,
+            &style,
+            Layout::new(&node),
+            pointer,
+            &bounds,
+        );
+        if name == "add-url-context-menu" {
+            let before = renderer.screenshot(self.pixels, self.scale, Color::TRANSPARENT);
+            let overlay = widget
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    renderer,
+                    &bounds,
+                    Vector::ZERO,
+                )
+                .expect("right-click should open the text menu");
+            let mut overlay = iced::advanced::overlay::Nested::new(overlay);
+            let overlay_node = overlay.layout(renderer, size);
+            overlay.draw(
+                renderer,
+                &theme,
+                &style,
+                Layout::new(&overlay_node),
+                pointer,
+            );
+            let after = renderer.screenshot(self.pixels, self.scale, Color::TRANSPARENT);
+            assert_ne!(
+                before, after,
+                "right-click menu should render visible pixels"
+            );
+        }
+        let pixels = renderer.screenshot(self.pixels, self.scale, Color::TRANSPARENT);
+        assert_eq!(
+            pixels.len(),
+            (self.pixels.width * self.pixels.height * 4) as usize
+        );
+        std::fs::write(
+            output.join(format!(
+                "{}-{}x{}-{name}.rgba",
+                self.label, self.pixels.width, self.pixels.height
+            )),
+            pixels,
+        )
+        .expect("write visual fixture");
+    }
+}
+
+const NAME: &str = "Radiance-2026.12-Documentación-archivo-de-prueba.tar.gz";
+const PATH: &str = "/fixture/Downloads/Radiance-2026.12-Documentación-archivo-de-prueba.tar.gz";
+const URL: &str = "https://downloads.example.test/releases/radiance-2026.12.tar.gz";
+
+fn add_draft() -> Draft {
+    let mut draft = Draft::default();
+    draft.url = URL.into();
+    draft.destination = PATH.into();
+    draft.description = "Visual inspection fixture".into();
+    draft.schedule_available = true;
+    draft
+}
+
+fn entry() -> Entry {
+    Entry {
+        transfer: Download::restore_history(
+            DownloadId(41),
+            40 * 1024 * 1024,
+            Some(100 * 1024 * 1024),
+            Some(UNIX_EPOCH + Duration::from_secs(1_795_000_000)),
+            State::Failed(Failure::TransientNetwork),
+        )
+        .unwrap(),
+        name: NAME.into(),
+        category: Category::Archive,
+        description: "Visual inspection fixture".into(),
+        path: Some(PathBuf::from(PATH)),
+        retained: None,
+        telemetry: Telemetry::default(),
+        category_override: None,
+    }
+}
+
+#[test]
+fn capture_dialogs_and_settings_with_synthetic_data() {
+    let Some(output) = std::env::var_os("RADIANCE_VISUAL_AUDIT_DIR").map(PathBuf::from) else {
+        return;
+    };
+    assert!(
+        output.is_absolute() && output.is_dir(),
+        "supply an existing absolute output directory"
+    );
+    iced::advanced::graphics::text::font_system()
+        .write()
+        .expect("font system lock")
+        .load_font(std::borrow::Cow::Borrowed(super::picker_icons::BYTES));
+    let mut renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("software renderer");
+    for fixture in [
+        Fixture {
+            appearance: Appearance::Dark,
+            language: Language::Spanish,
+            scale: 1.0,
+            pixels: Size::new(1110, 720),
+            label: "desktop-dark-es",
+        },
+        Fixture {
+            appearance: Appearance::Light,
+            language: Language::English,
+            scale: 2.0,
+            pixels: Size::new(660, 440),
+            label: "compact-light-en",
+        },
+    ] {
+        let mut capture = |name: &str, app: &App, bottom| {
+            fixture.capture(&output, &mut renderer, name, app, bottom)
+        };
+
+        let mut app = fixture.app();
+        app.entries.push(entry());
+        app.selected = Some(DownloadId(41));
+        capture("history", &app, false);
+        app.showing_properties = true;
+        capture("properties", &app, false);
+        app.showing_properties = false;
+        app.showing_progress = app.selected;
+        app.show_progress_details = true;
+        capture("progress-details", &app, false);
+        let _ = app.update(Message::OfferReplacement);
+        assert!(
+            app.replacement.is_some(),
+            "fixture should offer the replacement form"
+        );
+        let _ = app.update(Message::ReplacementChanged(URL.into()));
+        capture("replace-url", &app, false);
+        app.replacement = None;
+        app.showing_progress = None;
+        let _ = app.update(Message::ShowDelete);
+        assert!(
+            app.delete_prompt.is_some(),
+            "fixture should offer confirmation"
+        );
+        capture("delete-confirmation", &app, false);
+
+        let mut app = fixture.app();
+        app.draft = Some(add_draft());
+        capture("add-url", &app, false);
+        if fixture.scale == 1.0 {
+            capture("add-url-context-menu", &app, false);
+        }
+        if let Some(draft) = &mut app.draft {
+            draft.url = format!("{URL}\nhttps://downloads.example.test/another.zip\ninvalid");
+            draft.enable_batch();
+        }
+        capture("add-batch", &app, false);
+        app.draft = Some(add_draft());
+        app.schedule_editor = Some(ScheduleForm::new(ClockFormat::H12));
+        capture("schedule-editor", &app, false);
+
+        let mut app = fixture.app();
+        app.schedule_queue.push(Scheduled {
+            id: 42,
+            when: 0,
+            recurrence: crate::app::schedule_time::Recurrence::Once,
+            url: URL.into(),
+            destination: "/fixture/Downloads".into(),
+            description: "Visual inspection fixture".into(),
+            category: Some(Category::Archive),
+            configured_destination: true,
+            launched: false,
+            name_probe: Some(Some(NAME.into())),
+        });
+        app.showing_scheduled = true;
+        capture("schedule-queue", &app, false);
+
+        let mut app = fixture.app();
+        app.picker = Some(Picker::with_test_entries(30));
+        capture("picker-grid", &app, false);
+        app.picker.as_mut().unwrap().layout = PickerLayout::List;
+        capture("picker-list", &app, false);
+        app.picker.as_mut().unwrap().new_folder = Some("Release files".into());
+        capture("picker-new-folder", &app, false);
+
+        let mut app = fixture.app();
+        let _ = app.update(Message::Preferences);
+        for (page, name) in [
+            (Page::General, "general"),
+            (Page::Downloads, "downloads"),
+            (Page::Connection, "connection"),
+            (Page::Credentials, "credentials"),
+            (Page::Notifications, "notifications"),
+            (Page::Theme, "theme"),
+            (Page::Graphics, "rendering"),
+            (Page::Categories, "categories"),
+        ] {
+            let _ = app.update(Message::SettingsPage(page));
+            capture(&format!("settings-{name}"), &app, false);
+        }
+        for (proxy, name) in [
+            (
+                ProxySettings::Manual(ManualProxy {
+                    endpoint: "https://proxy.example.test:8443".into(),
+                    http: true,
+                    https: true,
+                    requires_auth: false,
+                }),
+                "manual",
+            ),
+            (
+                ProxySettings::Advanced(AdvancedProxy {
+                    http: ProxyEndpoint::new("http://proxy.example.test:3128".into(), false),
+                    https: ProxyEndpoint::new("socks5://proxy.example.test:1080".into(), false),
+                }),
+                "separate",
+            ),
+            (
+                ProxySettings::Pac("https://proxy.example.test/routing.pac".into()),
+                "pac",
+            ),
+        ] {
+            let mut app = fixture.app();
+            app.preferences.proxy = proxy;
+            let _ = app.update(Message::Preferences);
+            let _ = app.update(Message::SettingsPage(Page::Connection));
+            capture(&format!("proxy-{name}-end"), &app, true);
+            if name == "manual" {
+                let _ = app.update(Message::SettingsProxy(ProxyAction::OpenCredentials(
+                    ProxySlot::Shared,
+                )));
+                let _ = app.update(Message::SettingsProxy(ProxyAction::Username(
+                    "fixture-user".into(),
+                )));
+                let _ = app.update(Message::SettingsProxy(ProxyAction::Password(
+                    "not-a-real-secret".into(),
+                )));
+                capture("proxy-credential-editor", &app, false);
+            }
+        }
+    }
+}
+
+mod pointer;

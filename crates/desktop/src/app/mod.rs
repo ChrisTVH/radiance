@@ -5,6 +5,7 @@ mod destination;
 mod history_projection;
 mod message;
 mod notifications;
+pub(crate) mod proxy;
 mod restore;
 pub(crate) mod schedule_time;
 mod scheduled;
@@ -232,6 +233,7 @@ pub struct App {
     pub picker: Option<Picker>,
     chosen_folders: Vec<PathBuf>,
     pub preferences: Preferences,
+    pub(crate) proxy_credentials: proxy::ProxySession,
     connection: ConnectionControl,
     notifications: notifications::State,
     tray: tray::State,
@@ -475,7 +477,7 @@ fn should_offer_replacement(entry: &Entry) -> bool {
         State::Failed(Failure::TransientNetwork) => true,
         State::Failed(Failure::SourceUnavailable) => match entry.telemetry.diagnostic {
             Some(Diagnostic::RequestFailed | Diagnostic::InvalidResponse) => true,
-            Some(Diagnostic::HttpStatus(code)) => !matches!(code, 429 | 503),
+            Some(Diagnostic::HttpStatus(code)) => !matches!(code, 407 | 429 | 503),
             _ => false,
         },
         _ => false,

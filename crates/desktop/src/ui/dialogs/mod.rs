@@ -17,6 +17,8 @@ pub mod settings;
 #[cfg(test)]
 mod tests;
 pub(crate) mod text_context;
+#[cfg(test)]
+mod visual_audit;
 
 use crate::ui::views::flat_scrollbar;
 use controls::{ACTION_HEIGHT, checkbox, dialog_actions, dialog_button};

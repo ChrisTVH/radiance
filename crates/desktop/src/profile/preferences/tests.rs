@@ -20,6 +20,43 @@ use super::{
 };
 
 #[test]
+fn proxy_routing_at_startup_distinguishes_missing_and_unreadable_preferences() {
+    use crate::{app::App, profile::proxy::ProxySettings, runtime::worker::Engine};
+
+    let root = std::env::temp_dir().join(format!("radiance-proxy-startup-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let restored = || {
+        App::with_profile(Engine::Real, Some(profile.clone()))
+            .preferences
+            .proxy
+    };
+
+    assert!(restored() == ProxySettings::Direct);
+    Preferences {
+        proxy: ProxySettings::System,
+        ..Preferences::default()
+    }
+    .save(&profile)
+    .unwrap();
+    assert!(restored() == ProxySettings::System);
+
+    // Damage an unrelated field before the saved routing policy.
+    let data = fs::read_to_string(&path).unwrap();
+    let mut fields: Vec<_> = data.lines().collect();
+    fields[1] = "invalid-theme";
+    let damaged = fields.join("\n");
+    fs::write(&path, &damaged).unwrap();
+    assert!(restored() == ProxySettings::Unavailable);
+    assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+
+    // An existing record that cannot be decoded is not a first run either.
+    fs::write(&path, [0xff]).unwrap();
+    assert!(restored() == ProxySettings::Unavailable);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn disabling_remember_forgets_the_previous_folder() {
     let mut preferences = Preferences {
         remember: true,
@@ -537,6 +574,83 @@ fn multiline_extensions_cannot_replace_the_saved_preferences() {
             io::ErrorKind::InvalidInput
         );
         assert!(Preferences::load(&profile).unwrap() == saved);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_proxy_migrates_and_each_mode_round_trips() {
+    use crate::profile::proxy::{AdvancedProxy, ManualProxy, ProxyEndpoint, ProxySettings};
+
+    let root = std::env::temp_dir().join(format!("radiance-settings-proxy-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let mut prefs = Preferences {
+        quota_enabled: true,
+        max_active_queued: 2,
+        ..Preferences::default()
+    };
+    prefs.save(&profile).unwrap();
+    let legacy = fs::read_to_string(&path).unwrap();
+    assert!(legacy.starts_with("15\n"));
+    assert!(Preferences::load(&profile).unwrap().proxy == ProxySettings::Direct);
+    let prefix = legacy.replacen("15\n", "16\n", 1);
+    let endpoint = "socks5h://proxy.example:1080";
+    fs::write(&path, format!("{prefix}manual\n{endpoint}\n")).unwrap();
+    assert!(
+        Preferences::load(&profile).unwrap().proxy
+            == ProxySettings::Manual(ManualProxy::new(endpoint.into(), true, true, false).unwrap())
+    );
+    for proxy in [
+        ProxySettings::System,
+        ProxySettings::Manual(ManualProxy::new(endpoint.into(), true, false, true).unwrap()),
+        ProxySettings::Advanced(AdvancedProxy {
+            http: ProxyEndpoint::new("https://secure.example:8443".into(), true),
+            https: ProxyEndpoint::new(endpoint.into(), false),
+        }),
+        ProxySettings::Pac("https://proxy.example/routing.pac".into()),
+    ] {
+        prefs.proxy = proxy;
+        prefs.save(&profile).unwrap();
+        assert!(Preferences::load(&profile).unwrap() == prefs);
+    }
+
+    let prefix = legacy.replacen("15\n", "17\n", 1);
+    for invalid in [
+        "",
+        "manual\n",
+        "manual\nhttp://proxy.example\n0\n0\n0\n",
+        "system\nextra\n",
+        "advanced\noff\noff\n",
+        "pac\nhttp://proxy.example/routing.pac\n",
+    ] {
+        fs::write(&path, format!("{prefix}{invalid}")).unwrap();
+        let loaded = Preferences::load(&profile).unwrap();
+        assert!(loaded.proxy == ProxySettings::Unavailable);
+        assert!(loaded.quota_enabled);
+        assert_eq!(loaded.max_active_queued, 2);
+        loaded.save(&profile).unwrap();
+        assert!(Preferences::load(&profile).unwrap() == loaded);
+    }
+
+    let saved = fs::read_to_string(&path).unwrap();
+    for unsupported in [
+        "http://user:fixture@proxy.example:8080",
+        "http://proxy.example:3128\r\n",
+        "ftp://proxy.example",
+        "socks://proxy.example",
+    ] {
+        prefs.proxy = ProxySettings::Manual(ManualProxy {
+            endpoint: unsupported.into(),
+            http: true,
+            https: true,
+            requires_auth: false,
+        });
+        assert_eq!(
+            prefs.save(&profile).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     }
     fs::remove_dir_all(root).unwrap();
 }

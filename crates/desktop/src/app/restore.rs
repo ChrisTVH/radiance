@@ -2,10 +2,17 @@ use super::*;
 
 impl App {
     pub fn new(engine: Engine) -> Self {
-        let profile = (engine == Engine::Real)
-            .then(Profile::system)
-            .and_then(Result::ok);
-        Self::with_profile(engine, profile)
+        if engine == Engine::Real {
+            match Profile::system() {
+                Ok(profile) => return Self::with_profile(engine, Some(profile)),
+                Err(_) => {
+                    let mut app = Self::with_profile(engine, None);
+                    app.preferences = Preferences::unknown_routing();
+                    return app;
+                }
+            }
+        }
+        Self::with_profile(engine, None)
     }
 
     pub(crate) fn with_profile(engine: Engine, profile: Option<Profile>) -> Self {
@@ -14,7 +21,7 @@ impl App {
             .map_or(0, |time| time.as_nanos() as u64);
         let preferences = profile
             .as_ref()
-            .and_then(Preferences::load)
+            .map(Preferences::load_for_transfers)
             .unwrap_or_default();
         let connection = ConnectionControl::default();
         connection.configure(connection_limits(&preferences));
@@ -212,6 +219,7 @@ impl App {
             picker: None,
             chosen_folders: Vec::new(),
             preferences,
+            proxy_credentials: proxy::ProxySession::default(),
             connection,
             notifications: notifications::State::default(),
             tray: tray::State::default(),

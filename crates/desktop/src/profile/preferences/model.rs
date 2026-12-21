@@ -3,7 +3,7 @@
 use crate::{
     app::schedule_time::ClockFormat,
     graphics::{Backend, TextSize},
-    profile::formats::Category,
+    profile::{formats::Category, proxy::ProxySettings},
 };
 use radiance_desktop::{
     ConnectionLimit,
@@ -52,6 +52,7 @@ pub struct Preferences {
     pub preserve_remote_modified: bool,
     pub clock_format: ClockFormat,
     pub user_agent: String,
+    pub(crate) proxy: ProxySettings,
     pub clipboard_autofill: bool,
     pub speed_limit_enabled: bool,
     pub speed_limit_kbps: u32,
@@ -122,6 +123,7 @@ impl Default for Preferences {
             preserve_remote_modified: false,
             clock_format: ClockFormat::default(),
             user_agent: String::new(),
+            proxy: ProxySettings::default(),
             clipboard_autofill: true,
             speed_limit_enabled: false,
             speed_limit_kbps: DEFAULT_SPEED_LIMIT_KBPS,
@@ -151,6 +153,7 @@ impl Preferences {
             && (1..=MAX_ACTIVE_DOWNLOADS).contains(&self.max_active_queued)
             && self.valid_categories()
             && self.valid_user_agent()
+            && self.proxy.valid()
             && self.partial_directory.as_ref().is_none_or(|path| {
                 path.to_str()
                     .is_some_and(|value| !value.is_empty() && valid_path(value))

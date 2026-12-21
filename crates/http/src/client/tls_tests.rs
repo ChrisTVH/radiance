@@ -7,7 +7,7 @@ use std::{
 // The origin owns the disposable CA, key and certificate. Closing stdin stops
 // it and removes its temporary directory, even if an assertion unwinds.
 const ORIGIN: &str = r#"
-import base64, http.server, os, ssl, subprocess, sys, tempfile, threading
+import base64, http.server, os, select, socket, ssl, subprocess, sys, tempfile, threading
 from pathlib import Path
 
 def openssl(*args):
@@ -20,6 +20,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.serve_file(False)
     def serve_file(self, write_body):
+        assert self.headers.get("Proxy-Authorization") is None
         authorization = self.headers.get("Authorization")
         fixture_auth = "Basic " + base64.b64encode(b"fixture:local").decode("ascii")
         if self.path == "/initial":
@@ -78,6 +79,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+class ConnectProxy(http.server.BaseHTTPRequestHandler):
+    def do_CONNECT(self):
+        # This fixture only tunnels to its one known local TLS origin.
+        port = self.server.origin_port
+        assert self.path in (f"localhost:{port}", f"127.0.0.1:{port}")
+        assert self.headers.get("Authorization") is None
+        proxy_auth = "Basic " + base64.b64encode(b"proxy:separate").decode("ascii")
+        if self.headers.get("Proxy-Authorization") != proxy_auth:
+            self.send_response(407)
+            self.send_header("Proxy-Authenticate", 'Basic realm="Proxy test"')
+            self.end_headers()
+            return
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as origin:
+            self.send_response(200)
+            self.end_headers()
+            client = self.connection
+            client.settimeout(3)
+            while True:
+                ready, _, _ = select.select([client, origin], [], [], 3)
+                if not ready:
+                    return
+                for reader in ready:
+                    data = reader.recv(65536)
+                    if not data:
+                        return
+                    writer = origin if reader is client else client
+                    writer.sendall(data)
+    def log_message(self, *args):
+        pass
+
 with tempfile.TemporaryDirectory(prefix="radiance-tls-") as directory:
     os.chdir(directory)
     openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -92,7 +123,8 @@ with tempfile.TemporaryDirectory(prefix="radiance-tls-") as directory:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain("origin.pem", "origin.key")
     with (http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
-          http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as sibling):
+          http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as sibling,
+          http.server.ThreadingHTTPServer(("127.0.0.1", 0), ConnectProxy) as proxy):
         server.sibling_port = sibling.server_port
         sibling.sibling_port = server.server_port
         threads = []
@@ -101,9 +133,15 @@ with tempfile.TemporaryDirectory(prefix="radiance-tls-") as directory:
             thread = threading.Thread(target=origin.serve_forever, daemon=True)
             thread.start()
             threads.append(thread)
+        proxy.origin_port = server.server_port
+        proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        proxy_thread.start()
         print(server.server_port, flush=True)
         print(Path("ca.pem").resolve(), flush=True)
+        print(proxy.server_port, flush=True)
         sys.stdin.read()
+        proxy.shutdown()
+        proxy_thread.join()
         server.shutdown()
         sibling.shutdown()
         for thread in threads:
@@ -117,6 +155,45 @@ impl Drop for Origin {
         drop(self.0.stdin.take());
         let _ = self.0.wait();
     }
+}
+
+fn get_using(
+    url: Url,
+    builder: ClientBuilder,
+    credentials: Option<&SiteCredentials>,
+) -> Result<Response, Error> {
+    let mut builder = Some(builder);
+    super::get_using(
+        url,
+        || builder.take().unwrap(),
+        credentials,
+        &ProxyPolicy::default(),
+    )
+}
+
+fn probe_using(
+    url: Url,
+    builder: ClientBuilder,
+    credentials: Option<&SiteCredentials>,
+) -> Result<Option<String>, Error> {
+    let mut builder = Some(builder);
+    super::probe_using(
+        url,
+        || builder.take().unwrap(),
+        credentials,
+        &ProxyPolicy::default(),
+    )
+}
+
+fn range_client_using(
+    builder: ClientBuilder,
+    credentials: Option<&SiteCredentials>,
+) -> Result<RangeClient, Error> {
+    Ok(RangeClient {
+        transport: RangeTransport::Reusable(build_range_client(builder)?),
+        credentials: credentials.cloned(),
+        proxy: ProxyPolicy::default(),
+    })
 }
 
 #[test]
@@ -134,6 +211,10 @@ fn verifies_tls_trust_and_hostname_for_a_complete_transfer() {
     let port = output.next().expect("origin did not start").unwrap();
     let port: u16 = port.parse().unwrap();
     let ca_file = output.next().expect("missing fixture CA").unwrap();
+    let proxy_port = output.next().expect("proxy did not start").unwrap();
+    let endpoint = format!("http://127.0.0.1:{proxy_port}");
+    let pair = crate::ProxyCredentials::new("proxy", "separate").unwrap();
+    let proxy = ProxyPolicy::manual_for(&endpoint, false, true, Some(&pair)).unwrap();
     let cert = reqwest::Certificate::from_pem(&std::fs::read(ca_file).unwrap()).unwrap();
     let trusted = || {
         client_builder()
@@ -273,4 +354,57 @@ fn verifies_tls_trust_and_hostname_for_a_complete_transfer() {
         Err(Error::BasicAuthenticationRequired(_))
     ));
     assert!(!rejected.has_download_access());
+
+    // Even through an HTTP CONNECT proxy, TLS still authenticates the
+    // origin; a connected tunnel does not mean its certificate is trusted.
+    assert_eq!(
+        get_with_proxy(
+            url("/fixture").as_str(),
+            &UserAgent::default(),
+            None,
+            &proxy
+        )
+        .unwrap_err(),
+        Error::RequestFailed
+    );
+    assert_eq!(
+        get_using(
+            parse_url(&wrong_host).unwrap(),
+            proxy.apply(trusted()).unwrap(),
+            None,
+        )
+        .unwrap_err(),
+        Error::RequestFailed
+    );
+    for rejected_proxy in [
+        ProxyPolicy::manual_for(&endpoint, false, true, None).unwrap(),
+        ProxyPolicy::manual_for(
+            &endpoint,
+            false,
+            true,
+            Some(&crate::ProxyCredentials::new("proxy", "wrong").unwrap()),
+        )
+        .unwrap(),
+    ] {
+        let attempt = credentials.for_attempt();
+        let error = get_using(
+            url("/books/file"),
+            rejected_proxy.apply(trusted()).unwrap(),
+            Some(&attempt),
+        )
+        .unwrap_err();
+        assert!(!matches!(error, Error::BasicAuthenticationRequired(_)));
+        assert!(!attempt.has_download_access());
+    }
+    let proxied = credentials.for_attempt();
+    let mut response = get_using(
+        url("/books/file"),
+        proxy.apply(trusted()).unwrap(),
+        Some(&proxied),
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    response.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, body);
+    assert!(proxied.was_accepted());
 }

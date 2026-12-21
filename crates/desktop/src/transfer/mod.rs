@@ -229,6 +229,8 @@ impl std::fmt::Display for ConnectionLimit {
 pub struct TransferOptions {
     pub limit: ConnectionLimit,
     pub user_agent: radiance_http::UserAgent,
+    /// Validated routing policy shared by every request in this attempt.
+    pub proxy: radiance_http::ProxyPolicy,
     /// User-approved HTTPS Basic credentials, scoped by the HTTP client.
     pub credentials: Option<radiance_http::SiteCredentials>,
     pub connection: ConnectionControl,
@@ -360,10 +362,11 @@ pub fn download_with_options(
         DestinationKind::File(path) => {
             let get = || {
                 resume::checked_response(
-                    radiance_http::get_with_credentials(
+                    radiance_http::get_with_proxy(
                         url,
                         &options.user_agent,
                         options.credentials.as_ref(),
+                        &options.proxy,
                     ),
                     stop,
                 )
@@ -393,10 +396,11 @@ pub fn download_with_options(
             unique_name,
         } => {
             let response = match resume::checked_response(
-                radiance_http::get_with_credentials(
+                radiance_http::get_with_proxy(
                     url,
                     &options.user_agent,
                     options.credentials.as_ref(),
+                    &options.proxy,
                 ),
                 stop,
             ) {
@@ -485,7 +489,12 @@ pub fn restart_with_options(
     resume::check_stop(stop)?;
     options.connection.check_quota()?;
     let response = resume::checked_response(
-        radiance_http::get_with_credentials(url, &options.user_agent, options.credentials.as_ref()),
+        radiance_http::get_with_proxy(
+            url,
+            &options.user_agent,
+            options.credentials.as_ref(),
+            &options.proxy,
+        ),
         stop,
     )?;
     let mut response = MeteredResponse::new(response, stop, &options.connection);
@@ -584,6 +593,8 @@ fn source_error(error: radiance_http::Error) -> io::Error {
         }
         Error::BasicAuthenticationRequired(_) => ErrorKind::PermissionDenied,
         Error::ClientSetup
+        | Error::ProxyConfiguration
+        | Error::MissingProxyCredentials
         | Error::RequestFailed
         | Error::RetryLater(_)
         | Error::UnexpectedStatus(_) => ErrorKind::NotConnected,

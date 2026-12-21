@@ -2,7 +2,12 @@
 
 use super::super::{App, Editor, Instant, SettingsPage, Task};
 use super::Message;
-use super::{Concurrency, NotificationKind};
+use super::{Concurrency, NotificationKind, ProxyAction};
+use crate::profile::proxy::ProxySettings;
+use crate::{
+    app::proxy::ProxySession,
+    ui::dialogs::settings::{PROXY_SECTION, ProxyMode, reveal_proxy, reveal_proxy_apply},
+};
 
 impl App {
     pub(super) fn update_settings(&mut self, message: Message) -> Task<Message> {
@@ -12,11 +17,15 @@ impl App {
             }
             Message::Preferences if !self.has_modal() => {
                 self.history_scroll_y.set(0.0);
-                self.settings = Some(Editor::new(
+                let mut editor = Editor::new(
                     self.preferences.clone(),
                     self.graphics,
                     self.category.unwrap_or(self.preferences.default),
-                ));
+                );
+                editor
+                    .proxy_draft
+                    .set_active_credentials(&self.proxy_credentials);
+                self.settings = Some(editor);
             }
             Message::SettingsPage(page) => {
                 if self.picker.is_none()
@@ -73,6 +82,7 @@ impl App {
                     });
                 }
             }
+            Message::SettingsProxy(action) => return self.update_proxy_settings(action),
             Message::SettingsConnections(value) => {
                 self.edit_preferences(|prefs, _| prefs.max_connections = value);
             }
@@ -174,5 +184,104 @@ impl App {
             _ => unreachable!("router only passes settings messages"),
         }
         Task::none()
+    }
+
+    fn update_proxy_settings(&mut self, action: ProxyAction) -> Task<Message> {
+        let Some(editor) = self
+            .settings
+            .as_mut()
+            .filter(|editor| self.picker.is_none() && editor.page == SettingsPage::Connection)
+        else {
+            return Task::none();
+        };
+        let draft = &mut editor.proxy_draft;
+        if draft.authentication.is_some()
+            && !matches!(
+                action,
+                ProxyAction::Username(_)
+                    | ProxyAction::Password(_)
+                    | ProxyAction::CredentialsDone
+                    | ProxyAction::CredentialsDisable
+                    | ProxyAction::CredentialsCancel
+            )
+        {
+            return Task::none();
+        }
+        match action {
+            ProxyAction::Mode(mode) => {
+                draft.select(mode);
+                match mode {
+                    ProxyMode::Direct => {
+                        self.commit_proxy(ProxySettings::Direct, ProxySession::default())
+                    }
+                    ProxyMode::System => {
+                        self.commit_proxy(ProxySettings::System, ProxySession::default())
+                    }
+                    ProxyMode::Manual | ProxyMode::Advanced | ProxyMode::Pac => {
+                        return reveal_proxy(PROXY_SECTION);
+                    }
+                }
+            }
+            ProxyAction::Kind(slot, kind) => draft.kind(slot, kind),
+            ProxyAction::Host(slot, host) => draft.host(slot, host),
+            ProxyAction::Port(slot, port) => draft.port(slot, port),
+            ProxyAction::Traffic { https, enabled } => draft.traffic(https, enabled),
+            ProxyAction::Route(slot, enabled) => {
+                draft.route_enabled(slot, enabled);
+                if enabled && draft.mode == ProxyMode::Advanced {
+                    return reveal_proxy(slot.form_id());
+                }
+            }
+            ProxyAction::PacUrl(url) => draft.pac_url(url),
+            ProxyAction::OpenCredentials(slot) => {
+                if draft.open_authentication(slot) {
+                    return iced::widget::operation::focus(
+                        crate::ui::dialogs::settings::PROXY_USERNAME_FIELD,
+                    );
+                }
+            }
+            ProxyAction::Username(value) => {
+                if let Some((_, credentials)) = &mut draft.authentication
+                    && value.len() <= usize::from(u8::MAX)
+                {
+                    credentials.username = value;
+                }
+            }
+            ProxyAction::Password(value) => {
+                if let Some((_, credentials)) = &mut draft.authentication
+                    && value.len() <= usize::from(u8::MAX)
+                {
+                    credentials.password = value;
+                }
+            }
+            ProxyAction::CredentialsCancel => draft.authentication = None,
+            ProxyAction::CredentialsDisable | ProxyAction::CredentialsDone => {
+                if draft.apply_authentication(matches!(action, ProxyAction::CredentialsDone)) {
+                    return reveal_proxy_apply();
+                }
+            }
+            ProxyAction::Apply => {
+                if let Some((settings, session)) = draft.candidate() {
+                    self.commit_proxy(settings, session);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn commit_proxy(&mut self, proxy: ProxySettings, mut session: ProxySession) {
+        session.retain_unchanged(&self.proxy_credentials, &self.preferences.proxy, &proxy);
+        if self.edit_preferences_checked(|prefs, _| prefs.proxy.clone_from(&proxy)) {
+            self.proxy_credentials = session;
+            if let Some(editor) = &mut self.settings {
+                editor
+                    .proxy_draft
+                    .reset(&self.preferences.proxy, &self.proxy_credentials);
+            }
+        }
+        // The active label follows the applied policy, even after a failed write.
+        if let Some(editor) = &mut self.settings {
+            editor.values.proxy.clone_from(&self.preferences.proxy);
+        }
     }
 }

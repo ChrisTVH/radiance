@@ -8,6 +8,8 @@ mod general;
 mod layout;
 mod model;
 mod notifications;
+mod proxy;
+mod scroll;
 
 #[cfg(test)]
 mod tests;
@@ -16,3 +18,8 @@ pub(super) use controls::focusable_button;
 pub use layout::OPTIONS_SCROLL;
 pub(crate) use layout::view;
 pub use model::{Concurrency, ConnectionField, Editor, Page};
+#[cfg(test)]
+pub(super) use proxy::ProxySlot;
+pub(crate) use proxy::USERNAME_FIELD as PROXY_USERNAME_FIELD;
+pub use proxy::{ProxyAction, ProxyMode};
+pub(crate) use scroll::{PROXY_SECTION, reveal_proxy, reveal_proxy_apply};

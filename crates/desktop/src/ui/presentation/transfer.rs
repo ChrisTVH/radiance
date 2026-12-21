@@ -34,6 +34,7 @@ fn diagnostic_text(diagnostic: Diagnostic, language: Language) -> String {
         }
     };
     match diagnostic {
+        Diagnostic::HttpStatus(407) => label("The proxy requires authentication", "El proxy requiere autenticación").into(),
         Diagnostic::HttpStatus(code) => format!("HTTP {code}"),
         Diagnostic::Timeout => label(
             "The request timed out",
@@ -46,6 +47,16 @@ fn diagnostic_text(diagnostic: Diagnostic, language: Language) -> String {
         Diagnostic::RequestFailed => label(
             "The request could not be completed",
             "No se pudo completar la solicitud",
+        )
+        .into(),
+        Diagnostic::MissingProxyCredentials => label(
+            "Enter the proxy credentials for this session in Settings → Connection.",
+            "Introduce las credenciales del proxy para esta sesión en Ajustes → Conexión.",
+        )
+        .into(),
+        Diagnostic::ProxyConfiguration => label(
+            "The proxy settings are unavailable or unsupported. Check Settings → Connection.",
+            "La configuración del proxy no está disponible o no es compatible. Revisa Ajustes → Conexión.",
         )
         .into(),
         Diagnostic::SourceChanged => label(

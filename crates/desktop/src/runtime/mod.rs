@@ -12,6 +12,8 @@ pub enum Diagnostic {
     Timeout,
     ConnectionInterrupted,
     RequestFailed,
+    ProxyConfiguration,
+    MissingProxyCredentials,
     SourceChanged,
     InvalidResponse,
     Storage,

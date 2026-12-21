@@ -3,7 +3,10 @@
 use crate::{
     app::schedule_time::ClockFormat,
     graphics::{Backend, TextSize},
-    profile::formats::Category,
+    profile::{
+        formats::Category,
+        proxy::{AdvancedProxy, ManualProxy, ProxyEndpoint, ProxySettings, valid_pac_url},
+    },
 };
 use radiance_desktop::{
     ConnectionLimit,
@@ -11,7 +14,7 @@ use radiance_desktop::{
     resume::Profile,
     theme::Appearance,
 };
-use std::path::PathBuf;
+use std::{io, path::PathBuf};
 
 use super::{
     DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST, FILE_NAME, HistoryLayout,
@@ -26,8 +29,32 @@ const MAX_RECORD: u64 = 65_536;
 
 impl Preferences {
     pub fn load(profile: &Profile) -> Option<Self> {
-        let raw =
-            crate::profile::read_regular(&profile.directory().join(FILE_NAME), MAX_RECORD).ok()?;
+        let raw = Self::read_record(profile).ok()?;
+        Self::parse(&raw)
+    }
+
+    pub(crate) fn load_for_transfers(profile: &Profile) -> Self {
+        match Self::read_record(profile) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
+            Ok(raw) => Self::parse(&raw).unwrap_or_else(Self::unknown_routing),
+            Err(_) => Self::unknown_routing(),
+        }
+    }
+
+    /// A fresh profile can use direct routing. A damaged or unreadable
+    /// profile cannot establish that direct connections were authorized.
+    pub(crate) fn unknown_routing() -> Self {
+        Self {
+            proxy: ProxySettings::Unavailable,
+            ..Self::default()
+        }
+    }
+
+    fn read_record(profile: &Profile) -> io::Result<String> {
+        crate::profile::read_regular(&profile.directory().join(FILE_NAME), MAX_RECORD)
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
         let mut v = raw.lines();
         let version = v.next()?;
         let (theme, language, max_connections, units) = match version {
@@ -38,7 +65,7 @@ impl Preferences {
                 ByteUnits::default(),
             ),
             "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14"
-            | "15" => {
+            | "15" | "16" | "17" => {
                 let theme = match v.next()? {
                     "dark" => Appearance::Dark,
                     "light" => Appearance::Light,
@@ -66,7 +93,19 @@ impl Preferences {
         };
         let graphics = if matches!(
             version,
-            "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15"
+            "4" | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "10"
+                | "11"
+                | "12"
+                | "13"
+                | "14"
+                | "15"
+                | "16"
+                | "17"
         ) {
             Backend::parse(v.next()?).unwrap_or_default()
         } else {
@@ -74,7 +113,7 @@ impl Preferences {
         };
         let user_agent = if matches!(
             version,
-            "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15"
+            "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17"
         ) {
             let stored = v.next()?;
             if radiance_http::UserAgent::parse(stored).is_some() {
@@ -87,7 +126,7 @@ impl Preferences {
         };
         let clipboard_autofill = if matches!(
             version,
-            "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15"
+            "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17"
         ) {
             match v.next()? {
                 "0" => false,
@@ -119,7 +158,7 @@ impl Preferences {
             quota_warn,
         ) = if matches!(
             version,
-            "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15"
+            "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17"
         ) {
             (
                 parse_flag(v.next()?)?,
@@ -140,18 +179,27 @@ impl Preferences {
             )
         };
         let mut notifications = [true; 4];
-        if matches!(version, "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15") {
+        if matches!(
+            version,
+            "8" | "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17"
+        ) {
             // Order: completed, network failed, restarted, action required.
             for enabled in &mut notifications {
                 *enabled = parse_flag(v.next()?)?;
             }
         }
-        let minimize_to_tray = if matches!(version, "9" | "10" | "11" | "12" | "13" | "14" | "15") {
+        let minimize_to_tray = if matches!(
+            version,
+            "9" | "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17"
+        ) {
             parse_flag(v.next()?)?
         } else {
             DEFAULT_MINIMIZE_TO_TRAY
         };
-        let text_size = if matches!(version, "10" | "11" | "12" | "13" | "14" | "15") {
+        let text_size = if matches!(
+            version,
+            "10" | "11" | "12" | "13" | "14" | "15" | "16" | "17"
+        ) {
             // An unknown display scale must not reset unrelated settings,
             // especially bandwidth quotas and notification preferences.
             TextSize::parse(v.next()?).unwrap_or_default()
@@ -159,7 +207,7 @@ impl Preferences {
             TextSize::default()
         };
         let (history_layout, partial_directory, preserve_remote_modified) =
-            if matches!(version, "11" | "12" | "13" | "14" | "15") {
+            if matches!(version, "11" | "12" | "13" | "14" | "15" | "16" | "17") {
                 // Require all fields to be present, but a bad optional setting must
                 // not disable valid bandwidth limits or reset unrelated preferences.
                 let defaults = HistoryLayout::default();
@@ -187,12 +235,12 @@ impl Preferences {
             } else {
                 (HistoryLayout::default(), None, false)
             };
-        let clock_format = if matches!(version, "12" | "13" | "14" | "15") {
+        let clock_format = if matches!(version, "12" | "13" | "14" | "15" | "16" | "17") {
             ClockFormat::parse(v.next()?).unwrap_or_default()
         } else {
             ClockFormat::default()
         };
-        let notification_started = if matches!(version, "13" | "14" | "15") {
+        let notification_started = if matches!(version, "13" | "14" | "15" | "16" | "17") {
             parse_flag(v.next()?).unwrap_or(true)
         } else {
             true
@@ -203,22 +251,47 @@ impl Preferences {
                 .filter(|value| (1..=MAX_ACTIVE_DOWNLOADS).contains(value))
                 .unwrap_or(default)
         };
-        let (max_active_downloads, max_active_per_host) = if matches!(version, "14" | "15") {
-            (
-                concurrency(v.next(), DEFAULT_MAX_ACTIVE_DOWNLOADS),
-                concurrency(v.next(), DEFAULT_MAX_ACTIVE_PER_HOST),
-            )
-        } else {
-            (DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST)
-        };
-        let max_active_queued = if version == "15" {
+        let (max_active_downloads, max_active_per_host) =
+            if matches!(version, "14" | "15" | "16" | "17") {
+                (
+                    concurrency(v.next(), DEFAULT_MAX_ACTIVE_DOWNLOADS),
+                    concurrency(v.next(), DEFAULT_MAX_ACTIVE_PER_HOST),
+                )
+            } else {
+                (DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST)
+            };
+        let max_active_queued = if matches!(version, "15" | "16" | "17") {
             concurrency(v.next(), DEFAULT_MAX_ACTIVE_QUEUED)
         } else {
             DEFAULT_MAX_ACTIVE_QUEUED
         };
-        if v.next().is_some() {
+        let proxy = if matches!(version, "16" | "17") {
+            // A damaged routing record must not enable direct connections.
+            let proxy = match v.next() {
+                Some("system") => ProxySettings::System,
+                Some("direct") => ProxySettings::Direct,
+                Some("manual") => read_manual_proxy(&mut v, version == "17")
+                    .map_or(ProxySettings::Unavailable, ProxySettings::Manual),
+                Some("advanced") if version == "17" => read_advanced_proxy(&mut v)
+                    .map_or(ProxySettings::Unavailable, ProxySettings::Advanced),
+                Some("pac") if version == "17" => v
+                    .next()
+                    .filter(|url| valid_pac_url(url))
+                    .map_or(ProxySettings::Unavailable, |url| {
+                        ProxySettings::Pac(url.to_owned())
+                    }),
+                _ => ProxySettings::Unavailable,
+            };
+            if v.next().is_some() {
+                ProxySettings::Unavailable
+            } else {
+                proxy
+            }
+        } else if v.next().is_none() {
+            ProxySettings::Direct
+        } else {
             return None;
-        }
+        };
         let prefs = Self {
             rules,
             default,
@@ -238,6 +311,7 @@ impl Preferences {
             preserve_remote_modified,
             clock_format,
             user_agent,
+            proxy,
             clipboard_autofill,
             speed_limit_enabled,
             speed_limit_kbps,
@@ -259,4 +333,39 @@ fn parse_flag(value: &str) -> Option<bool> {
         "1" => Some(true),
         _ => None,
     }
+}
+
+fn read_manual_proxy(lines: &mut std::str::Lines<'_>, split: bool) -> Option<ManualProxy> {
+    let endpoint = lines.next()?.to_owned();
+    let (http, https, requires_auth) = if split {
+        (
+            parse_flag(lines.next()?)?,
+            parse_flag(lines.next()?)?,
+            parse_flag(lines.next()?)?,
+        )
+    } else {
+        (true, true, false)
+    };
+    ManualProxy::new(endpoint, http, https, requires_auth)
+}
+
+fn read_advanced_proxy(lines: &mut std::str::Lines<'_>) -> Option<AdvancedProxy> {
+    fn route(lines: &mut std::str::Lines<'_>) -> Option<Option<ProxyEndpoint>> {
+        let credentials = match lines.next()? {
+            "off" => return Some(None),
+            "anonymous" => false,
+            "authenticated" => true,
+            _ => return None,
+        };
+        Some(Some(ProxyEndpoint::new(
+            lines.next()?.to_owned(),
+            credentials,
+        )?))
+    }
+
+    let routes = AdvancedProxy {
+        http: route(lines)?,
+        https: route(lines)?,
+    };
+    routes.valid().then_some(routes)
 }

@@ -26,7 +26,9 @@ impl App {
             .preferences
             .max_connections
             .after_failures(self.retries.get(&id).copied().unwrap_or(0));
-        let options = radiance_desktop::TransferOptions {
+        let proxy_settings = self.preferences.proxy.clone();
+        let proxy_credentials = self.proxy_credentials.clone();
+        let mut options = radiance_desktop::TransferOptions {
             limit,
             connection: self.connection.clone(),
             partial_directory: self.preferences.partial_directory.clone(),
@@ -34,6 +36,7 @@ impl App {
             user_agent: radiance_http::UserAgent::parse(&self.preferences.user_agent)
                 .unwrap_or_default(),
             credentials: self.site_transfer_credentials(id, &request),
+            proxy: radiance_http::ProxyPolicy::default(),
         };
         if options.credentials.is_some() {
             self.track_site_attempt(id, attempt);
@@ -81,6 +84,9 @@ impl App {
         let _worker = std::thread::Builder::new()
             .name("radiance-download".into())
             .spawn(move || {
+                if engine == Engine::Real && !stop.load(Ordering::Relaxed) {
+                    options.proxy = crate::app::proxy::resolve(&proxy_settings, &proxy_credentials);
+                }
                 let write_start = || {
                     if let Some(profile) = &profile {
                         if (fresh || awaiting_source)

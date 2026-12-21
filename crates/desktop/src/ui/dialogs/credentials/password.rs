@@ -148,6 +148,26 @@ struct CredentialInput<'a> {
     notify_site_focus: bool,
 }
 
+/// Prevent an editor from copying or cutting a credential to the clipboard.
+pub(crate) fn private_field<'a>(
+    input: iced::widget::TextInput<'a, Message>,
+    value: &str,
+    language: Language,
+    colors: Colors,
+) -> Element<'a, Message> {
+    text_context(
+        Element::new(CredentialInput {
+            inner: input.into(),
+            password: true,
+            notify_site_focus: false,
+        }),
+        value,
+        language,
+        colors,
+        Access::Private,
+    )
+}
+
 struct ReadOnlyClipboard<'a>(&'a dyn Clipboard);
 
 impl Clipboard for ReadOnlyClipboard<'_> {

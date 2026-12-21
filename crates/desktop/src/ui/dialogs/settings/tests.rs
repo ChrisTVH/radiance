@@ -337,3 +337,344 @@ fn settings_screen_renders_the_selected_sidebar_at_normal_and_compact_widths() {
         }
     }
 }
+
+#[test]
+fn proxy_address_is_aligned_and_clear_of_the_settings_scrollbar() {
+    use iced::advanced::widget::{Id, operation};
+
+    #[derive(Default)]
+    struct Fields {
+        viewport: Option<(Rectangle, Rectangle)>,
+        inputs: Vec<Rectangle>,
+    }
+
+    impl Operation for Fields {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: Rectangle,
+            content: Rectangle,
+            _translation: iced::Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&Id::new(super::OPTIONS_SCROLL)) {
+                self.viewport = Some((bounds, content));
+            }
+        }
+
+        fn text_input(
+            &mut self,
+            _id: Option<&Id>,
+            bounds: Rectangle,
+            _state: &mut dyn operation::TextInput,
+        ) {
+            self.inputs.push(bounds);
+        }
+    }
+
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("headless renderer");
+    let mut editor = Editor::new(Preferences::default(), Backend::OpenGl, Category::Document);
+    editor.page = Page::Connection;
+    editor.proxy_draft.select(super::ProxyMode::Manual);
+    for size in [Size::new(1110.0, 720.0), Size::new(555.0, 360.0)] {
+        let mut element = view(
+            &editor,
+            Language::Spanish.catalog(),
+            *Appearance::Dark.colors(),
+            (&[], false),
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let widget = element.as_widget_mut();
+        let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let mut fields = Fields::default();
+        widget.operate(&mut tree, Layout::new(&node), &renderer, &mut fields);
+        let (viewport, content) = fields.viewport.expect("connection options scroller");
+        assert!(content.height > viewport.height);
+        let [speed, _, _, address, port] = fields.inputs.as_slice() else {
+            panic!("expected the three numeric fields, proxy server and port");
+        };
+        assert_eq!(address.x, speed.x, "the inputs share the left margin");
+        assert_eq!(port.x, address.x, "the port shares the server margin");
+        assert!(address.width >= speed.width);
+        assert!(
+            viewport.x + viewport.width - (address.x + address.width) >= 14.0,
+            "the input must leave room for the 10 px scrollbar and a gap: {address:?} in {viewport:?}"
+        );
+    }
+}
+
+#[test]
+fn proxy_scroll_preserves_cancel_and_reveals_apply_after_credentials() {
+    use super::{ProxyMode, proxy::ProxySlot, scroll::RevealForm};
+    use iced::advanced::widget::{Id, operation};
+
+    #[derive(Default)]
+    struct ProxyPosition {
+        offset: Option<f32>,
+        viewport: Option<Rectangle>,
+        apply: Option<Rectangle>,
+    }
+    impl Operation for ProxyPosition {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: Rectangle,
+            _: Rectangle,
+            translation: iced::Vector,
+            _: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&Id::new(super::OPTIONS_SCROLL)) {
+                self.offset = Some(translation.y);
+                self.viewport = Some(bounds);
+            }
+        }
+        fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+            if id == Some(&Id::new(super::scroll::PROXY_APPLY)) {
+                self.apply = Some(bounds);
+            }
+        }
+    }
+
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("headless renderer");
+    let colors = *Appearance::Dark.colors();
+    let catalog = Language::Spanish.catalog();
+    for size in [Size::new(1110.0, 720.0), Size::new(555.0, 360.0)] {
+        let limits = layout::Limits::new(Size::ZERO, size);
+        let mut editor = Editor::new(Preferences::default(), Backend::OpenGl, Category::Document);
+        editor.page = Page::Connection;
+        let mut tree = Tree::new(view(&editor, catalog, colors, (&[], false)).as_widget());
+        let mut original_scroll = 0.0;
+        for step in 0..5 {
+            match step {
+                0 => editor.proxy_draft.select(ProxyMode::Manual),
+                1 | 3 => assert!(editor.proxy_draft.open_authentication(ProxySlot::Shared)),
+                2 => editor.proxy_draft.authentication = None,
+                _ => {
+                    let (_, fields) = editor.proxy_draft.authentication.as_mut().unwrap();
+                    fields.username = "proxy-user".into();
+                    fields.password = "fixture-password".into();
+                    assert!(editor.proxy_draft.apply_authentication(true));
+                }
+            }
+            let mut element = view(&editor, catalog, colors, (&[], false));
+            tree.diff(element.as_widget());
+            let widget = element.as_widget_mut();
+            let node = widget.layout(&mut tree, &renderer, &limits);
+            let layout = Layout::new(&node);
+            if step == 0 || step == 4 {
+                let mut reveal = if step == 0 {
+                    RevealForm::new(super::PROXY_SECTION)
+                } else {
+                    RevealForm::apply_button()
+                };
+                widget.operate(&mut tree, layout, &renderer, &mut reveal);
+                if let operation::Outcome::Chain(mut scroll) = reveal.finish() {
+                    widget.operate(&mut tree, layout, &renderer, scroll.as_mut());
+                }
+            }
+            let mut position = ProxyPosition::default();
+            widget.operate(&mut tree, layout, &renderer, &mut position);
+            match step {
+                0 => {
+                    original_scroll = position.offset.expect("options scroller");
+                    assert!(original_scroll > 0.0, "form should be revealed at {size:?}");
+                }
+                1 | 3 => assert!(position.offset.is_none(), "modal blocks background focus"),
+                2 => assert_eq!(position.offset, Some(original_scroll), "at {size:?}"),
+                _ => {
+                    let offset = position.offset.expect("options scroller");
+                    let viewport = position.viewport.expect("options viewport");
+                    let apply = position.apply.expect("apply button");
+                    let top = apply.y - offset;
+                    assert!(
+                        top >= viewport.y
+                            && top + apply.height <= viewport.y + viewport.height + 0.1,
+                        "Apply must be fully visible at {size:?}: {apply:?}, offset {offset}, viewport {viewport:?}"
+                    );
+                    assert!(offset >= original_scroll, "confirmation must not scroll up");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn proxy_credentials_apply_only_to_the_selected_session_route() {
+    use super::{ProxyAction as Action, ProxyMode, proxy::ProxySlot};
+    use crate::{app::App, profile::proxy::ProxySettings, runtime::worker::Engine};
+    use radiance_desktop::resume::Profile;
+    use std::fs;
+
+    let root =
+        std::env::temp_dir().join(format!("radiance-settings-proxy-ui-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+    let mut send = |action| {
+        let _ = app.update(Message::SettingsProxy(action));
+    };
+    send(Action::Mode(ProxyMode::System));
+    assert!(app.preferences.proxy == ProxySettings::Direct);
+
+    let _ = app.update(Message::Preferences);
+    let _ = app.update(Message::SettingsPage(Page::Connection));
+    let mut send = |action| {
+        let _ = app.update(Message::SettingsProxy(action));
+    };
+    send(Action::Mode(ProxyMode::Advanced));
+    for (slot, host) in [
+        (ProxySlot::Http, "proxy-http.example"),
+        (ProxySlot::Https, "proxy-https.example"),
+    ] {
+        send(Action::Route(slot, true));
+        send(Action::Host(slot, host.into()));
+        send(Action::Port(slot, "3128".into()));
+    }
+    send(Action::OpenCredentials(ProxySlot::Https));
+    send(Action::Username("fixture-user".into()));
+    send(Action::Password("fixture-password".into()));
+    send(Action::Username("é".repeat(128)));
+    send(Action::Password("é".repeat(128)));
+    let logged = format!(
+        "{:?}",
+        Message::SettingsProxy(Action::Password("fixture-password".into()))
+    );
+    assert_eq!(logged, "SettingsProxy");
+    let reveal = app.update(Message::SettingsProxy(Action::CredentialsDone));
+    assert!(reveal.units() > 0, "confirming must reveal Apply");
+    let _ = app.update(Message::SettingsProxy(Action::OpenCredentials(
+        ProxySlot::Https,
+    )));
+    let fields = &app
+        .settings
+        .as_ref()
+        .unwrap()
+        .proxy_draft
+        .authentication
+        .as_ref()
+        .unwrap()
+        .1;
+    assert_eq!(fields.username, "fixture-user");
+    assert_eq!(fields.password, "fixture-password");
+    let _ = app.update(Message::SettingsProxy(Action::CredentialsCancel));
+    assert!(app.proxy_credentials.https.is_none());
+    assert!(app.preferences.proxy == ProxySettings::Direct);
+    let _ = app.update(Message::SettingsProxy(Action::Apply));
+    let ProxySettings::Advanced(routes) = &app.preferences.proxy else {
+        panic!("routing not applied");
+    };
+    assert!(!routes.http.as_ref().unwrap().requires_auth);
+    assert!(routes.https.as_ref().unwrap().requires_auth);
+    assert!(app.proxy_credentials.http.is_none());
+    assert!(app.proxy_credentials.https.is_some());
+    let _ = app.update(Message::SettingsProxy(Action::OpenCredentials(
+        ProxySlot::Https,
+    )));
+    let fields = &app
+        .settings
+        .as_ref()
+        .unwrap()
+        .proxy_draft
+        .authentication
+        .as_ref()
+        .unwrap()
+        .1;
+    assert_eq!(fields.username, "fixture-user");
+    assert_eq!(fields.password, "fixture-password");
+    let _ = app.update(Message::SettingsProxy(Action::Username(
+        "edited-account".into(),
+    )));
+    let _ = app.update(Message::SettingsProxy(Action::CredentialsDone));
+    let _ = app.update(Message::SettingsProxy(Action::Apply));
+    assert_eq!(
+        app.proxy_credentials.https.as_ref().unwrap().username(),
+        "edited-account"
+    );
+    let _ = app.update(Message::SettingsProxy(Action::Host(
+        ProxySlot::Http,
+        "another-http-proxy.example".into(),
+    )));
+    let _ = app.update(Message::SettingsProxy(Action::Apply));
+    assert!(app.proxy_credentials.http.is_none());
+    assert!(app.proxy_credentials.https.is_some());
+    let ProxySettings::Advanced(routes) = &app.preferences.proxy else {
+        panic!("routing not applied");
+    };
+    assert!(
+        routes
+            .http
+            .as_ref()
+            .unwrap()
+            .endpoint
+            .contains("another-http-proxy.example")
+    );
+    let raw = fs::read_to_string(root.join("categories")).unwrap();
+    assert!(
+        !raw.contains("fixture-user")
+            && !raw.contains("fixture-password")
+            && !raw.contains("edited-account")
+    );
+
+    drop(app);
+    let app = App::with_profile(Engine::Real, Some(profile));
+    assert!(matches!(app.preferences.proxy, ProxySettings::Advanced(_)));
+    assert!(app.proxy_credentials.https.is_none());
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn proxy_write_failure_keeps_previous_mode_and_retryable_draft() {
+    use super::{ProxyAction as Action, ProxyMode, proxy::ProxySlot};
+    use crate::{app::App, profile::proxy::ProxySettings, runtime::worker::Engine};
+    use radiance_desktop::resume::Profile;
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!(
+        "radiance-settings-proxy-write-{}",
+        std::process::id()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+    assert!(app.preferences.proxy == ProxySettings::Direct);
+    // Obstruct the write, not the independent startup read.
+    let obstruction = root.join("categories");
+    fs::create_dir(&obstruction).unwrap();
+    let _ = app.update(Message::Preferences);
+    let _ = app.update(Message::SettingsPage(Page::Connection));
+    for action in [
+        Action::Mode(ProxyMode::Manual),
+        Action::Host(ProxySlot::Shared, "proxy.example".into()),
+        Action::Port(ProxySlot::Shared, "3128".into()),
+        Action::Apply,
+    ] {
+        let _ = app.update(Message::SettingsProxy(action));
+    }
+    assert!(app.preferences.proxy == ProxySettings::Direct);
+    let editor = app.settings.as_ref().unwrap();
+    assert!(editor.values.proxy == ProxySettings::Direct);
+    assert!(editor.write_error);
+    assert!(editor.proxy_draft.candidate().is_some());
+
+    fs::remove_dir(obstruction).unwrap();
+    let _ = app.update(Message::SettingsProxy(Action::Apply));
+    assert!(!app.settings.as_ref().unwrap().write_error);
+    assert!(matches!(
+        Preferences::load(&profile).unwrap().proxy,
+        ProxySettings::Manual(_)
+    ));
+    drop(app);
+    fs::remove_dir_all(root).unwrap();
+}

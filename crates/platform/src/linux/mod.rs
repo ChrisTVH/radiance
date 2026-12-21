@@ -9,4 +9,6 @@ pub mod locale;
 #[cfg(feature = "desktop")]
 pub mod process;
 #[cfg(feature = "desktop")]
+pub mod proxy;
+#[cfg(feature = "desktop")]
 pub(super) mod session;

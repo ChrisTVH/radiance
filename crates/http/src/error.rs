@@ -8,6 +8,8 @@ use crate::auth::{self, BasicChallenge};
 pub enum Error {
     InvalidUrl,
     ClientSetup,
+    ProxyConfiguration,
+    MissingProxyCredentials,
     RequestFailed,
     RequestInterrupted,
     RetryLater(u16),
@@ -24,6 +26,8 @@ impl fmt::Display for Error {
         match self {
             Self::InvalidUrl => f.write_str("expected an HTTP(S) URL without credentials"),
             Self::ClientSetup => f.write_str("could not initialize HTTP client"),
+            Self::ProxyConfiguration => f.write_str("invalid proxy configuration"),
+            Self::MissingProxyCredentials => f.write_str("proxy credentials are required"),
             Self::RequestFailed => f.write_str("HTTP request failed"),
             Self::RequestInterrupted => f.write_str("HTTP request was interrupted"),
             Self::RetryLater(status) => write!(f, "HTTP server asked to retry later ({status})"),

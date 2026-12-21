@@ -1,6 +1,7 @@
 use super::{
     Concurrency, ConnectionField, Editor,
     controls::{heading, item, step_button},
+    proxy,
 };
 use crate::{
     app::Message,
@@ -148,6 +149,8 @@ pub(super) fn connection<'a>(
         speed,
         hatched_rule(colors),
         quota,
+        hatched_rule(colors),
+        proxy::view(editor, catalog, colors),
     ]
     .spacing(8)
     .into()

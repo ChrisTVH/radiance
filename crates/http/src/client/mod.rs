@@ -1,6 +1,6 @@
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use reqwest::{
@@ -20,10 +20,12 @@ use crate::{
         },
         url::{MAX_REDIRECTS, parse_url, redirect_allowed},
     },
+    proxy::ProxyPolicy,
     response::Response,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Artifact version, or `dev` for an unversioned development build.
@@ -76,11 +78,21 @@ pub fn get_with_credentials(
     user_agent: &UserAgent,
     credentials: Option<&SiteCredentials>,
 ) -> Result<Response, Error> {
+    get_with_proxy(url, user_agent, credentials, &ProxyPolicy::default())
+}
+
+pub fn get_with_proxy(
+    url: &str,
+    user_agent: &UserAgent,
+    credentials: Option<&SiteCredentials>,
+    proxy: &ProxyPolicy,
+) -> Result<Response, Error> {
     let url = parse_url(url)?;
     get_using(
         url,
-        client_builder().user_agent(user_agent.0.clone()),
+        || client_builder().user_agent(user_agent.0.clone()),
         credentials,
+        proxy,
     )
 }
 
@@ -95,23 +107,42 @@ pub fn probe_filename_with_credentials(
     user_agent: &UserAgent,
     credentials: Option<&SiteCredentials>,
 ) -> Result<Option<String>, Error> {
-    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+    probe_filename_with_proxy(url, user_agent, credentials, &ProxyPolicy::default())
+}
+
+pub fn probe_filename_with_proxy(
+    url: &str,
+    user_agent: &UserAgent,
+    credentials: Option<&SiteCredentials>,
+    proxy: &ProxyPolicy,
+) -> Result<Option<String>, Error> {
     probe_using(
         parse_url(url)?,
-        client_builder()
-            .connect_timeout(PROBE_TIMEOUT)
-            .timeout(PROBE_TIMEOUT)
-            .user_agent(user_agent.0.clone()),
+        || {
+            client_builder()
+                .connect_timeout(PROBE_TIMEOUT)
+                .timeout(PROBE_TIMEOUT)
+                .user_agent(user_agent.0.clone())
+        },
         credentials,
+        proxy,
     )
 }
 
 fn probe_using(
     url: Url,
-    builder: ClientBuilder,
+    builder: impl FnMut() -> ClientBuilder,
     credentials: Option<&SiteCredentials>,
+    proxy: &ProxyPolicy,
 ) -> Result<Option<String>, Error> {
-    let (response, _, _) = request_following(Method::HEAD, url, builder, credentials)?;
+    let (response, _, _) = request_following(
+        Method::HEAD,
+        url,
+        builder,
+        credentials,
+        proxy,
+        Some(Instant::now() + PROBE_TIMEOUT),
+    )?;
     if response.status() != StatusCode::OK {
         return Err(response_status(&response));
     }
@@ -133,64 +164,69 @@ fn client_builder() -> ClientBuilder {
 fn request_following(
     method: Method,
     url: Url,
-    builder: ClientBuilder,
+    mut builder: impl FnMut() -> ClientBuilder,
     credentials: Option<&SiteCredentials>,
+    proxy: &ProxyPolicy,
+    deadline: Option<Instant>,
 ) -> Result<(HttpResponse, bool, bool), Error> {
     let state = Arc::new(Mutex::new(RedirectState::default()));
-    let policy_state = Arc::clone(&state);
-    let client = builder
-        .redirect(Policy::custom(move |attempt| {
-            let Ok(mut state) = policy_state.lock() else {
-                return attempt.error("redirect unavailable");
-            };
-            if state.hops >= MAX_REDIRECTS || !redirect_allowed(attempt.previous(), attempt.url()) {
-                return attempt.error("redirect rejected");
-            }
-            state.hops += 1;
-            if state.authenticated {
-                // Stop this request before reqwest sends any headers. The
-                // caller may start a fresh anonymous request to this target.
-                state.anonymous_target = Some(attempt.url().clone());
-                attempt.stop()
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .map_err(|_| Error::ClientSetup)?;
-    let make_request = |url| {
-        client
-            .request(method.clone(), url)
-            .header(header::ACCEPT_ENCODING, "identity")
-    };
-    let (response, authenticated) = send_with_basic(url, make_request, credentials, || {
-        state
-            .lock()
-            .map_err(|_| Error::RequestFailed)?
-            .authenticated = true;
-        Ok(())
-    })?;
-    let target = {
-        let mut state = state.lock().map_err(|_| Error::RequestFailed)?;
-        state.authenticated = false;
-        state.anonymous_target.take()
-    };
-    let (response, authenticated) = if let Some(target) = target {
-        // A public CDN response does not prove the credential was accepted.
-        // Do not carry Authorization or try any further Basic challenge here.
-        drop(response);
-        (make_request(target).send().map_err(request_error)?, false)
-    } else {
-        (response, authenticated)
-    };
-    let redirected = state.lock().map_err(|_| Error::RequestFailed)?.hops != 0;
-    Ok((response, redirected, authenticated))
+    let mut client = None;
+    let mut target = url;
+    let mut credentials = credentials;
+    loop {
+        remaining(deadline)?;
+        proxy.check(&target)?;
+        if client.is_none() || proxy.is_automatic() {
+            client = Some(
+                proxy
+                    .apply_for(builder(), &target)?
+                    .redirect(redirect_policy(Arc::clone(&state)))
+                    .build()
+                    .map_err(|_| Error::ClientSetup)?,
+            );
+        }
+        let current = client.as_ref().ok_or(Error::ClientSetup)?;
+        let make_request = |url| {
+            current
+                .request(method.clone(), url)
+                .header(header::ACCEPT_ENCODING, "identity")
+        };
+        let (response, authenticated) =
+            send_with_basic(target, make_request, credentials, deadline)?;
+        let (next, redirected) = {
+            let mut state = state.lock().map_err(|_| Error::RequestFailed)?;
+            (state.target.take(), state.hops != 0)
+        };
+        let Some(next) = next else {
+            return Ok((response, redirected, authenticated));
+        };
+        if authenticated {
+            // Once an authenticated request redirects, continue anonymously.
+            // A public CDN response does not prove that the secret worked.
+            credentials = None;
+        }
+        target = next;
+    }
+}
+
+fn redirect_policy(policy_state: Arc<Mutex<RedirectState>>) -> Policy {
+    Policy::custom(move |attempt| {
+        let Ok(mut state) = policy_state.lock() else {
+            return attempt.error("redirect unavailable");
+        };
+        if state.hops >= MAX_REDIRECTS || !redirect_allowed(attempt.previous(), attempt.url()) {
+            return attempt.error("redirect rejected");
+        }
+        state.hops += 1;
+        // Recompute routing and Proxy-Authorization on each fresh request.
+        state.target = Some(attempt.url().clone());
+        attempt.stop()
+    })
 }
 
 #[derive(Default)]
 struct RedirectState {
-    authenticated: bool,
-    anonymous_target: Option<Url>,
+    target: Option<Url>,
     hops: usize,
 }
 
@@ -198,31 +234,47 @@ fn send_with_basic(
     url: Url,
     request: impl Fn(Url) -> RequestBuilder,
     credentials: Option<&SiteCredentials>,
-    before_retry: impl FnOnce() -> Result<(), Error>,
+    deadline: Option<Instant>,
 ) -> Result<(HttpResponse, bool), Error> {
-    let response = request(url).send().map_err(request_error)?;
+    let send = |request: RequestBuilder| {
+        let request = match remaining(deadline)? {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        };
+        request.send().map_err(request_error)
+    };
+    let response = send(request(url))?;
     let Some((username, password)) = credentials.and_then(|value| value.matching(&response)) else {
         return Ok((response, false));
     };
     // The challenge may come from a permitted anonymous redirect. Retry only
-    // that exact URL; the client's redirect policy never forwards credentials.
+    // that exact URL; redirect hops are always issued as fresh requests.
     let url = response.url().clone();
     drop(response);
-    before_retry()?;
-    request(url)
-        .basic_auth(username, Some(password))
-        .send()
-        .map(|response| (response, true))
-        .map_err(request_error)
+    send(request(url).basic_auth(username, Some(password))).map(|response| (response, true))
+}
+
+// Keep HEAD probes within one budget across redirects and authentication retries.
+// Full transfers retain their read-idle timeout and have no total duration cap.
+fn remaining(deadline: Option<Instant>) -> Result<Option<Duration>, Error> {
+    deadline
+        .map(|limit| {
+            limit
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or(Error::TimedOut)
+        })
+        .transpose()
 }
 
 fn get_using(
     url: Url,
-    builder: ClientBuilder,
+    builder: impl FnMut() -> ClientBuilder,
     credentials: Option<&SiteCredentials>,
+    proxy: &ProxyPolicy,
 ) -> Result<Response, Error> {
     let (inner, redirected, authenticated) =
-        request_following(Method::GET, url, builder, credentials)?;
+        request_following(Method::GET, url, builder, credentials, proxy, None)?;
     if inner.status() != StatusCode::OK {
         return Err(response_status(&inner));
     }
@@ -274,11 +326,31 @@ pub fn get_range_with_credentials(
     user_agent: &UserAgent,
     credentials: Option<&SiteCredentials>,
 ) -> Result<Response, Error> {
+    get_range_with_proxy(
+        url,
+        offset,
+        strong_etag,
+        expected_total,
+        user_agent,
+        credentials,
+        &ProxyPolicy::default(),
+    )
+}
+
+pub fn get_range_with_proxy(
+    url: &str,
+    offset: u64,
+    strong_etag: &str,
+    expected_total: u64,
+    user_agent: &UserAgent,
+    credentials: Option<&SiteCredentials>,
+    proxy: &ProxyPolicy,
+) -> Result<Response, Error> {
     let url = parse_url(url)?;
     if offset >= expected_total || !is_strong_etag(strong_etag) {
         return Err(Error::InvalidFraming);
     }
-    RangeClient::with_credentials(user_agent, credentials)?.fetch(
+    RangeClient::with_proxy(user_agent, credentials, proxy)?.fetch(
         url,
         offset,
         None,
@@ -289,8 +361,14 @@ pub fn get_range_with_credentials(
 
 /// A reusable HTTP client for validated, non-redirecting range requests.
 pub struct RangeClient {
-    client: Client,
+    transport: RangeTransport,
     credentials: Option<SiteCredentials>,
+    proxy: ProxyPolicy,
+}
+
+enum RangeTransport {
+    Reusable(Client),
+    Automatic(UserAgent),
 }
 
 impl RangeClient {
@@ -306,10 +384,28 @@ impl RangeClient {
         user_agent: &UserAgent,
         credentials: Option<&SiteCredentials>,
     ) -> Result<Self, Error> {
-        range_client_using(
-            client_builder().user_agent(user_agent.0.clone()),
-            credentials,
-        )
+        Self::with_proxy(user_agent, credentials, &ProxyPolicy::default())
+    }
+
+    pub fn with_proxy(
+        user_agent: &UserAgent,
+        credentials: Option<&SiteCredentials>,
+        proxy: &ProxyPolicy,
+    ) -> Result<Self, Error> {
+        let transport = if proxy.is_automatic() {
+            RangeTransport::Automatic(user_agent.clone())
+        } else {
+            RangeTransport::Reusable(build_range_client(
+                proxy
+                    .apply(client_builder())?
+                    .user_agent(user_agent.0.clone()),
+            )?)
+        };
+        Ok(Self {
+            transport,
+            credentials: credentials.cloned(),
+            proxy: proxy.clone(),
+        })
     }
 
     /// Fetch one inclusive span from a representation already validated at this URL.
@@ -336,6 +432,18 @@ impl RangeClient {
         etag: &str,
         total: u64,
     ) -> Result<Response, Error> {
+        self.proxy.check(&url)?;
+        let resolved;
+        let client = match &self.transport {
+            RangeTransport::Reusable(client) => client,
+            RangeTransport::Automatic(user_agent) => {
+                resolved = build_range_client(
+                    self.proxy
+                        .apply_for(client_builder().user_agent(user_agent.0.clone()), &url)?,
+                )?;
+                &resolved
+            }
+        };
         let range = match end {
             Some(end) => format!("bytes={start}-{end}"),
             None => format!("bytes={start}-"),
@@ -343,14 +451,14 @@ impl RangeClient {
         let (inner, authenticated) = send_with_basic(
             url,
             |url| {
-                self.client
+                client
                     .get(url)
                     .header(header::ACCEPT_ENCODING, "identity")
                     .header(header::RANGE, &range)
                     .header(header::IF_RANGE, etag)
             },
             self.credentials.as_ref(),
-            || Ok(()),
+            None,
         )?;
 
         if inner.status() != StatusCode::PARTIAL_CONTENT {
@@ -376,19 +484,33 @@ impl RangeClient {
     }
 }
 
-fn range_client_using(
-    builder: ClientBuilder,
-    credentials: Option<&SiteCredentials>,
-) -> Result<RangeClient, Error> {
-    let client = builder
+fn build_range_client(builder: ClientBuilder) -> Result<Client, Error> {
+    builder
         .redirect(Policy::none())
         .build()
-        .map_err(|_| Error::ClientSetup)?;
-    Ok(RangeClient {
-        client,
-        credentials: credentials.cloned(),
-    })
+        .map_err(|_| Error::ClientSetup)
 }
 
 #[cfg(test)]
 mod tls_tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn expired_probe_budget_stops_before_route_resolution_or_network_io() {
+        let url = Url::parse("https://example.test/file").unwrap();
+        let proxy = ProxyPolicy::automatic(|_| panic!("an expired probe must not resolve a route"));
+        let result = request_following(
+            Method::HEAD,
+            url,
+            client_builder,
+            None,
+            &proxy,
+            Some(Instant::now()),
+        );
+        assert_eq!(result.unwrap_err(), Error::TimedOut);
+        assert_eq!(remaining(None).unwrap(), None);
+    }
+}

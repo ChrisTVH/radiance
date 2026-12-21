@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime::notifications::NotificationKind;
-use crate::ui::dialogs::settings::{Concurrency, ConnectionField};
+use crate::ui::dialogs::settings::{Concurrency, ConnectionField, ProxyAction};
 
 mod credentials;
 mod draft;
@@ -113,6 +113,7 @@ pub enum Message {
     SettingsClockFormat(super::schedule_time::ClockFormat),
     SettingsAppearance(Appearance),
     SettingsConnections(ConnectionLimit),
+    SettingsProxy(ProxyAction),
     SettingsConcurrency(Concurrency, u8),
     SettingsConnectionNumber(ConnectionField, String),
     SettingsSpeedLimitEnabled(bool),
@@ -177,8 +178,8 @@ impl fmt::Debug for Message {
             Self::ToggleBatch => "ToggleBatch",
             Self::BatchChanged(_) => "BatchChanged",
             Self::BatchPaste => "BatchPaste",
-            Self::BatchPasted(..) => "BatchPasted",
             Self::BatchPasteFromMenu(..) => "BatchPasteFromMenu",
+            Self::BatchPasted(..) => "BatchPasted",
             Self::BatchAddLink => "BatchAddLink",
             Self::RemoveBatchLink(_) => "RemoveBatchLink",
             Self::ScheduleRecurrence(_) => "ScheduleRecurrence",
@@ -240,6 +241,7 @@ impl fmt::Debug for Message {
             Self::SettingsClockFormat(_) => "SettingsClockFormat",
             Self::SettingsAppearance(_) => "SettingsAppearance",
             Self::SettingsConnections(_) => "SettingsConnections",
+            Self::SettingsProxy(_) => "SettingsProxy",
             Self::SettingsConcurrency(..) => "SettingsConcurrency",
             Self::SettingsConnectionNumber(..) => "SettingsConnectionNumber",
             Self::SettingsSpeedLimitEnabled(_) => "SettingsSpeedLimitEnabled",
@@ -284,6 +286,15 @@ impl fmt::Debug for Message {
 impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::CloseAdd
+                if self
+                    .settings
+                    .as_ref()
+                    .is_some_and(|editor| editor.proxy_draft.authentication.is_some()) =>
+            {
+                return self
+                    .update_settings(Message::SettingsProxy(ProxyAction::CredentialsCancel));
+            }
             message @ (Message::OpenSiteCredentials(..)
             | Message::SiteUsernameChanged(..)
             | Message::SitePasswordChanged(..)
@@ -304,6 +315,7 @@ impl App {
             | Message::ToggleBatch
             | Message::BatchChanged(..)
             | Message::BatchPaste
+            | Message::BatchPasteFromMenu(..)
             | Message::BatchPasted(..)
             | Message::BatchAddLink
             | Message::RemoveBatchLink(..)
@@ -315,7 +327,6 @@ impl App {
             | Message::ScheduleDay(..)
             | Message::ScheduleClock(..)
             | Message::ScheduleMeridiem(..)
-            | Message::BatchPasteFromMenu(..)
             | Message::ShowScheduled
             | Message::ScheduleLabels(..)
             | Message::ScheduleNameChecked(..)
@@ -351,6 +362,7 @@ impl App {
             | Message::SettingsAppearance(..)
             | Message::SettingsConcurrency(..)
             | Message::SettingsConnections(..)
+            | Message::SettingsProxy(..)
             | Message::SettingsConnectionNumber(..)
             | Message::SettingsSpeedLimitEnabled(..)
             | Message::SettingsQuotaEnabled(..)

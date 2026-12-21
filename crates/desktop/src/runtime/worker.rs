@@ -403,6 +403,8 @@ fn diagnostic(error: &io::Error, failure: Failure) -> Diagnostic {
                 Diagnostic::InvalidResponse
             }
             HttpError::ClientSetup => Diagnostic::Storage,
+            HttpError::ProxyConfiguration => Diagnostic::ProxyConfiguration,
+            HttpError::MissingProxyCredentials => Diagnostic::MissingProxyCredentials,
             HttpError::RequestFailed => Diagnostic::RequestFailed,
         };
     }
