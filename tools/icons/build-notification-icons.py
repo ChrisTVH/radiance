@@ -6,6 +6,7 @@ tracked atlas without writing it. Pillow is not needed to build or run Radiance.
 """
 
 import argparse
+from math import acos, atan2, ceil, cos, degrees, hypot, radians, sin, sqrt
 from pathlib import Path
 
 ASSETS = Path(__file__).resolve().parents[2] / "crates" / "desktop" / "assets"
@@ -42,35 +43,62 @@ def render(base, variant, accent):
             (CENTER + y2) * scale - 1,
         )
 
-    def line(points, width=3, colour=INK):
-        pixels = [((CENTER + x) * scale, (CENTER + y) * scale) for x, y in points]
-        draw.line(pixels, fill=colour, width=width * scale, joint="curve")
-        radius = width * scale / 2
+    # Use a centered 24-unit icon grid and the same two-unit rounded
+    # stroke as the desktop glyphs, scaled inside the colored badge.
+    glyph_scale = 1.32
+
+    def point(x, y):
+        return (
+            (CENTER + (x - 12) * glyph_scale) * scale,
+            (CENTER + (y - 12) * glyph_scale) * scale,
+        )
+
+    def line(points, width=2, colour=INK):
+        pixels = [point(x, y) for x, y in points]
+        diameter = width * glyph_scale * scale
+        draw.line(pixels, fill=colour, width=round(diameter), joint="curve")
+        radius = diameter / 2
         for x, y in (pixels[0], pixels[-1]):
             draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=colour)
+
+    def arc(x, y, radius, start, sweep):
+        segments = max(1, ceil(abs(sweep) / 8))
+        return [
+            (
+                x + radius * cos(radians(start + sweep * i / segments)),
+                y + radius * sin(radians(start + sweep * i / segments)),
+            )
+            for i in range(segments + 1)
+        ]
+
+    def diagonal(points):
+        return [
+            (12 + (x + y - 24) / sqrt(2), 12 + (y - x) / sqrt(2)) for x, y in points
+        ]
 
     draw.ellipse(bounds(-23, -23, 23, 23), fill=HALO)
     draw.ellipse(bounds(-19, -19, 19, 19), fill=accent)
     if variant == "completed":
-        line([(-8, 1), (-2, 7), (9, -6)])
+        line([(5, 12), (10, 17), (19, 7)])
     elif variant == "network":
-        draw.arc(bounds(-13, -6, 13, 17), 207, 333, fill=INK, width=2 * scale)
-        draw.arc(bounds(-8, -1, 8, 12), 208, 332, fill=INK, width=2 * scale)
-        draw.ellipse(bounds(-2, 7, 2, 11), fill=INK)
-        line([(-10, -11), (11, 9)], 5, accent)
-        line([(-10, -11), (11, 9)], 2)
+        line(arc(12, 19, 11, 220, 100))
+        line(arc(12, 19, 6, 220, 100))
+        px, py = point(12, 19)
+        radius = glyph_scale * scale
+        draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=INK)
+        line([(4, 4), (20, 20)], 4.5, accent)
+        line([(4, 4), (20, 20)])
     elif variant == "restart":
-        draw.arc(bounds(-9, -9, 9, 9), 25, 321, fill=INK, width=3 * scale)
-        line([(9, -11), (10, -5), (4, -5)])
+        # Continue along a tangent into the arrowhead, without a kink at the join.
+        tangent = atan2(-3, 7) - acos(7.5 / hypot(7, 3))
+        line([*arc(12, 12, 7.5, 50, 310 + degrees(tangent)), (19, 9)])
+        line([(19, 3.5), (19, 9), (13.5, 9)])
     elif variant == "link":
-        draw.rounded_rectangle(bounds(-10, -4, 1, 4), radius=4 * scale, outline=INK, width=2 * scale)
-        draw.rounded_rectangle(bounds(-1, -4, 10, 4), radius=4 * scale, outline=INK, width=2 * scale)
-        line([(-4, 0), (4, 0)], 2)
+        line(diagonal([(9, 8), *arc(6, 12, 4, -90, -180), (9, 16)]))
+        line(diagonal([(15, 8), *arc(18, 12, 4, -90, 180), (15, 16)]))
+        line(diagonal([(8, 12), (16, 12)]))
     elif variant == "start":
-        draw.polygon(
-            [((CENTER + x) * scale, (CENTER + y) * scale) for x, y in [(-6, -9), (10, 0), (-6, 9)]],
-            fill=INK,
-        )
+        line([(7, 5), (18, 12), (7, 19), (7, 5)])
     else:
         raise ValueError(f"Unknown variant: {variant}")
     return art.resize((SIDE,) * 2, Image.Resampling.LANCZOS).tobytes()
@@ -78,14 +106,16 @@ def render(base, variant, accent):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="verify the atlas without writing it")
+    parser.add_argument(
+        "--check", action="store_true", help="verify the atlas without writing it"
+    )
     args = parser.parse_args()
 
     from PIL import Image
 
-    base = Image.frombytes("RGBA", (128, 128), (ASSETS / "branding" / "radiance.rgba").read_bytes()).resize(
-        (86 * SUPERSAMPLE,) * 2, Image.Resampling.LANCZOS
-    )
+    base = Image.frombytes(
+        "RGBA", (128, 128), (ASSETS / "branding" / "radiance.rgba").read_bytes()
+    ).resize((86 * SUPERSAMPLE,) * 2, Image.Resampling.LANCZOS)
     data = b"".join(render(base, variant, accent) for variant, accent in VARIANTS)
     atlas = ASSETS / "notifications" / "notification-badges.rgba"
     if args.check:
