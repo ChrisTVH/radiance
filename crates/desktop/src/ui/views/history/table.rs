@@ -1,5 +1,5 @@
 use super::{
-    super::{history_sort_controls, short_label},
+    super::{history_sort_controls, labeled_control, short_label},
     labels::RowLabels,
 };
 use crate::{
@@ -8,13 +8,15 @@ use crate::{
     ui::dialogs,
 };
 use iced::{
-    Element, Length,
-    widget::{Row, button, container},
+    Alignment, Element, Length, Pixels,
+    widget::{Row, button, container, text, tooltip},
 };
 use radiance_desktop::{i18n::Catalog, theme::Colors};
 use std::sync::Arc;
 
 const ROW_PADDING: u16 = 8;
+const COLUMN_SPACING: u32 = 10;
+const CELL_PADDING_X: u16 = 4;
 pub(super) const ROW_HEIGHT: f32 = dialogs::marquee::HISTORY_CELL_HEIGHT + 2.0 * ROW_PADDING as f32;
 
 pub(super) fn has_hidden_sort_column(layout: crate::profile::preferences::HistoryLayout) -> bool {
@@ -56,14 +58,26 @@ pub(super) fn search_and_sort<'a>(
     }
 }
 
-const FULL_COLUMNS: [(usize, u16); 7] = [(0, 4), (1, 2), (2, 2), (3, 3), (4, 2), (5, 3), (6, 3)];
-const NARROW_COLUMNS: [(usize, u16); 2] = [(0, 3), (3, 2)];
+const FULL_COLUMNS: [usize; 7] = [0, 1, 2, 3, 4, 5, 6];
+const NARROW_COLUMNS: [usize; 2] = [0, 3];
+// Reserve room for the localized headings and typical values instead of
+// spending the same width on short status/type labels and long filenames.
+const FULL_COLUMN_WEIGHTS: [u16; 7] = [19, 10, 8, 12, 13, 17, 11];
+
+fn column_width(index: usize, narrow: bool) -> Length {
+    let weight = if narrow {
+        if index == 0 { 3 } else { 2 }
+    } else {
+        FULL_COLUMN_WEIGHTS[index]
+    };
+    Length::FillPortion(weight)
+}
 
 pub(super) fn table_columns(
     narrow: bool,
     visible: crate::profile::preferences::HistoryLayout,
-) -> impl Iterator<Item = (usize, u16)> {
-    let columns: &[(usize, u16)] = if narrow {
+) -> impl Iterator<Item = usize> {
+    let columns: &[usize] = if narrow {
         &NARROW_COLUMNS
     } else {
         &FULL_COLUMNS
@@ -71,7 +85,7 @@ pub(super) fn table_columns(
     columns
         .iter()
         .copied()
-        .filter(move |(index, _)| visible.column(*index))
+        .filter(move |index| visible.column(*index))
 }
 
 pub(super) fn table_header(
@@ -80,8 +94,8 @@ pub(super) fn table_header(
     colors: Colors,
     narrow: bool,
 ) -> Element<'static, Message> {
-    let mut row = Row::new().spacing(10).width(Length::Fill);
-    for (index, portions) in table_columns(narrow, app.preferences.history_layout) {
+    let mut row = Row::new().spacing(COLUMN_SPACING).width(Length::Fill);
+    for index in table_columns(narrow, app.preferences.history_layout) {
         let label = catalog.columns[index];
         let key = SortColumn::BY_HEADER[index];
         let label = if key == Some(SortColumn::LastAttempt) {
@@ -89,12 +103,20 @@ pub(super) fn table_header(
         } else {
             label.to_owned()
         };
-        let title = if key == Some(app.sort) {
-            format!("{label} {}", if app.descending { "↓" } else { "↑" })
-        } else {
-            label
-        };
-        let cell = button(short_label(&title))
+        // The direction is an independent slot: an ellipsized label must
+        // never hide the active sort direction on an intermediate-width table.
+        let mut title = Row::new()
+            .align_y(Alignment::Center)
+            .spacing(2)
+            .push(short_label(&label));
+        if key == Some(app.sort) {
+            title = title.push(
+                text(if app.descending { "↓" } else { "↑" })
+                    .size(13)
+                    .line_height(Pixels(dialogs::marquee::HISTORY_CELL_HEIGHT)),
+            );
+        }
+        let cell = button(title)
             .padding(0)
             .width(Length::Fill)
             .style(move |_, state| button::Style {
@@ -106,10 +128,15 @@ pub(super) fn table_header(
                 ..button::Style::default()
             })
             .on_press_maybe(key.filter(|_| !app.has_modal()).map(Message::Sort));
-        row = row.push(container(cell).width(Length::FillPortion(portions)));
+        let heading = labeled_control(cell, label, tooltip::Position::Bottom, colors);
+        row = row.push(container(heading).width(column_width(index, narrow)));
     }
     container(row)
-        .padding(if narrow { [1, 4] } else { [9, 4] })
+        .padding(if narrow {
+            [1, CELL_PADDING_X]
+        } else {
+            [9, CELL_PADDING_X]
+        })
         .width(Length::Fill)
         .into()
 }
@@ -136,16 +163,16 @@ pub(super) fn table_row(
     narrow: bool,
     layout: crate::profile::preferences::HistoryLayout,
 ) -> Element<'static, Message> {
-    let mut row = Row::new().spacing(10).width(Length::Fill);
-    for (index, portions) in table_columns(narrow, layout) {
+    let mut row = Row::new().spacing(COLUMN_SPACING).width(Length::Fill);
+    for index in table_columns(narrow, layout) {
         row = row.push(
             container(dialogs::marquee::history_cell(Arc::clone(&values[index])))
-                .width(Length::FillPortion(portions))
+                .width(column_width(index, narrow))
                 .clip(true),
         );
     }
     container(row)
-        .padding([ROW_PADDING, 4])
+        .padding([ROW_PADDING, CELL_PADDING_X])
         .height(ROW_HEIGHT)
         .width(Length::Fill)
         .into()

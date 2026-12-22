@@ -1,10 +1,10 @@
 use super::{
     labels::{CachedRow, compact_eta, scheduled_labels},
-    table::{has_hidden_sort_column, table_columns},
+    table::{has_hidden_sort_column, table_columns, table_header, table_row},
     viewport::{ROW_STRIDE, VIRTUALIZE_AFTER, history_viewport, window_for},
 };
 use crate::{
-    app::{App, Entry, Message},
+    app::{App, Entry, Message, SortColumn},
     profile::{formats::Category, scheduled::Scheduled},
 };
 use iced::Pixels;
@@ -25,16 +25,186 @@ fn hidden_history_columns_use_the_same_projection_at_regular_and_compact_widths(
     visible.set_column(3, false);
     visible.set_column(5, false);
     assert!(has_hidden_sort_column(visible));
+    assert_eq!(table_columns(true, visible).collect::<Vec<_>>(), vec![0]);
     assert_eq!(
-        table_columns(true, visible).collect::<Vec<_>>(),
-        vec![(0, 3)]
-    );
-    assert_eq!(
-        table_columns(false, visible)
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>(),
+        table_columns(false, visible).collect::<Vec<_>>(),
         vec![0, 1, 2, 4, 6]
     );
+}
+
+#[test]
+fn header_and_body_share_column_geometry_without_wasting_label_space() {
+    use crate::runtime::worker::{Demo, Engine};
+    use iced::{
+        Element, Font, Rectangle, Renderer, Size,
+        advanced::{
+            Layout, layout,
+            renderer::Headless,
+            text::{self, Paragraph as _, Renderer as _},
+            widget::Tree,
+        },
+        futures::FutureExt,
+    };
+
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("headless software renderer");
+    let mut app = App::new(Engine::Demo(Demo::Complete));
+    let colors = app.appearance.palette();
+    let bounds = |mut element: Element<'static, Message>, width: f32| {
+        let mut tree = Tree::new(element.as_widget());
+        let limits = layout::Limits::new(Size::ZERO, Size::new(width, 100.0));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        Layout::new(&node)
+            .child(0)
+            .children()
+            .map(|child| child.bounds())
+            .collect::<Vec<Rectangle>>()
+    };
+
+    for language in [Language::English, Language::Spanish] {
+        let catalog = language.catalog();
+        for narrow in [false, true] {
+            for hidden in [false, true] {
+                let mut preferences = crate::profile::preferences::HistoryLayout::default();
+                if hidden {
+                    preferences.set_column(2, false);
+                    preferences.set_column(3, false);
+                }
+                app.preferences.history_layout = preferences;
+                let width = if narrow { 240.0 } else { 805.0 };
+                let header = bounds(table_header(&app, catalog, colors, narrow), width);
+                let body = bounds(
+                    table_row(
+                        std::array::from_fn(|_| Arc::from("Example")),
+                        narrow,
+                        preferences,
+                    ),
+                    width,
+                );
+                assert_eq!(header.len(), table_columns(narrow, preferences).count());
+                assert_eq!(header.len(), body.len());
+                for (head, cell) in header.iter().zip(&body) {
+                    assert!((head.x - cell.x).abs() < 0.01);
+                    assert!((head.width - cell.width).abs() < 0.01);
+                }
+                for pair in header.windows(2) {
+                    assert!((pair[1].x - pair[0].x - pair[0].width - 10.0).abs() < 0.01);
+                }
+                assert!((header[0].x - 4.0).abs() < 0.01);
+                let last = header.last().unwrap();
+                assert!((last.x + last.width - (width - 4.0)).abs() < 0.01);
+
+                // Reserve space for either sort arrow. Check the actual shaped
+                // heading rather than assuming equal widths are readable.
+                for (index, cell) in table_columns(narrow, preferences).zip(&header) {
+                    let mut label = catalog.columns[index].to_owned();
+                    if index == 5 {
+                        label.push_str(" (UTC)");
+                    }
+                    if SortColumn::BY_HEADER[index].is_some() {
+                        label.push_str(" ↓");
+                    }
+                    let paragraph =
+                        <<Renderer as text::Renderer>::Paragraph>::with_text(text::Text {
+                            content: &label,
+                            bounds: Size::new(f32::INFINITY, 18.0),
+                            size: Pixels(13.0),
+                            line_height: Pixels(18.0).into(),
+                            font: renderer.default_font(),
+                            align_x: text::Alignment::Default,
+                            align_y: iced::alignment::Vertical::Center,
+                            shaping: text::Shaping::Advanced,
+                            wrapping: text::Wrapping::None,
+                        });
+                    assert!(
+                        cell.width >= paragraph.min_width(),
+                        "{label:?} requires {} px but has {} px",
+                        paragraph.min_width(),
+                        cell.width,
+                    );
+                }
+                if !narrow && !hidden {
+                    assert!(header[0].width > header[1].width);
+                    assert!(header[5].width > header[3].width);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn intermediate_headers_keep_sort_direction_and_accept_clicks() {
+    use crate::runtime::worker::{Demo, Engine};
+    use iced::{
+        Event, Font, Point, Rectangle, Renderer, Size, Vector,
+        advanced::{Layout, Shell, clipboard, layout, mouse, renderer::Headless, widget::Tree},
+        futures::FutureExt,
+    };
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("software renderer");
+    let mut app = App::with_profile(Engine::Demo(Demo::Complete), None);
+    app.sort = SortColumn::LastAttempt;
+    // Table widths at 640, 740 and 900 logical window pixels, after the
+    // outer padding (52), rail and divider (66), and table padding (38).
+    for width in [484.0, 584.0, 744.0] {
+        let viewport = Rectangle::with_size(Size::new(width, 250.0));
+        let mut header = table_header(
+            &app,
+            Language::Spanish.catalog(),
+            app.appearance.palette(),
+            false,
+        );
+        let widget = header.as_widget_mut();
+        let mut tree = Tree::new(&*widget);
+        let node = widget.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+        let cell = layout.child(0).child(5);
+        let title = cell.child(0).child(0);
+        let name = title.child(0).bounds();
+        let marker = title.child(1).bounds();
+        assert!(name.width > 0.0 && marker.width >= 5.0);
+        assert!(marker.x >= name.x + name.width - 0.01);
+        assert!(marker.x + marker.width <= cell.bounds().x + cell.bounds().width + 0.01);
+        let cursor = mouse::Cursor::Available(Point::new(marker.center_x(), marker.center_y()));
+        let mut messages = Vec::new();
+        for event in [
+            Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            )),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            widget.update(
+                &mut tree,
+                &event,
+                layout,
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::Sort(SortColumn::LastAttempt)]
+        ));
+        assert!(
+            widget
+                .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+                .is_some()
+        );
+    }
 }
 
 #[test]
