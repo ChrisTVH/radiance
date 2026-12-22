@@ -8,7 +8,7 @@ const FONT: Font = Font::with_name("Radiance Explorer Icons");
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
-pub(super) enum Glyph {
+pub(crate) enum Glyph {
     Back,
     Forward,
     Up,
@@ -26,6 +26,20 @@ pub(super) enum Glyph {
     Eyelid,
     DisclosureDown,
     DisclosureUp,
+    LinkAdd,
+    AllDownloads,
+    Unfinished,
+    Finished,
+    AllTypes,
+    Archive,
+    Document,
+    Music,
+    Program,
+    Video,
+    Other,
+    // The integrated browser action will use this glyph when implemented.
+    #[allow(dead_code)]
+    Browser,
 }
 
 impl Glyph {
@@ -34,7 +48,7 @@ impl Glyph {
         char::from_u32(0xe600 + self as u32).expect("valid private-use glyph")
     }
 
-    pub(super) fn text(self, size: f32) -> Text<'static> {
+    pub(crate) fn text(self, size: f32) -> Text<'static> {
         text(self.code().to_string())
             .font(FONT)
             .size(size)
@@ -87,7 +101,7 @@ mod tests {
             .unwrap();
         let offset = u32::from_be_bytes(cmap[8..12].try_into().unwrap()) as usize + 12;
         assert_eq!(u16_at(offset), 4); // BMP segment mapping.
-        assert_eq!(u16_at(offset + 14), Glyph::DisclosureUp.code() as u16);
+        assert_eq!(u16_at(offset + 14), Glyph::Browser.code() as u16);
         assert_eq!(u16_at(offset + 20), Glyph::Back.code() as u16);
         assert_eq!(
             BYTES.as_chunks::<4>().0.iter().fold(0u32, |sum, chunk| {
@@ -95,5 +109,109 @@ mod tests {
             }),
             0xb1b0afba
         );
+    }
+    #[test]
+    fn all_icons_have_safe_margins_at_their_actual_control_sizes() {
+        use crate::app::Message;
+        use iced::{
+            Color, Element, Length, Rectangle, Renderer, Size, Theme,
+            advanced::{
+                Layout, Renderer as _, layout, mouse,
+                renderer::{Headless, Style},
+                widget::Tree,
+            },
+            futures::FutureExt,
+            widget::container,
+        };
+        iced::advanced::graphics::text::font_system()
+            .write()
+            .expect("font system lock")
+            .load_font(std::borrow::Cow::Borrowed(BYTES));
+        let mut renderer =
+            <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+                .now_or_never()
+                .flatten()
+                .expect("software renderer");
+        let glyphs = [
+            Glyph::Back,
+            Glyph::Forward,
+            Glyph::Up,
+            Glyph::NewFolder,
+            Glyph::List,
+            Glyph::Small,
+            Glyph::Large,
+            Glyph::Folder,
+            Glyph::File,
+            Glyph::Refresh,
+            Glyph::Chevron,
+            Glyph::Unchecked,
+            Glyph::Checked,
+            Glyph::Eye,
+            Glyph::Eyelid,
+            Glyph::DisclosureDown,
+            Glyph::DisclosureUp,
+            Glyph::LinkAdd,
+            Glyph::AllDownloads,
+            Glyph::Unfinished,
+            Glyph::Finished,
+            Glyph::AllTypes,
+            Glyph::Archive,
+            Glyph::Document,
+            Glyph::Music,
+            Glyph::Program,
+            Glyph::Video,
+            Glyph::Other,
+            Glyph::Browser,
+        ];
+        const SIDE: u32 = 32;
+        let viewport = Rectangle::with_size(Size::new(SIDE as f32, SIDE as f32));
+        let limits = layout::Limits::new(Size::ZERO, viewport.size());
+        for size in [14.0, 16.0, 19.0, 20.0, 22.0, 24.0] {
+            for glyph in glyphs {
+                let mut element: Element<'static, Message> =
+                    container(glyph.text(size)).center(Length::Fill).into();
+                let mut tree = Tree::new(element.as_widget());
+                let widget = element.as_widget_mut();
+                let node = widget.layout(&mut tree, &renderer, &limits);
+                renderer.reset(viewport);
+                widget.draw(
+                    &tree,
+                    &mut renderer,
+                    &Theme::Dark,
+                    &Style {
+                        text_color: Color::WHITE,
+                    },
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &viewport,
+                );
+                let pixels = renderer.screenshot(Size::new(SIDE, SIDE), 1.0, Color::TRANSPARENT);
+                let mut bounds = (SIDE, SIDE, 0, 0);
+                for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                    if pixel[3] > 0 {
+                        let x = index as u32 % SIDE;
+                        let y = index as u32 / SIDE;
+                        bounds.0 = bounds.0.min(x);
+                        bounds.1 = bounds.1.min(y);
+                        bounds.2 = bounds.2.max(x);
+                        bounds.3 = bounds.3.max(y);
+                    }
+                }
+                assert!(
+                    bounds.0 < bounds.2 && bounds.1 < bounds.3,
+                    "empty glyph {}",
+                    glyph.code()
+                );
+                let margin = (SIDE - size as u32) / 2;
+                assert!(
+                    bounds.0 >= margin
+                        && bounds.1 >= margin
+                        && bounds.2 < SIDE - margin
+                        && bounds.3 < SIDE - margin,
+                    "clipped glyph {} at size {size}: {bounds:?}",
+                    glyph.code()
+                );
+            }
+        }
     }
 }

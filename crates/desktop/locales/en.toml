@@ -1,5 +1,5 @@
 queue = "Downloads"
-add_url = "Add URL"
+add_url = "Add direct link(s)"
 close = "Cancel"
 download = "Download"
 url = "Download URL"

@@ -7,7 +7,7 @@ use crate::{
     profile::formats::Category,
     ui::components::{animation_frames, hatched_rule},
     ui::{
-        dialogs,
+        dialogs::{self, picker_icons::Glyph},
         presentation::transfer::{progress_snapshot, quota_label},
         style::{CONTROL_RADIUS, control_border, flat_pick_list},
     },
@@ -16,8 +16,8 @@ use iced::{
     Alignment, Element, Font, Length, Pixels, Theme,
     font::Weight,
     widget::{
-        Button, Column, Row, Space, Text, button, column, container, opaque, pick_list, responsive,
-        row, rule, scrollable, stack, text,
+        Button, Column, Row, Space, button, column, container, opaque, pick_list, responsive, row,
+        rule, scrollable, stack, text, tooltip,
     },
 };
 use radiance_desktop::{
@@ -280,11 +280,14 @@ fn download_toolbar<'a>(
     .spacing(9)
     .align_y(Alignment::End);
     let mut actions = toolbar_actions(app, catalog, colors, false);
-    actions.push(
-        action(catalog.add_url, colors, true)
-            .on_press_maybe((!app.has_modal()).then_some(Message::ShowAdd))
-            .into(),
-    );
+    actions.push(icon_control(
+        Glyph::LinkAdd,
+        catalog.add_url.to_owned(),
+        (!app.has_modal()).then_some(Message::ShowAdd),
+        false,
+        colors,
+        IconPlacement::Toolbar { narrow: false },
+    ));
     if compact {
         column![brand, row(actions).spacing(4).wrap().vertical_spacing(2)]
             .spacing(3)
@@ -430,9 +433,14 @@ fn narrow_toolbar(
         container(short_label(radiance_http::BUILD_VERSION))
             .width(Length::Fill)
             .style(move |_| container::Style::default().color(color(colors.muted))),
-        action(catalog.add_url, colors, false)
-            .padding([3, 7])
-            .on_press_maybe((!app.has_modal()).then_some(Message::ShowAdd)),
+        icon_control(
+            Glyph::LinkAdd,
+            catalog.add_url.to_owned(),
+            (!app.has_modal()).then_some(Message::ShowAdd),
+            false,
+            colors,
+            IconPlacement::Toolbar { narrow: true },
+        ),
     ]
     .align_y(Alignment::Center)
     .spacing(6);
@@ -623,51 +631,125 @@ pub fn line(colors: Colors) -> rule::Rule<'static> {
     })
 }
 
-fn section(label: &'static str, colors: Colors) -> Text<'static> {
-    text(label)
-        .size(12)
-        .line_height(Pixels(16.0))
-        .color(color(colors.muted))
+#[derive(Clone, Copy)]
+enum IconPlacement {
+    Toolbar { narrow: bool },
+    Rail,
+}
+
+fn icon_control(
+    glyph: Glyph,
+    label: String,
+    message: Option<Message>,
+    selected: bool,
+    colors: Colors,
+    placement: IconPlacement,
+) -> Element<'static, Message> {
+    let (width, height, size, position) = match placement {
+        IconPlacement::Toolbar { narrow: false } => (48, 40, 24.0, tooltip::Position::Bottom),
+        IconPlacement::Toolbar { narrow: true } => (48, 28, 20.0, tooltip::Position::Bottom),
+        IconPlacement::Rail => (38, 34, 22.0, tooltip::Position::Right),
+    };
+    let control = button(container(glyph.text(size)).center(Length::Fill))
+        .width(width)
+        .height(height)
+        .padding(0)
+        .style(move |_, state| control_style(colors, state, selected))
+        .on_press_maybe(message);
+    labeled_control(control, label, position, colors)
+}
+
+fn labeled_control(
+    control: impl Into<Element<'static, Message>>,
+    label: String,
+    position: tooltip::Position,
+    colors: Colors,
+) -> Element<'static, Message> {
+    tooltip(
+        control,
+        text(label).size(13).color(color(colors.text)),
+        position,
+    )
+    .gap(5)
+    .padding(6)
+    .style(move |_| container::Style {
+        background: Some(color(colors.background).into()),
+        border: control_border(color(colors.rule), 1.0),
+        snap: true,
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn status_glyph(filter: StatusFilter) -> Glyph {
+    match filter {
+        StatusFilter::All => Glyph::AllDownloads,
+        StatusFilter::Unfinished => Glyph::Unfinished,
+        StatusFilter::Finished => Glyph::Finished,
+    }
+}
+
+fn category_glyph(category: Option<Category>) -> Glyph {
+    match category {
+        None => Glyph::AllTypes,
+        Some(Category::Archive) => Glyph::Archive,
+        Some(Category::Document) => Glyph::Document,
+        Some(Category::Music) => Glyph::Music,
+        Some(Category::Program) => Glyph::Program,
+        Some(Category::Video) => Glyph::Video,
+        Some(Category::Other) => Glyph::Other,
+    }
 }
 
 fn sidebar(app: &App, catalog: &'static Catalog, colors: Colors) -> Element<'static, Message> {
-    let mut menu = column![
-        text(catalog.queue)
-            .font(HEADING)
-            .size(28)
-            .line_height(Pixels(34.0))
-            .color(color(colors.text)),
-        hatched_rule(colors),
-        section(catalog.all_statuses, colors)
-    ]
-    .spacing(3);
-    for (i, filter) in StatusFilter::ALL.into_iter().enumerate() {
-        menu = menu.push(
-            nav(catalog.statuses[i].to_owned(), app.filter == filter, colors)
-                .on_press(Message::Filter(filter)),
-        );
-    }
-    menu = menu
-        .push(Space::new().height(12))
-        .push(section(catalog.file_types, colors));
-    for CompactChoice(category, label) in category_choices(app, catalog) {
-        menu = menu.push(
-            nav(label, app.category == category, colors).on_press(Message::Category(category)),
-        );
-    }
-    container(scrollable(menu).style(flat_scrollbar(colors)))
-        .padding([12, 16])
-        .width(210)
-        .height(Length::Fill)
-        .into()
-}
-
-fn nav(label: String, selected: bool, colors: Colors) -> Button<'static, Message> {
-    // Whole logical line heights keep row bounds integral on the software renderer.
-    button(dialogs::marquee::ellipsized_label(label, 16.0, 22.0, None))
-        .padding([6, 11])
+    let mut statuses = Column::new()
+        .spacing(3)
         .width(Length::Fill)
-        .style(move |_, state| control_style(colors, state, selected))
+        .align_x(Alignment::Center);
+    for (i, filter) in StatusFilter::ALL.into_iter().enumerate() {
+        statuses = statuses.push(icon_control(
+            status_glyph(filter),
+            catalog.statuses[i].to_owned(),
+            (!app.has_modal()).then_some(Message::Filter(filter)),
+            app.filter == filter,
+            colors,
+            IconPlacement::Rail,
+        ));
+    }
+
+    let mut categories = Column::new()
+        .spacing(3)
+        .width(Length::Fill)
+        .align_x(Alignment::Center);
+    for CompactChoice(category, label) in category_choices(app, catalog) {
+        categories = categories.push(icon_control(
+            category_glyph(category),
+            label,
+            (!app.has_modal()).then_some(Message::Category(category)),
+            app.category == category,
+            colors,
+            IconPlacement::Rail,
+        ));
+    }
+
+    let menu = column![statuses, container(line(colors)).width(32), categories]
+        .spacing(9)
+        .width(Length::Fill)
+        .align_x(Alignment::Center);
+    container(
+        scrollable(menu)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(4)
+                    .scroller_width(4)
+                    .margin(1),
+            ))
+            .style(flat_scrollbar(colors)),
+    )
+    .padding([10, 6])
+    .width(62)
+    .height(Length::Fill)
+    .into()
 }
 
 #[cfg(test)]
@@ -697,6 +779,174 @@ mod tests {
                     .any(|c| c.0 == Some(Category::Archive) && c.to_string() == "Mis paquetes")
             );
         }
+    }
+
+    #[test]
+    fn compact_icon_rail_keeps_all_filters_clickable_and_exposes_hover_labels() {
+        use iced::{
+            Event, Point, Rectangle, Renderer, Size, Vector,
+            advanced::{Layout, Shell, clipboard, layout, mouse, renderer::Headless, widget::Tree},
+            futures::FutureExt,
+        };
+        let mut app = App::with_profile(
+            crate::runtime::worker::Engine::Demo(crate::runtime::worker::Demo::Complete),
+            None,
+        );
+        app.preferences.rule_mut(Category::Archive).name = "Mis paquetes".to_owned();
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        let viewport = Rectangle::with_size(Size::new(1110.0, 520.0));
+        let mut element = sidebar(&app, Language::Spanish.catalog(), app.appearance.palette());
+        let mut tree = Tree::new(element.as_widget());
+        let widget = element.as_widget_mut();
+        let node = widget.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let root = Layout::new(&node);
+        assert!(root.bounds().width <= 64.0);
+        let menu = root.child(0).child(0);
+        let statuses = menu.child(0);
+        let categories = menu.child(2);
+        assert_eq!(statuses.children().count(), StatusFilter::ALL.len());
+        assert_eq!(categories.children().count(), Category::ALL.len() + 1);
+        let expected = StatusFilter::ALL.into_iter().map(Message::Filter).chain(
+            std::iter::once(None)
+                .chain(Category::ALL.into_iter().map(Some))
+                .map(Message::Category),
+        );
+        for (control, expected) in statuses
+            .children()
+            .chain(categories.children())
+            .zip(expected)
+        {
+            let bounds = control.bounds();
+            assert!(bounds.width >= 36.0 && bounds.height >= 32.0, "{bounds:?}");
+            let cursor = mouse::Cursor::Available(Point::new(
+                bounds.x + bounds.width / 2.0,
+                bounds.y + bounds.height / 2.0,
+            ));
+            let mut messages = Vec::new();
+            for event in [
+                Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                )),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ] {
+                widget.update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    cursor,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+            }
+            assert!(
+                widget
+                    .overlay(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        &viewport,
+                        Vector::ZERO,
+                    )
+                    .is_some(),
+                "filter has no tooltip at {bounds:?}"
+            );
+            assert!(
+                messages
+                    .into_iter()
+                    .any(|actual| match (&actual, &expected) {
+                        (Message::Filter(a), Message::Filter(b)) => a == b,
+                        (Message::Category(a), Message::Category(b)) => a == b,
+                        _ => false,
+                    }),
+                "filter action missing at {bounds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_icon_rail_can_scroll_to_its_last_filter() {
+        use iced::{
+            Event, Font, Point, Rectangle, Renderer, Size, Vector,
+            advanced::{Layout, Shell, clipboard, layout, mouse, renderer::Headless, widget::Tree},
+            futures::FutureExt,
+        };
+        let app = App::with_profile(
+            crate::runtime::worker::Engine::Demo(crate::runtime::worker::Demo::Complete),
+            None,
+        );
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("software renderer");
+        let size = Size::new(740.0, 170.0);
+        let viewport = Rectangle::with_size(size);
+        let mut rail = sidebar(&app, Language::Spanish.catalog(), app.appearance.palette());
+        let widget = rail.as_widget_mut();
+        let mut tree = Tree::new(&*widget);
+        let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let layout = Layout::new(&node);
+        let scroll = layout.child(0);
+        let menu = scroll.child(0);
+        let last = menu.child(2).children().last().unwrap().bounds();
+        let offset = menu.bounds().height - scroll.bounds().height;
+        assert!(last.y > viewport.height && offset > 0.0);
+        let point = Point::new(last.center_x(), last.center_y() - offset);
+        assert!(scroll.bounds().contains(point));
+        let cursor = mouse::Cursor::Available(point);
+        let mut messages = Vec::new();
+        for event in [
+            Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -1000.0 },
+            }),
+            Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            )),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            widget.update(
+                &mut tree,
+                &event,
+                layout,
+                cursor,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::Category(Some(Category::Other))]
+        ));
+        let mut overlay = widget
+            .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+            .expect("scrolled filter tooltip");
+        let node = overlay.as_overlay_mut().layout(&renderer, size);
+        fn visible_hint(node: &layout::Node, viewport: Rectangle, after: f32) -> bool {
+            let b = node.bounds();
+            (b.x >= after
+                && b.width > 20.0
+                && b.height > 8.0
+                && b.x + b.width <= viewport.width + 0.01
+                && b.y >= 0.0
+                && b.y + b.height <= viewport.height + 0.01)
+                || node
+                    .children()
+                    .iter()
+                    .any(|child| visible_hint(child, viewport, after))
+        }
+        assert!(visible_hint(&node, viewport, last.x + last.width));
     }
 
     #[test]
