@@ -187,7 +187,7 @@ mod tests {
                 );
                 let pixels = renderer.screenshot(Size::new(SIDE, SIDE), 1.0, Color::TRANSPARENT);
                 let mut bounds = (SIDE, SIDE, 0, 0);
-                for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+                for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
                     if pixel[3] > 0 {
                         let x = index as u32 % SIDE;
                         let y = index as u32 / SIDE;
