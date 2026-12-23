@@ -8,6 +8,7 @@ These rules apply throughout the repository.
 - `crates/core`: download states, rules, and contracts. Keep the domain independent of the operating system, network, filesystem, and UI.
 - `crates/http`: HTTP transport and semantics. Keep protocol handling separate from storage, the desktop, and system services.
 - `crates/storage`: persistent formats, partial files, publication, and recovery. Keep policy and operation ordering here; delegate native primitives to `radiance-platform::fs`.
+- `crates/browser`: browser sessions, filter subscriptions, and content-blocking policy. Delegate native WebView operations to `radiance-platform`; keep the desktop host and download engine independent.
 - `crates/desktop`: the Iced UI, preferences, scheduling, and application coordination. Access native integrations through the platform API.
 - `crates/platform`: native implementations and their dependencies. It must not depend on its consumers or on Iced. `storage` uses the filesystem primitives without enabling the `desktop` feature.
 

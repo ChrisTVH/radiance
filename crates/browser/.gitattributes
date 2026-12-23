@@ -1,0 +1,4 @@
+# Keep imported subscription bytes intact, including upstream trailing spaces.
+assets/easylist.txt -text whitespace=-blank-at-eol
+assets/easyprivacy.txt -text whitespace=-blank-at-eol
+assets/easylistspanish.txt -text whitespace=-blank-at-eol

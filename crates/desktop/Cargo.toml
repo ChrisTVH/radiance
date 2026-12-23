@@ -8,7 +8,11 @@ license.workspace = true
 name = "radiance"
 path = "src/main.rs"
 
+[features]
+browser = ["radiance-browser/webkit"]
+
 [dependencies]
+radiance-browser = { path = "../browser", default-features = false }
 # Use the same sRGB blending for text edges as the software renderer.
 iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "wgpu", "advanced", "tokio", "web-colors"] }
 chrono = { version = "=0.4.46", default-features = false, features = ["std"] }

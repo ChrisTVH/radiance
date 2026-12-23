@@ -4,7 +4,10 @@
 
 mod linux;
 
-pub use linux::fs;
+pub use linux::{browser_storage, fs};
+
+#[cfg(feature = "browser")]
+pub use linux::browser;
 
 #[cfg(feature = "desktop")]
 pub use linux::{
