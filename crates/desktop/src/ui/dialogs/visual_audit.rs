@@ -138,6 +138,19 @@ impl Fixture {
                 &bounds,
             );
             cursor
+        } else if name == "settings-browser-menu" {
+            let cursor = mouse::Cursor::Available(Point::new(730.0, 273.0));
+            widget.update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Layout::new(&node),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &bounds,
+            );
+            cursor
         } else {
             mouse::Cursor::Unavailable
         };
@@ -161,7 +174,7 @@ impl Fixture {
             pointer,
             &bounds,
         );
-        if name == "add-url-context-menu" {
+        if matches!(name, "add-url-context-menu" | "settings-browser-menu") {
             let before = renderer.screenshot(self.pixels, self.scale, Color::TRANSPARENT);
             let overlay = widget
                 .overlay(
@@ -171,7 +184,7 @@ impl Fixture {
                     &bounds,
                     Vector::ZERO,
                 )
-                .expect("right-click should open the text menu");
+                .expect("click should open the requested menu");
             let mut overlay = iced::advanced::overlay::Nested::new(overlay);
             let overlay_node = overlay.layout(renderer, size);
             overlay.draw(
@@ -182,10 +195,7 @@ impl Fixture {
                 pointer,
             );
             let after = renderer.screenshot(self.pixels, self.scale, Color::TRANSPARENT);
-            assert_ne!(
-                before, after,
-                "right-click menu should render visible pixels"
-            );
+            assert_ne!(before, after, "opened menu should render visible pixels");
         }
         let pixels = renderer.screenshot(self.pixels, self.scale, Color::TRANSPARENT);
         assert_eq!(
@@ -368,13 +378,61 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
             (Page::Downloads, "downloads"),
             (Page::Connection, "connection"),
             (Page::Credentials, "credentials"),
+            (Page::Browser, "browser"),
             (Page::Notifications, "notifications"),
             (Page::Theme, "theme"),
             (Page::Graphics, "rendering"),
             (Page::Categories, "categories"),
         ] {
             let _ = app.update(Message::SettingsPage(page));
-            capture(&format!("settings-{name}"), &app, false);
+            if page == Page::Browser {
+                use crate::ui::dialogs::settings::ProfileAction;
+                use radiance_browser::{ProfileCatalog, ProfileColor, ProfileMode};
+                let empty = ProfileCatalog::default();
+                app.browser_profiles = Some(empty.clone());
+                app.settings.as_mut().unwrap().browser_profiles.catalog = Some(empty);
+                let action = Message::SettingsBrowserProfile;
+                for (name, mode, color) in [
+                    (
+                        if fixture.language == Language::Spanish {
+                            "Juegos"
+                        } else {
+                            "Games"
+                        },
+                        ProfileMode::Persistent,
+                        ProfileColor::Purple,
+                    ),
+                    (
+                        if fixture.language == Language::Spanish {
+                            "Investigación"
+                        } else {
+                            "Research"
+                        },
+                        ProfileMode::Ephemeral,
+                        ProfileColor::Blue,
+                    ),
+                ] {
+                    let _ = app.update(action(ProfileAction::New));
+                    let _ = app.update(action(ProfileAction::Name(name.into())));
+                    let _ = app.update(action(ProfileAction::Mode(mode)));
+                    let _ = app.update(action(ProfileAction::Color(color)));
+                    let _ = app.update(action(ProfileAction::Save));
+                }
+                let id = app.browser_profiles.as_ref().unwrap().profiles()[0].id();
+                let _ = app.update(action(ProfileAction::Default(Some(id))));
+                capture("settings-browser", &app, false);
+                if fixture.label == "desktop-dark-es" {
+                    capture("settings-browser-menu", &app, false);
+                }
+                let _ = app.update(action(ProfileAction::Edit(id)));
+                capture("settings-browser-edit", &app, true);
+                let _ = app.update(action(ProfileAction::Cancel));
+                let _ = app.update(action(ProfileAction::Delete(id)));
+                capture("settings-browser-delete", &app, false);
+                let _ = app.update(action(ProfileAction::CancelDelete));
+            } else {
+                capture(&format!("settings-{name}"), &app, false);
+            }
         }
         for (proxy, name) in [
             (

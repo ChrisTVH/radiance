@@ -187,6 +187,7 @@ fn notification_navigation_keeps_all_label_lines_inside_the_button() {
                 true,
                 language.catalog(),
                 *Appearance::Dark.colors(),
+                false,
             )
             .into();
             let mut tree = Tree::new(button.as_widget());

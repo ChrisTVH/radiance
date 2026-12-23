@@ -1,5 +1,6 @@
 mod actions;
 mod batch;
+mod browser_profiles;
 pub(crate) mod completed_files;
 mod destination;
 mod history_projection;
@@ -241,6 +242,8 @@ pub struct App {
     pub picker: Option<Picker>,
     chosen_folders: Vec<PathBuf>,
     pub preferences: Preferences,
+    browser_deletion: browser_profiles::Deletion,
+    pub(crate) browser_profiles: Option<radiance_browser::ProfileCatalog>,
     pub(crate) proxy_credentials: proxy::ProxySession,
     connection: ConnectionControl,
     notifications: notifications::State,

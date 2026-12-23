@@ -19,6 +19,29 @@ impl App {
             Message::SettingsMinimizeToTray(value) => {
                 self.edit_preferences(|prefs, _| prefs.minimize_to_tray = value);
             }
+            Message::BrowserProfileDeleted(serial, result) => {
+                self.finish_browser_delete(serial, *result)
+            }
+            Message::SettingsBrowserProfile(action) => {
+                let reveal = matches!(
+                    &action,
+                    crate::ui::dialogs::settings::ProfileAction::New
+                        | crate::ui::dialogs::settings::ProfileAction::Edit(_)
+                );
+                if let Some(job) = self.update_browser_profiles(action) {
+                    return Task::future(job.run());
+                }
+                if reveal
+                    && self.settings.as_ref().is_some_and(|editor| {
+                        editor.page == SettingsPage::Browser
+                            && editor.browser_profiles.draft.is_some()
+                    })
+                {
+                    return crate::ui::dialogs::settings::reveal_form(
+                        crate::ui::dialogs::settings::PROFILE_EDITOR,
+                    );
+                }
+            }
             Message::Preferences if !self.has_modal() => {
                 self.history_scroll_y.set(0.0);
                 let mut editor = Editor::new(
@@ -30,6 +53,16 @@ impl App {
                     .proxy_draft
                     .set_active_credentials(&self.proxy_credentials);
                 editor.autostart = startup_status(self.engine);
+                editor.browser_profiles.busy = self.browser_deletion.busy();
+                if !editor.browser_profiles.busy
+                    && let Some(profile) = &self.profile
+                {
+                    self.browser_profiles =
+                        radiance_browser::ProfileStore::new(profile.directory())
+                            .load()
+                            .ok();
+                }
+                editor.browser_profiles.catalog = self.browser_profiles.clone();
                 editor.notification_sounds = self.notification_sounds.clone();
                 editor.notification_sounds_available =
                     self.engine == Engine::Real && self.profile.is_some();

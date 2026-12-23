@@ -1,6 +1,7 @@
 use super::{
     Editor, Page,
     appearance::{graphics, text_size_controls, theme},
+    browser::browser,
     categories::categories,
     connection::connection,
     controls::{back_button, focusable_button, step_button},
@@ -32,7 +33,7 @@ pub(crate) fn view<'a>(
         let settings = if size.width < 620.0 || size.height < 400.0 {
             compact(editor, catalog, colors, site_rules)
         } else {
-            wide(editor, catalog, colors, site_rules)
+            wide(editor, catalog, colors, site_rules, size.height < 500.0)
         };
         let authentication = editor.proxy_draft.authentication.as_ref();
         // Keep the settings as the same first child while the modal opens and
@@ -56,11 +57,12 @@ fn wide<'a>(
     catalog: &'static Catalog,
     colors: Colors,
     site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
+    tight: bool,
 ) -> Element<'a, Message> {
-    let mut navigation = column![hatched_rule(colors)].spacing(2);
+    let mut navigation = column![hatched_rule(colors)].spacing(if tight { 1 } else { 2 });
     for page in Page::ALL {
         navigation = navigation.push(focusable_button(
-            navigation_button(page, editor.page == page, catalog, colors),
+            navigation_button(page, editor.page == page, catalog, colors, tight),
             Some(Message::SettingsPage(page)),
             colors,
         ));
@@ -82,14 +84,14 @@ fn wide<'a>(
         column![
             text(catalog.settings)
                 .font(HEADING)
-                .size(38)
-                .line_height(Pixels(47.0)),
+                .size(if tight { 30 } else { 38 })
+                .line_height(Pixels(if tight { 38.0 } else { 47.0 })),
             hatched_rule(colors),
             body,
         ]
-        .spacing(13),
+        .spacing(if tight { 10 } else { 13 }),
     )
-    .padding([18, 24])
+    .padding([if tight { 14 } else { 18 }, 24])
     .width(Length::Fill)
     .height(Length::Fill)
     .style(flat_panel(colors));
@@ -104,7 +106,7 @@ fn wide<'a>(
     .height(Length::Fill);
     let back = back_button(catalog, colors, false);
     container(column![panel, back].spacing(10))
-        .padding([20, 26])
+        .padding([if tight { 14 } else { 20 }, 26])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style::default().background(color(colors.background)))
@@ -195,6 +197,7 @@ fn options_panel<'a>(
         Page::Credentials => {
             super::super::credentials::settings(site_rules.0, site_rules.1, catalog, colors)
         }
+        Page::Browser => browser(editor, catalog, colors),
         Page::Notifications => notifications(editor, catalog, colors, compact),
         Page::Theme => theme(editor, catalog, colors),
         Page::Graphics => graphics(editor, catalog, colors, compact),
@@ -222,15 +225,16 @@ pub(super) fn navigation_button(
     selected: bool,
     catalog: &'static Catalog,
     colors: Colors,
+    tight: bool,
 ) -> Button<'static, Message> {
     button(
         text(page.label(catalog))
-            .size(20)
-            .line_height(Pixels(25.0))
+            .size(if tight { 17 } else { 20 })
+            .line_height(Pixels(if tight { 21.0 } else { 25.0 }))
             .wrapping(text::Wrapping::WordOrGlyph),
     )
     .width(Length::Fill)
-    .padding([2, 15])
+    .padding([if tight { 1 } else { 2 }, 15])
     .style(move |_, state| control_style(colors, state, selected))
     .on_press(Message::SettingsPage(page))
 }

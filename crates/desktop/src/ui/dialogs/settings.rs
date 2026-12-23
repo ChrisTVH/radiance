@@ -1,5 +1,6 @@
 //! Settings editor and responsive preferences pages.
 mod appearance;
+mod browser;
 mod categories;
 mod connection;
 mod controls;
@@ -14,6 +15,8 @@ mod scroll;
 #[cfg(test)]
 mod tests;
 
+pub use browser::ProfileAction;
+pub(crate) use browser::{PROFILE_EDITOR, ProfileFeedback};
 pub(super) use controls::focusable_button;
 pub use layout::OPTIONS_SCROLL;
 pub(crate) use layout::view;

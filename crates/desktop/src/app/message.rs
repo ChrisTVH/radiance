@@ -111,6 +111,11 @@ pub enum Message {
     Preferences,
     SettingsPage(SettingsPage),
     SettingsLanguage(Option<Language>),
+    BrowserProfileDeleted(
+        u64,
+        Box<Result<radiance_browser::ProfileCatalog, Option<radiance_browser::ProfileCatalog>>>,
+    ),
+    SettingsBrowserProfile(crate::ui::dialogs::settings::ProfileAction),
     SettingsClockFormat(super::schedule_time::ClockFormat),
     SettingsAutostart(bool),
     SettingsAppearance(Appearance),
@@ -248,6 +253,8 @@ impl fmt::Debug for Message {
             Self::Preferences => "Preferences",
             Self::SettingsPage(_) => "SettingsPage",
             Self::SettingsLanguage(_) => "SettingsLanguage",
+            Self::BrowserProfileDeleted(..) => "BrowserProfileDeleted",
+            Self::SettingsBrowserProfile(_) => "SettingsBrowserProfile",
             Self::SettingsClockFormat(_) => "SettingsClockFormat",
             Self::SettingsAutostart(_) => "SettingsAutostart",
             Self::SettingsAppearance(_) => "SettingsAppearance",
@@ -382,6 +389,8 @@ impl App {
             | Message::SettingsClockFormat(..)
             | Message::SettingsAutostart(..)
             | Message::SettingsLanguage(..)
+            | Message::BrowserProfileDeleted(..)
+            | Message::SettingsBrowserProfile(..)
             | Message::SettingsTextSize(..)
             | Message::SettingsHistoryColumn(..)
             | Message::SettingsToolbarAction(..)

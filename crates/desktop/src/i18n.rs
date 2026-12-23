@@ -24,6 +24,16 @@ impl ByteUnits {
     }
 }
 
+#[cfg(feature = "browser")]
+impl From<Language> for radiance_browser::FilterLanguage {
+    fn from(language: Language) -> Self {
+        match language {
+            Language::English => Self::English,
+            Language::Spanish => Self::Spanish,
+        }
+    }
+}
+
 impl Language {
     pub fn system() -> Self {
         radiance_platform::locale::system_locale()
@@ -222,6 +232,30 @@ pub struct Catalog {
     pub tray_minimize_enabled: &'static str,
     pub tray_fallback: &'static str,
     pub settings_general: &'static str,
+    pub settings_browser: &'static str,
+    pub browser_profiles: &'static str,
+    pub browser_profiles_hint: &'static str,
+    pub browser_default_profile: &'static str,
+    pub browser_no_profile: &'static str,
+    pub browser_add_profile: &'static str,
+    pub browser_edit_profile: &'static str,
+    pub browser_delete_profile: &'static str,
+    pub browser_delete_hint: &'static str,
+    pub browser_profile_name: &'static str,
+    pub browser_profile_mode: &'static str,
+    pub browser_ephemeral: &'static str,
+    pub browser_persistent: &'static str,
+    pub browser_ephemeral_hint: &'static str,
+    pub browser_persistent_hint: &'static str,
+    pub browser_profile_color: &'static str,
+    pub browser_profile_colors: [&'static str; 6],
+    pub browser_save_profile: &'static str,
+    pub browser_invalid_profile: &'static str,
+    pub browser_profile_changed: &'static str,
+    pub browser_profile_removed_draft: &'static str,
+    pub browser_profile_deleting: &'static str,
+    pub browser_profile_error: &'static str,
+    pub browser_profiles_unavailable: &'static str,
     pub text_size: &'static str,
     pub text_size_hint: &'static str,
     pub text_size_default: &'static str,

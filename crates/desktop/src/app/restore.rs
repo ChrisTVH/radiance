@@ -219,6 +219,15 @@ impl App {
             picker: None,
             chosen_folders: Vec::new(),
             preferences,
+            browser_deletion: Default::default(),
+            browser_profiles: profile.as_ref().map_or_else(
+                || (engine != Engine::Real).then(radiance_browser::ProfileCatalog::default),
+                |profile| {
+                    radiance_browser::ProfileStore::new(profile.directory())
+                        .load()
+                        .ok()
+                },
+            ),
             proxy_credentials: proxy::ProxySession::default(),
             connection,
             notifications: notifications::State::default(),

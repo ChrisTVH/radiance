@@ -34,6 +34,7 @@ pub struct Editor {
     pub page: Page,
     pub write_error: bool,
     pub(crate) autostart: Autostart,
+    pub(crate) browser_profiles: super::browser::BrowserEditor,
     pub(super) categories_valid: bool,
     pub(super) user_agent_valid: bool,
     pub(super) connection_draft: [String; 3],
@@ -64,6 +65,7 @@ impl Editor {
             page: Page::General,
             write_error: false,
             autostart: Autostart::Unavailable,
+            browser_profiles: Default::default(),
             categories_valid,
             user_agent_valid,
             connection_draft,
@@ -213,6 +215,7 @@ pub enum Page {
     Downloads,
     Connection,
     Credentials,
+    Browser,
     Notifications,
     Theme,
     Graphics,
@@ -220,11 +223,12 @@ pub enum Page {
 }
 
 impl Page {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::General,
         Self::Downloads,
         Self::Connection,
         Self::Credentials,
+        Self::Browser,
         Self::Notifications,
         Self::Theme,
         Self::Graphics,
@@ -240,6 +244,7 @@ impl Page {
                 "Credenciales"
             }
             Self::Credentials => "Credentials",
+            Self::Browser => catalog.settings_browser,
             Self::Notifications => catalog.settings_notifications,
             Self::Theme => catalog.theme,
             Self::Graphics => catalog.settings_graphics,

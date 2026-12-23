@@ -2175,3 +2175,150 @@ fn queued_network_failure_before_first_byte_notifies_only_once_without_history()
         [crate::runtime::notifications::NotificationKind::NetworkFailed]
     );
 }
+
+#[test]
+fn browser_profiles_are_editable_and_deletion_requires_confirmation() {
+    use crate::ui::dialogs::settings::ProfileAction;
+    use radiance_browser::{ProfileColor, ProfileMode, ProfileStore};
+    use radiance_platform::browser_storage::ProfileStorage;
+
+    let root = std::env::temp_dir().join(format!(
+        "radiance-browser-settings-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+    let action = Message::SettingsBrowserProfile;
+    let _ = app.update(Message::Preferences);
+    // Profile actions outside their settings page have no effect.
+    let _ = app.update(action(ProfileAction::New));
+    assert!(
+        app.settings
+            .as_ref()
+            .unwrap()
+            .browser_profiles
+            .draft
+            .is_none()
+    );
+
+    let _ = app.update(Message::SettingsPage(SettingsPage::Browser));
+    let _ = app.update(action(ProfileAction::New));
+    let _ = app.update(action(ProfileAction::Name("Games".into())));
+    let _ = app.update(action(ProfileAction::Mode(ProfileMode::Persistent)));
+    let _ = app.update(action(ProfileAction::Color(ProfileColor::Purple)));
+    let _ = app.update(action(ProfileAction::Save));
+    let first = app.browser_profiles.as_ref().unwrap().profiles()[0].id();
+
+    let _ = app.update(action(ProfileAction::New));
+    let _ = app.update(action(ProfileAction::Name("Research".into())));
+    let _ = app.update(action(ProfileAction::Save));
+    let second = app.browser_profiles.as_ref().unwrap().profiles()[1].id();
+
+    let _ = app.update(action(ProfileAction::Default(Some(first))));
+    let _ = app.update(action(ProfileAction::Edit(first)));
+    let _ = app.update(action(ProfileAction::Name("Games and downloads".into())));
+    let _ = app.update(action(ProfileAction::Save));
+    let saved = ProfileStore::new(profile.directory()).load().unwrap();
+    assert_eq!(saved.default_id(), Some(first));
+    assert_eq!(saved.get(first).unwrap().name(), "Games and downloads");
+    assert_eq!(saved.get(first).unwrap().mode(), ProfileMode::Persistent);
+    assert_eq!(saved.get(first).unwrap().color(), ProfileColor::Purple);
+    assert_eq!(saved.get(second).unwrap().mode(), ProfileMode::Ephemeral);
+
+    // A concurrent change must not leave the editor permanently stale or discard a draft.
+    let store = ProfileStore::new(profile.directory());
+    let _ = app.update(action(ProfileAction::Edit(first)));
+    let _ = app.update(action(ProfileAction::Name("Games revised".into())));
+    let mut external = saved.clone();
+    let mut changed = saved.get(first).unwrap().draft();
+    changed.color = ProfileColor::Green;
+    external.upsert(Some(first), changed).unwrap();
+    store.replace(&saved, &external).unwrap();
+    let _ = app.update(action(ProfileAction::Save));
+    let editor = &app.settings.as_ref().unwrap().browser_profiles;
+    assert_eq!(
+        editor.feedback,
+        Some(crate::ui::dialogs::settings::ProfileFeedback::Changed)
+    );
+    let (_, draft) = editor.draft.as_ref().unwrap();
+    assert_eq!(draft.name, "Games revised");
+    assert_eq!(draft.color, ProfileColor::Green);
+    assert_eq!(store.load().unwrap(), external);
+    let _ = app.update(action(ProfileAction::Save));
+    assert_eq!(
+        store.load().unwrap().get(first).unwrap().name(),
+        "Games revised"
+    );
+
+    let lease = ProfileStorage::new(profile.directory(), first)
+        .open()
+        .unwrap();
+    let data = lease.data.clone();
+    std::fs::write(data.join("test"), b"synthetic profile data").unwrap();
+    let _ = app.update(action(ProfileAction::Delete(first)));
+    assert!(data.exists());
+    assert!(app.browser_profiles.as_ref().unwrap().get(first).is_some());
+    let _ = app.update(action(ProfileAction::CancelDelete));
+    let _ = app.update(action(ProfileAction::ConfirmDelete(first)));
+    assert!(data.exists());
+    let _ = app.update(action(ProfileAction::Delete(first)));
+    let job = app
+        .update_browser_profiles(ProfileAction::ConfirmDelete(first))
+        .expect("confirmed deletion");
+    assert!(app.settings.as_ref().unwrap().browser_profiles.busy);
+    assert!(
+        app.update_browser_profiles(ProfileAction::ConfirmDelete(first))
+            .is_none()
+    );
+    let _ = app.update(job.execute());
+    let editor = &app.settings.as_ref().unwrap().browser_profiles;
+    assert!(!editor.busy);
+    assert!(editor.feedback.is_some());
+    assert_eq!(editor.pending_delete, Some(first));
+    assert!(data.exists());
+    drop(lease);
+
+    // A renamed profile invalidates any confirmation that described its old identity.
+    let old = store.load().unwrap();
+    let mut changed = old.clone();
+    let mut replacement = old.get(first).unwrap().draft();
+    replacement.name = "Other name".into();
+    changed.upsert(Some(first), replacement).unwrap();
+    store.replace(&old, &changed).unwrap();
+    let job = app
+        .update_browser_profiles(ProfileAction::ConfirmDelete(first))
+        .expect("previous confirmation");
+    let _ = app.update(job.execute());
+    assert_eq!(
+        app.settings
+            .as_ref()
+            .unwrap()
+            .browser_profiles
+            .pending_delete,
+        None
+    );
+    assert!(
+        app.update_browser_profiles(ProfileAction::ConfirmDelete(first))
+            .is_none()
+    );
+    assert!(data.exists());
+    let _ = app.update(action(ProfileAction::Delete(first)));
+    let job = app
+        .update_browser_profiles(ProfileAction::ConfirmDelete(first))
+        .expect("new confirmation");
+    let _ = app.update(job.execute());
+    assert!(!data.exists());
+    let saved = ProfileStore::new(profile.directory()).load().unwrap();
+    assert!(saved.get(first).is_none());
+    assert!(saved.get(second).is_some());
+    assert_eq!(saved.default_id(), None);
+
+    let _ = app.update(Message::CloseAdd);
+    let reloaded = App::with_profile(Engine::Real, Some(profile));
+    assert_eq!(reloaded.browser_profiles.as_ref(), Some(&saved));
+    std::fs::remove_dir_all(root).unwrap();
+}
