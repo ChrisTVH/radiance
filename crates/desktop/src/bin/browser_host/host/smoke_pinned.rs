@@ -205,6 +205,9 @@ fn pinned_tabs_hibernate_restore_and_open_blank() {
         });
         assert_eq!(active_web(&host).as_ref(), Some(&web));
         assert_eq!(web.uri(), original);
+        // A background popup can already have a WebView without allocating
+        // a hidden home card.
+        assert_eq!(named(&host, "radiance-browser-home-card").len(), 1);
         assert!(
             tabs()
                 .last()
@@ -488,6 +491,7 @@ fn pinned_tabs_hibernate_restore_and_open_blank() {
             && named(&host, "radiance-browser-webview").is_empty()
     });
     assert!(tabs()[0].has_css_class("profile-accent-purple"));
+    assert_eq!(named(&host, "radiance-browser-home-card").len(), 1);
     assert_eq!(PinnedStore::new(&root).load().unwrap(), records);
     wait_for("compact restored layout", || {
         host.panel.widget().width() == 520
@@ -622,8 +626,10 @@ fn pinned_tabs_hibernate_restore_and_open_blank() {
     // A committed document can be pinned while slow subresources are
     // still loading. Keep its live view intact; only hibernation stops it.
     let busy_url = format!("{}pin-busy", fixture.url);
-    let entry = named(&host, "radiance-browser-new-tab-address")[3]
-        .clone()
+    let entry = named(&host, "radiance-browser-new-tab-address")
+        .into_iter()
+        .find(WidgetExt::is_mapped)
+        .unwrap()
         .downcast::<gtk::Entry>()
         .unwrap();
     entry.set_text(&busy_url);
@@ -697,5 +703,94 @@ fn pinned_tabs_hibernate_restore_and_open_blank() {
     );
 
     drop(web);
+
+    // A full persisted strip must still start with a single real home card
+    // and no WebView. Use profile-less records for the added fixtures;
+    // this exercises the same encrypted pin record without mounting vaults.
+    config.enabled = false;
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    wait_for("browser closed before full pin strip", || tabs().is_empty());
+    let count = pins.load().unwrap().len();
+    for index in count..64 {
+        pins.insert(PinnedPage {
+            profile: None,
+            mode: ProfileMode::Ephemeral,
+            url: format!("{}lazy-home-{index}", fixture.url),
+            title: format!("Dormant fixture {index}"),
+            icon: None,
+        })
+        .unwrap();
+    }
+    let full_records = pins.load().unwrap();
+    config.enabled = true;
+    config.text_scale = 2.;
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    wait_for("64 dormant pins and active blank", || {
+        tabs().len() == 65
+            && tabs()[64].has_css_class("active-tab")
+            && tabs()[..64]
+                .iter()
+                .all(|tab| tab.has_css_class("hibernated-tab"))
+    });
+    assert_eq!(named(&host, "radiance-browser-home-card").len(), 1);
+    assert!(named(&host, "radiance-browser-webview").is_empty());
+
+    let active_entry = || {
+        named(&host, "radiance-browser-new-tab-address")
+            .into_iter()
+            .find(WidgetExt::is_mapped)
+            .and_then(|widget| widget.downcast::<gtk::Entry>().ok())
+            .unwrap()
+    };
+    let select_tab = |index: usize| {
+        named(&host, "radiance-browser-select-tab")[index]
+            .clone()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+    };
+    let blank_entry = active_entry();
+    blank_entry.set_text("draft preserved across tabs");
+    blank_entry.select_region(6, 15);
+
+    // Catalog failure prohibits wake/navigation even when a dormant card
+    // materializes. The saved URL belongs only to the selected pin.
+    config.catalog_available = false;
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    select_tab(0);
+    wait_for("stale dormant pin home materialized", || {
+        tabs()[0].has_css_class("active-tab")
+            && named(&host, "radiance-browser-home-card").len() == 2
+            && active_web(&host).is_none()
+    });
+    let dormant_entry = active_entry();
+    assert_eq!(dormant_entry.text().as_str(), full_records[0].page.url);
+    dormant_entry.emit_activate();
+    assert!(named(&host, "radiance-browser-webview").is_empty());
+    select_tab(64);
+    assert_eq!(active_entry(), blank_entry);
+    assert_eq!(blank_entry.text().as_str(), "draft preserved across tabs");
+
+    // New blank tabs and a change of locale/scale do not merge drafts or
+    // allocate all dormant homes. No profile is implicitly awakened.
+    config.catalog_available = true;
+    config.language = Language::English;
+    config.text_scale = 1.;
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    button(&host, "radiance-browser-add-tab").emit_clicked();
+    let next_entry = active_entry();
+    assert!(next_entry.text().is_empty());
+    next_entry.set_text("another draft");
+    select_tab(64);
+    assert_eq!(
+        active_entry().text().as_str(),
+        "draft preserved across tabs"
+    );
+    select_tab(65);
+    assert_eq!(active_entry().text().as_str(), "another draft");
+    assert_eq!(named(&host, "radiance-browser-home-card").len(), 3);
+    assert!(named(&host, "radiance-browser-webview").is_empty());
+    assert_eq!(pins.load().unwrap(), full_records);
+
     retire_encrypted_host(&host, &root);
 }

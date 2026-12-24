@@ -269,8 +269,7 @@ impl Inner {
         if let Some(browser) = tab.browser.take() {
             tab.page.remove(browser.widget());
         }
-        tab.home.set_visible(true);
-        tab.search.set_text(&pin.page.url);
+        tab.set_home_draft(&pin.page.url);
         tab.hibernated.set(true);
         // Explicit hibernation releases the native session when no other
         // loaded page needs it, even if the profile has a blank tab.
@@ -319,7 +318,7 @@ impl Inner {
                 false,
             );
             tab.title.set_text(&labels::safe_label(&pin.page.title));
-            tab.search.set_text(&pin.page.url);
+            tab.set_home_draft(&pin.page.url);
             tab.icon.restore(pin.page.icon.as_deref());
             tab.pin.replace(Some(pin));
             tab.hibernated.set(true);

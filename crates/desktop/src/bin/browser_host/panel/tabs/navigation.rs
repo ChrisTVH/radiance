@@ -417,15 +417,25 @@ impl Inner {
             )
             .map(|view| view.upcast::<gtk::Widget>())
         });
-        let transfer_focus = self.active.get() == Some(id)
-            && tab
-                .page
-                .root()
-                .and_then(|root| root.focus())
-                .is_some_and(|focus| focus.is_ancestor(&tab.home) || focus == tab.search);
-        // Remove the home layout before allocating the native page. A
-        // newly mapped WebView must not compete with a full-height sibling.
-        tab.home.set_visible(false);
+        let existing = tab
+            .home
+            .borrow()
+            .as_ref()
+            .map(|home| (home.widget.clone(), home.search.clone()));
+        let transfer_focus = if let Some((home, search)) = existing {
+            let transfer = self.active.get() == Some(id)
+                && tab
+                    .page
+                    .root()
+                    .and_then(|root| root.focus())
+                    .is_some_and(|focus| focus.is_ancestor(&home) || focus == search);
+            // Hide the already materialized home before allocating WebKit.
+            // Do not destroy a widget during its GTK signal/focus callbacks.
+            home.set_visible(false);
+            transfer
+        } else {
+            false
+        };
         tab.page.append(view);
         tab.page.queue_allocate();
         if transfer_focus {

@@ -233,7 +233,7 @@ impl BrowserPanel {
         let panel = &self.0;
         if width > 0 && panel.search_width.replace(width) != width {
             for tab in panel.tabs.borrow().iter() {
-                tab.home_layout.set_preferred_width(width);
+                tab.set_home_width(width);
             }
         }
         for (class, enabled) in [
@@ -328,7 +328,7 @@ impl BrowserPanel {
             .round() as i32;
             panel.search_width.set(preferred);
             for tab in panel.tabs.borrow().iter() {
-                tab.home_layout.set_preferred_width(preferred);
+                tab.set_home_width(preferred);
                 tab.scale_home(config.text_scale_millis);
             }
             panel.ui.scale(config.text_scale_millis);

@@ -15,7 +15,6 @@ use super::{
     chrome::{hint, icon, profile_accent_class},
     downloads,
     home::Home,
-    home_layout::HomeLayout,
     icons::SearchPaintable,
 };
 use radiance_browser::{
@@ -47,10 +46,10 @@ pub(super) struct Tab {
     id: u64,
     identity: Identity,
     page: gtk::Box,
-    home: gtk::Box,
-    home_view: Home,
-    pub(super) home_layout: HomeLayout,
-    search: gtk::Entry,
+    // Dormant pins and background pages do not allocate a home widget.
+    // Keep the draft with the tab, independently of its presentation.
+    home: RefCell<Option<Home>>,
+    home_draft: RefCell<String>,
     segment: gtk::Box,
     strip: gtk::Box,
     separator: gtk::DrawingArea,
@@ -79,24 +78,52 @@ impl Tab {
         self.strip.add_css_class(profile_accent_class(color));
     }
 
+    fn home_search(&self) -> Option<gtk::Entry> {
+        self.home.borrow().as_ref().map(|home| home.search.clone())
+    }
+
+    fn set_home_draft(&self, draft: &str) {
+        self.home_draft.replace(draft.to_owned());
+        // The changed signal may run synchronously; no model borrow survives
+        // the GTK call.
+        if let Some(search) = self.home_search() {
+            search.set_text(draft);
+        }
+    }
+
+    pub(super) fn set_home_width(&self, width: i32) {
+        if let Some(home) = self.home.borrow().as_ref() {
+            home.layout.set_preferred_width(width);
+        }
+    }
+
     pub(super) fn set_search_color(&self, color: [u8; 3]) {
-        let icon = SearchPaintable::new(color);
-        self.search
-            .set_icon_from_paintable(gtk::EntryIconPosition::Primary, Some(&icon));
+        if let Some(search) = self.home_search() {
+            let icon = SearchPaintable::new(color);
+            search.set_icon_from_paintable(gtk::EntryIconPosition::Primary, Some(&icon));
+        }
     }
 
     pub(super) fn scale_home(&self, scale: u16) {
-        self.home_view.scale(scale);
+        if let Some(home) = self.home.borrow().as_ref() {
+            home.scale(scale);
+        }
         self.icon.scale(scale, self.is_pinned());
     }
 
+    fn label_home(&self, lang: &Language, ready: bool) {
+        if let Some(home) = self.home.borrow().as_ref() {
+            home.labels(lang, ready);
+            let prompt = lang.catalog().browser_ui_address_prompt.as_ref();
+            home.search.set_placeholder_text(Some(prompt));
+            hint(&home.search, prompt);
+        }
+    }
+
     pub fn labels(&self, lang: &Language, ready: bool) {
-        self.home_view.labels(lang, ready);
+        self.label_home(lang, ready);
         let new = lang.catalog().browser_ui_new_tab.as_ref();
         hint(&self.close, lang.catalog().browser_ui_close_tab.as_ref());
-        let prompt = lang.catalog().browser_ui_address_prompt.as_ref();
-        self.search.set_placeholder_text(Some(prompt));
-        hint(&self.search, prompt);
         if let Some(browser) = self.browser.borrow().as_ref() {
             // Recompute only the display title; neither navigation nor the
             // underlying WebView is altered when a locale is reloaded.
@@ -238,11 +265,6 @@ impl Inner {
         // Clip old WebKit buffers during allocation changes to preserve the
         // shared browser gutters while the replacement frame arrives.
         page.set_overflow(gtk::Overflow::Hidden);
-        let home_view = Home::new(self.search_width.get());
-        let home = home_view.widget.clone();
-        let home_layout = home_view.layout.clone();
-        let search = home_view.search.clone();
-        page.append(&home);
         let strip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         strip.add_css_class("browser-tab");
         strip.set_widget_name("radiance-browser-tab");
@@ -279,10 +301,8 @@ impl Inner {
             id,
             identity,
             page,
-            home,
-            home_view,
-            home_layout,
-            search,
+            home: Default::default(),
+            home_draft: Default::default(),
             segment,
             strip,
             separator,
@@ -329,12 +349,6 @@ impl Inner {
                 p.close(id, true);
             }
         });
-        let weak = Rc::downgrade(self);
-        tab.search.connect_activate(move |e| {
-            if let Some(p) = weak.upgrade() {
-                p.navigate(id, e.text().as_str());
-            }
-        });
         self.ui.tabs.append(&tab.segment);
         self.ui.content.add_named(&tab.page, Some(&id.to_string()));
         self.tabs.borrow_mut().push(Rc::clone(&tab));
@@ -342,6 +356,45 @@ impl Inner {
             self.select(id);
         }
         tab
+    }
+
+    /// Materialize at most once for a tab, immediately before its blank view
+    /// is needed. A previously materialized entry remains owned by that tab
+    /// (including cursor/selection, IME state and pending signal callbacks).
+    fn ensure_home(self: &Rc<Self>, tab: &Rc<Tab>) -> Option<gtk::Entry> {
+        let existing = tab
+            .home
+            .borrow()
+            .as_ref()
+            .map(|home| (home.widget.clone(), home.search.clone()));
+        if let Some((widget, search)) = existing {
+            widget.set_visible(true);
+            return Some(search);
+        }
+        let config = self.current()?;
+        let home = Home::new(self.search_width.get());
+        let search = home.search.clone();
+        search.set_text(&tab.home_draft.borrow());
+        let weak_tab = Rc::downgrade(tab);
+        search.connect_changed(move |entry| {
+            if let Some(tab) = weak_tab.upgrade() {
+                tab.home_draft.replace(entry.text().to_string());
+            }
+        });
+        let id = tab.id;
+        let weak = Rc::downgrade(self);
+        search.connect_activate(move |entry| {
+            if let Some(panel) = weak.upgrade() {
+                panel.navigate(id, entry.text().as_str());
+            }
+        });
+        let widget = home.widget.clone();
+        tab.home.replace(Some(home));
+        tab.set_search_color(config.colors.muted);
+        tab.scale_home(config.text_scale_millis);
+        tab.label_home(&config.language, self.ready.borrow().is_some());
+        tab.page.append(&widget);
+        Some(search)
     }
 
     fn select(self: &Rc<Self>, id: u64) {
@@ -358,6 +411,11 @@ impl Inner {
         }
         tab.last_activity.set(now);
         self.active.set(Some(id));
+        if tab.browser.borrow().is_none() && tab.suspended.borrow().is_none() {
+            // A dormant pin may be selected even while the profile catalog
+            // is unavailable. Show its saved draft without starting a view.
+            let _ = self.ensure_home(&tab);
+        }
         self.ui.content.set_visible_child(&tab.page);
         for t in self.tabs.borrow().iter() {
             if t.id == id {
@@ -396,8 +454,10 @@ impl Inner {
             return;
         }
         self.update_view(&tab, true);
-        if tab.browser.borrow().is_none() {
-            tab.search.grab_focus();
+        if tab.browser.borrow().is_none()
+            && let Some(search) = tab.home_search()
+        {
+            search.grab_focus();
         }
     }
     pub(super) fn reconcile_profiles(self: &Rc<Self>, config: &super::PanelConfig) {

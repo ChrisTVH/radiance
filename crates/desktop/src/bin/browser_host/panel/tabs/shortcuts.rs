@@ -33,11 +33,16 @@ impl Inner {
             ShortcutAction::FocusAddress => {
                 if let Some(tab) = self.active.get().and_then(|id| self.tab(id)) {
                     let entry = if tab.browser.borrow().is_some() {
-                        &self.ui.address.entry
+                        Some(self.ui.address.entry.clone())
+                    } else if tab.suspended.borrow().is_none() {
+                        self.ensure_home(&tab)
                     } else {
-                        &tab.search
+                        // A failed restore has no visible address widget.
+                        None
                     };
-                    if entry.grab_focus() {
+                    if let Some(entry) = entry
+                        && entry.grab_focus()
+                    {
                         entry.select_region(0, -1);
                     }
                 }
