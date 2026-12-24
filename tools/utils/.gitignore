@@ -2,5 +2,6 @@
 !/arm64-testing.md
 
 !/fixtures/
+!/fixtures/browser-filter-cache.rs
 !/fixtures/browser-keyring.py
 !/fixtures/private-browser-bus.conf

@@ -4,6 +4,7 @@ mod ime;
 mod input;
 mod keymap;
 mod loading;
+mod selection;
 mod sliding;
 pub(crate) use sliding::{sliding_history, transition_divider};
 
@@ -95,6 +96,7 @@ struct State {
     ime: ime::Session,
     pointer: Option<[f32; 2]>,
     keys: Vec<u32>,
+    alt_graph_keys: Vec<u32>,
     buttons: Vec<u16>,
     finger: Option<iced::touch::Finger>,
 }

@@ -54,6 +54,10 @@ fn isolated(name: &str) -> bool {
     let socket = DisplaySocket::new().unwrap();
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     configure_test(&mut cmd, &socket);
+    if name == "accessibility::concealed_pane_hides_semantics_without_unmapping" {
+        // GTK's in-process test accessibility backend requires no AT-SPI bus.
+        cmd.env("GTK_A11Y", "test").env("G_DEBUG", "fatal-warnings");
+    }
     if matches!(
         name,
         "focus_and_frame_lifecycle_during_appearance_changes"
@@ -4162,3 +4166,16 @@ mod raw_download;
 
 #[path = "smoke_retirement.rs"]
 mod retirement;
+
+#[path = "smoke/fractional_scale.rs"]
+mod fractional_scale;
+
+#[path = "smoke/accessibility.rs"]
+mod accessibility;
+
+mod filter_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tools/utils/fixtures/browser-filter-cache.rs"
+    ));
+}

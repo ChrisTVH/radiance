@@ -20,51 +20,7 @@ pub(super) fn persistent_fixture() -> (PathBuf, ProfileStore, ProfileCatalog, u6
         .unwrap();
     assert!(profiles.set_default(Some(id)));
     store.replace(&before, &profiles).unwrap();
-    // A fresh local snapshot keeps the test independent of subscription servers.
-    let cache = root.join("browser-filters");
-    std::fs::create_dir(&cache).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let lists: Vec<_> = [
-        "EasyList",
-        "EasyPrivacy",
-        "EasyList Spanish",
-        "uBlock filters",
-        "uBlock filters – Badware risks",
-        "uBlock filters – Privacy",
-        "uBlock filters – Unbreak",
-        "uBlock filters – Quick fixes",
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, title)| {
-        let mut body = if i < 3 {
-            "[Adblock Plus 2.0]
-"
-            .to_owned()
-        } else {
-            String::new()
-        };
-        body += &format!(
-            "! Title: {title}
-"
-        );
-        for n in 0..110 {
-            body += &format!(
-                "||blocked-{i}-{n}.fixture.test^
-"
-            );
-        }
-        serde_json::json!({"body":body, "etag":null,"modified":null,"checked_at":now})
-    })
-    .collect();
-    std::fs::write(
-        cache.join("subscriptions-v1.json"),
-        serde_json::to_vec(&lists).unwrap(),
-    )
-    .unwrap();
+    filter_fixture::fresh_filter_cache(&root);
     (root, store, profiles, id)
 }
 

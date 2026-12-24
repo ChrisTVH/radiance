@@ -1,4 +1,4 @@
-use super::*;
+use super::{selection::ClipboardGesture, *};
 use iced::touch;
 
 fn send(shell: &mut Shell<'_, SurfaceEvent>, event: BrowserInput) {
@@ -57,6 +57,7 @@ impl State {
                     },
                 );
             }
+            self.alt_graph_keys.clear();
             for button in self.buttons.drain(..) {
                 send(
                     shell,
@@ -94,8 +95,15 @@ impl State {
                 self.key(left, true, shell);
             }
             if !active {
-                self.key(left, false, shell);
-                self.key(right, false, shell);
+                // Wayland/Winit exposes AltGraph as a key, not the ALT
+                // modifier bit (XKB Mod5 rather than Mod1). Keep its real
+                // physical press even when a layout assigns it to another
+                // modifier key, until release or loss of focus.
+                for code in [left, right] {
+                    if !self.alt_graph_keys.contains(&code) {
+                        self.key(code, false, shell);
+                    }
+                }
             }
         }
     }
@@ -139,13 +147,7 @@ impl State {
                 if let Some(p) = at {
                     self.pointer(Some(p), shell);
                     if *b == mouse::Button::Right {
-                        // The native context menu also offers Paste. Refresh the
-                        // private selection before the menu calculates its actions.
-                        let text = clipboard
-                            .read(clipboard::Kind::Standard)
-                            .filter(|s| s.len() <= 256 * 1024)
-                            .unwrap_or_default();
-                        send(shell, BrowserInput::Clipboard(text));
+                        ClipboardGesture::ContextMenu.prepare(clipboard, shell);
                     }
                     self.button(button_id(*b), true, shell);
                     shell.capture_event();
@@ -203,7 +205,7 @@ impl State {
                 },
             ) if self.focused && self.ime.selected() => shell.capture_event(),
             Event::Keyboard(keyboard::Event::KeyPressed {
-                key,
+                modified_key,
                 physical_key,
                 modifiers,
                 repeat,
@@ -214,33 +216,22 @@ impl State {
                 };
                 // The private keyboard seat owns repeat; do not replay both.
                 if !*repeat {
+                    if matches!(
+                        modified_key,
+                        keyboard::Key::Named(keyboard::key::Named::AltGraph)
+                    ) && !self.alt_graph_keys.contains(&code)
+                    {
+                        self.alt_graph_keys.push(code);
+                    }
                     if ![29, 97, 42, 54, 56, 100, 125, 126].contains(&code) {
                         self.modifiers(*modifiers, true, shell);
                     }
-                    let paste = matches!(key.as_ref(), keyboard::Key::Character("v"))
-                        && modifiers.command()
-                        && !modifiers.alt()
-                        || code == 110 && modifiers.shift();
-                    let context_menu = code == 127 || (code == 68 && modifiers.shift());
-                    if context_menu && !paste {
-                        let text = clipboard
-                            .read(clipboard::Kind::Standard)
-                            .filter(|s| s.len() <= 256 * 1024)
-                            .unwrap_or_default();
-                        send(shell, BrowserInput::Clipboard(text));
-                    }
-                    if paste {
-                        // Keep both sides of the private clipboard within the
-                        // same bound. Never paste a stale selection in place
-                        // of an oversized selection from the user's desktop.
-                        let text = clipboard
-                            .read(clipboard::Kind::Standard)
-                            .unwrap_or_default();
-                        if text.len() > 256 * 1024 {
-                            shell.capture_event();
-                            return;
-                        }
-                        send(shell, BrowserInput::Clipboard(text));
+                    if self.alt_graph_keys.is_empty()
+                        && let Some(gesture) = ClipboardGesture::from_key(modified_key, *modifiers)
+                        && !gesture.prepare(clipboard, shell)
+                    {
+                        shell.capture_event();
+                        return;
                     }
                     self.key(code, true, shell);
                 }
@@ -249,6 +240,7 @@ impl State {
             Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) if self.focused => {
                 if let Some(code) = keymap::evdev(*physical_key) {
                     self.key(code, false, shell);
+                    self.alt_graph_keys.retain(|key| *key != code);
                     shell.capture_event();
                 }
             }
@@ -307,6 +299,157 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn alt_graph_is_not_released_by_the_absent_alt_modifier_bit() {
+        let mut state = State::default();
+        let mut events = vec![];
+        let mut shell = Shell::new(&mut events);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(400., 300.));
+        state.set_focus(true, &mut shell);
+        let press = |key, modified_key, physical_key| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let graph = keyboard::Key::Named(keyboard::key::Named::AltGraph);
+        let physical_graph = keyboard::key::Physical::Code(keyboard::key::Code::AltRight);
+        let two = keyboard::key::Physical::Code(keyboard::key::Code::Digit2);
+        for event in [
+            press(graph.clone(), graph.clone(), physical_graph),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::empty(),
+            )),
+            press(
+                keyboard::Key::Character("2".into()),
+                keyboard::Key::Character("@".into()),
+                two,
+            ),
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key: keyboard::Key::Character("2".into()),
+                modified_key: keyboard::Key::Character("@".into()),
+                physical_key: two,
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+            }),
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key: graph.clone(),
+                modified_key: graph,
+                physical_key: physical_graph,
+                location: keyboard::Location::Right,
+                modifiers: keyboard::Modifiers::empty(),
+            }),
+        ] {
+            state.input(
+                &event,
+                bounds,
+                mouse::Cursor::Unavailable,
+                bounds,
+                1.,
+                &mut clipboard::Null,
+                &mut shell,
+            );
+        }
+        let keys: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event {
+                SurfaceEvent::Input(BrowserInput::Key { code, pressed }) => Some((code, pressed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, [(100, true), (3, true), (3, false), (100, false)]);
+        assert!(state.keys.is_empty());
+        assert!(state.alt_graph_keys.is_empty());
+    }
+
+    #[test]
+    fn logical_insert_refreshes_clipboard_even_on_the_numeric_keypad() {
+        struct TestClipboard;
+        impl Clipboard for TestClipboard {
+            fn read(&self, _: clipboard::Kind) -> Option<String> {
+                Some("clipboard marker".into())
+            }
+            fn write(&mut self, _: clipboard::Kind, _: String) {}
+        }
+        let mut state = State::default();
+        let mut messages = vec![];
+        let mut shell = Shell::new(&mut messages);
+        state.set_focus(true, &mut shell);
+        let bounds = Rectangle::with_size(Size::new(400., 300.));
+        let insert = keyboard::Key::Named(keyboard::key::Named::Insert);
+        state.input(
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: insert.clone(),
+                modified_key: insert,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Numpad0),
+                location: keyboard::Location::Numpad,
+                modifiers: keyboard::Modifiers::SHIFT,
+                text: None,
+                repeat: false,
+            }),
+            bounds,
+            mouse::Cursor::Unavailable,
+            bounds,
+            1.,
+            &mut TestClipboard,
+            &mut shell,
+        );
+        assert!(matches!(
+            &messages[messages.len() - 2..],
+            [
+                SurfaceEvent::Input(BrowserInput::Clipboard(text)),
+                SurfaceEvent::Input(BrowserInput::Key { code: 82, pressed: true })
+            ] if text == "clipboard marker"
+        ));
+    }
+
+    #[test]
+    fn shifted_keypad_digit_does_not_read_the_clipboard() {
+        struct NoRead;
+        impl Clipboard for NoRead {
+            fn read(&self, _: clipboard::Kind) -> Option<String> {
+                panic!("a keypad digit must not read the desktop clipboard");
+            }
+            fn write(&mut self, _: clipboard::Kind, _: String) {}
+        }
+        let mut state = State::default();
+        let mut events = vec![];
+        let mut shell = Shell::new(&mut events);
+        state.set_focus(true, &mut shell);
+        let bounds = Rectangle::with_size(Size::new(400., 300.));
+        state.input(
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                // Winit's key_without_modifiers is the first XKB level. The
+                // event's effective key can be a digit on this same key.
+                key: keyboard::Key::Named(keyboard::key::Named::Insert),
+                modified_key: keyboard::Key::Character("0".into()),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Numpad0),
+                location: keyboard::Location::Numpad,
+                modifiers: keyboard::Modifiers::SHIFT,
+                text: Some("0".into()),
+                repeat: false,
+            }),
+            bounds,
+            mouse::Cursor::Unavailable,
+            bounds,
+            1.,
+            &mut NoRead,
+            &mut shell,
+        );
+        assert!(matches!(
+            events.last(),
+            Some(SurfaceEvent::Input(BrowserInput::Key {
+                code: 82,
+                pressed: true,
+            }))
+        ));
+    }
+
     #[test]
     fn context_menu_receives_current_clipboard_before_the_click() {
         struct TestClipboard;

@@ -151,6 +151,18 @@ impl Host {
         } else if self.retired.get() && self.window.is_visible() {
             self.window.set_visible(false);
         }
+        // Concealment stops painting and input but deliberately keeps GTK
+        // mapped. Hide the panel's semantic subtree as well, so assistive
+        // clients cannot discover controls behind a desktop dialog.
+        if shown {
+            self.panel
+                .widget()
+                .reset_state(gtk::AccessibleState::Hidden);
+        } else {
+            self.panel
+                .widget()
+                .update_state(&[gtk::accessible::State::Hidden(true)]);
+        }
         // The private toplevel is not a desktop window. Retain its Wayland
         // surface across temporary concealment, pausing compositor frames and
         // keeping the allocated children mapped during floating dialogs. Unmapping it here can leave

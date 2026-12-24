@@ -160,8 +160,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Probe {
             && state.seats < 8
         {
             state.seats += 1;
-            // Only seat capabilities and the XKB keymap event are needed.
-            registry.bind::<wl_seat::WlSeat, _, _>(name, 1, qh, name);
+            // Keyboard version 7 permits a sealed keymap descriptor instead
+            // of requiring a writable temporary file in the compositor.
+            // Read-only pread works for both versions; no surface is created.
+            registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, name);
         }
     }
 }
