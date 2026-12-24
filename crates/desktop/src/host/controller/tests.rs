@@ -1027,19 +1027,181 @@ fn repeated_focus_probes_coalesce_and_cannot_install_a_retired_layout() {
     state.connection = Some(connection);
     state.phase = Phase::Native;
     let _first = state.refresh_keymap();
-    let old = state.gen_id;
+    let old = state.keymap_probe.active.unwrap();
     state.gen_id += 1;
     for _ in 0..20 {
-        assert!(iced_runtime::task::into_stream(state.refresh_keymap()).is_none());
+        let _ = state.refresh_keymap();
+        assert_eq!(state.keymap_probe.active, Some(old));
     }
     let _next = state.complete_keymap(old, Some("old".into()));
     let connection = state.connection.as_ref().unwrap();
     assert!(connection.take_test_commands().is_empty());
-    let _ = state.complete_keymap(state.gen_id, Some("current".into()));
+    let request = state.keymap_probe.active.unwrap();
+    assert_ne!(request.token, old.token);
+    let _ = state.complete_keymap(request, Some("current".into()));
     assert!(matches!(
         state.connection.as_ref().unwrap().take_test_commands().as_slice(),
-        [HostCommand::Input(BrowserInput::Keymap(map))] if map == "current"
+        [HostCommand::Input(BrowserInput::InstallKeymap { token, map })]
+            if *token == request.token && map == "current"
     ));
+    // A stale ACK is not authority to complete the current request.
+    let _ = state.native(HostEvent::KeymapReady {
+        token: old.token,
+        success: true,
+    });
+    assert_eq!(state.keymap_probe.wanted, Some(request));
+    let _ = state.native(HostEvent::KeymapReady {
+        token: request.token,
+        success: true,
+    });
+    assert!(state.keymap_probe.wanted.is_none());
+}
+
+#[test]
+fn first_click_and_key_wait_for_install_ack_and_blur_cancels_pending_input() {
+    use iced::{
+        Font, Pixels, Renderer,
+        advanced::{image::Renderer as _, renderer::Headless},
+        futures::FutureExt,
+        widget::image::Handle,
+    };
+    let mut state = open_demo();
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.phase = Phase::Native;
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .unwrap();
+    state.presentation.install_test_frame(
+        renderer
+            .load_image(&Handle::from_rgba(1, 1, vec![42; 4]))
+            .unwrap(),
+    );
+    let first = [
+        BrowserInput::Focus(true),
+        BrowserInput::Pointer(Some([10., 10.])),
+        BrowserInput::Button {
+            button: 1,
+            pressed: true,
+        },
+        BrowserInput::Button {
+            button: 1,
+            pressed: false,
+        },
+        BrowserInput::Key {
+            code: 39,
+            pressed: true,
+        },
+        BrowserInput::Key {
+            code: 39,
+            pressed: false,
+        },
+        BrowserInput::Ime {
+            generation: 3,
+            input: radiance_desktop::browser_bridge::ImeInput::Commit("ñ".into()),
+        },
+    ];
+    for event in first.clone() {
+        let _ = state.surface(SurfaceEvent::Input(event));
+    }
+    assert!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .is_empty()
+    );
+    let request = state.keymap_probe.active.unwrap();
+    let _ = state.complete_keymap(request, Some("map".into()));
+    assert!(
+        matches!(state.connection.as_ref().unwrap().take_test_commands().as_slice(),
+        [HostCommand::Input(BrowserInput::InstallKeymap { token, .. })] if *token == request.token)
+    );
+    let _ = state.native(HostEvent::KeymapReady {
+        token: request.token + 1,
+        success: true,
+    });
+    assert!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .is_empty()
+    );
+    let _ = state.native(HostEvent::KeymapReady {
+        token: request.token,
+        success: true,
+    });
+    let delivered: Vec<_> = state
+        .connection
+        .as_ref()
+        .unwrap()
+        .take_test_commands()
+        .into_iter()
+        .map(|cmd| match cmd {
+            HostCommand::Input(input) => input,
+            _ => panic!("unexpected command"),
+        })
+        .collect();
+    assert_eq!(delivered, first);
+
+    let _ = state.surface(SurfaceEvent::Input(BrowserInput::Focus(false)));
+    let _ = state.surface(SurfaceEvent::Input(BrowserInput::Focus(true)));
+    let request = state.keymap_probe.active.unwrap();
+    let _ = state.surface(SurfaceEvent::Input(BrowserInput::Key {
+        code: 39,
+        pressed: true,
+    }));
+    let _ = state.complete_keymap(request, Some("map".into()));
+    let _ = state.surface(SurfaceEvent::Input(BrowserInput::Focus(false)));
+    let _ = state.connection.as_ref().unwrap().take_test_commands();
+    let _ = state.native(HostEvent::KeymapReady {
+        token: request.token,
+        success: true,
+    });
+    assert!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .is_empty()
+    );
+
+    let _ = state.surface(SurfaceEvent::Input(BrowserInput::Focus(true)));
+    let request = state.keymap_probe.active.unwrap();
+    let _ = state.complete_keymap(request, Some("map".into()));
+    let _ = state.connection.as_ref().unwrap().take_test_commands();
+    let _ = state.keymap_deadline(request);
+    assert!(state.keymap_probe.failed);
+    assert!(!state.browser_focused);
+    assert!(matches!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .as_slice(),
+        [HostCommand::Input(BrowserInput::Focus(false))]
+    ));
+    let _ = state.native(HostEvent::KeymapReady {
+        token: request.token,
+        success: true,
+    });
+    assert!(state.keymap_probe.failed);
+    assert!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1102,6 +1264,84 @@ fn resized_pane_keeps_old_pixels_but_rejects_input_until_the_new_frame_arrives()
             ..
         })]
     ));
+}
+
+#[test]
+fn expanded_keymap_failure_has_retry_and_escape_without_retiring_the_host() {
+    use iced::{
+        Event, Font, Pixels, Point, Rectangle, Renderer, Size,
+        advanced::{Layout, Shell, clipboard, layout, mouse, renderer::Headless, widget::Tree},
+        futures::FutureExt,
+    };
+    use radiance_desktop::i18n::Language;
+
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("headless renderer");
+    let mut state = open_demo();
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.phase = Phase::Native;
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Expanded;
+    state.keymap_probe.failed = true;
+    state.last_config = Some(state.config());
+    let logical = Size::new(550., 360.);
+    let viewport = Rectangle::with_size(logical);
+    let mut hide = None;
+    for language in [Language::English, Language::Spanish] {
+        state.app.language = language;
+        let mut element = keymap_failure_view(&state);
+        let mut tree = Tree::new(element.as_widget());
+        let widget = element.as_widget_mut();
+        let node = widget.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, logical),
+        );
+        let root = Layout::new(&node);
+        let content = root.child(0);
+        assert_eq!(content.children().count(), 3);
+        for (index, control) in content.children().skip(1).enumerate() {
+            let bounds = control.bounds();
+            assert!(bounds.width >= 24. && bounds.height >= 24.);
+            assert!(viewport.intersection(&bounds).is_some_and(|visible| {
+                visible.width >= bounds.width - 0.1 && visible.height >= bounds.height - 0.1
+            }));
+            let point = Point::new(bounds.center_x(), bounds.center_y());
+            let mut messages = Vec::new();
+            for event in [
+                Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ] {
+                widget.update(
+                    &mut tree,
+                    &event,
+                    root,
+                    mouse::Cursor::Available(point),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+            }
+            if index == 0 {
+                assert!(messages.iter().any(|msg| matches!(msg, Msg::RetryKeymap)));
+            } else {
+                hide = messages
+                    .into_iter()
+                    .find(|msg| matches!(msg, Msg::App(Message::HideBrowser)));
+                assert!(hide.is_some());
+            }
+        }
+    }
+    let _ = state.update_event(hide.expect("hide button dispatched"));
+    assert_eq!(state.app.browser_panel, BrowserPanelMode::Hidden);
+    assert!(state.connection.is_some());
+    assert_eq!(state.phase, Phase::Native);
+    assert!(!state.keymap_probe.failed);
 }
 
 #[test]
@@ -1597,12 +1837,12 @@ fn settings_preserves_the_native_pane_and_commits_only_the_restored_geometry() {
         let commands = state.connection.as_ref().unwrap().take_test_commands();
         if resized {
             assert!(matches!(commands.as_slice(),
-                [HostCommand::Viewport { size, scale, history_search }, HostCommand::FrameGeneration(_), HostCommand::Configure(c), HostCommand::FrameGeneration(generation)] if *generation == state.frame_generation && *size == final_size && *scale == final_scale && *history_search == final_search && c.visible && !c.blocked
+                [HostCommand::Viewport { size, scale, history_search }, HostCommand::FrameGeneration(_), HostCommand::Configure(c), HostCommand::FramePaintGeneration(generation)] if *generation == state.frame_generation && *size == final_size && *scale == final_scale && *history_search == final_search && c.visible && !c.blocked
             ));
             assert!(!state.presentation.matches_viewport());
         } else {
             assert!(
-                matches!(commands.as_slice(), [HostCommand::Configure(c), HostCommand::FrameGeneration(generation)] if c.visible && !c.blocked && *generation == state.frame_generation)
+                matches!(commands.as_slice(), [HostCommand::Configure(c), HostCommand::FramePaintGeneration(generation)] if c.visible && !c.blocked && *generation == state.frame_generation)
             );
             assert!(!state.presentation.matches_viewport());
         }

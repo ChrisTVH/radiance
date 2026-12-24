@@ -2,10 +2,11 @@
 #[cfg(feature = "offscreen-gpu")]
 mod gpu;
 mod ime;
+mod paint_barrier;
 pub use ime::{ImeInput, ImeSpec};
 mod input;
 mod keymap;
-pub use keymap::system_keymap;
+pub use keymap::{KeymapBackend, system_keymap};
 mod render;
 
 /// Physical pixels of a bounded private output for a logical viewport.
@@ -62,6 +63,7 @@ pub enum Input {
     Key { code: u32, pressed: bool },
     Focus(bool),
     Keymap(String),
+    InstallKeymap { token: u64, map: String },
     Ime { generation: u64, input: ImeInput },
     Clipboard(String),
 }
@@ -76,6 +78,10 @@ pub enum Event {
     },
     Ime(Option<ImeSpec>),
     Cursor(String),
+    KeymapReady {
+        token: u64,
+        success: bool,
+    },
     Clipboard(String),
     Failed(String),
 }
@@ -85,6 +91,8 @@ enum Command {
     Resize([u32; 2], f32),
     Visible(bool),
     FrameGeneration(u64),
+    FramePaintGeneration(u64),
+    FramePainted(u64),
     FrameRelease { generation: u64, seq: u64 },
 }
 struct Queue {
@@ -180,17 +188,26 @@ impl Compositor {
         if queue.stopped || queue.overflow {
             return;
         }
-        if matches!(
+        let newer_generation = matches!(
             (queue.items.back(), &command),
             (
-                Some(Command::Input(Input::Pointer(Some(_)))),
-                Command::Input(Input::Pointer(Some(_)))
-            ) | (Some(Command::Resize(..)), Command::Resize(..))
-                | (
-                    Some(Command::Input(Input::Clipboard(_))),
-                    Command::Input(Input::Clipboard(_))
-                )
-        ) {
+                Some(Command::FrameGeneration(previous) | Command::FramePaintGeneration(previous)),
+                Command::FrameGeneration(next) | Command::FramePaintGeneration(next)
+            ) if next > previous
+        );
+        if newer_generation
+            || matches!(
+                (queue.items.back(), &command),
+                (
+                    Some(Command::Input(Input::Pointer(Some(_)))),
+                    Command::Input(Input::Pointer(Some(_)))
+                ) | (Some(Command::Resize(..)), Command::Resize(..))
+                    | (
+                        Some(Command::Input(Input::Clipboard(_))),
+                        Command::Input(Input::Clipboard(_))
+                    )
+            )
+        {
             *queue.items.back_mut().expect("queued sample") = command;
             return;
         }
@@ -204,7 +221,13 @@ impl Compositor {
     pub fn resize(&self, size: [u32; 2], scale: f32) {
         self.push(Command::Resize(size, scale));
     }
-    pub fn input(&self, input: Input) {
+    pub fn input(&self, mut input: Input) {
+        if let Input::InstallKeymap { map, .. } = &mut input
+            && (map.len() > 512 * 1024 || map.contains('\0'))
+        {
+            // Keep the token so the worker can acknowledge rejection.
+            *map = String::new();
+        }
         if matches!(&input,Input::Ime{input:e,..} if !e.valid())
             || matches!(&input,Input::Clipboard(text) if text.len()>256*1024)
             || matches!(&input,Input::Keymap(keymap) if keymap.is_empty() || keymap.len()>512*1024 || keymap.contains('\0'))
@@ -215,6 +238,12 @@ impl Compositor {
     }
     pub fn frame_generation(&self, generation: u64) {
         self.push(Command::FrameGeneration(generation));
+    }
+    pub fn frame_paint_generation(&self, generation: u64) {
+        self.push(Command::FramePaintGeneration(generation));
+    }
+    pub fn frame_painted(&self, generation: u64) {
+        self.push(Command::FramePainted(generation));
     }
     pub fn frame_release(&self, generation: u64, seq: u64) {
         self.push(Command::FrameRelease { generation, seq });

@@ -197,7 +197,7 @@ where
             if damaged {
                 frames.mark_pending();
             }
-            if frames.is_pending() {
+            if frames.is_pending() && !state.paint.blocked() {
                 let publication = frames.reserve()?;
                 if publication.is_none()
                     && let Some(metrics) = &mut self.metrics

@@ -72,6 +72,9 @@ impl State {
         shell.request_redraw();
         self.reported_focus = self.focused;
         send(shell, BrowserInput::Focus(self.focused));
+        if self.focused {
+            self.modifiers(self.outer_modifiers, true, shell);
+        }
     }
     fn set_focus(&mut self, focus: bool, shell: &mut Shell<'_, SurfaceEvent>) {
         self.focused = focus;
@@ -125,6 +128,7 @@ impl State {
             .map(|p| point(p, bounds, scale));
         match event {
             Event::Window(window::Event::Unfocused) => {
+                self.outer_modifiers = keyboard::Modifiers::empty();
                 self.set_focus(false, shell);
                 self.pointer(None, shell);
             }
@@ -143,8 +147,14 @@ impl State {
                 }
             }
             Event::Mouse(mouse::Event::ButtonPressed(b)) => {
+                let newly_focused = at.is_some() && !self.focused;
                 self.set_focus(at.is_some(), shell);
                 if let Some(p) = at {
+                    if newly_focused {
+                        // A cancelled focus barrier may have discarded the
+                        // previous pointer coordinate along with its click.
+                        self.pointer = None;
+                    }
                     self.pointer(Some(p), shell);
                     if *b == mouse::Button::Right {
                         ClipboardGesture::ContextMenu.prepare(clipboard, shell);
@@ -170,8 +180,12 @@ impl State {
                 shell.capture_event();
             }
             Event::Touch(touch::Event::FingerPressed { id, position }) if self.finger.is_none() => {
+                let newly_focused = hit(*position) && !self.focused;
                 self.set_focus(hit(*position), shell);
                 if self.focused {
+                    if newly_focused {
+                        self.pointer = None;
+                    }
                     self.finger = Some(*id);
                     self.pointer(Some(point(*position, bounds, scale)), shell);
                     self.button(1, true, shell);
@@ -211,6 +225,7 @@ impl State {
                 repeat,
                 ..
             }) if self.focused => {
+                self.outer_modifiers = *modifiers;
                 let Some(code) = keymap::evdev(*physical_key) else {
                     return;
                 };
@@ -244,8 +259,11 @@ impl State {
                     shell.capture_event();
                 }
             }
-            Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) if self.focused => {
-                self.modifiers(*mods, false, shell)
+            Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
+                self.outer_modifiers = *mods;
+                if self.focused {
+                    self.modifiers(*mods, false, shell);
+                }
             }
             _ => {}
         }
@@ -491,6 +509,42 @@ mod tests {
                 },
             ]
         );
+    }
+    #[test]
+    fn modifier_held_before_click_precedes_the_first_button() {
+        let mut state = State::default();
+        let mut messages = vec![];
+        let mut shell = Shell::new(&mut messages);
+        let bounds = Rectangle::with_size(Size::new(400., 300.));
+        for event in [
+            Event::Keyboard(keyboard::Event::ModifiersChanged(keyboard::Modifiers::CTRL)),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        ] {
+            state.input(
+                &event,
+                bounds,
+                mouse::Cursor::Available(Point::new(10., 10.)),
+                bounds,
+                1.,
+                &mut clipboard::Null,
+                &mut shell,
+            );
+        }
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                SurfaceEvent::Input(BrowserInput::Focus(true)),
+                SurfaceEvent::Input(BrowserInput::Key {
+                    code: 29,
+                    pressed: true
+                }),
+                SurfaceEvent::Input(BrowserInput::Pointer(Some(_))),
+                SurfaceEvent::Input(BrowserInput::Button {
+                    button: 1,
+                    pressed: true
+                }),
+            ]
+        ));
     }
     #[test]
     fn offsets_are_relative_to_the_pane_in_os_units() {

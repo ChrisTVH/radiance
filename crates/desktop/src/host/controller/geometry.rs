@@ -181,21 +181,21 @@ impl Desktop {
                     && self.presentation.matches_viewport()
                     && self.transition.is_none() =>
             {
-                let refresh = matches!(input, BrowserInput::Focus(true));
-                if let BrowserInput::Focus(active) = &input {
+                let refresh = if let BrowserInput::Focus(active) = &input {
                     self.focus_after_transition = false;
                     self.browser_focused = *active;
-                    if !*active {
+                    if *active {
+                        self.refresh_keymap()
+                    } else {
+                        self.keymap_probe.cancel();
                         self.ime = None;
+                        Task::none()
                     }
-                }
-                if !self.send(HostCommand::Input(input)) {
-                    self.transport_failure()
-                } else if refresh {
-                    self.refresh_keymap()
                 } else {
                     Task::none()
-                }
+                };
+                let ordered = self.ordered_input(HostCommand::Input(input));
+                Task::batch([refresh, ordered])
             }
             SurfaceEvent::Shortcut(action)
                 if self.phase == Phase::Native
@@ -205,11 +205,7 @@ impl Desktop {
                     && self.presentation.matches_viewport()
                     && self.transition.is_none() =>
             {
-                if self.send(HostCommand::Shortcut(action)) {
-                    Task::none()
-                } else {
-                    self.transport_failure()
-                }
+                self.ordered_input(HostCommand::Shortcut(action))
             }
             SurfaceEvent::Divider(ratio)
                 if ratio.is_finite()
@@ -246,6 +242,7 @@ impl Desktop {
             // layout). A retained image can depict the previous coordinates.
             // Release held input before changing the native viewport.
             self.surface_epoch = self.surface_epoch.wrapping_add(1);
+            self.keymap_probe.cancel();
             self.browser_focused = false;
             self.ime = None;
             if !self.send(HostCommand::Input(BrowserInput::Focus(false))) {
@@ -259,18 +256,26 @@ impl Desktop {
         }) {
             return self.transport_failure();
         }
+        let same_geometry = self
+            .last_viewport
+            .is_some_and(|old| old.size == size && old.scale == scale);
         self.last_viewport = Some(self.viewport);
-        self.new_frame_generation()
+        self.new_frame_generation(same_geometry)
     }
 
-    pub(super) fn new_frame_generation(&mut self) -> Task<Msg> {
+    pub(super) fn new_frame_generation(&mut self, paint: bool) -> Task<Msg> {
         let Some(generation) = self.frame_generation.checked_add(1) else {
             return self.transport_failure();
         };
         self.frame_generation = generation;
         // A delayed equal-size frame from before a cover/resize cannot restore input.
         self.presentation.expect_generation(generation);
-        if !self.send(HostCommand::FrameGeneration(generation)) {
+        let command = if paint {
+            HostCommand::FramePaintGeneration(generation)
+        } else {
+            HostCommand::FrameGeneration(generation)
+        };
+        if !self.send(command) {
             return self.transport_failure();
         }
         Task::none()

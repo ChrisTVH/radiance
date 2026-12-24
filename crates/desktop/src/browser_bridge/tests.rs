@@ -9,6 +9,7 @@ fn rejects_wrong_version_without_accepting_commands() {
         b"RadianceGUI\0\x09",
         b"RadianceGUI\0\x0a",
         b"RadianceGUI\0\x0b",
+        b"RadianceGUI\0\x0c",
     ] {
         let mut buf = greeting.to_vec();
         buf.extend_from_slice(&command);
@@ -249,4 +250,35 @@ fn credited_frames_require_a_nonzero_sequence() {
         rgba: vec![0; 4],
     };
     assert!(frame_length(&frame).is_err());
+}
+
+#[test]
+fn keymap_handshake_is_versioned_ordered_and_redacted() {
+    let input = BrowserInput::InstallKeymap {
+        token: 27,
+        map: "private-map".into(),
+    };
+    assert!(!format!("{input:?}").contains("private-map"));
+    let mut wire = Vec::new();
+    write_command(&mut wire, &HostCommand::Input(input.clone())).unwrap();
+    let HostCommand::Input(decoded) = read_command(&wire[..]).unwrap() else {
+        panic!("expected keymap install");
+    };
+    assert_eq!(decoded, input);
+    wire.clear();
+    write_event(
+        &mut wire,
+        &HostEvent::KeymapReady {
+            token: 27,
+            success: false,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        read_event(&wire[..]).unwrap(),
+        HostEvent::KeymapReady {
+            token: 27,
+            success: false
+        }
+    ));
 }

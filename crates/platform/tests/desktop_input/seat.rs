@@ -42,6 +42,7 @@ impl Seat {
             Event::Cursor(name) => {
                 let _ = cursor_tx.send(name);
             }
+            Event::KeymapReady { .. } => {}
             Event::Failed(error) => panic!("private compositor: {error}"),
         };
         #[cfg(feature = "offscreen-gpu")]

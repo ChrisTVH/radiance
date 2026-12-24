@@ -110,27 +110,46 @@ impl State {
         self.configure_windows();
         self.focus_toplevel();
     }
-    pub(super) fn input(&mut self, input: Input) {
-        if let Input::Keymap(map) = input {
-            if self.keymap.as_ref() != Some(&map)
-                && let Some(k) = self.seat.get_keyboard()
-            {
-                for key in k.pressed_keys() {
-                    k.input::<(), _>(
-                        self,
-                        key,
-                        KeyState::Released,
-                        SERIAL_COUNTER.next_serial(),
-                        self.time(),
-                        |_, _, _| FilterResult::Forward,
-                    );
-                }
-                if k.set_keymap_from_string(self, map.clone()).is_ok() {
-                    self.keymap = Some(map);
-                }
-            }
-            return;
+    fn install_keymap(&mut self, map: String) -> bool {
+        if map.is_empty() || map.len() > 512 * 1024 || map.contains('\0') {
+            return false;
         }
+        if self.keymap.as_ref() == Some(&map) {
+            return true;
+        }
+        let Some(k) = self.seat.get_keyboard() else {
+            return false;
+        };
+        for key in k.pressed_keys() {
+            k.input::<(), _>(
+                self,
+                key,
+                KeyState::Released,
+                SERIAL_COUNTER.next_serial(),
+                self.time(),
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+        if k.set_keymap_from_string(self, map.clone()).is_err() {
+            return false;
+        }
+        self.keymap = Some(map);
+        true
+    }
+
+    pub(super) fn input(&mut self, input: Input) {
+        let input = match input {
+            Input::Keymap(map) => {
+                self.install_keymap(map);
+                return;
+            }
+            Input::InstallKeymap { token, map } => {
+                let success = token != 0 && self.install_keymap(map);
+                (self.callback)(Event::KeymapReady { token, success });
+                return;
+            }
+            input => input,
+        };
         if !self.visible {
             return;
         }

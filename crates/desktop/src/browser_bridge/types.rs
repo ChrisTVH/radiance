@@ -85,6 +85,10 @@ pub enum BrowserInput {
     Clipboard(String),
     /// The real desktop keymap, obtained without modifying its state.
     Keymap(String),
+    InstallKeymap {
+        token: u64,
+        map: String,
+    },
     Ime {
         generation: u64,
         input: ImeInput,
@@ -176,6 +180,7 @@ pub enum HostCommand {
         history_search: Option<(i32, bool)>,
     },
     FrameGeneration(u64),
+    FramePaintGeneration(u64),
     FrameRelease {
         generation: u64,
         seq: u64,
@@ -198,6 +203,7 @@ pub enum HostEvent {
     Ready,
     BrowserFrame(BrowserFrame),
     BrowserCursor(String),
+    KeymapReady { token: u64, success: bool },
     BrowserIme(Option<ImeSpec>),
     BrowserClipboard(String),
     DownloadOffer(DownloadOffer),
@@ -258,6 +264,9 @@ impl std::fmt::Debug for BrowserInput {
             Self::Focus(active) => f.debug_tuple("Focus").field(active).finish(),
             Self::Clipboard(_) => f.write_str("Clipboard([redacted])"),
             Self::Keymap(_) => f.write_str("Keymap([redacted])"),
+            Self::InstallKeymap { token, .. } => {
+                f.debug_tuple("InstallKeymap").field(token).finish()
+            }
             Self::Ime { generation, input } => f
                 .debug_struct("Ime")
                 .field("generation", generation)
@@ -274,6 +283,13 @@ impl std::fmt::Debug for HostEvent {
             Self::Ready => "Ready",
             Self::BrowserFrame(frame) => return frame.fmt(f),
             Self::BrowserCursor(_) => "BrowserCursor",
+            Self::KeymapReady { token, success } => {
+                return f
+                    .debug_tuple("KeymapReady")
+                    .field(token)
+                    .field(success)
+                    .finish();
+            }
             Self::BrowserIme(spec) => return f.debug_tuple("BrowserIme").field(spec).finish(),
             Self::BrowserClipboard(_) => "BrowserClipboard([redacted])",
             Self::DownloadOffer(offer) => return offer.fmt(f),

@@ -107,6 +107,7 @@ struct State {
     ime: ime::Session,
     pointer: Option<[f32; 2]>,
     keys: Vec<u32>,
+    outer_modifiers: keyboard::Modifiers,
     alt_graph_keys: Vec<u32>,
     buttons: Vec<u16>,
     finger: Option<iced::touch::Finger>,

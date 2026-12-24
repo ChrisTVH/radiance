@@ -24,8 +24,12 @@ fn private_webkit_input_and_resume() {
     let (popup_tx, popup_rx) = mpsc::channel();
     let (ime_tx, ime_rx) = mpsc::channel();
     let (clipboard_tx, clipboard_rx) = mpsc::channel();
+    let (keymap_tx, keymap_rx) = mpsc::channel();
     let server = Compositor::start(socket.path(), [640, 480], move |event| {
         match event {
+            Event::KeymapReady { token, success } => {
+                let _ = keymap_tx.send((token, success));
+            }
             Event::Ime(spec) => {
                 let _ = ime_tx.send(spec);
             }
@@ -161,7 +165,22 @@ fn private_webkit_input_and_resume() {
         xkb::KEYMAP_COMPILE_NO_FLAGS,
     )
     .unwrap();
-    server.input(Input::Keymap(es.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)));
+    server.input(Input::InstallKeymap {
+        token: 1,
+        map: String::new(),
+    });
+    assert_eq!(
+        keymap_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (1, false)
+    );
+    server.input(Input::InstallKeymap {
+        token: 2,
+        map: es.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1),
+    });
+    assert_eq!(
+        keymap_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (2, true)
+    );
     for pressed in [true, false] {
         server.input(Input::Key { code: 39, pressed });
     }

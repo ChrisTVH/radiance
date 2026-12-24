@@ -121,3 +121,95 @@ fn address_separator_matches_section_hatch() {
     });
     host.retire();
 }
+
+#[test]
+#[ignore = "requires private GTK compositor"]
+fn same_size_paint_fence_orders_actual_palette_change() {
+    if isolated("separators::same_size_paint_fence_orders_actual_palette_change") {
+        return;
+    }
+    let size = [1000, 700];
+    let (sink, _) = EventSink::new();
+    let compositor = private_compositor(&sink, size).unwrap();
+    gtk::init().unwrap();
+    let app = gtk::Application::new(
+        Some("org.radiance.PaintFenceSmoke"),
+        gio::ApplicationFlags::NON_UNIQUE,
+    );
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let mut config = Config {
+        language: Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
+        units: Default::default(),
+        colors: *Appearance::Dark.colors(),
+        profile_root: None,
+        catalog_available: true,
+        profiles: Default::default(),
+        enabled: true,
+        memory_saver_secs: None,
+        expanded: false,
+        blocked: false,
+        visible: true,
+        text_scale: 1.,
+        size,
+    };
+    let host = Host::new(&app, sink, config.clone(), compositor);
+    host.command(HostCommand::Present);
+    wait_for("mapped home pane", || host.window.is_mapped());
+    let hatch_has_color = |frame: &BrowserFrame, color: [u8; 3]| {
+        let widget = &named(&host, "radiance-browser-hatch")[0];
+        let Some(bounds) = widget.compute_bounds(&host.window) else {
+            return false;
+        };
+        let x = bounds.x().round().max(0.) as usize;
+        let y = bounds.y().round().max(0.) as usize;
+        let width = frame.width as usize;
+        let height = frame.height as usize;
+        (y..(y + widget.height() as usize).min(height))
+            .flat_map(|row| (x..(x + 60).min(width)).map(move |col| (row * width + col) * 4))
+            .filter(|&offset| {
+                frame
+                    .rgba
+                    .get(offset..offset + 3)
+                    .is_some_and(|rgb| rgb.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 4))
+            })
+            .count()
+            >= 8
+    };
+    let dark = config.colors.rule;
+    wait_for("old actual palette", || {
+        host.sink
+            .take_frame()
+            .is_some_and(|f| hatch_has_color(&f, dark))
+    });
+    config.blocked = true;
+    config.colors = *Appearance::Light.colors();
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    config.blocked = false;
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    host.command(HostCommand::FramePaintGeneration(1));
+    host.command(HostCommand::FramePaintGeneration(2));
+    host.command(HostCommand::FramePaintGeneration(1)); // delayed superseded request
+    wait_for("fresh same-size fenced frame", || {
+        let Some(frame) = host.sink.take_frame() else {
+            return false;
+        };
+        if frame.generation != 0 {
+            host.command(HostCommand::FrameRelease {
+                generation: frame.generation,
+                seq: frame.seq,
+            });
+        }
+        if frame.generation != 2 {
+            return false;
+        }
+        assert_eq!([frame.width, frame.height], size);
+        // First permitted frame of the epoch, not a retry until pixels match.
+        assert!(hatch_has_color(&frame, config.colors.rule));
+        assert!(!hatch_has_color(&frame, dark));
+        true
+    });
+    host.command(HostCommand::FramePaintGeneration(3));
+    // Retirement before paint cannot leave the GTK signal or wakeup active.
+    host.retire();
+}

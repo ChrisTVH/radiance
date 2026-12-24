@@ -1,5 +1,6 @@
 use super::{
     Command, Event, Queue,
+    paint_barrier::PaintBarrier,
     render::{BackendKind, Canvas, Dimensions, FrameCredits},
     selection::Clipboard,
 };
@@ -68,6 +69,7 @@ pub(super) struct State {
     pub(super) focused: bool,
     pub(super) dirty: bool,
     pub(super) frames: RefCell<FrameCredits>,
+    pub(super) paint: PaintBarrier<WlSurface>,
     pub(super) pointer: Option<[f32; 2]>,
     pub(super) buttons: HashSet<u32>,
     pub(super) keymap: Option<String>,
@@ -100,6 +102,13 @@ impl Backend {
         }
     }
 }
+// The private pane has no physical monitor. Advertise finite dimensions
+// corresponding to CSS's logical 96 DPI, not the user's actual hardware.
+fn virtual_monitor_mm(dims: Dimensions) -> (i32, i32) {
+    let mm = |pixels: i32| ((f64::from(pixels) * 25.4 / 96.).round() as i32).max(1);
+    (mm(dims.logical.0), mm(dims.logical.1))
+}
+
 impl Server {
     pub(super) fn new(
         path: &Path,
@@ -115,10 +124,11 @@ impl Server {
         seat.add_keyboard(Default::default(), 400, 25)
             .map_err(io::Error::other)?;
         seat.add_pointer();
+        let dims = Dimensions::new(size, 1.);
         let output = Output::new(
             "browser".into(),
             PhysicalProperties {
-                size: (0, 0).into(),
+                size: virtual_monitor_mm(dims).into(),
                 subpixel: Subpixel::Unknown,
                 make: "Radiance".into(),
                 model: "Browser pane".into(),
@@ -145,11 +155,12 @@ impl Server {
             callback,
             windows: vec![],
             popups: PopupManager::default(),
-            dims: Dimensions::new(size, 1.),
+            dims,
             visible: true,
             focused: false,
             dirty: false,
             frames: RefCell::default(),
+            paint: PaintBarrier::default(),
             pointer: None,
             buttons: HashSet::new(),
             keymap: None,
@@ -204,6 +215,7 @@ impl Server {
                     Command::Visible(visible) => {
                         if visible != self.state.visible {
                             self.state.visible = visible;
+                            self.state.paint.visibility(visible, Instant::now());
                             if !visible {
                                 self.state.focus(false);
                             } else {
@@ -214,9 +226,22 @@ impl Server {
                     }
                     Command::FrameGeneration(generation) => {
                         if self.state.frames.get_mut().advance(generation) {
+                            self.state.paint.cancel();
                             self.canvas.invalidate(&self.state);
                             self.state.dirty = true;
                         }
+                    }
+                    Command::FramePaintGeneration(generation) => {
+                        if self.state.frames.get_mut().advance(generation) {
+                            self.state
+                                .paint
+                                .start(generation, self.state.visible, Instant::now());
+                            self.canvas.invalidate(&self.state);
+                            self.state.dirty = true;
+                        }
+                    }
+                    Command::FramePainted(generation) => {
+                        self.state.paint.painted(generation);
                     }
                     Command::FrameRelease { generation, seq } => {
                         if self.state.frames.get_mut().release(generation, seq) {
@@ -238,6 +263,19 @@ impl Server {
                     .insert_client(stream, Arc::new(ClientState::default()))?;
             }
             self.display.dispatch_clients(&mut self.state)?;
+            if self.state.visible
+                && self.state.paint.needs_root()
+                && let Some(top) = self.state.windows.first().and_then(Window::toplevel)
+            {
+                // GTK's earlier paint commit is on the same client socket
+                // as this configure's later ACK. Do not wait synchronously.
+                let root = top.wl_surface().clone();
+                let serial = top.send_configure();
+                self.state.paint.fence(root, serial);
+            }
+            if self.state.paint.expired(Instant::now()) {
+                return Err(io::Error::other("native paint fence timed out"));
+            }
             self.state.drive_clipboard();
             self.state.report_ime(false);
             self.state.popups.cleanup();
@@ -256,6 +294,7 @@ impl Server {
                 .deadline()
                 .into_iter()
                 .chain((self.state.visible && self.state.dirty).then_some(frame_at))
+                .chain(self.state.paint.deadline())
                 .min();
             let timeout = deadline.map(|t| {
                 let d = t.saturating_duration_since(Instant::now());
@@ -333,6 +372,7 @@ impl CompositorHandler for State {
         on_commit_buffer_handler::<Self>(surface);
         self.output.enter(surface);
         self.popups.commit(surface);
+        self.paint.commit(surface);
         for window in &self.windows {
             window.on_commit();
         }
@@ -359,3 +399,25 @@ smithay::delegate_shm!(State);
 smithay::delegate_viewporter!(State);
 smithay::delegate_fractional_scale!(State);
 smithay::delegate_cursor_shape!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_monitor_physical_size_is_finite_and_positive() {
+        assert_eq!(virtual_monitor_mm(Dimensions::new([0, 0], 1.)), (1, 1));
+        assert_eq!(
+            virtual_monitor_mm(Dimensions::new([960, 480], 1.)),
+            (254, 127)
+        );
+        assert_eq!(
+            virtual_monitor_mm(Dimensions::new([u32::MAX, u32::MAX], 1.)),
+            (2167, 2167)
+        );
+        assert_eq!(
+            virtual_monitor_mm(Dimensions::new([960, 480], 1.5)),
+            (254, 127)
+        );
+    }
+}

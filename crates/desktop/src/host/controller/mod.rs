@@ -69,7 +69,13 @@ enum Msg {
     RetryCleanup,
     ExitAfterCleanupFailure,
     Scale(u64, u64, f32),
-    Keymap(u64, Option<String>),
+    Keymap(keymap::Request, Option<String>),
+    KeymapBackend(
+        keymap::Request,
+        Option<radiance_platform::offscreen::KeymapBackend>,
+    ),
+    KeymapDeadline(keymap::Request),
+    RetryKeymap,
     HistorySearch(u64, u64, Option<(i32, bool)>),
     TransitionFrame(std::time::Instant),
     TransitionDeadline(u64),
@@ -212,6 +218,8 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
             .center_y(Length::Fill)
             .style(ui::views::flat_panel(colors))
             .into()
+        } else if shown && s.keymap_probe.failed {
+            keymap_failure_view(s)
         } else if shown {
             surface::view(
                 surface::FrameView {
@@ -274,6 +282,30 @@ fn lifecycle_action(
         .on_press(())
         .into();
     control.map(move |()| message())
+}
+
+fn keymap_failure_view(s: &Desktop) -> Element<'_, Msg> {
+    let colors = s.app.appearance.palette();
+    let catalog = s.app.language.catalog();
+    container(
+        column![
+            text(catalog.browser_keymap_failed.clone()).size(15),
+            lifecycle_action(catalog.browser_security_retry.clone(), colors, || {
+                Msg::RetryKeymap
+            }),
+            // Expanded mode hides the main toolbar and the native browser
+            // controls. A persistent keymap failure must not trap the user.
+            lifecycle_action(catalog.browser_ui_hide_browser.clone(), colors, || {
+                Msg::App(Message::HideBrowser)
+            }),
+        ]
+        .spacing(12),
+    )
+    .padding(16)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .style(ui::views::flat_panel(colors))
+    .into()
 }
 
 fn shutdown_view(s: &Desktop) -> Element<'_, Msg> {
@@ -499,6 +531,9 @@ impl Desktop {
                     && (self.phase == Phase::Booting
                         || (self.phase == Phase::Native
                             && self.visible()
+                            // The explicit keymap retry pane has no surface
+                            // primitive to prepare until the user retries.
+                            && !self.keymap_probe.failed
                             && self.presentation.frame().is_none())) =>
             {
                 self.disconnected()
@@ -510,7 +545,10 @@ impl Desktop {
                     self.transport_failure()
                 }
             }
-            Msg::Keymap(g, map) => self.complete_keymap(g, map),
+            Msg::Keymap(request, map) => self.complete_keymap(request, map),
+            Msg::KeymapBackend(request, backend) => self.complete_keymap_backend(request, backend),
+            Msg::KeymapDeadline(request) => self.keymap_deadline(request),
+            Msg::RetryKeymap if self.keymap_probe.failed && self.visible() => self.refresh_keymap(),
             Msg::TransitionFrame(now) => {
                 if self.visible()
                     && self.resume_geometry.is_none()
@@ -546,6 +584,16 @@ impl Desktop {
         {
             self.focus_after_transition = false;
             self.surface_epoch = self.surface_epoch.wrapping_add(1);
+        }
+        if matches!(&m, Message::TrayWindow(id, window::Event::Unfocused)
+            if Some(*id) == self.app.presentation_window())
+            && self.browser_focused
+        {
+            self.keymap_probe.cancel();
+            self.browser_focused = false;
+            self.ime = None;
+            self.surface_epoch = self.surface_epoch.wrapping_add(1);
+            let _ = self.send(HostCommand::Input(BrowserInput::Focus(false)));
         }
         if matches!(m, Message::ExpandBrowser)
             && (self.transition.is_some() || self.app.replacement_waiting.is_some())

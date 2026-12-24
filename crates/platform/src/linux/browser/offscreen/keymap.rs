@@ -1,4 +1,4 @@
-//! Best-effort description of the host keyboard layout for the private seat.
+//! Bounded description of the host keyboard layout for the private seat.
 //! No host surface is created, no keys are observed and the host map is not changed.
 use rustix::{
     event::{PollFd, PollFlags, poll},
@@ -26,11 +26,21 @@ const LIMIT: usize = 512 * 1024;
 const WAYLAND_WAIT: Duration = Duration::from_millis(650);
 const X11_WAIT: Duration = Duration::from_millis(850);
 
-/// Query the original desktop environment *before* creating the child display.
-/// The returned map can contain multiple layout groups. The desktop's active
-/// group is not available to an unfocused Wayland client.
-pub fn system_keymap() -> Option<String> {
-    wayland_keymap().or_else(x11_keymap)
+#[derive(Clone, Copy, Debug)]
+pub enum KeymapBackend {
+    Wayland,
+    X11,
+}
+
+/// Query the same display backend as the application's actual native window.
+/// Do not substitute the XWayland layout when a Wayland probe fails. The
+/// returned map may contain multiple groups; an unfocused Wayland client
+/// cannot discover the focused client's active group or locked modifiers.
+pub fn system_keymap(backend: KeymapBackend) -> Option<String> {
+    match backend {
+        KeymapBackend::Wayland => wayland_keymap(),
+        KeymapBackend::X11 => x11_keymap(),
+    }
 }
 
 fn map_text(mut bytes: Vec<u8>) -> Option<String> {

@@ -91,6 +91,7 @@ impl Desktop {
                         if !config.visible {
                             self.viewport_seq = self.viewport_seq.wrapping_add(1);
                         }
+                        self.keymap_probe.cancel();
                         self.browser_focused = false;
                         self.focus_after_transition = false;
                         self.ime = None;
@@ -106,7 +107,7 @@ impl Desktop {
                     && self.connection.is_some()
                     && matches!(self.phase, Phase::Native | Phase::Booting)
                 {
-                    return Task::batch([viewport, self.new_frame_generation()]);
+                    return Task::batch([viewport, self.new_frame_generation(true)]);
                 }
                 viewport
             }
@@ -157,6 +158,7 @@ impl Desktop {
         }
     }
     pub(super) fn start(&mut self) -> Task<Msg> {
+        self.keymap_probe.cancel();
         self.app.browser_host_failed = false;
         self.app.browser_gpu_fallback = false;
         self.gen_id = self.gen_id.wrapping_add(1);
@@ -221,6 +223,7 @@ impl Desktop {
         self.presentation.clear();
         self.transition = None;
         self.resume_geometry = None;
+        self.keymap_probe.cancel();
         self.browser_focused = false;
         self.focus_after_transition = false;
         self.ime = None;
@@ -235,6 +238,7 @@ impl Desktop {
         self.presentation.clear();
         self.transition = None;
         self.resume_geometry = None;
+        self.keymap_probe.cancel();
         self.browser_focused = false;
         self.focus_after_transition = false;
         self.ime = None;
@@ -251,6 +255,7 @@ impl Desktop {
         self.restore(self.recovering || self.phase != Phase::Retiring, false)
     }
     pub(super) fn wait_for_exit(&mut self, drained: bool) -> Task<Msg> {
+        self.keymap_probe.cancel();
         let Some(connection) = self.connection.take() else {
             self.app.browser_has_protected_host = false;
             self.app.browser_has_temporary_host = false;
@@ -337,6 +342,7 @@ impl Desktop {
         self.last_viewport = None;
         self.resume_geometry = None;
         self.cursor = "default".to_owned();
+        self.keymap_probe.cancel();
         self.browser_focused = false;
         self.focus_after_transition = false;
         self.ime = None;

@@ -27,6 +27,7 @@ impl Desktop {
                 eprintln!("Radiance: browser presentation failed");
                 self.transport_failure()
             }
+            HostEvent::KeymapReady { token, success } => self.acknowledge_keymap(token, success),
             _ if self.phase != Phase::Native => Task::none(),
             HostEvent::LastTabClosed => self.retire(),
             HostEvent::Hide => self.message(Message::HideBrowser),
@@ -41,7 +42,7 @@ impl Desktop {
                 Task::none()
             }
             HostEvent::BrowserIme(ime) => {
-                self.ime = if self.visible() && self.browser_focused {
+                self.ime = if self.visible() && self.browser_focused && self.native_input_ready() {
                     ime
                 } else {
                     None
@@ -49,7 +50,10 @@ impl Desktop {
                 Task::none()
             }
             HostEvent::BrowserClipboard(text)
-                if self.visible() && self.browser_focused && text.len() <= 256 * 1024 =>
+                if self.visible()
+                    && self.browser_focused
+                    && self.native_input_ready()
+                    && text.len() <= 256 * 1024 =>
             {
                 iced::clipboard::write(text)
             }

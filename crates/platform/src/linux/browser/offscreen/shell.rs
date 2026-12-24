@@ -10,7 +10,7 @@ use smithay::{
     },
     utils::{Rectangle, SERIAL_COUNTER, Serial},
     wayland::shell::xdg::{
-        PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+        Configure, PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
     },
 };
 impl State {
@@ -97,7 +97,17 @@ impl XdgShellHandler for State {
         surface.send_repositioned(token);
         self.dirty = true;
     }
+    fn ack_configure(
+        &mut self,
+        surface: smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        configure: Configure,
+    ) {
+        if let Configure::Toplevel(configure) = configure {
+            self.paint.ack(&surface, configure.serial);
+        }
+    }
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.paint.destroyed(surface.wl_surface());
         self.windows.retain(|w| w.toplevel() != Some(&surface));
         self.configure_windows();
         self.focus_toplevel();

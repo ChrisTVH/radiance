@@ -69,6 +69,7 @@ impl Desktop {
         // Keep keyboard navigation available after the resized frame is ready,
         // but release held keys and IME while its geometry is changing.
         self.focus_after_transition = self.browser_focused;
+        self.keymap_probe.cancel();
         self.browser_focused = false;
         self.ime = None;
         let _ = self.send(HostCommand::Input(BrowserInput::Focus(false)));

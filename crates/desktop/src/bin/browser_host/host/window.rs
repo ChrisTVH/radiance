@@ -5,7 +5,7 @@ use radiance_browser::gtk::{self, gio, glib, prelude::*};
 use radiance_desktop::browser_bridge::{BrowserInput, Config, HostCommand, HostEvent, ImeInput};
 use radiance_platform::offscreen::{Compositor, ImeInput as NativeIme, Input};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -23,6 +23,10 @@ pub(super) struct Host {
     text_scale: Cell<f32>,
     retired: Cell<bool>,
     storage_idle_since: Cell<Option<Instant>>,
+    last_frame_generation: Cell<u64>,
+    paint_generation: Cell<Option<u64>>,
+    paint_reported: Cell<bool>,
+    paint_handler: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
 }
 impl Host {
     pub(super) fn new(
@@ -31,6 +35,14 @@ impl Host {
         config: Config,
         compositor: Compositor,
     ) -> Rc<Self> {
+        // This helper alone uses a synthetic monitor whose mode follows the
+        // pane. Keep WebKit font DPI independent of that changing geometry.
+        // Preserve a valid desktop-provided font DPI.
+        if let Some(settings) = gtk::Settings::default()
+            && settings.gtk_xft_dpi() <= 0
+        {
+            settings.set_gtk_xft_dpi(96 * 1024);
+        }
         let window = gtk::ApplicationWindow::builder()
             .application(application)
             .title(config.language.catalog().browser_ui_window_title.as_ref())
@@ -80,11 +92,23 @@ impl Host {
             text_scale: Cell::new(1.),
             retired: Cell::new(false),
             storage_idle_since: Cell::new(None),
+            last_frame_generation: Cell::new(0),
+            paint_generation: Cell::new(None),
+            paint_reported: Cell::new(false),
+            paint_handler: RefCell::new(None),
         });
         let weak = Rc::downgrade(&host);
         host.panel.connect_geometry(move || {
             if let Some(host) = weak.upgrade() {
                 host.regular_layout();
+            }
+        });
+        let weak = Rc::downgrade(&host);
+        host.window.connect_map(move |_| {
+            if let Some(host) = weak.upgrade() {
+                host.disarm_paint();
+                host.paint_reported.set(false);
+                host.arm_paint();
             }
         });
         host.configure(config);
@@ -93,7 +117,7 @@ impl Host {
     pub(super) fn ready(&self) {
         self.sink.emit(HostEvent::Ready);
     }
-    fn configure(&self, c: Config) {
+    fn configure(self: &Rc<Self>, c: Config) {
         let title = c.language.catalog().browser_ui_window_title.as_ref();
         if self.window.title().as_deref() != Some(title) {
             self.window.set_title(Some(title));
@@ -141,7 +165,7 @@ impl Host {
         gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
     }
 
-    fn sync_visibility(&self) {
+    fn sync_visibility(self: &Rc<Self>) {
         let shown = self.presented.get() && self.enabled_visible.get() && !self.retired.get();
         if !shown && self.window.is_visible() {
             self.clear_focus();
@@ -164,11 +188,66 @@ impl Host {
                 .widget()
                 .update_state(&[gtk::accessible::State::Hidden(true)]);
         }
+        if shown {
+            self.arm_paint();
+        } else {
+            // Concealed frames cannot complete the fence. Resume will arm a
+            // new generation; keep this one dormant until then.
+            self.disarm_paint();
+            self.paint_reported.set(false);
+        }
         // The private toplevel is not a desktop window. Retain its Wayland
         // surface across temporary concealment, pausing compositor frames and
         // keeping the allocated children mapped during floating dialogs. Unmapping it here can leave
         // old GDK frame callbacks outstanding when the same window remaps.
     }
+    fn disarm_paint(&self) {
+        if let Some((clock, handler)) = self.paint_handler.take() {
+            clock.disconnect(handler);
+        }
+    }
+
+    fn paint_visible(&self) -> bool {
+        self.window.is_mapped()
+            && self.presented.get()
+            && self.enabled_visible.get()
+            && !self.retired.get()
+    }
+
+    fn arm_paint(self: &Rc<Self>) {
+        let Some(generation) = self.paint_generation.get() else {
+            return;
+        };
+        if !self.paint_visible()
+            || self.paint_reported.get()
+            || self.paint_handler.borrow().is_some()
+        {
+            return;
+        }
+        let Some(clock) = self.window.frame_clock() else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let handler = clock.connect_after_paint(move |_| {
+            let Some(host) = weak.upgrade() else { return };
+            host.disarm_paint();
+            let weak = Rc::downgrade(&host);
+            // Let all toolkit after-paint handlers finish their commits
+            // before asking the compositor for an ordered configure fence.
+            glib::idle_add_local_once(move || {
+                if let Some(host) = weak.upgrade()
+                    && host.paint_generation.get() == Some(generation)
+                    && host.paint_visible()
+                    && !host.paint_reported.replace(true)
+                {
+                    host.compositor.frame_painted(generation);
+                }
+            });
+        });
+        self.paint_handler.replace(Some((clock, handler)));
+        self.window.queue_draw();
+    }
+
     pub(super) fn command(self: &Rc<Self>, cmd: HostCommand) {
         match cmd {
             HostCommand::Stop => self.owner_gone(),
@@ -199,7 +278,24 @@ impl Host {
                 }
             }
             HostCommand::FrameGeneration(generation) => {
-                self.compositor.frame_generation(generation)
+                if generation <= self.last_frame_generation.get() {
+                    return;
+                }
+                self.last_frame_generation.set(generation);
+                self.disarm_paint();
+                self.paint_generation.set(None);
+                self.compositor.frame_generation(generation);
+            }
+            HostCommand::FramePaintGeneration(generation) => {
+                if generation <= self.last_frame_generation.get() {
+                    return;
+                }
+                self.last_frame_generation.set(generation);
+                self.disarm_paint();
+                self.paint_generation.set(Some(generation));
+                self.paint_reported.set(false);
+                self.compositor.frame_paint_generation(generation);
+                self.arm_paint();
             }
             HostCommand::FrameRelease { generation, seq } => {
                 self.compositor.frame_release(generation, seq)
@@ -207,7 +303,10 @@ impl Host {
             HostCommand::Input(ev) => {
                 // Install the system keymap even before the first frame or while hidden.
                 if !(self.presented.get() && self.enabled_visible.get())
-                    && !matches!(&ev, BrowserInput::Keymap(_))
+                    && !matches!(
+                        &ev,
+                        BrowserInput::Keymap(_) | BrowserInput::InstallKeymap { .. }
+                    )
                 {
                     return;
                 }
@@ -223,6 +322,9 @@ impl Host {
                         },
                     },
                     BrowserInput::Keymap(map) => Input::Keymap(map),
+                    BrowserInput::InstallKeymap { token, map } => {
+                        Input::InstallKeymap { token, map }
+                    }
                     BrowserInput::Pointer(p) => Input::Pointer(p),
                     BrowserInput::Button { button, pressed } => Input::Button { button, pressed },
                     BrowserInput::Scroll { x, y, lines } => Input::Scroll { x, y, lines },
@@ -249,6 +351,7 @@ impl Host {
         if self.retired.replace(true) {
             return;
         }
+        self.paint_generation.set(None);
         self.sync_visibility();
         self.panel.retire();
         // The command reader's hold can disappear at EOF. Keep dispatching

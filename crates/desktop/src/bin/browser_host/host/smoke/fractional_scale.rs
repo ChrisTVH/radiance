@@ -40,6 +40,18 @@ fn live_scale_factor_bucket_change_preserves_web_content() {
     );
 }
 
+#[test]
+#[ignore = "WebKit GTK4 device-scale bucket diagnostic; private display"]
+fn live_scale_factor_bucket_change_from_150_to_100() {
+    if isolated("fractional_scale::live_scale_factor_bucket_change_from_150_to_100") {
+        return;
+    }
+    exercise(
+        "scale-bucket-down",
+        &[(BASE, 1.5, 1.), (RESIZED, 1., 1.), (BASE, 1.25, 1.)],
+    );
+}
+
 fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
     use radiance_desktop::{i18n::Language, theme::Appearance};
 
@@ -123,6 +135,17 @@ fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
                 const marker = document.querySelector('.marker');
                 marker.id = 'scale-probe';
                 window.scaleClicks = 0;
+                const input = document.createElement('input');
+                input.id = 'scale-form-state';
+                input.value = 'unsaved synthetic field';
+                input.style.position = 'fixed';
+                // Keep the preservation probe clear of the lower-right
+                // marker sampled for pixels and native pointer input.
+                input.style.bottom = '10px';
+                input.style.left = '10px';
+                input.style.width = '160px';
+                document.body.appendChild(input);
+                window.scaleDocument = performance.timeOrigin;
                 marker.onclick = () => {
                     window.scaleClicks++;
                     marker.style.background =
@@ -133,6 +156,13 @@ fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
         ),
         "ready"
     );
+
+    let document_nonce = javascript(&web, "String(window.scaleDocument)");
+    let initial_dpr: f64 = javascript(&web, "String(window.devicePixelRatio)")
+        .parse()
+        .unwrap();
+    let original_uri = web.uri();
+    let initial_zoom = web.zoom_level();
 
     // Odd logical dimensions exercise protocol rounding; text enlargement is
     // independent of the monitor's scale in both the desktop and the pane.
@@ -150,6 +180,30 @@ fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
         });
         let expected = radiance_platform::offscreen::frame_size(size, scale);
         assert_eq!(expected, size.map(|n| (n as f32 * scale).floor() as u32));
+        let ratio = f64::from(scale.ceil()) / f64::from(initial_scale.ceil());
+        let expected_dpr = initial_dpr * ratio;
+        wait_for("GTK and WebKit adopt actual integer scale", || {
+            assert_eq!(active_web(&host).as_ref(), Some(&web));
+            assert_eq!(web.uri(), original_uri);
+            assert_eq!(web.zoom_level(), initial_zoom);
+            assert_eq!(
+                javascript(&web, "String(window.scaleDocument)"),
+                document_nonce
+            );
+            assert_eq!(
+                javascript(&web, "document.getElementById('scale-form-state').value"),
+                "unsaved synthetic field"
+            );
+            let dpr: f64 = javascript(&web, "String(window.devicePixelRatio)")
+                .parse()
+                .unwrap();
+            web.scale_factor() == scale.ceil() as i32 && (dpr - expected_dpr).abs() <= 0.01
+        });
+        eprintln!(
+            "scale probe {name}/{index}: logical {size:?}, target pixels {expected:?}, GTK scale {}, WebKit DPR {}",
+            web.scale_factor(),
+            javascript(&web, "String(window.devicePixelRatio)")
+        );
 
         // Resolve the marker's current position because WebKit can commit a
         // new allocation after GTK finishes resizing or applying text scale.

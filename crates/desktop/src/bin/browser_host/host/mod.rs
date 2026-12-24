@@ -61,6 +61,9 @@ fn start_compositor(sink: &EventSink, size: [u32; 2], gpu: bool) -> io::Result<C
                 secure: spec.secure,
             })))
         }
+        CompositorEvent::KeymapReady { token, success } => {
+            sink.emit(HostEvent::KeymapReady { token, success })
+        }
         CompositorEvent::Cursor(s) => sink.emit(HostEvent::BrowserCursor(s)),
         CompositorEvent::Clipboard(s) => sink.emit(HostEvent::BrowserClipboard(s)),
         CompositorEvent::Failed(_) => sink.fail("The private browser compositor stopped."),
