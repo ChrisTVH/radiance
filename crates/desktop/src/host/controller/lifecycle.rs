@@ -10,6 +10,7 @@ impl Desktop {
                 catalog.browser_waiting_for_exit.as_ref()
             }
             Phase::ExitUnconfirmed => catalog.browser_exit_unconfirmed.as_ref(),
+            Phase::CleanupFailed => catalog.browser_cleanup_failed.as_ref(),
             _ => catalog.browser_loading.as_ref(),
         }
     }
@@ -42,7 +43,7 @@ impl Desktop {
                 self.presentation.clear();
                 self.last_config = None;
                 self.last_viewport = None;
-                self.wait_for_exit()
+                self.wait_for_exit(false)
             }
             Phase::Native if !self.app.browser_enabled() || self.app.shutdown_requested => {
                 self.retire()
@@ -180,11 +181,11 @@ impl Desktop {
     }
     pub(super) fn disconnected(&mut self) -> Task<Msg> {
         if self.phase == Phase::Draining {
-            return self.wait_for_exit();
+            return self.wait_for_exit(false);
         }
         self.restore(self.recovering || self.phase != Phase::Retiring, false)
     }
-    fn wait_for_exit(&mut self) -> Task<Msg> {
+    pub(super) fn wait_for_exit(&mut self, drained: bool) -> Task<Msg> {
         let Some(connection) = self.connection.take() else {
             self.phase = Phase::Light;
             return Task::none();
@@ -193,7 +194,24 @@ impl Desktop {
         self.phase = Phase::Reaping;
         let generation = self.gen_id;
         let exited = connection.released();
-        Task::future(async move { Msg::Reaped(generation, exited.await.is_ok()) })
+        let root = (!drained && self.app.engine == Engine::Real)
+            .then(|| self.app.browser_profile_root())
+            .flatten();
+        Task::future(async move {
+            let outcome = if exited.await.is_ok() {
+                recover_vaults(root).await
+            } else {
+                ReapOutcome::Unconfirmed
+            };
+            Msg::Reaped(generation, outcome)
+        })
+    }
+
+    pub(super) fn retry_vault_cleanup(&mut self) -> Task<Msg> {
+        self.phase = Phase::Reaping;
+        let generation = self.gen_id;
+        let root = self.app.browser_profile_root();
+        Task::future(async move { Msg::Reaped(generation, recover_vaults(root).await) })
     }
     pub(super) fn restore(&mut self, failed: bool, drain: bool) -> Task<Msg> {
         self.replacement_navigation = None;
@@ -207,7 +225,7 @@ impl Desktop {
             self.phase = Phase::Draining;
             Task::none()
         } else {
-            self.wait_for_exit()
+            self.wait_for_exit(false)
         };
         self.app.browser_host_failed = failed;
         self.recovering = false;
@@ -224,5 +242,24 @@ impl Desktop {
             self.maybe_show_download(),
             self.reconcile(),
         ])
+    }
+}
+
+async fn recover_vaults(root: Option<std::path::PathBuf>) -> ReapOutcome {
+    let Some(root) = root else {
+        return ReapOutcome::Exited;
+    };
+    // The process is gone, but a fallback retirement may have left a mount.
+    // Respect every profile lock and use only the normal unmount path.
+    let recovered = tokio::task::spawn_blocking(move || {
+        radiance_platform::browser_storage::recover_stale_vaults(&root)
+    })
+    .await
+    .is_ok_and(|result| result.is_ok());
+    if recovered {
+        ReapOutcome::Exited
+    } else {
+        eprintln!("Radiance: normal browser storage cleanup after helper exit failed");
+        ReapOutcome::CleanupFailed
     }
 }

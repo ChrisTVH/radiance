@@ -4,7 +4,13 @@ use crate::panel::{BrowserPanel, PanelConfig, PanelEvent};
 use radiance_browser::gtk::{self, gio, glib, prelude::*};
 use radiance_desktop::browser_bridge::{BrowserInput, Config, HostCommand, HostEvent, ImeInput};
 use radiance_platform::offscreen::{Compositor, ImeInput as NativeIme, Input};
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+const VAULT_RETIREMENT_GRACE: Duration = Duration::from_secs(10);
 
 pub(super) struct Host {
     application: gtk::Application,
@@ -16,6 +22,7 @@ pub(super) struct Host {
     enabled_visible: Cell<bool>,
     text_scale: Cell<f32>,
     retired: Cell<bool>,
+    storage_idle_since: Cell<Option<Instant>>,
 }
 impl Host {
     pub(super) fn new(
@@ -72,6 +79,7 @@ impl Host {
             enabled_visible: Cell::new(false),
             text_scale: Cell::new(1.),
             retired: Cell::new(false),
+            storage_idle_since: Cell::new(None),
         });
         let weak = Rc::downgrade(&host);
         host.panel.connect_geometry(move || {
@@ -242,12 +250,39 @@ impl Host {
         });
     }
     fn finish_if_drained(&self) -> bool {
-        if !self.panel.is_drained() || !radiance_platform::browser_storage::vaults_drained() {
+        use radiance_platform::browser_storage::{
+            quiesce_vaults_for_process_exit, vault_operations_idle, vaults_drained,
+        };
+        // Aborting a GTK future does not cancel its blocking keyring or
+        // profile-open worker. Accepted transfers and opening workers must
+        // finish even if the owner disconnected.
+        if !self.panel.is_drained() || !vault_operations_idle() {
+            self.storage_idle_since.set(None);
             return false;
         }
-        self.sink.emit(HostEvent::Drained);
-        self.application.quit();
-        true
+        if vaults_drained() {
+            self.sink.emit(HostEvent::Drained);
+            self.application.quit();
+            return true;
+        }
+        let now = Instant::now();
+        let idle = self.storage_idle_since.get().unwrap_or(now);
+        self.storage_idle_since.set(Some(idle));
+        if now.saturating_duration_since(idle) >= VAULT_RETIREMENT_GRACE
+            && quiesce_vaults_for_process_exit()
+        {
+            // A retired WebKit process can retain an otherwise idle native
+            // session indefinitely. Exit through GTK so the OS closes its
+            // handles. Never report Drained or force/detach the mount:
+            // recovery after process exit must take its lock and unmount
+            // it normally after the native children close.
+            eprintln!(
+                "Radiance: retired browser storage is still closing; normal vault recovery will follow process exit."
+            );
+            self.application.quit();
+            return true;
+        }
+        false
     }
 }
 #[cfg(test)]

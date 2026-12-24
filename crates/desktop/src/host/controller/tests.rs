@@ -155,7 +155,7 @@ fn reopen_waits_for_drain_and_process_exit_then_requests_one_new_host() {
     let wait = state.update(Msg::Input(generation, Incoming::Event(HostEvent::Drained)));
     assert_eq!(state.phase, Phase::Reaping);
     let _ = state.update(Msg::Input(generation, Incoming::Disconnected));
-    let _ = state.update(Msg::Reaped(generation.wrapping_sub(1), true));
+    let _ = state.update(Msg::Reaped(generation.wrapping_sub(1), ReapOutcome::Exited));
     assert!(!state.can_open());
     let mut stream = iced_runtime::task::into_stream(wait).unwrap();
     let Some(iced_runtime::Action::Output(exited)) = crate::host::block_on(stream.next()) else {
@@ -211,10 +211,168 @@ fn slow_retirement_preserves_pending_offer_and_cancellation_never_restarts() {
     let _ = state.message(Message::CloseAdd);
     let _ = state.message(Message::HideBrowser);
     let _ = state.update(Msg::Input(generation, Incoming::Disconnected));
-    let _ = state.update(Msg::Reaped(generation, true));
+    let _ = state.update(Msg::Reaped(generation, ReapOutcome::Exited));
     assert_eq!(state.phase, Phase::Light);
     assert!(!state.can_open());
     assert_eq!(state.gen_id, generation);
+}
+
+#[test]
+fn ctrl_q_waits_for_confirmed_browser_exit_even_after_drained() {
+    use iced::futures::StreamExt;
+    let mut state = open_demo();
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    state.phase = Phase::Native;
+    let generation = state.gen_id;
+    let _ = state.update(Msg::App(Message::Quit));
+    assert!(state.app.shutdown_ready());
+    assert!(!state.shutdown_ready());
+    assert_eq!(state.phase, Phase::Retiring);
+    assert!(matches!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .as_slice(),
+        [HostCommand::Retire]
+    ));
+    let _ = state.update(Msg::Input(generation, Incoming::Event(HostEvent::Retired)));
+    assert_eq!(state.phase, Phase::Draining);
+    assert!(!state.shutdown_ready());
+    let pending_exit = state.update(Msg::Input(generation, Incoming::Event(HostEvent::Drained)));
+    assert_eq!(state.phase, Phase::Reaping);
+    assert!(!state.shutdown_ready());
+    let mut stream = iced_runtime::task::into_stream(pending_exit).unwrap();
+    let Some(iced_runtime::Action::Output(exited)) = crate::host::block_on(stream.next()) else {
+        panic!("main attempted to exit before receiving helper process acknowledgement");
+    };
+    let task = state.update(exited);
+    assert!(state.shutdown_ready());
+    let mut stream = iced_runtime::task::into_stream(task).unwrap();
+    assert!(matches!(
+        crate::host::block_on(stream.next()),
+        Some(iced_runtime::Action::Exit)
+    ));
+}
+
+#[test]
+fn cancelling_shutdown_preserves_offer_but_never_restarts_retiring_browser() {
+    let mut state = open_demo();
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    state.phase = Phase::Native;
+    let generation = state.gen_id;
+    let _ = state.update(Msg::App(Message::Quit));
+    let _ = state.update(Msg::Input(generation, Incoming::Event(HostEvent::Retired)));
+    let _ = state.update(Msg::Input(
+        generation,
+        Incoming::Event(HostEvent::DownloadOffer(DownloadOffer {
+            url: "https://example.test/file.zip".into(),
+            suggested: "file.zip".into(),
+            origin: None,
+            user_agent: None,
+            referer: None,
+            cookie: None,
+        })),
+    ));
+    assert_eq!(state.download_queue.len(), 1);
+    assert!(state.app.draft.is_none());
+    let _ = state.update(Msg::CancelShutdown);
+    assert!(!state.app.shutdown_requested);
+    assert_eq!(state.phase, Phase::Draining);
+    assert_eq!(state.app.browser_panel, BrowserPanelMode::Hidden);
+    assert!(
+        state
+            .app
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.is_browser_offer())
+    );
+    let _ = state.update(Msg::Input(generation, Incoming::Disconnected));
+    let _ = state.update(Msg::Reaped(generation, ReapOutcome::Exited));
+    assert_eq!(state.phase, Phase::Light);
+    assert!(!state.shutdown_ready() && !state.can_open());
+}
+
+// Task::batch always constructs a stream, even when its branches produce no
+// actions. Check the runtime action, not the stream's mere existence.
+fn emits_exit(task: Task<Msg>) -> bool {
+    use iced::futures::StreamExt;
+    let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+        return false;
+    };
+    crate::host::block_on(async move {
+        while let Some(action) = stream.next().await {
+            if matches!(action, iced_runtime::Action::Exit) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+#[test]
+fn shutdown_without_browser_is_immediate_and_uncertain_exit_stays_guarded() {
+    let mut state = open_demo();
+    let task = state.update(Msg::App(Message::Quit));
+    assert!(state.shutdown_ready());
+    assert!(emits_exit(task));
+
+    for outcome in [ReapOutcome::Unconfirmed, ReapOutcome::CleanupFailed] {
+        let mut state = open_demo();
+        let generation = state.gen_id;
+        state.phase = Phase::Reaping;
+        state.app.shutdown_requested = true;
+        let task = state.update(Msg::Reaped(generation, outcome));
+        assert!(!state.shutdown_ready());
+        assert!(!emits_exit(task));
+        let task = state.update(Msg::ExitAfterCleanupFailure);
+        if outcome == ReapOutcome::CleanupFailed {
+            assert!(emits_exit(task));
+        } else {
+            assert!(!emits_exit(task));
+        }
+    }
+}
+
+#[test]
+fn shutdown_waits_for_transfer_when_browser_exits_first() {
+    use crate::{app::Entry, profile::formats::Category, runtime::worker::Notice};
+    use radiance_core::download::{Command, Download, DownloadId};
+    let mut state = open_demo();
+    let id = DownloadId(777);
+    let mut transfer = Download::new(id);
+    transfer
+        .command(Command::Start, std::time::SystemTime::now())
+        .unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    state.app.entries.push(Entry {
+        transfer,
+        name: "synthetic.zip".into(),
+        category: Category::Archive,
+        description: String::new(),
+        path: None,
+        retained: None,
+        telemetry: Default::default(),
+        category_override: None,
+    });
+    // The app has requested that a worker stop but has not received its final notice.
+    state.app.shutdown_requested = true;
+    state.phase = Phase::Reaping;
+    let generation = state.gen_id;
+    let task = state.update(Msg::Reaped(generation, ReapOutcome::Exited));
+    assert_eq!(state.phase, Phase::Light);
+    assert!(!state.shutdown_ready());
+    assert!(!emits_exit(task));
+    let task = state.update(Msg::App(Message::Transfer(id, attempt, Notice::Paused)));
+    assert!(state.shutdown_ready());
+    assert!(emits_exit(task));
 }
 
 #[test]
@@ -857,4 +1015,121 @@ fn resized_pane_keeps_old_pixels_but_rejects_input_until_the_new_frame_arrives()
             ..
         })]
     ));
+}
+
+#[test]
+fn shutdown_screen_controls_fit_at_two_hundred_percent() {
+    use iced::{
+        Event, Font, Pixels, Point, Rectangle, Renderer, Size,
+        advanced::{
+            Layout, Renderer as _, Shell, clipboard, layout, mouse,
+            renderer::{Headless, Style},
+            widget::Tree,
+        },
+        futures::FutureExt,
+    };
+    use radiance_desktop::i18n::Language;
+
+    let mut renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("headless renderer");
+    let mut state = open_demo();
+    state.app.shutdown_requested = true;
+    let logical = Size::new(550., 360.);
+    let viewport = Rectangle::with_size(logical);
+    for language in [Language::English, Language::Spanish] {
+        state.app.language = language.clone();
+        for phase in [
+            Phase::Draining,
+            Phase::ExitUnconfirmed,
+            Phase::CleanupFailed,
+        ] {
+            state.phase = phase;
+            let mut element = view(&state, state.app.presentation_window().unwrap());
+            let mut tree = Tree::new(element.as_widget());
+            let widget = element.as_widget_mut();
+            let node = widget.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, logical),
+            );
+            let root = Layout::new(&node);
+            let content = root.child(0);
+            assert_eq!(content.children().count(), 3);
+            for child in content.children() {
+                let bounds = child.bounds();
+                assert!(
+                    viewport.intersection(&bounds).is_some_and(|visible| {
+                        visible.width >= bounds.width - 0.1 && visible.height >= bounds.height - 0.1
+                    }),
+                    "clipped shutdown content {language:?} {phase:?}: {bounds:?}"
+                );
+            }
+            let controls = content.child(2);
+            let expected = if phase == Phase::CleanupFailed { 3 } else { 1 };
+            assert_eq!(controls.children().count(), expected);
+            renderer.reset(viewport);
+            let colors = state.app.appearance.palette();
+            widget.draw(
+                &tree,
+                &mut renderer,
+                &state.app.appearance.iced_theme(),
+                &Style {
+                    text_color: crate::color(colors.text),
+                },
+                root,
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            let physical = Size::new(1100, 720);
+            let rgba = renderer.screenshot(physical, 2., crate::color(colors.background));
+            assert_eq!(rgba.len(), 1100 * 720 * 4);
+            assert!(
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[..3] != colors.background)
+            );
+            if let Some(dir) = std::env::var_os("RADIANCE_SHUTDOWN_AUDIT_DIR") {
+                let name = format!("shutdown-{language:?}-{phase:?}.rgba");
+                std::fs::write(std::path::PathBuf::from(dir).join(name), rgba).unwrap();
+            }
+            for (index, control) in controls.children().enumerate() {
+                let bounds = control.bounds();
+                assert!(bounds.width >= 24. && bounds.height >= 24.);
+                assert!(viewport.intersection(&bounds).is_some_and(|visible| {
+                    visible.width >= bounds.width - 0.1 && visible.height >= bounds.height - 0.1
+                }));
+                let point = Point::new(bounds.center_x(), bounds.center_y());
+                let mut messages = Vec::new();
+                for event in [
+                    Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ] {
+                    widget.update(
+                        &mut tree,
+                        &event,
+                        root,
+                        mouse::Cursor::Available(point),
+                        &renderer,
+                        &mut clipboard::Null,
+                        &mut Shell::new(&mut messages),
+                        &viewport,
+                    );
+                }
+                assert!(
+                    messages.iter().any(|msg| match (phase, index, msg) {
+                        (Phase::CleanupFailed, 0, Msg::RetryCleanup)
+                        | (Phase::CleanupFailed, 1, Msg::ExitAfterCleanupFailure)
+                        | (Phase::CleanupFailed, 2, Msg::CancelShutdown) => true,
+                        (p, 0, Msg::CancelShutdown) if p != Phase::CleanupFailed => true,
+                        _ => false,
+                    }),
+                    "shutdown control {phase:?}/{index} did not dispatch"
+                );
+            }
+        }
+    }
 }

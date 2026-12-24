@@ -16,10 +16,7 @@ impl Desktop {
     }
 
     pub(super) fn queue_download(&mut self, offer: DownloadOffer) -> Task<Msg> {
-        if self.download_queue.len() >= 16
-            || offer.context().is_none()
-            || self.app.shutdown_requested
-        {
+        if self.download_queue.len() >= 16 || offer.context().is_none() {
             return Task::none();
         }
         self.download_queue.push_back(offer);

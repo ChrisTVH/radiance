@@ -7,5 +7,8 @@ mod filesystem;
 pub(super) use filesystem::MountedVault;
 
 mod retirement;
-pub(super) use retirement::retire;
-pub use retirement::{VaultActivity, begin_vault_operation, drain_pending_vaults, vaults_drained};
+pub use retirement::{
+    VaultActivity, begin_vault_operation, drain_pending_vaults, quiesce_vaults_for_process_exit,
+    vault_operations_idle, vaults_drained,
+};
+pub(super) use retirement::{begin_vault_lease, retire};

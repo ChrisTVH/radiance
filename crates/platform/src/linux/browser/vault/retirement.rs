@@ -1,7 +1,6 @@
 //! Keep the profile lock until a normal unmount confirms that the vault closed.
 use super::MountedVault;
 use std::{
-    fs::File,
     io,
     sync::{
         Mutex,
@@ -11,36 +10,46 @@ use std::{
     time::{Duration, Instant},
 };
 
-static ACTIVITIES: AtomicUsize = AtomicUsize::new(0);
+static OPERATIONS: AtomicUsize = AtomicUsize::new(0);
+static LEASES: AtomicUsize = AtomicUsize::new(0);
 static CLEANUP: Mutex<Cleanup> = Mutex::new(Cleanup {
     pending: Vec::new(),
     running: false,
+    closing: 0,
+    quiescing: false,
 });
 
-/// A live lease or an in-flight operation which may create one. In the native
-/// host, acquire this before scheduling a background profile-open worker.
+/// An activity guard for either opening a vault or owning its mounted lease.
+/// Open operations may outlive a cancelled GTK future and must finish before
+/// the native host can exit. A retained lease has a different drain policy.
 #[derive(Debug)]
-pub struct VaultActivity(());
+pub struct VaultActivity(&'static AtomicUsize);
 impl Drop for VaultActivity {
     fn drop(&mut self) {
-        ACTIVITIES.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 pub fn begin_vault_operation() -> VaultActivity {
-    ACTIVITIES.fetch_add(1, Ordering::SeqCst);
-    VaultActivity(())
+    OPERATIONS.fetch_add(1, Ordering::SeqCst);
+    VaultActivity(&OPERATIONS)
+}
+pub(in super::super) fn begin_vault_lease() -> VaultActivity {
+    LEASES.fetch_add(1, Ordering::SeqCst);
+    VaultActivity(&LEASES)
+}
+pub fn vault_operations_idle() -> bool {
+    OPERATIONS.load(Ordering::SeqCst) == 0
 }
 
 struct Pending {
     vault: MountedVault,
-    // Preserve the exclusive filesystem lock and the activity guard until
-    // every native handle is released and an ordinary unmount succeeds.
-    _lock: File,
     _activity: VaultActivity,
 }
 struct Cleanup {
     pending: Vec<Pending>,
     running: bool,
+    closing: usize,
+    quiescing: bool,
 }
 fn registry() -> std::sync::MutexGuard<'static, Cleanup> {
     CLEANUP
@@ -48,13 +57,35 @@ fn registry() -> std::sync::MutexGuard<'static, Cleanup> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub(in super::super) fn retire(vault: MountedVault, lock: File, activity: VaultActivity) {
+// A normal unmount helper must finish while its exclusive lock is still
+// held. Quiescing for process exit may not race a new unmount attempt.
+struct Closing;
+impl Closing {
+    fn begin(state: &mut Cleanup) -> Option<Self> {
+        if state.quiescing {
+            return None;
+        }
+        state.closing += 1;
+        Some(Self)
+    }
+}
+impl Drop for Closing {
+    fn drop(&mut self) {
+        registry().closing -= 1;
+    }
+}
+
+pub(in super::super) fn retire(vault: MountedVault, activity: VaultActivity) {
     let pending = Pending {
         vault,
-        _lock: lock,
         _activity: activity,
     };
-    if pending.vault.try_close().is_ok() {
+    let closing = Closing::begin(&mut registry());
+    if let Some(closing) = closing
+        && pending.vault.try_close().is_ok()
+    {
+        drop(pending);
+        drop(closing);
         return;
     }
     registry().pending.push(pending);
@@ -63,7 +94,7 @@ pub(in super::super) fn retire(vault: MountedVault, lock: File, activity: VaultA
 
 fn start_worker() {
     let mut state = registry();
-    if state.running || state.pending.is_empty() {
+    if state.quiescing || state.running || state.pending.is_empty() {
         return;
     }
     state.running = true;
@@ -79,28 +110,47 @@ fn start_worker() {
 }
 fn worker() {
     loop {
-        let pending = {
+        let (pending, closing) = {
             let mut state = registry();
-            if state.pending.is_empty() {
+            if state.pending.is_empty() || state.quiescing {
                 state.running = false;
                 return;
             }
-            state.pending.remove(0)
+            let closing = Closing::begin(&mut state).expect("retirement not quiescing");
+            (state.pending.remove(0), closing)
         };
         if pending.vault.try_close().is_err() {
             registry().pending.push(pending);
+            drop(closing);
             thread::sleep(Duration::from_millis(150));
+        } else {
+            // Successful close drops Pending, releasing the lock only after
+            // the mount disappeared and the unmount helper has exited.
+            drop(pending);
+            drop(closing);
         }
-        // Successful close drops Pending, releasing the lock only after the
-        // mount disappeared. Failed closes are never forced or detached.
     }
+}
+
+/// Used only by a permanently retiring native host after all downloads and
+/// opening workers have stopped. The process is about to exit, but no
+/// normal unmount helper may outlive the ownership of its exclusive lock.
+/// Pending leases and locks remain held until process exit; no successful
+/// drain is claimed. A later opener can recover the verified stale mount.
+pub fn quiesce_vaults_for_process_exit() -> bool {
+    let mut state = registry();
+    if !vault_operations_idle() || state.closing != 0 {
+        return false;
+    }
+    state.quiescing = true;
+    true
 }
 
 /// Nonblocking host-drain predicate: catches both still-live WebKit leases and
 /// mounts waiting for the native network process to close its files.
 pub fn vaults_drained() -> bool {
     start_worker();
-    ACTIVITIES.load(Ordering::SeqCst) == 0
+    vault_operations_idle() && LEASES.load(Ordering::SeqCst) == 0
 }
 
 /// For non-GTK callers and synthetic test cleanup after native refs are gone.

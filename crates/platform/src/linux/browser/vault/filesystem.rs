@@ -152,29 +152,60 @@ fn mount_is_live(path: &Path) -> io::Result<bool> {
     let parent = path
         .parent()
         .ok_or_else(|| failure("Missing browser vault parent"))?;
+    // Do not stat a verified FUSE mount: a disconnected daemon can make
+    // metadata fail with ENOTCONN (or hang), even though normal unmount
+    // remains possible. Mountinfo validates type, source and exact target.
+    if profile_mount(parent)? {
+        return Ok(true);
+    }
     let entry = fs::symlink_metadata(path)?;
     if !entry.is_dir() {
         return Err(failure("Unsafe browser vault mountpoint"));
     }
-    let mounted = profile_mount(parent)?;
-    if !mounted && entry.dev() != fs::metadata(parent)?.dev() {
+    if entry.dev() != fs::metadata(parent)?.dev() {
         return Err(failure("Unrecognized browser vault mountpoint"));
     }
-    Ok(mounted)
+    Ok(false)
 }
-fn unmount(path: &Path) -> io::Result<()> {
-    // Never use lazy or forced unmounts: active network processes may still write.
-    let status = Command::new("/usr/bin/fusermount3")
-        .env_clear()
-        .args([
-            std::ffi::OsStr::new("-u"),
-            std::ffi::OsStr::new("--"),
-            path.as_os_str(),
-        ])
-        .stdin(Stdio::null())
+// Keep the same open file description (and its flock) in the short-lived
+// unmount process. If the owner is terminated abruptly, a new process still
+// cannot re-use this path until the old helper has finished. Normal -u
+// does not read stdin. Never give this descriptor to the persistent daemon.
+fn unmount_stdio(command: &mut Command, lock: &File) -> io::Result<()> {
+    command
+        .stdin(Stdio::from(lock.try_clone()?))
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
+        .stderr(Stdio::null());
+    Ok(())
+}
+
+fn unmount(path: &Path, lock: &File) -> io::Result<()> {
+    // Never use lazy or forced unmounts: active network processes may still write.
+    let mut command = Command::new("/usr/bin/fusermount3");
+    command.env_clear().args([
+        std::ffi::OsStr::new("-u"),
+        std::ffi::OsStr::new("--"),
+        path.as_os_str(),
+    ]);
+    unmount_stdio(&mut command, lock)?;
+    let mut helper = command.spawn()?;
+    let started = Instant::now();
+    let status = loop {
+        match helper.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            _ => {
+                // Only stop our own unmount helper, never the FUSE daemon
+                // or a browser process. Wait for it before releasing the
+                // session lock so it cannot later unmount a new owner.
+                let _ = helper.kill();
+                break helper.wait()?;
+            }
+        }
+    };
     if mount_is_live(path)? {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -229,19 +260,19 @@ fn write_marker(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .ok_or_else(|| failure("Missing browser vault parent"))?,
     )
 }
-fn create_or_open(folder: &Path) -> io::Result<(Key, PathBuf, PathBuf)> {
+fn create_or_open(folder: &Path, lock: &File) -> io::Result<(Key, PathBuf, PathBuf)> {
     helper()?; // Check the packaged helper before creating any credentials.
     private_dir(folder)?;
     profile_mount(folder)?;
     let cipher = fs::canonicalize(folder)?.join("ciphertext");
     let mount = folder.join("mount");
     private_dir(&cipher)?;
-    private_dir(&mount)?;
-    if mount_is_live(&mount)? {
-        // A preceding crashed process might have left a mount. Only a normal
-        // unmount is permitted. Fail if any surviving writer still owns it.
-        unmount(&mount)?;
+    if profile_mount(folder)? {
+        // A preceding crashed process may have left a disconnected mount.
+        // Verify it without touching FUSE; never detach a surviving writer.
+        unmount(&mount, lock)?;
     }
+    private_dir(&mount)?;
     if fs::read_dir(&mount)?.next().is_some() {
         return Err(failure("Browser vault mountpoint is not empty"));
     }
@@ -282,20 +313,21 @@ fn create_or_open(folder: &Path) -> io::Result<(Key, PathBuf, PathBuf)> {
 #[derive(Debug)]
 pub(in super::super) struct MountedVault {
     path: PathBuf,
+    lock: File,
 }
 impl MountedVault {
-    pub(in super::super) fn open(folder: &Path) -> io::Result<Self> {
+    pub(in super::super) fn open(folder: &Path, lock: File) -> io::Result<Self> {
         let ready = folder.join(READY);
         super::reject_legacy(&folder.join("data"))?;
         super::reject_legacy(&folder.join("cache"))?;
-        let vault = Self::mount(folder)?;
+        let vault = Self::mount(folder, lock)?;
         if !private_control(&ready)? {
             write_marker(&ready, b"1")?;
         }
         Ok(vault)
     }
-    fn mount(folder: &Path) -> io::Result<Self> {
-        let (key, cipher, mount) = create_or_open(folder)?;
+    fn mount(folder: &Path, lock: File) -> io::Result<Self> {
+        let (key, cipher, mount) = create_or_open(folder, &lock)?;
         invoke(
             &[
                 "-q".as_ref(),
@@ -310,11 +342,11 @@ impl MountedVault {
         if !mount_is_live(&mount)? {
             return Err(failure("Browser vault mount was not established"));
         }
-        Ok(Self { path: mount })
+        Ok(Self { path: mount, lock })
     }
     pub(in super::super) fn try_close(&self) -> io::Result<()> {
         if mount_is_live(&self.path)? {
-            unmount(&self.path)?;
+            unmount(&self.path, &self.lock)?;
         }
         Ok(())
     }
@@ -322,10 +354,13 @@ impl MountedVault {
     pub(in super::super) fn path(&self) -> &Path {
         &self.path
     }
-    pub(in super::super) fn ensure_closed(folder: &Path) -> io::Result<()> {
-        let mount = folder.join("mount");
-        if profile_mount(folder)? && mount_is_live(&mount)? {
-            unmount(&mount)?;
+    pub(in super::super) fn is_mounted(folder: &Path) -> io::Result<bool> {
+        profile_mount(folder)
+    }
+
+    pub(in super::super) fn ensure_closed(folder: &Path, lock: &File) -> io::Result<()> {
+        if profile_mount(folder)? {
+            unmount(&folder.join("mount"), lock)?;
         }
         Ok(())
     }
@@ -333,7 +368,7 @@ impl MountedVault {
 impl Drop for MountedVault {
     fn drop(&mut self) {
         if mount_is_live(&self.path).unwrap_or(false) {
-            let _ = unmount(&self.path);
+            let _ = unmount(&self.path, &self.lock);
         }
     }
 }
@@ -341,6 +376,27 @@ impl Drop for MountedVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmount_helper_retains_the_exclusive_session_after_parent_fd_closes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.lock");
+        let lock = native_fs::create_new_private(&path).unwrap();
+        lock.try_lock().unwrap();
+        let mut command = Command::new("/usr/bin/sleep");
+        command.arg("20");
+        unmount_stdio(&mut command, &lock).unwrap();
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        drop(lock);
+
+        let next = File::open(&path).unwrap();
+        let contention = next.try_lock();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(contention, Err(std::fs::TryLockError::WouldBlock)));
+        next.try_lock().unwrap();
+    }
 
     #[test]
     fn damaged_control_paths_are_not_evidence_of_an_uninitialized_vault() {

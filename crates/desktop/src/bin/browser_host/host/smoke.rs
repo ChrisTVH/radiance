@@ -42,8 +42,7 @@ mod keyring;
 fn isolated(name: &str) -> bool {
     if matches!(
         name,
-        "persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry"
-            | "profile_release::native_persistent_upload_chooser_releases_profile"
+        "profile_release::native_persistent_upload_chooser_releases_profile"
             | "pinned::pinned_tabs_hibernate_restore_and_open_blank"
             | "hover_card::tab_hover_card_shows_domain_and_shared_memory_without_restoring_pin"
     ) {
@@ -85,6 +84,11 @@ fn retire_encrypted_host(host: &Rc<Host>, root: &std::path::Path) {
     wait_for("encrypted browser storage drained", || {
         radiance_platform::browser_storage::vaults_drained()
     });
+    assert_profile_unmounted(root);
+    host.window.destroy();
+}
+
+fn assert_profile_unmounted(root: &std::path::Path) {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     assert!(
         !mountinfo.lines().any(|line| {
@@ -94,7 +98,6 @@ fn retire_encrypted_host(host: &Rc<Host>, root: &std::path::Path) {
         }),
         "native retirement left an unlocked profile mounted"
     );
-    host.window.destroy();
 }
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -2505,9 +2508,9 @@ fn offscreen_panel_frames_input_and_native_sessions() {
 #[test]
 #[ignore = "requires a private GTK display"]
 fn persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry() {
-    if isolated("persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry") {
+    let Some((root, store, profiles, id)) = profile_release::parallel_fixture() else {
         return;
-    }
+    };
     use radiance_desktop::{i18n::Language, theme::Appearance};
     let (sink, _) = EventSink::new();
     let compositor = private_compositor(&sink, [1000, 700]).unwrap();
@@ -2517,7 +2520,6 @@ fn persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry(
         gio::ApplicationFlags::NON_UNIQUE,
     );
     application.register(None::<&gio::Cancellable>).unwrap();
-    let (root, store, profiles, id) = profile_release::persistent_fixture();
     let mut config = Config {
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
@@ -2559,6 +2561,10 @@ fn persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry(
     let original = geometry("radiance-browser-home-card");
     let original_entry = geometry("radiance-browser-new-tab-address");
     let previous_owner = store.session(Some(id)).unwrap();
+    let radiance_browser::SessionProfile::Persistent(lease) = &previous_owner else {
+        panic!("persistent fixture must open an encrypted lease");
+    };
+    std::fs::write(lease.data.join("parallel-fixture"), b"retained").unwrap();
     entry.set_text(&fixture.url);
     entry.emit_activate();
     wait_for("temporarily contended profile", || {
@@ -2669,25 +2675,8 @@ fn persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry(
     wait_for("temporary notice disappears", || !status.is_visible());
     assert_eq!(geometry("radiance-browser-webview"), web_bounds);
     assert_eq!(geometry("radiance-browser-toolbar"), toolbar_bounds);
-    profile_release::exercise_parallel(&host, &sink, &fixture);
-    retire_encrypted_host(&host, &root);
-    wait_for("retired host released WebKit children", || {
-        webkit_children().is_empty()
-    });
-    // An independent opener can acquire the original profile without
-    // repairing the mount or weakening its exclusive lock.
-    let reopened = store
-        .session(Some(id))
-        .expect("profile available after retirement");
-    drop(reopened);
-    wait_for(
-        "reopened store closes normally",
-        radiance_platform::browser_storage::vaults_drained,
-    );
-    let remaining = store
-        .delete(&config.profiles, id)
-        .expect("retired profile is deletable");
-    assert!(remaining.get(id).is_none());
+    profile_release::exercise_parallel(&host, &fixture);
+    profile_release::finish_parallel_retirement(&host, &sink, &root);
 }
 
 #[test]
@@ -4170,3 +4159,6 @@ mod profile_release;
 
 #[path = "smoke_raw_download.rs"]
 mod raw_download;
+
+#[path = "smoke_retirement.rs"]
+mod retirement;

@@ -24,8 +24,8 @@ use crate::{
     ui,
 };
 use iced::{
-    Element, Length, Task,
-    widget::{Row, Space, responsive},
+    Alignment, Element, Length, Task,
+    widget::{Column, Row, Space, button, column, container, responsive, text},
     window,
 };
 use radiance_desktop::browser_bridge::{
@@ -42,6 +42,14 @@ enum Phase {
     Draining,
     Reaping,
     ExitUnconfirmed,
+    CleanupFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReapOutcome {
+    Exited,
+    Unconfirmed,
+    CleanupFailed,
 }
 
 enum Msg {
@@ -55,7 +63,11 @@ enum Msg {
     Deadline(u64),
     OpenBrowser(u64),
     RetireTimeout(u64),
-    Reaped(u64, bool),
+    Reaped(u64, ReapOutcome),
+    CancelShutdown,
+    ShutdownAttention(u64),
+    RetryCleanup,
+    ExitAfterCleanupFailure,
     Scale(u64, u64, f32),
     Keymap(u64, Option<String>),
     HistorySearch(u64, u64, Option<(i32, bool)>),
@@ -104,6 +116,7 @@ struct Desktop {
     download_queue: VecDeque<DownloadOffer>,
     replacement_navigation: Option<radiance_desktop::browser_bridge::BrowserOrigin>,
     upload_request: Option<(u64, u64)>,
+    shutdown_cycle: u64,
 }
 
 pub(crate) fn run(engine: Engine, backend: Backend, login: bool) -> iced::Result {
@@ -137,6 +150,9 @@ pub(crate) fn run(engine: Engine, backend: Backend, login: bool) -> iced::Result
 }
 
 fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
+    if s.app.shutdown_requested {
+        return shutdown_view(s);
+    }
     responsive(move |size| {
         let colors = s.app.appearance.palette();
         let text_scale = s.app.preferences.text_size.factor();
@@ -171,7 +187,24 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
         } else {
             Space::new().width(0).into()
         };
-        let right: Element<'_, Msg> = if shown {
+        let right: Element<'_, Msg> = if shown && s.phase == Phase::CleanupFailed {
+            container(
+                column![
+                    text(s.browser_status()).size(15),
+                    lifecycle_action(
+                        s.app.language.catalog().browser_security_retry.clone(),
+                        colors,
+                        || Msg::RetryCleanup
+                    ),
+                ]
+                .spacing(12),
+            )
+            .padding(16)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(ui::views::flat_panel(colors))
+            .into()
+        } else if shown {
             surface::view(
                 surface::FrameView {
                     allocation: s.presentation.frame(),
@@ -213,6 +246,62 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
     .into()
 }
 
+fn lifecycle_action(
+    label: std::borrow::Cow<'static, str>,
+    colors: radiance_desktop::theme::Colors,
+    message: fn() -> Msg,
+) -> Element<'static, Msg> {
+    let control: Element<'static, ()> = button(text(label).size(15))
+        .padding([6, 10])
+        .style(move |_, status| ui::views::control_style(colors, status, false))
+        .on_press(())
+        .into();
+    control.map(move |()| message())
+}
+
+fn shutdown_view(s: &Desktop) -> Element<'_, Msg> {
+    let colors = s.app.appearance.palette();
+    let catalog = s.app.language.catalog();
+    let reason = match s.phase {
+        Phase::Light => catalog.shutdown_waiting_downloads.as_ref(),
+        Phase::ExitUnconfirmed => catalog.shutdown_browser_exit_unconfirmed.as_ref(),
+        Phase::CleanupFailed => catalog.shutdown_browser_cleanup_failed.as_ref(),
+        _ => catalog.browser_waiting_for_exit.as_ref(),
+    };
+    let action = |label, msg| lifecycle_action(label, colors, msg);
+    let mut controls = Column::new().spacing(4);
+    if s.phase == Phase::CleanupFailed {
+        controls = controls.push(action(catalog.browser_security_retry.clone(), || {
+            Msg::RetryCleanup
+        }));
+        if s.app.shutdown_ready() {
+            controls = controls.push(action(catalog.shutdown_exit_anyway.clone(), || {
+                Msg::ExitAfterCleanupFailure
+            }));
+        }
+    }
+    controls = controls.push(action(catalog.shutdown_cancel_exit.clone(), || {
+        Msg::CancelShutdown
+    }));
+    container(
+        column![
+            text(&catalog.shutdown_title)
+                .font(ui::views::HEADING)
+                .size(28),
+            text(reason).size(15),
+            controls,
+        ]
+        .spacing(16)
+        .align_x(Alignment::Start),
+    )
+    .padding(24)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .into()
+}
+
 impl Desktop {
     fn new(app: App) -> Self {
         Self {
@@ -236,11 +325,54 @@ impl Desktop {
             download_queue: VecDeque::new(),
             replacement_navigation: None,
             upload_request: None,
+            shutdown_cycle: 0,
         }
     }
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let was_shutting_down = self.app.shutdown_requested;
+        let task = self.update_event(msg);
+        if self.shutdown_ready() {
+            return Task::batch([task, iced::exit()]);
+        }
+        if !was_shutting_down && self.app.shutdown_requested {
+            self.shutdown_cycle = self.shutdown_cycle.wrapping_add(1);
+            let cycle = self.shutdown_cycle;
+            // Tray-only shutdowns remain silent when fast. If cleanup takes
+            // time, give the user visible progress and a way to cancel exit.
+            return Task::batch([
+                task,
+                Task::future(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    Msg::ShutdownAttention(cycle)
+                }),
+            ]);
+        }
+        task
+    }
+
+    fn shutdown_ready(&self) -> bool {
+        self.app.shutdown_ready() && self.phase == Phase::Light && self.connection.is_none()
+    }
+
+    fn update_event(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
+            Msg::CancelShutdown if self.app.shutdown_requested => {
+                self.app.shutdown_requested = false;
+                self.app.browser_panel = BrowserPanelMode::Hidden;
+                Task::batch([self.maybe_show_download(), self.reconcile()])
+            }
+            Msg::ShutdownAttention(cycle)
+                if self.shutdown_cycle == cycle && !self.shutdown_ready() =>
+            {
+                self.app.show_shutdown_window().map(Msg::App)
+            }
+            Msg::RetryCleanup if self.phase == Phase::CleanupFailed => self.retry_vault_cleanup(),
+            Msg::ExitAfterCleanupFailure
+                if self.phase == Phase::CleanupFailed && self.app.shutdown_ready() =>
+            {
+                iced::exit()
+            }
             Msg::App(m) => self.message(m),
             Msg::Surface(g, event) if g == self.surface_epoch => self.surface(event),
             Msg::Input(g, Incoming::WriteFailed)
@@ -297,11 +429,11 @@ impl Desktop {
             Msg::Input(g, Incoming::Event(e)) if g == self.gen_id && self.connection.is_some() => {
                 self.native(e)
             }
-            Msg::Reaped(g, exited) if g == self.gen_id && self.phase == Phase::Reaping => {
-                self.phase = if exited {
-                    Phase::Light
-                } else {
-                    Phase::ExitUnconfirmed
+            Msg::Reaped(g, outcome) if g == self.gen_id && self.phase == Phase::Reaping => {
+                self.phase = match outcome {
+                    ReapOutcome::Exited => Phase::Light,
+                    ReapOutcome::Unconfirmed => Phase::ExitUnconfirmed,
+                    ReapOutcome::CleanupFailed => Phase::CleanupFailed,
                 };
                 Task::batch([self.maybe_show_download(), self.reconcile()])
             }

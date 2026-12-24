@@ -81,11 +81,17 @@ impl App {
     }
 
     pub(super) fn finish_shutdown(&self) -> Task<Message> {
-        if self.shutdown_requested && !self.active() {
+        // In a browser-enabled build the controller owns the native host.
+        // Exiting from an App task here would race its retirement and reaping.
+        if !cfg!(all(feature = "browser", target_os = "linux")) && self.shutdown_ready() {
             iced::exit()
         } else {
             Task::none()
         }
+    }
+
+    pub(crate) fn shutdown_ready(&self) -> bool {
+        self.shutdown_requested && !self.active() && self.worker.is_empty()
     }
 
     pub(super) fn start(&mut self) -> Task<Message> {

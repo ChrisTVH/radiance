@@ -17,6 +17,7 @@ impl Desktop {
             HostEvent::Retired if matches!(self.phase, Phase::Native | Phase::Retiring) => {
                 self.restore(self.phase != Phase::Retiring || self.recovering, true)
             }
+            HostEvent::Drained if self.phase == Phase::Draining => self.wait_for_exit(true),
             HostEvent::Drained => self.disconnected(),
             HostEvent::ChooseUpload { id, multiple } => self.request_upload(id, multiple),
             HostEvent::CancelUpload(id) => self.cancel_upload_from_host(id),

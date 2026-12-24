@@ -68,6 +68,104 @@ pub(super) fn persistent_fixture() -> (PathBuf, ProfileStore, ProfileCatalog, u6
     (root, store, profiles, id)
 }
 
+const PARALLEL_TEST: &str =
+    "persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry";
+const PARALLEL_ROOT: &str = "RADIANCE_PARALLEL_PROFILE_FIXTURE_ROOT";
+
+/// Run the encrypted multi-tab scenario in a separate process. Busy WebKit
+/// storage may require its child to exit before the parent can safely unmount.
+pub(super) fn parallel_fixture() -> Option<(PathBuf, ProfileStore, ProfileCatalog, u64)> {
+    keyring::assert_isolated();
+    if std::env::var("RADIANCE_PRIVATE_PANE_TEST").as_deref() == Ok(PARALLEL_TEST) {
+        let root = PathBuf::from(std::env::var_os(PARALLEL_ROOT).unwrap());
+        assert!(root.starts_with(std::env::temp_dir()));
+        assert_eq!(
+            std::fs::read(root.join("parallel-fixture")).unwrap(),
+            b"synthetic"
+        );
+        let store = ProfileStore::new(&root);
+        let profiles = store.load().unwrap();
+        let id = profiles.default_id().unwrap();
+        return Some((root, store, profiles, id));
+    }
+
+    let (root, store, profiles, id) = persistent_fixture();
+    std::fs::write(root.join("parallel-fixture"), b"synthetic").unwrap();
+    let socket = DisplaySocket::new().unwrap();
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    configure_test(&mut cmd, &socket);
+    let status = cmd
+        .env("RADIANCE_PRIVATE_PANE_TEST", PARALLEL_TEST)
+        .env(PARALLEL_ROOT, &root)
+        .arg("--exact")
+        .arg(format!("host::window::smoke::{PARALLEL_TEST}"))
+        .args(["--ignored", "--nocapture"])
+        .status()
+        .unwrap();
+    // Only after the child process exits may the owner recover a busy vault.
+    // A claimed clean drain must not rely on recovery to pass this assertion.
+    if status.success() {
+        match std::fs::read(root.join("retirement-outcome"))
+            .unwrap()
+            .as_slice()
+        {
+            b"drained" => (),
+            b"fallback" => radiance_platform::browser_storage::recover_stale_vaults(&root).unwrap(),
+            _ => panic!("invalid retirement outcome"),
+        }
+    } else {
+        // Even a failing isolated child must not leave a synthetic mount behind.
+        radiance_platform::browser_storage::recover_stale_vaults(&root).unwrap();
+        panic!("isolated parallel profile test failed: {status}");
+    }
+    assert_profile_unmounted(&root);
+    let radiance_browser::SessionProfile::Persistent(lease) = store
+        .session(Some(id))
+        .expect("profile available after retirement")
+    else {
+        panic!("expected persistent encrypted profile");
+    };
+    assert_eq!(
+        std::fs::read(lease.data.join("parallel-fixture")).unwrap(),
+        b"retained"
+    );
+    drop(lease);
+    radiance_platform::browser_storage::drain_pending_vaults(Duration::from_secs(10)).unwrap();
+    assert_profile_unmounted(&root);
+    let remaining = store
+        .delete(&profiles, id)
+        .expect("retired profile is deletable");
+    assert!(remaining.get(id).is_none());
+    std::fs::remove_dir_all(root).unwrap();
+    None
+}
+
+pub(super) fn finish_parallel_retirement(
+    host: &Rc<Host>,
+    sink: &EventSink,
+    root: &std::path::Path,
+) {
+    host.retire();
+    // The test pumps GTK manually instead of running GApplication's main
+    // loop. Its quit request is a decision to exit, not a process exit here.
+    wait_for("worker profile may exit", || {
+        sink.drained() || host.finish_if_drained()
+    });
+    let outcome: &[u8] = if sink.drained() {
+        assert_profile_unmounted(root);
+        wait_for("retired host released WebKit children", || {
+            webkit_children().is_empty()
+        });
+        b"drained"
+    } else {
+        // Do not wait for vaults_drained here: fallback deliberately retains
+        // ownership until this process exits. Parent will recover and reopen.
+        assert!(host.panel.is_drained());
+        b"fallback"
+    };
+    std::fs::write(root.join("retirement-outcome"), outcome).unwrap();
+}
+
 fn chooser(host: &Rc<Host>, sink: &EventSink, web: &WebView, previous: u64) -> u64 {
     eprintln!("Profile release: opening chooser after request {previous}");
     // Use the same actual HTML file input and native pointer path as the
@@ -154,7 +252,7 @@ fn chooser(host: &Rc<Host>, sink: &EventSink, web: &WebView, previous: u64) -> u
     id
 }
 
-pub(super) fn exercise_parallel(host: &Rc<Host>, sink: &EventSink, fixture: &Fixture) {
+pub(super) fn exercise_parallel(host: &Rc<Host>, fixture: &Fixture) {
     let web = active_web(host).unwrap();
     let session = web.network_session().unwrap().downgrade();
     javascript(
@@ -209,9 +307,6 @@ pub(super) fn exercise_parallel(host: &Rc<Host>, sink: &EventSink, fixture: &Fix
     assert_eq!(javascript(&web, "localStorage.fixture"), "retained");
     eprintln!("Profile release: parallel same-profile tabs loaded and shared storage verified");
     drop(web);
-    host.retire();
-    wait_for("worker profile drains", || sink.drained());
-    eprintln!("Profile release: Service Worker host reported Drained");
 }
 
 #[test]

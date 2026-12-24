@@ -3,7 +3,8 @@
 use super::vault::MountedVault;
 pub use super::vault::{
     OVERHEAD, VaultActivity, begin_vault_operation, drain_pending_vaults, open_record,
-    read_private_record, reject_legacy, seal_record, vaults_drained,
+    quiesce_vaults_for_process_exit, read_private_record, reject_legacy, seal_record,
+    vault_operations_idle, vaults_drained,
 };
 use crate::fs as native_fs;
 use std::{
@@ -23,13 +24,13 @@ pub struct ProfileLease {
     pub data: PathBuf,
     pub cache: PathBuf,
     pub cookies: PathBuf,
-    retirement: Option<(MountedVault, File, VaultActivity)>,
+    retirement: Option<(MountedVault, VaultActivity)>,
 }
 
 impl Drop for ProfileLease {
     fn drop(&mut self) {
-        if let Some((vault, lock, activity)) = self.retirement.take() {
-            super::vault::retire(vault, lock, activity);
+        if let Some((vault, activity)) = self.retirement.take() {
+            super::vault::retire(vault, activity);
         }
     }
 }
@@ -59,9 +60,9 @@ impl ProfileStorage {
     /// A persistent profile is owned by one live native session. Any tabs
     /// using that profile should reuse its session, not open a second one.
     pub fn open(&self) -> io::Result<ProfileLease> {
-        let activity = begin_vault_operation();
+        let _opening = begin_vault_operation();
         let lock = self.lock()?;
-        let vault = MountedVault::open(&self.folder())?;
+        let vault = MountedVault::open(&self.folder(), lock)?;
         let data = vault.path().join("data");
         let cache = vault.path().join("cache");
         let cookies = data.join("cookies.sqlite");
@@ -69,7 +70,7 @@ impl ProfileStorage {
             data,
             cache,
             cookies,
-            retirement: Some((vault, lock, activity)),
+            retirement: Some((vault, super::vault::begin_vault_lease())),
         };
         // Even errors during initialization must retire the mounted lease.
         private_directory(&lease.data, true)?;
@@ -83,13 +84,13 @@ impl ProfileStorage {
     pub fn prepare_removal(&self) -> io::Result<ProfileRemoval> {
         let lock = self.lock()?;
         match private_directory(&self.folder(), false) {
-            Ok(()) => MountedVault::ensure_closed(&self.folder())?,
+            Ok(()) => MountedVault::ensure_closed(&self.folder(), &lock)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
         Ok(ProfileRemoval {
             storage: self.clone(),
-            _lock: lock,
+            lock,
         })
     }
 }
@@ -127,6 +128,7 @@ pub fn has_profile_allocations(root: &Path) -> io::Result<bool> {
 /// lock means another session is still alive and must not be disturbed. This
 /// does not open the keyring or unlock any new vault.
 pub fn recover_stale_vaults(root: &Path) -> io::Result<()> {
+    use std::time::{Duration, Instant};
     private_directory(root, false)?;
     let base = root.join("browser-profiles");
     match private_directory(&base, false) {
@@ -134,8 +136,16 @@ pub fn recover_stale_vaults(root: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
+    let mut first_error = None;
+    let mut pending = Vec::new();
     for entry in fs::read_dir(&base)? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
+        };
         let Some(id) = entry
             .file_name()
             .to_str()
@@ -143,28 +153,77 @@ pub fn recover_stale_vaults(root: &Path) -> io::Result<()> {
         else {
             continue;
         };
-        if id == 0 || entry.file_name() != std::ffi::OsStr::new(&id.to_string()) {
-            continue;
+        if id != 0 && entry.file_name() == std::ffi::OsStr::new(&id.to_string()) {
+            pending.push(id);
         }
-        let storage = ProfileStorage::new(root, id);
-        let folder = storage.folder();
-        private_directory(&folder, false)?;
-        if !folder.join("mount").try_exists()? {
-            continue;
-        }
-        let _lock = match storage.lock() {
-            Ok(lock) => lock,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => return Err(error),
-        };
-        MountedVault::ensure_closed(&folder)?;
     }
-    Ok(())
+    pending.sort_unstable();
+    // A reaped browser host may have just disconnected its native WebKit
+    // children. Retry briefly without blocking startup or other profiles.
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(6);
+    let occupied_deadline = start + Duration::from_millis(500);
+    while !pending.is_empty() {
+        let mut retry = Vec::new();
+        for id in pending.drain(..) {
+            match recover_profile(root, id) {
+                Ok(true) => {}
+                // An occupied lock is not a recovery failure: the active
+                // owner may be another instance of Radiance.
+                Ok(false) if Instant::now() < occupied_deadline => retry.push(id),
+                Ok(false) => {}
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    retry.push(id);
+                }
+                Err(error) => {
+                    // A malformed or foreign mount must not prevent
+                    // independent recognized vaults from being recovered.
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        pending = retry;
+        if !pending.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+// true: no recognized mount remains; false: its lock belongs to another
+// owner. Always revalidate the mount and directory under the session lock.
+fn recover_profile(root: &Path, id: u64) -> io::Result<bool> {
+    let storage = ProfileStorage::new(root, id);
+    let folder = storage.folder();
+    match private_directory(&folder, false) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    }
+    // Mountinfo is authoritative even for disconnected FUSE mountpoints,
+    // which may return ENOTCONN to every filesystem metadata operation.
+    if !MountedVault::is_mounted(&folder)? {
+        return Ok(true);
+    }
+    let lock = match storage.lock() {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match private_directory(&folder, false) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    }
+    MountedVault::ensure_closed(&folder, &lock)?;
+    Ok(true)
 }
 
 pub struct ProfileRemoval {
     storage: ProfileStorage,
-    _lock: File,
+    lock: File,
 }
 
 impl ProfileRemoval {
@@ -173,7 +232,7 @@ impl ProfileRemoval {
         let folder = self.storage.folder();
         match private_directory(&folder, false) {
             Ok(()) => {
-                MountedVault::ensure_closed(&folder)?;
+                MountedVault::ensure_closed(&folder, &self.lock)?;
                 fs::remove_dir_all(folder)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -283,6 +342,89 @@ mod tests {
             assert!(!storage.folder().join("ciphertext").exists());
             assert!(!storage.folder().join("key-id").exists());
         }
+    }
+
+    const ABANDONED_FIXTURE_ROOT: &str = "RADIANCE_ABANDONED_PROFILE_FIXTURE_ROOT";
+
+    #[test]
+    #[ignore = "private crash fixture launched by stale_recovery_preserves_active_and_foreign_profiles"]
+    fn abandoned_profile_fixture() {
+        let Some(root) = std::env::var_os(ABANDONED_FIXTURE_ROOT).map(PathBuf::from) else {
+            return;
+        };
+        assert_isolated_keyring();
+        assert!(root.starts_with(std::env::temp_dir()));
+        assert_eq!(
+            fs::read(root.join("recovery-fixture")).unwrap(),
+            b"synthetic"
+        );
+        let storage = ProfileStorage::new(&root, 3);
+        let lease = storage.open().unwrap();
+        fs::write(lease.data.join("sample"), b"abandoned fixture").unwrap();
+        // Model a process exit without invoking ProfileLease::drop. The
+        // parent can recover the mount only after this test child exits.
+        std::process::exit(0);
+    }
+
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture and FUSE"]
+    fn stale_recovery_preserves_active_and_foreign_profiles() {
+        use std::{process::Command, time::Duration};
+        assert_isolated_keyring();
+        let (_temp, root) = root();
+        fs::write(root.join("recovery-fixture"), b"synthetic").unwrap();
+        let active = ProfileStorage::new(&root, 2);
+        let active_lease = active.open().unwrap();
+        fs::write(active_lease.data.join("sample"), b"active profile").unwrap();
+        let unrelated = root.join("unrelated");
+        native_fs::create_private_directories(&unrelated).unwrap();
+        fs::write(unrelated.join("keep"), b"untouched").unwrap();
+        symlink(&unrelated, ProfileStorage::new(&root, 1).folder()).unwrap();
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "linux::browser::storage::tests::abandoned_profile_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(ABANDONED_FIXTURE_ROOT, &root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let abandoned = ProfileStorage::new(&root, 3);
+        assert!(MountedVault::is_mounted(&abandoned.folder()).unwrap());
+        let mount = abandoned.folder().join("mount");
+        // Simulate a native child retaining a file briefly after its owner
+        // exited. Only ordinary unmount is permitted, then retry.
+        let busy = File::open(mount.join("data/sample")).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(busy);
+        });
+        assert!(
+            recover_stale_vaults(&root).is_err(),
+            "unsafe symlink must be reported"
+        );
+        release.join().unwrap();
+        assert!(
+            !MountedVault::is_mounted(&abandoned.folder()).unwrap(),
+            "an earlier malformed profile must not prevent stale recovery"
+        );
+        assert!(MountedVault::is_mounted(&active.folder()).unwrap());
+        assert_eq!(
+            fs::read(active_lease.data.join("sample")).unwrap(),
+            b"active profile"
+        );
+        assert_eq!(fs::read(unrelated.join("keep")).unwrap(), b"untouched");
+        let reopened = abandoned.open().unwrap();
+        assert_eq!(
+            fs::read(reopened.data.join("sample")).unwrap(),
+            b"abandoned fixture"
+        );
+        drop(reopened);
+        drop(active_lease);
+        drain_pending_vaults(Duration::from_secs(10)).unwrap();
     }
 
     #[test]

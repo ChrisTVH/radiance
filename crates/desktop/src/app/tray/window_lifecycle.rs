@@ -6,6 +6,15 @@ impl App {
         self.tray.window
     }
 
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) fn show_shutdown_window(&mut self) -> Task<Message> {
+        if self.shutdown_requested && self.presentation_window().is_none() {
+            self.open_tray_window()
+        } else {
+            Task::none()
+        }
+    }
+
     pub(super) fn initial_window(&mut self, login_start: bool) -> Task<Message> {
         if login_start && self.engine == Engine::Real {
             self.tray.waiting_for_startup_tray = true;
