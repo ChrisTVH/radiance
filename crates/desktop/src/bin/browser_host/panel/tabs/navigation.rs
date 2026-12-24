@@ -175,23 +175,35 @@ impl Inner {
             // be reopened as a fresh request. POSTs in an embedded frame must
             // not permanently prevent an otherwise safe page from being pinned.
             if kind == webkit::PolicyDecisionType::Response {
-                if let Some(response) = decision.downcast_ref::<webkit::ResponsePolicyDecision>()
-                    && response.is_main_frame_main_resource()
-                    && let Some(panel) = weak.upgrade()
-                    && let Some(tab) = panel.tab(id)
-                    && tab
-                        .browser
+                let Some(response) = decision.downcast_ref::<webkit::ResponsePolicyDecision>()
+                else {
+                    return false;
+                };
+                if !response.is_main_frame_main_resource() {
+                    return false;
+                }
+                let tab = weak.upgrade().and_then(|panel| panel.tab(id));
+                let Some(tab) = tab.filter(|tab| {
+                    tab.browser
                         .borrow()
                         .as_ref()
-                        .is_some_and(|b| b.widget() == view)
-                {
-                    tab.pin_main_response.set(Some(
-                        response
-                            .request()
-                            .and_then(|r| r.http_method())
-                            .is_some_and(|method| matches!(method.as_str(), "GET" | "HEAD")),
-                    ));
+                        .is_some_and(|browser| browser.widget() == view)
+                }) else {
+                    // A native view can outlive a closed or replaced tab. Do not
+                    // promote a late response to a new transfer from that view.
+                    // Downloads already started drain through the session handler.
+                    decision.ignore();
+                    return true;
+                };
+                if downloads::offer_nonrenderable_response(response) {
+                    return true;
                 }
+                tab.pin_main_response.set(Some(
+                    response
+                        .request()
+                        .and_then(|r| r.http_method())
+                        .is_some_and(|method| matches!(method.as_str(), "GET" | "HEAD")),
+                ));
                 return false;
             }
             let Some(action) = decision

@@ -194,6 +194,7 @@ struct Fixture {
     url: String,
     file_url: String,
     popup_requests: Arc<AtomicUsize>,
+    raw_subframe_requests: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
     file_server: Option<thread::JoinHandle<()>>,
@@ -251,6 +252,8 @@ impl Fixture {
         let destination = file_url.clone();
         let popup_requests = Arc::new(AtomicUsize::new(0));
         let popup_count = popup_requests.clone();
+        let raw_subframe_requests = Arc::new(AtomicUsize::new(0));
+        let raw_subframe_count = raw_subframe_requests.clone();
         let server = thread::spawn(move || {
             const HTML: &str = r#"<!doctype html>
 <html><head><title>Radiance Wayland fixture</title><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -427,6 +430,26 @@ button{padding:8px 12px;background:#176e8b;color:white;border:0;border-radius:4p
                                 );
                                 continue;
                             }
+                            if request.starts_with(b"GET /raw-download-page ") {
+                                let body = r#"<!doctype html><title>Raw binary download fixture</title><body style="padding:24px;background:#edf3f6"><iframe src="/raw-download-subframe.bin" hidden></iframe><a id="raw-download" style="display:inline-block;padding:12px;background:#176e8b;color:white" href="/raw-sdk.tar.bz2">Download SDK tar.bz2</a></body>"#;
+                                let _ = write!(
+                                    socket,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                continue;
+                            }
+                            if request.starts_with(b"GET /raw-download-subframe.bin ")
+                                || request.starts_with(b"GET /raw-sdk.tar.bz2 ")
+                            {
+                                if request.starts_with(b"GET /raw-download-subframe.bin ") {
+                                    raw_subframe_count.fetch_add(1, Ordering::SeqCst);
+                                }
+                                // Deliberately omit Content-Disposition: the server
+                                // relies on the browser's unsupported-MIME policy.
+                                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 5\r\nConnection: close\r\n\r\nBZh9\x00");
+                                continue;
+                            }
                             if request.starts_with(b"GET /download ") {
                                 let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=fixture.bin\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
                                 continue;
@@ -450,6 +473,7 @@ button{padding:8px 12px;background:#176e8b;color:white;border:0;border-radius:4p
             url,
             file_url,
             popup_requests,
+            raw_subframe_requests,
             stopped,
             server: Some(server),
             file_server: Some(file_server),
@@ -4143,3 +4167,6 @@ mod hover_card;
 
 #[path = "smoke_profile_release.rs"]
 mod profile_release;
+
+#[path = "smoke_raw_download.rs"]
+mod raw_download;

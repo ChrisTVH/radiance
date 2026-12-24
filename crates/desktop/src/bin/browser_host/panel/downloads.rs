@@ -24,6 +24,48 @@ fn suggested_name(raw: &str) -> String {
     }
 }
 
+/// WebKitGTK ignores non-renderable responses without an attachment header.
+/// Promote only a top-level response eligible for the same GET handoff as a
+/// normal attachment; embedded frames and unsupported methods/statuses retain
+/// WebKit's default policy.
+pub(super) fn offer_nonrenderable_response(
+    decision: &radiance_browser::webkit::ResponsePolicyDecision,
+) -> bool {
+    use radiance_browser::webkit::prelude::*;
+
+    if !decision.is_main_frame_main_resource() || decision.is_mime_type_supported() {
+        return false;
+    }
+    let (Some(request), Some(response)) = (decision.request(), decision.response()) else {
+        return false;
+    };
+    let Some(uri) = response.uri() else {
+        return false;
+    };
+    if !downloadable_get(
+        request.http_method().as_deref(),
+        request.uri().as_deref(),
+        &uri,
+        response.status_code(),
+    ) {
+        return false;
+    }
+    decision.download();
+    true
+}
+
+fn downloadable_get(
+    method: Option<&str>,
+    request_uri: Option<&str>,
+    response_uri: &str,
+    status: u32,
+) -> bool {
+    method == Some("GET")
+        && status == 200
+        && request_uri == Some(response_uri)
+        && radiance_http::server_key(response_uri).is_some()
+}
+
 /// WebKit is only the detector. No destination is ever assigned to its download.
 pub(super) fn choose(panel: &Rc<Inner>, download: &Download, suggested: &str) {
     use radiance_browser::{
@@ -51,11 +93,12 @@ pub(super) fn choose(panel: &Rc<Inner>, download: &Download, suggested: &str) {
         reject(panel, download);
         return;
     };
-    if request.http_method().as_deref() != Some("GET")
-        || response.status_code() != 200
-        || request.uri().as_deref() != Some(url.as_str())
-        || radiance_http::server_key(&url).is_none()
-    {
+    if !downloadable_get(
+        request.http_method().as_deref(),
+        request.uri().as_deref(),
+        &url,
+        response.status_code(),
+    ) {
         reject(panel, download);
         return;
     }
