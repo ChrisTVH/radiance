@@ -6,12 +6,14 @@ license.workspace = true
 
 [features]
 offscreen = ["dep:wayland-client", "dep:smithay", "dep:tempfile", "dep:rustix", "rustix/event", "rustix/net", "rustix/process"]
+offscreen-gpu = ["offscreen", "dep:radiance-gpu-context", "smithay/renderer_gl"]
 locale = []
 desktop = ["locale", "dep:rustix", "dep:tokio", "dep:zbus"]
 browser-storage = ["dep:tokio", "dep:zbus", "dep:ring", "dep:zeroize", "dep:tempfile"]
 browser = ["browser-storage", "dep:webkit6", "dep:gtk4", "dep:url"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+radiance-gpu-context = { path = "../gpu-context", optional = true, features = ["egl"] }
 wayland-client = { version = "=0.31.15", optional = true }
 smithay = { version = "=0.7.1", default-features = false, features = ["desktop", "wayland_frontend", "renderer_pixman"], optional = true }
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"], optional = true }

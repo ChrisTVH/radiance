@@ -9,6 +9,7 @@ impl Desktop {
                     c.accepted = true;
                 }
                 self.phase = Phase::Native;
+                self.app.browser_gpu_fallback = !self.gpu_active && self.gpu_failed;
                 if !self.send(HostCommand::Present) {
                     return self.transport_failure();
                 }

@@ -197,6 +197,12 @@ impl Host {
                     self.panel.set_history_search_geometry(w, compact);
                 }
             }
+            HostCommand::FrameGeneration(generation) => {
+                self.compositor.frame_generation(generation)
+            }
+            HostCommand::FrameRelease { generation, seq } => {
+                self.compositor.frame_release(generation, seq)
+            }
             HostCommand::Input(ev) => {
                 // Install the system keymap even before the first frame or while hidden.
                 if !(self.presented.get() && self.enabled_visible.get())

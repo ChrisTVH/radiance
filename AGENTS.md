@@ -10,8 +10,9 @@ These rules apply throughout the repository.
 - `crates/storage`: persistent formats, partial files, publication, and recovery. Keep policy and operation ordering here; delegate native primitives to `radiance-platform::fs`.
 - `crates/browser`: browser sessions, filter subscriptions, and content-blocking policy. Delegate native WebView operations to `radiance-platform`; keep the desktop host and download engine independent.
 - `crates/presentation`: translations, localized formatting, semantic themes, and source templates. Keep Iced, GTK, browser filter policy, and preferences in their consumers.
-- `crates/desktop`: the Iced UI, preferences, scheduling, and application coordination. Access native integrations through the platform API.
-- `crates/platform`: native implementations and their dependencies. It must not depend on its consumers or on Iced. `storage` uses the filesystem primitives without enabling the `desktop` feature.
+- `crates/desktop`: the Iced UI, preferences, scheduling, and application coordination. Own Iced presentation primitives, including browser frame presentation. Access native integrations through the platform API.
+- `crates/platform`: native implementations and their dependencies, including the private browser compositor, native buffer validation, and backend selection. It must not depend on its consumers or on Iced. `storage` uses the filesystem primitives without enabling the `desktop` feature.
+- `crates/gpu-context`: the narrow native boundary for GPU context initialization and hardware capability checks. Keep driver-specific unsafe operations isolated here, document their safety invariants, and expose only checked interfaces. Do not add application policy, Iced rendering, WebKit session handling, or compositor lifecycle logic.
 
 ## Platform: operating system → responsibility
 
@@ -19,6 +20,7 @@ These rules apply throughout the repository.
 - Re-export capabilities from `crates/platform/src/lib.rs` so consumers do not import internal paths such as `linux::…`. Gate native dependencies by operating system and by the features that need them. Keep Iced-specific configuration with the UI.
 - Distinguish Linux, the Unix family, and CPU architectures. Do not use `cfg(unix)` for Linux-only code or create CPU-specific folders to handle OS differences. Do not add empty directories or stub implementations for unsupported systems.
 - Share code across systems only when their contracts match and have been verified. An unavailable capability must not report success.
+- Gate optional GPU paths on the actual devices, drivers, formats, and capabilities in use, not hardware names or requested settings alone. Preserve the supported software compositor and frame transport as fallbacks. Use the matching Iced device for GPU presentation, and verify external-resource ownership, layout, and synchronization before introducing shared GPU buffers.
 
 ## Developer tools
 

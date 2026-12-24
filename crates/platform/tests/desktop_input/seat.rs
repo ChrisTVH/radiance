@@ -11,18 +11,21 @@ pub(super) struct Seat {
     frame: Arc<Mutex<Frame>>,
     ime: mpsc::Receiver<Option<ImeSpec>>,
     clipboard: mpsc::Receiver<String>,
+    cursor: mpsc::Receiver<String>,
 }
 impl Seat {
-    pub(super) fn start(socket: &DisplaySocket) -> Self {
+    pub(super) fn start(socket: &DisplaySocket, vulkan: bool) -> Self {
         let frame = Arc::new(Mutex::new(Frame::default()));
         let (ime_tx, ime) = mpsc::channel();
         let (clipboard_tx, clipboard) = mpsc::channel();
+        let (cursor_tx, cursor) = mpsc::channel();
         let store = Arc::clone(&frame);
-        let compositor = Compositor::start(socket.path(), SIZE, move |event| match event {
+        let callback = move |event| match event {
             Event::Frame {
                 width,
                 height,
                 rgba,
+                ..
             } => {
                 *store.lock().unwrap() = Frame {
                     width,
@@ -36,15 +39,29 @@ impl Seat {
             Event::Clipboard(text) => {
                 let _ = clipboard_tx.send(text);
             }
+            Event::Cursor(name) => {
+                let _ = cursor_tx.send(name);
+            }
             Event::Failed(error) => panic!("private compositor: {error}"),
-            _ => (),
-        })
-        .unwrap();
+        };
+        #[cfg(feature = "offscreen-gpu")]
+        let start = if vulkan {
+            Compositor::start_gpu
+        } else {
+            Compositor::start
+        };
+        #[cfg(not(feature = "offscreen-gpu"))]
+        let start = {
+            assert!(!vulkan, "Vulkan fixture needs the GPU compositor");
+            Compositor::start
+        };
+        let compositor = start(socket.path(), SIZE, callback).unwrap();
         let seat = Seat {
             compositor,
             frame,
             ime,
             clipboard,
+            cursor,
         };
         use smithay::input::keyboard::xkb;
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
@@ -110,6 +127,41 @@ impl Seat {
     }
     pub(super) fn capture(&self, name: &str) {
         self.frame.lock().unwrap().capture(name);
+    }
+    pub(super) fn wait_text_cursor(&self, point: [f32; 2]) {
+        self.cursor.try_iter().for_each(drop);
+        self.compositor.input(Input::Pointer(Some(point)));
+        let deadline = Instant::now() + WAIT;
+        let mut observed = Vec::new();
+        let mut offset = 0.;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self
+                .cursor
+                .recv_timeout(remaining.min(Duration::from_millis(100)))
+            {
+                Ok(name) if matches!(name.as_str(), "text" | "vertical-text" | "xterm") => return,
+                Ok(name) => {
+                    if observed.last() != Some(&name) {
+                        observed.push(name);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {
+                    // A motion sent during the inactive resume gate is dropped.
+                    // Hover inside the field until a real cursor reaches the
+                    // outer seat, without sending test clicks or keystrokes.
+                    offset = if offset == 0. { 1. } else { 0. };
+                    self.compositor
+                        .input(Input::Pointer(Some([point[0] + offset, point[1]])));
+                }
+                Err(error) => {
+                    self.capture("failure");
+                    panic!(
+                        "browser did not restore its interactive text cursor: {error}; observed {observed:?}"
+                    );
+                }
+            }
+        }
     }
     pub(super) fn focus_field(&self, point: [f32; 2]) -> u64 {
         self.ime.try_iter().for_each(drop);

@@ -45,7 +45,11 @@ pub(super) fn download_layout<'a>(
     #[cfg(all(feature = "browser", target_os = "linux"))]
     let browser_notice = app
         .browser_host_failed
-        .then_some(catalog.browser_host_failed.as_ref());
+        .then_some(catalog.browser_host_failed.as_ref())
+        .or_else(|| {
+            (app.preferences.browser_gpu && app.browser_gpu_fallback)
+                .then_some(catalog.browser_gpu_fallback.as_ref())
+        });
     #[cfg(not(all(feature = "browser", target_os = "linux")))]
     let browser_notice: Option<&str> = None;
     // Quota warnings must take precedence over a graphical-host failure.

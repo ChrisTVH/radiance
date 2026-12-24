@@ -3,9 +3,12 @@
 //! both native input and clipboard bridges rather than injecting browser IPC.
 #![cfg(all(target_os = "linux", feature = "browser", feature = "offscreen"))]
 mod frame;
+mod memory;
 mod page;
+mod renderer;
 mod seat;
 mod session;
+mod settings;
 mod shortcuts;
 
 use frame::Frame;
@@ -63,6 +66,7 @@ fn actual_iced_and_browser_input_clipboard() {
     seat.edit(generation);
     seat.capture("browser-web-edited");
     println!("WebKit document: physical Spanish keymap, IME preedit/commit and UTF-8 clipboard");
+    settings::exercise_web(seat);
     session.quit();
 }
 

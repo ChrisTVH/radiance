@@ -1,1 +1,2 @@
 !/build.rs
+!/src/host/surface/frame/stream.wgsl

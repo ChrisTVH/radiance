@@ -1,14 +1,15 @@
 use super::{
     Command, Event, Queue,
-    render::{Canvas, Dimensions},
+    render::{BackendKind, Canvas, Dimensions, FrameCredits},
     selection::Clipboard,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use smithay::{
-    backend::renderer::utils::on_commit_buffer_handler,
+    backend::renderer::{pixman::PixmanRenderer, utils::on_commit_buffer_handler},
     desktop::{PopupManager, Window},
     input::{Seat, SeatState},
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::pixman::Image,
     reexports::wayland_server::{
         Client, Display, DisplayHandle, ListeningSocket,
         backend::{ClientData, ClientId, DisconnectReason},
@@ -29,6 +30,7 @@ use smithay::{
     },
 };
 use std::{
+    cell::RefCell,
     collections::HashSet,
     io::{self, Read},
     os::unix::net::UnixStream,
@@ -36,6 +38,9 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+#[cfg(feature = "offscreen-gpu")]
+use {super::gpu::GpuState, std::rc::Rc};
+
 #[derive(Default)]
 struct ClientState(CompositorClientState);
 impl ClientData for ClientState {
@@ -46,6 +51,8 @@ pub(super) struct State {
     pub(super) compositor: CompositorState,
     pub(super) xdg: XdgShellState,
     shm: ShmState,
+    #[cfg(feature = "offscreen-gpu")]
+    pub(super) gpu: GpuState,
     pub(super) seats: SeatState<Self>,
     pub(super) seat: Seat<Self>,
     pub(super) output: Output,
@@ -60,6 +67,7 @@ pub(super) struct State {
     pub(super) visible: bool,
     pub(super) focused: bool,
     pub(super) dirty: bool,
+    pub(super) frames: RefCell<FrameCredits>,
     pub(super) pointer: Option<[f32; 2]>,
     pub(super) buttons: HashSet<u32>,
     pub(super) keymap: Option<String>,
@@ -69,13 +77,35 @@ pub(super) struct Server {
     display: Display<State>,
     listener: ListeningSocket,
     state: State,
-    canvas: Canvas,
+    canvas: Backend,
+}
+enum Backend {
+    Software(Box<Canvas<PixmanRenderer, Image<'static, 'static>>>),
+    #[cfg(feature = "offscreen-gpu")]
+    Gpu(Rc<RefCell<super::gpu::GpuCanvas>>),
+}
+impl Backend {
+    fn invalidate(&mut self, state: &State) {
+        match self {
+            Self::Software(canvas) => canvas.invalidate(state),
+            #[cfg(feature = "offscreen-gpu")]
+            Self::Gpu(canvas) => canvas.borrow_mut().invalidate(state),
+        }
+    }
+    fn draw(&mut self, state: &State) -> io::Result<()> {
+        match self {
+            Self::Software(canvas) => canvas.draw(state),
+            #[cfg(feature = "offscreen-gpu")]
+            Self::Gpu(canvas) => canvas.borrow_mut().draw(state),
+        }
+    }
 }
 impl Server {
     pub(super) fn new(
         path: &Path,
         size: [u32; 2],
         callback: Box<dyn Fn(Event) + Send>,
+        backend: BackendKind,
     ) -> io::Result<Self> {
         let listener = super::socket::bind(path)?;
         let display = Display::new().map_err(io::Error::other)?;
@@ -103,6 +133,8 @@ impl Server {
             compositor: CompositorState::new::<State>(&handle),
             xdg: XdgShellState::new::<State>(&handle),
             shm: ShmState::new::<State>(&handle, vec![]),
+            #[cfg(feature = "offscreen-gpu")]
+            gpu: GpuState::default(),
             data: DataDeviceState::new::<State>(&handle),
             seats,
             seat,
@@ -117,13 +149,23 @@ impl Server {
             visible: true,
             focused: false,
             dirty: false,
+            frames: RefCell::default(),
             pointer: None,
             buttons: HashSet::new(),
             keymap: None,
             clock: Clock::new(),
         };
         state.update_output();
-        let canvas = Canvas::new(&state)?;
+        #[cfg(feature = "offscreen-gpu")]
+        let mut state = state;
+        let canvas = match backend {
+            BackendKind::Software => Backend::Software(Box::new(Canvas::new(
+                PixmanRenderer::new().map_err(io::Error::other)?,
+                &state,
+            )?)),
+            #[cfg(feature = "offscreen-gpu")]
+            BackendKind::Gpu => Backend::Gpu(GpuState::initialize(&mut state)?),
+        };
         Ok(Self {
             display,
             listener,
@@ -170,6 +212,17 @@ impl Server {
                             self.state.dirty = true;
                         }
                     }
+                    Command::FrameGeneration(generation) => {
+                        if self.state.frames.get_mut().advance(generation) {
+                            self.canvas.invalidate(&self.state);
+                            self.state.dirty = true;
+                        }
+                    }
+                    Command::FrameRelease { generation, seq } => {
+                        if self.state.frames.get_mut().release(generation, seq) {
+                            self.state.dirty = true;
+                        }
+                    }
                     Command::Input(i) => self.state.input(i),
                 }
             }
@@ -188,10 +241,13 @@ impl Server {
             self.state.drive_clipboard();
             self.state.report_ime(false);
             self.state.popups.cleanup();
-            if self.state.visible && self.state.dirty && Instant::now() >= frame_at {
+            let now = Instant::now();
+            if self.state.visible && self.state.dirty && now >= frame_at {
                 self.state.dirty = false;
                 self.canvas.draw(&self.state)?;
-                frame_at = Instant::now() + Duration::from_millis(16);
+                // Measure the refresh interval from the start of this frame,
+                // not its completion. There is no backlog of missed deadlines.
+                frame_at = now + Duration::from_nanos(1_000_000_000 / 60);
             }
             self.display.flush_clients()?;
             let deadline = self

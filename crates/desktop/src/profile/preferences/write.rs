@@ -33,7 +33,9 @@ impl Preferences {
         let mut temp = native_fs::create_new_private(&path)?;
         let result = (|| {
             // Keep the older record layouts when the new setting is at its default.
-            let version = if !self.browser_shortcuts.is_default() {
+            let version = if !self.browser_gpu {
+                22
+            } else if !self.browser_shortcuts.is_default() {
                 21
             } else if self.theme.as_ref().is_none_or(|id| !id.is_builtin())
                 || self.language.as_ref().is_some_and(|id| !id.is_builtin())
@@ -81,6 +83,9 @@ impl Preferences {
                 let bindings =
                     ShortcutAction::ALL.map(|action| self.browser_shortcuts.binding(action));
                 writeln!(temp, "{}", bindings.join("|"))?;
+            }
+            if version >= 22 {
+                writeln!(temp, "{}", u8::from(self.browser_gpu))?;
             }
             writeln!(
                 temp,

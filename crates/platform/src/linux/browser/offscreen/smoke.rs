@@ -36,6 +36,8 @@ fn private_webkit_input_and_resume() {
                 let _ = tx.send(Err(e));
             }
             Event::Frame {
+                generation,
+                seq,
                 width,
                 height,
                 rgba,
@@ -58,6 +60,8 @@ fn private_webkit_input_and_resume() {
                 }
                 let idx = ((height / 2 * width + width / 2) * 4) as usize;
                 let _ = tx.send(Ok((
+                    generation,
+                    seq,
                     width,
                     height,
                     <[u8; 3]>::try_from(&rgba[idx..idx + 3]).unwrap(),
@@ -99,7 +103,7 @@ fn private_webkit_input_and_resume() {
     let until = |width, height, color| {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let (w, h, pixel) = rx
+            let (_, _, w, h, pixel) = rx
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("private WebKit frame")
                 .expect("private compositor");
@@ -237,6 +241,46 @@ fn private_webkit_input_and_resume() {
     until(640, 480, [32, 80, 32]);
     server.resize([360, 240], 1.5);
     until(540, 360, [32, 80, 32]);
+
+    // Exercise the credited transport with the real native compositor. Hold
+    // two frames across viewport epochs; a superseded epoch must not free credit.
+    let next_credited = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let frame = rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("credited private frame")
+                .expect("private compositor");
+            if frame.0 != 0 {
+                break frame;
+            }
+        }
+    };
+    server.frame_generation(1);
+    let first = next_credited();
+    assert_eq!(first.0, 1);
+    server.frame_generation(2);
+    // Native GTK may already have produced a second frame in generation 1.
+    // Either epoch must consume the remaining slot.
+    let second = next_credited();
+    assert!(matches!(second.0, 1 | 2));
+    assert!(second.1 > first.1);
+    server.frame_generation(3);
+    server.frame_release(first.0 + 100, first.1);
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_millis(250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    // No page update is requested here. Returning a valid old credit must
+    // publish the latest pending canvas even if GTK is otherwise idle.
+    server.frame_release(first.0, first.1);
+    let third = next_credited();
+    assert_eq!(third.0, 3);
+    assert!(third.1 > second.1);
+    assert_eq!((third.2, third.3, third.4), (540, 360, [32, 80, 32]));
+    server.frame_release(second.0, second.1);
+    server.frame_release(third.0, third.1);
 }
 #[test]
 #[ignore = "child process entry point for the private WebKit test"]

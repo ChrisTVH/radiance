@@ -1,5 +1,7 @@
 //! Present the disposable browser inside the existing Iced toplevel.
 mod divider;
+mod frame;
+pub(crate) use frame::{DisplayedFrame, Slot, StreamFrame};
 mod ime;
 mod input;
 mod keymap;
@@ -16,11 +18,8 @@ use iced::{
         Clipboard, Layout, Shell, Widget, clipboard, layout, mouse, renderer,
         widget::{Operation, Tree, operation::Focusable, tree},
     },
-    keyboard,
-    widget::image,
-    window,
+    keyboard, window,
 };
-use iced_runtime::image::Allocation;
 use radiance_browser::{ShortcutAction, ShortcutSet};
 use radiance_desktop::{
     browser_bridge::{BrowserInput, ImeInput, ImeSpec},
@@ -37,6 +36,10 @@ pub(crate) enum SurfaceEvent {
     Input(BrowserInput),
     Shortcut(ShortcutAction),
     Divider(f32),
+    FramePrepared {
+        ticket: u64,
+        success: bool,
+    },
 }
 pub(crate) fn divider_width(text_scale: f32) -> f32 {
     6.0 / safe_scale(text_scale)
@@ -50,7 +53,9 @@ fn safe_scale(scale: f32) -> f32 {
     }
 }
 pub(crate) struct FrameView<'a> {
-    pub allocation: Option<&'a Allocation>,
+    pub allocation: Option<&'a DisplayedFrame>,
+    pub pending: Option<&'a StreamFrame>,
+    pub measure: bool,
     pub interactive: bool,
     pub shortcuts: &'a ShortcutSet,
     pub restore_focus: bool,
@@ -60,7 +65,7 @@ pub(crate) struct FrameView<'a> {
 }
 
 pub(crate) struct TransitionView<'a> {
-    pub old: &'a Allocation,
+    pub old: &'a DisplayedFrame,
     pub progress: f32,
     pub old_width: f32,
     pub target_width: f32,
@@ -96,6 +101,7 @@ struct Surface<'a> {
 struct State {
     generation: Option<u64>,
     size: Option<[u32; 2]>,
+    reported_frame: Option<u64>,
     focused: bool,
     reported_focus: bool,
     ime: ime::Session,
@@ -160,6 +166,12 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
                 ..Default::default()
             };
         }
+        if !self.frame.measure {
+            // A covered pane cannot publish geometry. Force a fresh sample
+            // the first time the browser becomes visible again.
+            state.size = None;
+            return;
+        }
         let width = self
             .frame
             .transition
@@ -176,6 +188,20 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
                 size: dimensions,
                 history_search: None,
             });
+        }
+        if let Some(pending) = self.frame.pending {
+            if let Some(success) = pending.status() {
+                let ticket = pending.ticket();
+                if state.reported_frame != Some(ticket) {
+                    state.reported_frame = Some(ticket);
+                    shell.publish(SurfaceEvent::FramePrepared { ticket, success });
+                }
+            } else if bounds.intersection(viewport).is_some() {
+                // The Iced renderer prepares primitives after widget update.
+                // One subsequent redraw reports the result to the controller.
+                // An entirely clipped pane cannot prepare a frame yet.
+                shell.request_redraw();
+            }
         }
         if let Some(t) = &self.frame.transition {
             if t.animating {
@@ -229,24 +255,33 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
         );
         if let Some(t) = &self.frame.transition {
             let bounds = layout.bounds();
-            let draw = |r: &mut Renderer, image: &Allocation, width: f32, opacity| {
-                use iced::advanced::image::Renderer as _;
+            let draw = |r: &mut Renderer, image: &DisplayedFrame, width: f32, opacity| {
                 let rect = Rectangle {
                     x: bounds.x + bounds.width - width,
                     y: bounds.y,
                     width,
                     height: bounds.height,
                 };
-                r.draw_image(
-                    iced::advanced::image::Image::new(image.handle())
-                        .opacity(opacity)
-                        .snap(true),
-                    rect,
-                    clipped,
-                );
+                r.with_layer(clipped, |r| image.draw(r, rect, clipped, opacity));
             };
             r.with_layer(clipped, |r| {
-                if let Some(target) = self.frame.allocation.filter(|_| t.animating) {
+                // Freeze the old surface during resize. Prepare the new
+                // rectangle without revealing it before transition begins.
+                if !t.animating
+                    && let Some(pending) = self.frame.pending
+                {
+                    r.with_layer(clipped, |r| pending.draw(r, bounds, clipped, 1., true));
+                }
+                let pending = self
+                    .frame
+                    .pending
+                    .filter(|frame| t.animating && frame.status() != Some(false))
+                    .map(|f| DisplayedFrame::Stream(f.clone()));
+                if let Some(target) = pending
+                    .as_ref()
+                    .or(self.frame.allocation)
+                    .filter(|_| t.animating)
+                {
                     let p = t.progress * t.progress * (3. - 2. * t.progress);
                     // Always draw the wider surface first, so no gap is exposed
                     // while the narrower surface is revealed or dissolved.
@@ -276,21 +311,25 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
                 self.frame.loading_label,
             );
         }
-        if let Some(frame) = self.frame.allocation {
-            r.with_layer(clipped, |r| {
-                image::draw(
-                    r,
-                    layout,
-                    frame.handle(),
-                    None,
-                    Default::default(),
-                    ContentFit::Contain,
-                    image::FilterMethod::Linear,
-                    Default::default(),
-                    opacity,
-                    1.,
-                )
-            });
+        let pending = self
+            .frame
+            .pending
+            .filter(|frame| frame.status() != Some(false))
+            .map(|frame| DisplayedFrame::Stream(frame.clone()));
+        if let Some(frame) = pending.as_ref().or(self.frame.allocation) {
+            let bounds = layout.bounds();
+            let size = frame.size();
+            let fit = ContentFit::Contain.fit(
+                Size::new(size.width as f32, size.height as f32),
+                bounds.size(),
+            );
+            let rect = Rectangle {
+                x: bounds.center_x() - fit.width / 2.,
+                y: bounds.center_y() - fit.height / 2.,
+                width: fit.width,
+                height: fit.height,
+            };
+            r.with_layer(clipped, |r| frame.draw(r, rect, clipped, opacity));
         }
     }
     fn mouse_interaction(

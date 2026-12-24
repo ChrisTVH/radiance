@@ -1,4 +1,6 @@
 //! Private, damage-driven Wayland display for an embedded browser process.
+#[cfg(feature = "offscreen-gpu")]
+mod gpu;
 mod ime;
 pub use ime::{ImeInput, ImeSpec};
 mod input;
@@ -66,6 +68,8 @@ pub enum Input {
 #[derive(Debug)]
 pub enum Event {
     Frame {
+        generation: u64,
+        seq: u64,
         width: u32,
         height: u32,
         rgba: Vec<u8>,
@@ -80,6 +84,8 @@ enum Command {
     Input(Input),
     Resize([u32; 2], f32),
     Visible(bool),
+    FrameGeneration(u64),
+    FrameRelease { generation: u64, seq: u64 },
 }
 struct Queue {
     items: VecDeque<Command>,
@@ -97,6 +103,26 @@ impl Compositor {
         initial_size: [u32; 2],
         on_event: impl Fn(Event) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_backend(path, initial_size, on_event, render::BackendKind::Software)
+    }
+
+    /// Hardware EGL with DMA-BUF import and RGBA readback. No software
+    /// renderer is selected implicitly if startup fails.
+    #[cfg(feature = "offscreen-gpu")]
+    pub fn start_gpu(
+        path: &Path,
+        initial_size: [u32; 2],
+        on_event: impl Fn(Event) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start_backend(path, initial_size, on_event, render::BackendKind::Gpu)
+    }
+
+    fn start_backend(
+        path: &Path,
+        initial_size: [u32; 2],
+        on_event: impl Fn(Event) + Send + 'static,
+        backend: render::BackendKind,
+    ) -> io::Result<Self> {
         let (wake, receiver) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         receiver.set_nonblocking(true)?;
@@ -111,24 +137,38 @@ impl Compositor {
         let thread = thread::Builder::new()
             .name("browser-display".into())
             .spawn(move || {
-                let mut server = match server::Server::new(&path, initial_size, Box::new(on_event))
-                {
-                    Ok(server) => server,
-                    Err(err) => {
-                        let _ = send.send(Err(err));
-                        return;
-                    }
-                };
+                let mut server =
+                    match server::Server::new(&path, initial_size, Box::new(on_event), backend) {
+                        Ok(server) => server,
+                        Err(err) => {
+                            let _ = send.send(Err(err));
+                            return;
+                        }
+                    };
                 if send.send(Ok(())).is_err() {
                     return;
                 }
-                if let Err(error) = server.run(receiver, &commands) {
-                    server.fail(error);
+                // A Rust unwind in a renderer or protocol implementation
+                // invalidates this worker. Never continue using its GL state.
+                // Notify the owner so it can retire the helper normally.
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    server.run(receiver, &commands)
+                })) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => server.fail(error),
+                    Err(_) => server.fail(io::Error::other("offscreen display worker panicked")),
                 }
             })?;
-        ready
+        if let Err(error) = ready
             .recv()
-            .map_err(|_| io::Error::other("offscreen display startup interrupted"))??;
+            .map_err(|_| io::Error::other("offscreen display startup interrupted"))
+            .and_then(|result| result)
+        {
+            // A fallback may immediately reuse the same socket. The failed
+            // worker must drop its listener and renderer before we return.
+            let _ = thread.join();
+            return Err(error);
+        }
         Ok(Self {
             queue,
             wake,
@@ -172,6 +212,12 @@ impl Compositor {
             return;
         }
         self.push(Command::Input(input));
+    }
+    pub fn frame_generation(&self, generation: u64) {
+        self.push(Command::FrameGeneration(generation));
+    }
+    pub fn frame_release(&self, generation: u64, seq: u64) {
+        self.push(Command::FrameRelease { generation, seq });
     }
     pub fn set_visible(&self, visible: bool) {
         self.push(Command::Visible(visible));

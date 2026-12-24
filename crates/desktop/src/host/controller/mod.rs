@@ -99,8 +99,11 @@ struct Desktop {
     app: App,
     phase: Phase,
     recovering: bool,
+    gpu_active: bool,
+    gpu_failed: bool,
     gen_id: u64,
     surface_epoch: u64,
+    frame_generation: u64,
     connection: Option<Connection>,
     presentation: Presentation,
     transition: Option<PanelTransition>,
@@ -112,6 +115,7 @@ struct Desktop {
     viewport: Viewport,
     last_viewport: Option<Viewport>,
     viewport_seq: u64,
+    resume_geometry: Option<geometry::ResumeGeometry>,
     keymap_probe: keymap::Probe,
     divider_ratio: f32,
     download_queue: VecDeque<DownloadOffer>,
@@ -138,6 +142,7 @@ pub(crate) fn run(engine: Engine, backend: Backend, login: bool) -> iced::Result
             .as_ref()
             .is_some_and(PanelTransition::animating)
             && s.visible()
+            && s.resume_geometry.is_none()
         {
             iced::Subscription::batch([app, window::frames().map(Msg::TransitionFrame)])
         } else {
@@ -209,13 +214,17 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
             surface::view(
                 surface::FrameView {
                     allocation: s.presentation.frame(),
+                    pending: s.presentation.pending_frame(),
+                    measure: s.visible(),
                     interactive: s.phase == Phase::Native
                         && s.visible()
+                        && s.resume_geometry.is_none()
                         && s.presentation.matches_viewport(),
                     shortcuts: &s.app.preferences.browser_shortcuts,
                     restore_focus: s.focus_after_transition
                         && transition.is_none()
                         && s.visible()
+                        && s.resume_geometry.is_none()
                         && s.presentation.matches_viewport(),
                     revealed_at: s.presentation.revealed_at(),
                     loading_label: s.browser_status(),
@@ -310,14 +319,18 @@ fn shutdown_view(s: &Desktop) -> Element<'_, Msg> {
 
 impl Desktop {
     fn new(app: App) -> Self {
+        let presentation = Presentation::streaming(app.graphics != Backend::Software);
         Self {
             app,
             phase: Phase::Light,
             recovering: false,
+            gpu_active: false,
+            gpu_failed: false,
             gen_id: 0,
             surface_epoch: 0,
+            frame_generation: 0,
             connection: None,
-            presentation: Presentation::default(),
+            presentation,
             transition: None,
             cursor: String::from("default"),
             browser_focused: false,
@@ -327,6 +340,7 @@ impl Desktop {
             viewport: Viewport::default(),
             last_viewport: None,
             viewport_seq: 0,
+            resume_geometry: None,
             keymap_probe: keymap::Probe::default(),
             divider_ratio: 0.5,
             download_queue: VecDeque::new(),
@@ -362,6 +376,24 @@ impl Desktop {
         self.app.shutdown_ready() && self.phase == Phase::Light && self.connection.is_none()
     }
 
+    fn frame_completed(&mut self, task: Task<Msg>, failed: bool) -> Task<Msg> {
+        if let Some(t) = &mut self.transition
+            && t.target_synced
+            && t.progress.is_none()
+            && self
+                .presentation
+                .frame()
+                .is_some_and(|frame| frame != &t.old)
+        {
+            t.begin();
+        }
+        if failed && self.visible() {
+            self.transport_failure()
+        } else {
+            Task::batch([task, self.flush_replacement_navigation()])
+        }
+    }
+
     fn update_event(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::CancelShutdown if self.app.shutdown_requested => {
@@ -381,6 +413,12 @@ impl Desktop {
                 iced::exit()
             }
             Msg::App(m) => self.message(m),
+            Msg::Surface(g, SurfaceEvent::FramePrepared { ticket, success })
+                if g == self.surface_epoch =>
+            {
+                let (task, failed) = self.presentation.complete_stream(ticket, success);
+                self.frame_completed(task, failed)
+            }
             Msg::Surface(g, event) if g == self.surface_epoch => self.surface(event),
             Msg::Input(g, Incoming::WriteFailed)
                 if g == self.gen_id && self.connection.is_some() =>
@@ -398,6 +436,7 @@ impl Desktop {
                 if let Some(frame) = self.connection.as_ref().and_then(Connection::take_frame)
                     && matches!(self.phase, Phase::Booting | Phase::Native)
                     && self.visible()
+                    && self.resume_geometry.is_none()
                     && self.transition.as_ref().is_none_or(|t| t.target_synced)
                 {
                     return self.presentation.submit(frame);
@@ -406,21 +445,7 @@ impl Desktop {
             }
             Msg::FrameAllocated(ticket, result) => {
                 let (task, failed) = self.presentation.complete(ticket, result);
-                if let Some(t) = &mut self.transition
-                    && t.target_synced
-                    && t.progress.is_none()
-                    && self
-                        .presentation
-                        .frame()
-                        .is_some_and(|frame| frame != &t.old)
-                {
-                    t.begin();
-                }
-                if failed && self.visible() {
-                    self.transport_failure()
-                } else {
-                    task
-                }
+                self.frame_completed(task, failed)
             }
             Msg::Input(g, Incoming::Event(HostEvent::DownloadOffer(offer)))
                 if g == self.gen_id && self.connection.is_some() =>
@@ -463,22 +488,25 @@ impl Desktop {
             }
             Msg::Keymap(g, map) => self.complete_keymap(g, map),
             Msg::TransitionFrame(now) => {
-                if self.visible() && self.transition.as_mut().is_some_and(|t| t.advance(now)) {
+                if self.visible()
+                    && self.resume_geometry.is_none()
+                    && self.transition.as_mut().is_some_and(|t| t.advance(now))
+                {
                     self.transition = None;
                     self.surface_epoch = self.surface_epoch.wrapping_add(1);
                 }
                 Task::none()
             }
             Msg::TransitionDeadline(g) => self.transition_timeout(g),
-            Msg::Scale(g, seq, scale) if g == self.gen_id && seq == self.viewport_seq => {
-                if scale.is_finite() {
-                    self.viewport.scale = scale.clamp(1., 4.);
-                }
-                self.sync_viewport()
+            Msg::Scale(g, seq, scale)
+                if g == self.gen_id && seq == self.viewport_seq && self.visible() =>
+            {
+                self.measured_scale(scale)
             }
-            Msg::HistorySearch(g, seq, search) if g == self.gen_id && seq == self.viewport_seq => {
-                self.viewport.history_search = search;
-                self.sync_viewport()
+            Msg::HistorySearch(g, seq, search)
+                if g == self.gen_id && seq == self.viewport_seq && self.visible() =>
+            {
+                self.measured_search(search)
             }
             _ => Task::none(),
         }

@@ -37,6 +37,8 @@ pub struct Config {
 
 #[derive(Serialize, Deserialize)]
 pub struct BrowserFrame {
+    pub generation: u64,
+    pub seq: u64,
     pub width: u32,
     pub height: u32,
     /// RGBA8, tightly packed; transported as raw bytes after the JSON header.
@@ -170,6 +172,11 @@ pub enum HostCommand {
         scale: f32,
         history_search: Option<(i32, bool)>,
     },
+    FrameGeneration(u64),
+    FrameRelease {
+        generation: u64,
+        seq: u64,
+    },
     Input(BrowserInput),
     Shortcut(ShortcutAction),
     UploadResult {
@@ -208,6 +215,8 @@ pub enum HostEvent {
 impl std::fmt::Debug for BrowserFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BrowserFrame")
+            .field("generation", &self.generation)
+            .field("seq", &self.seq)
             .field("width", &self.width)
             .field("height", &self.height)
             .field("bytes", &self.rgba.len())

@@ -167,7 +167,10 @@ fn browser_profiles_are_editable_and_deletion_requires_confirmation() {
     assert_eq!(saved.default_id(), None);
 
     let _ = app.update(Message::CloseAdd);
-    let reloaded = App::with_profile(Engine::Real, Some(profile));
+    let mut reloaded = App::with_profile(Engine::Real, Some(profile));
+    assert!(reloaded.browser_profiles.is_none());
+    assert!(!reloaded.browser_catalog_requested);
+    let _ = reloaded.update(Message::PreferencesPage(SettingsPage::Browser));
     assert_eq!(reloaded.browser_profiles.as_ref(), Some(&saved));
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -213,9 +216,14 @@ fn the_browser_setting_immediately_hides_the_panel_and_blocks_reopening() {
 
     let mut reopened = App::with_profile(demo, Some(profile));
     assert!(!reopened.browser_enabled());
+    assert!(!reopened.browser_catalog_requested);
     let _ = reopened.update(Message::Preferences);
     let _ = reopened.update(Message::SettingsPage(SettingsPage::Browser));
+    assert!(!reopened.browser_catalog_requested);
+    assert!(reopened.browser_profiles.is_none());
     let _ = reopened.update(Message::SettingsBrowserEnabled(true));
+    assert!(reopened.browser_catalog_requested);
+    assert!(reopened.browser_profiles.is_some());
     assert!(reopened.browser_enabled());
     assert_eq!(reopened.browser_panel, BrowserPanelMode::Hidden);
     let _ = reopened.update(Message::CloseAdd);
@@ -400,3 +408,35 @@ fn encrypted_catalog_retry_restores_profiles_without_a_migration_flow() {
 
 #[cfg(all(feature = "browser", target_os = "linux"))]
 mod shortcuts;
+
+#[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
+mod gpu;
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[test]
+fn browser_catalog_is_not_loaded_until_requested() {
+    let root = std::env::temp_dir().join(format!(
+        "radiance-lazy-catalog-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile));
+    assert!(app.browser_profiles.is_none());
+    assert!(!app.browser_catalog_requested);
+
+    let _ = app.update(Message::Preferences);
+    let _ = app.update(Message::SettingsPage(SettingsPage::Theme));
+    assert!(!app.browser_catalog_requested);
+    assert!(app.browser_profiles.is_none());
+    let _ = app.update(Message::CloseAdd);
+    let _ = app.update(Message::ToggleBrowser);
+    assert_eq!(app.browser_panel, BrowserPanelMode::Split);
+    assert!(app.browser_catalog_requested);
+    assert!(app.browser_profiles.is_some());
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -3,7 +3,7 @@ use super::types::{BrowserFrame, HostCommand, HostEvent};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
-const GREETING: &[u8; 13] = b"RadianceGUI\0\x08";
+const GREETING: &[u8; 13] = b"RadianceGUI\0\x0a";
 const CONTROL_LIMIT: usize = 2 * 1024 * 1024;
 const PIXEL_LIMIT: usize = 16_777_216;
 
@@ -68,7 +68,12 @@ pub(super) fn frame_length(frame: &BrowserFrame) -> io::Result<usize> {
     let pixels = (frame.width as usize)
         .checked_mul(frame.height as usize)
         .ok_or_else(invalid)?;
-    if pixels == 0 || pixels > PIXEL_LIMIT || frame.width > 8192 || frame.height > 8192 {
+    if pixels == 0
+        || pixels > PIXEL_LIMIT
+        || frame.width > 8192
+        || frame.height > 8192
+        || (frame.generation != 0 && frame.seq == 0)
+    {
         return Err(invalid());
     }
     Ok(pixels * 4)

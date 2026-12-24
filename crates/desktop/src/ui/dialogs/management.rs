@@ -180,6 +180,15 @@ fn replacement_view<'a>(
     }
     #[cfg(all(feature = "browser", target_os = "linux"))]
     if browser_enabled && restart.is_none() && prompt.browser_suggested.is_none() {
+        if prompt.browser_catalog_unavailable {
+            form = form.push(
+                text(catalog.browser_security_failed.clone())
+                    .size(13)
+                    .line_height(Pixels(18.0))
+                    .wrapping(text::Wrapping::WordOrGlyph)
+                    .color(color(colors.error)),
+            );
+        }
         form = form.push(
             fitted_dialog_button(
                 catalog.dialog_manage_find_new_link_in_browser.clone(),

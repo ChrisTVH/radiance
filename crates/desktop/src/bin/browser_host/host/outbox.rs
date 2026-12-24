@@ -1,4 +1,4 @@
-//! Ordered GTK events with bounded memory and a single pipe writer.
+//! Ordered GTK events with bounded memory and a single socket writer.
 use iced::futures::channel::oneshot;
 use radiance_desktop::browser_bridge::HostEvent;
 use std::{
@@ -14,7 +14,7 @@ pub(super) struct EventSink(Arc<(Mutex<State>, Condvar)>);
 struct State {
     events: VecDeque<HostEvent>,
     bytes: usize,
-    frame: Option<HostEvent>,
+    frames: VecDeque<HostEvent>,
     #[cfg(test)]
     frame_audit: VecDeque<([u32; 2], bool)>,
     closed: bool,
@@ -41,7 +41,7 @@ impl EventSink {
                 Mutex::new(State {
                     events: VecDeque::new(),
                     bytes: 0,
-                    frame: None,
+                    frames: VecDeque::new(),
                     #[cfg(test)]
                     frame_audit: VecDeque::new(),
                     closed: false,
@@ -67,7 +67,7 @@ impl EventSink {
         match event {
             HostEvent::Retired if !state.retired => {
                 state.retiring = true;
-                state.frame = None;
+                state.frames.clear();
                 // Old visual/clipboard updates no longer apply. Preserve the
                 // transaction and the cause of retirement before acknowledging.
                 state.events.retain(|event| {
@@ -125,9 +125,28 @@ impl EventSink {
                         .frame_audit
                         .push_back(([frame.width, frame.height], opaque));
                 }
-                #[cfg(not(test))]
-                let _ = frame;
-                state.frame = Some(event);
+                if frame.generation == 0 {
+                    // Direct fixtures without presentation credits retain latest only.
+                    state.frames.clear();
+                } else {
+                    // The compositor is limited to two outstanding credited frames.
+                    // Never drop one here: only the receiving owner returns credit.
+                    state.frames.retain(
+                        |event| !matches!(event, HostEvent::BrowserFrame(f) if f.generation == 0),
+                    );
+                    if state.frames.len() >= 2 {
+                        // A credit invariant violation must not create an unbounded
+                        // queue or consume a credit silently.
+                        state.frames.clear();
+                        state.retiring = true;
+                        if let Some(failure) = state.failure.take() {
+                            let _ = failure.send(());
+                        }
+                        ready.notify_all();
+                        return;
+                    }
+                }
+                state.frames.push_back(event);
                 ready.notify_one();
                 return;
             }
@@ -151,7 +170,7 @@ impl EventSink {
             // An unresponsive peer cannot be allowed to stall GTK or silently
             // miss a button/key release. End this presentation session instead.
             state.events.clear();
-            state.frame = None;
+            state.frames.clear();
             state.bytes = 0;
             state.retiring = true;
             if let Some(failure) = state.failure.take() {
@@ -170,7 +189,7 @@ impl EventSink {
         self.emit(HostEvent::Failed(reason.into()));
         let (lock, _) = &*self.0;
         let mut state = lock.lock().expect("browser event queue");
-        state.frame = None;
+        state.frames.clear();
         state.retiring = true;
         if let Some(failure) = state.failure.take() {
             let _ = failure.send(());
@@ -285,7 +304,7 @@ impl EventSink {
     #[cfg(test)]
     pub(super) fn take_frame(&self) -> Option<radiance_desktop::browser_bridge::BrowserFrame> {
         let (lock, _) = &*self.0;
-        match lock.lock().expect("browser events").frame.take() {
+        match lock.lock().expect("browser events").frames.pop_front() {
             Some(HostEvent::BrowserFrame(f)) => Some(f),
             _ => None,
         }
@@ -295,11 +314,11 @@ impl EventSink {
         let state = lock.lock().expect("browser event queue");
         let mut state = ready
             .wait_while(state, |s| {
-                s.events.is_empty() && s.frame.is_none() && !s.closed
+                s.events.is_empty() && s.frames.is_empty() && !s.closed
             })
             .expect("browser event queue");
         let Some(event) = state.events.pop_front() else {
-            return state.frame.take();
+            return state.frames.pop_front();
         };
         state.bytes -= cost(&event);
         Some(event)
@@ -313,7 +332,7 @@ impl EventSink {
         let (lock, ready) = &*self.0;
         let mut state = lock.lock().expect("browser event queue");
         state.closed = true;
-        state.frame = None;
+        state.frames.clear();
         state.events.clear();
         state.bytes = 0;
         if let Some(failure) = state.failure.take() {
@@ -331,6 +350,8 @@ mod tests {
         let (sink, _) = EventSink::new();
         let frame = |v| {
             HostEvent::BrowserFrame(radiance_desktop::browser_bridge::BrowserFrame {
+                generation: 0,
+                seq: 0,
                 width: 1,
                 height: 1,
                 rgba: vec![v; 4],
@@ -360,6 +381,29 @@ mod tests {
         assert!(matches!(sink.next(), Some(HostEvent::Drained)));
         assert!(sink.next().is_none());
     }
+    #[test]
+    fn retains_both_credited_frames_until_exported_with_control_priority() {
+        let (sink, _) = EventSink::new();
+        for seq in [1, 2] {
+            sink.emit(HostEvent::BrowserFrame(
+                radiance_desktop::browser_bridge::BrowserFrame {
+                    generation: 1,
+                    seq,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![seq as u8; 4],
+                },
+            ));
+        }
+        sink.emit(HostEvent::ExpandToggle);
+        assert!(matches!(sink.next(), Some(HostEvent::ExpandToggle)));
+        for seq in [1, 2] {
+            assert!(matches!(sink.next(), Some(HostEvent::BrowserFrame(f)) if f.seq == seq));
+        }
+        sink.finish();
+        assert!(sink.next().is_none());
+    }
+
     #[test]
     fn coalesces_caret_updates_but_preserves_secure_and_disabled_transitions() {
         let (sink, _) = EventSink::new();

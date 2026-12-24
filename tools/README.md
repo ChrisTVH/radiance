@@ -6,7 +6,7 @@ Each script is its own executable entry point. Run it with `--help` to see its o
 
 | Entry point | Purpose |
 | --- | --- |
-| [`utils/build-release.sh`](utils/build-release.sh) | Build the current Git commit from a clean checkout. |
+| [`utils/build-release.sh`](utils/build-release.sh) | Build the current Git commit from a clean checkout; optional browser with GPU or software-only support. |
 | [`utils/release-version.sh`](utils/release-version.sh) | Calculate the release version from Git history. |
 | [`utils/test-linux-arm64.sh`](utils/test-linux-arm64.sh) | Build and verify Linux ARM64 from the working tree. |
 | [`utils/test-browser-vault.sh`](utils/test-browser-vault.sh) | Run synthetic browser tests with a private in-memory Secret Service. |
@@ -30,33 +30,53 @@ setup and isolated test instructions.
 
 ## Integrated browser development
 
-On Linux, the optional `browser` feature builds two executables next to one
-another: `radiance` (the Iced download manager) and the on-demand
-`radiance-browser-host` companion (GTK4, WebKitGTK, and a private Smithay compositor). The main executable
-must not link GTK or WebKit. The companion is started internally when browsing
+On Linux, the optional `browser` (software-only) or `browser-gpu` feature
+builds two executables next to one another: `radiance` (the Iced download
+manager) and the on-demand `radiance-browser-host` companion (GTK4, WebKitGTK,
+and a private Smithay compositor). The main executable must not link GTK
+or WebKit. The companion is started internally when browsing
 is requested; it is not a standalone browser or launcher. Build the optional
 host with GTK 4.10+, WebKitGTK 2.40+, Pixman and XKB development libraries
 (`gtk4`, `webkitgtk-6.0`, `pixman-1`, and `xkbcommon`). On Fedora the
 additional development packages are `pixman-devel` and `libxkbcommon-devel`.
 
-Build from the working tree and launch the lightweight executable:
+Build from the working tree and launch the download manager:
 
 ```sh
-cargo build --locked --release -p radiance-desktop --features browser --bins
+cargo build --locked --release -p radiance-desktop --features browser-gpu --bins
 target/release/radiance
 ```
 
-The clean release builder accepts `--browser` to package both matching Radiance ELF
-executables with the same version and the separate `radiance-gocryptfs` helper.
+The `browser-gpu` feature includes the software browser and the optional
+EGL/OpenGL ES compositor. Smithay loads `libEGL.so.1` at runtime; the system
+needs a hardware EGL/OpenGL ES 3 driver with DMA-BUF texture import support
+for the GPU path. Browser GPU acceleration is enabled by default when the
+build and hardware support it, independently of the main Iced renderer.
+Disable it in the browser settings to use software the next time the
+integrated browser opens; changing the setting does not restart an active
+browser session. GPU compositor initialization occurs only in the on-demand
+browser companion. After a recoverable GPU backend failure, Radiance retires
+the companion and uses the software compositor (Pixman) until Radiance
+restarts. The saved GPU preference is retained. Both compositors use the
+same bounded RGBA frame transport. Iced's GPU renderer can reuse a texture
+for these frames; its software renderer uses the image allocation path.
+To compile a browser with no GPU
+compositor capability, use `--features browser` instead of
+`--features browser-gpu`.
+
+The clean release builder accepts `--browser` (GPU capability, enabled
+by default when supported) or `--browser-software` (software-only) to package both matching
+Radiance ELF executables with the same version and the separate
+`radiance-gocryptfs` helper.
 Supply a trusted target-specific gocryptfs build, an independently verified SHA-256,
 and its upstream license directory (including dependency notices). It never downloads
 or installs gocryptfs. Persistent browser profiles require working FUSE and an
 unlocked Linux Secret Service; data is not written to an unencrypted fallback.
 If the protected catalog cannot be opened, the user can explicitly choose a
-temporary browser session. Without `--browser`, the release builder produces
-only the lightweight download manager. Keep the browser host, `radiance-gocryptfs`
-and its license directory next to `radiance` when distributing the browser-enabled
-build. Include `LICENSE` and `NOTICE` when distributing it.
+temporary browser session. Without either browser flag, the release builder
+produces only the lightweight download manager. Keep the browser host,
+`radiance-gocryptfs` and its license directory next to `radiance` when
+distributing the browser-enabled build. Include `LICENSE` and `NOTICE` when distributing it.
 For working-tree builds, stage the trusted executable as `radiance-gocryptfs` beside
 the actual Radiance executable or test binary (Cargo may place test executables in
 a distinct output directory). The browser does not search PATH for this helper.
@@ -109,6 +129,52 @@ tools/utils/test-browser-vault.sh cargo test --locked --release -p radiance-plat
     --features browser,desktop,offscreen --lib -- --ignored \
     --exact linux::browser::offscreen::smoke::private_webkit_input_and_resume
 ```
+
+With the same isolated environment, run the native GTK/WebKit smoke tests
+on the GPU compositor explicitly. A usable hardware render node is required;
+stage the trusted `radiance-gocryptfs` helper beside the native test executable
+for the persistent-profile test. The GPU test selector is test-only; omit it
+to use Pixman.
+
+```sh
+for test in \
+    fractional_scale::fractional_scale_cold_start_125_and_live_150 \
+    fractional_scale::fractional_scale_cold_start_150_and_live_125 \
+    profile_release::native_persistent_upload_chooser_releases_profile \
+    raw_download::raw_octet_stream_link_offers_download_without_attachment_header
+do
+    RADIANCE_GTK_SMOKE_GPU=1 tools/utils/test-browser-vault.sh \
+        cargo test --locked --release -p radiance-desktop \
+        --features browser-gpu --bin radiance-browser-host -- --ignored \
+        --exact "host::window::smoke::$test"
+done
+```
+
+The outer Wayland integration fixture also tests physical Spanish keys,
+AltGr, IME, clipboard, tab shortcuts and browser expand/collapse with real
+desktop and browser executables. It creates its own private profile,
+display and D-Bus session. The fixture defaults to
+`RADIANCE_INPUT_SMOKE_MODE=software`, which explicitly disables browser GPU
+acceleration in its private profile. A software-only browser build can use
+this mode too. Build the GPU-enabled
+executables before testing the additional modes:
+
+```sh
+cargo build --locked --release -p radiance-desktop --features browser-gpu --bins
+for mode in software gpu gpu-vulkan gpu-unavailable; do
+    RADIANCE_INPUT_SMOKE_BINARY="$PWD/target/release/radiance" \
+    RADIANCE_INPUT_SMOKE_MODE="$mode" \
+    cargo test --locked --release --workspace --features browser-gpu \
+        --test desktop_input -- --ignored --test-threads=1
+done
+```
+
+`gpu` combines browser GPU acceleration with the software Iced renderer.
+`gpu-vulkan` uses the Vulkan Iced renderer and GPU outer compositor.
+Both require a usable hardware render node. On systems using GLVND,
+`gpu-unavailable` exercises software recovery by hiding the EGL vendor
+only from the fixture's child processes. These fixtures use isolated
+preferences and verify the requested backend or its expected fallback.
 
 For end-to-end desktop verification, exercise open, resize, expand,
 last-tab close and reopen on an isolated native window. The Iced toplevel

@@ -3,21 +3,25 @@ use super::*;
 
 #[test]
 fn rejects_wrong_version_without_accepting_commands() {
-    let mut buf = b"RadianceGUI\0\x07".to_vec();
     let mut command = Vec::new();
     write_command(&mut command, &HostCommand::Present).unwrap();
-    buf.extend_from_slice(&command);
-    let mut stream = buf.as_slice();
-    assert_eq!(
-        read_hello(&mut stream).unwrap_err().kind(),
-        std::io::ErrorKind::InvalidData
-    );
-    assert_eq!(stream, command);
+    for greeting in [b"RadianceGUI\0\x08", b"RadianceGUI\0\x09"] {
+        let mut buf = greeting.to_vec();
+        buf.extend_from_slice(&command);
+        let mut stream = buf.as_slice();
+        assert_eq!(
+            read_hello(&mut stream).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(stream, command);
+    }
 }
 #[test]
 fn frames_are_exact_and_do_not_consume_the_next_packet() {
     let mut output = Vec::new();
     let frame = BrowserFrame {
+        generation: 0,
+        seq: 0,
         width: 2,
         height: 1,
         rgba: vec![255, 0, 1, 2, 3, 4, 5, 6],
@@ -37,6 +41,8 @@ fn unbounded_lengths_and_short_frames_fail() {
     assert!(read_event(&u32::MAX.to_be_bytes()[..]).is_err());
     let mut output = Vec::new();
     let mut frame = BrowserFrame {
+        generation: 0,
+        seq: 0,
         width: 10000,
         height: 10000,
         rgba: vec![],
@@ -110,14 +116,16 @@ fn rejects_invalid_frame_dimensions_and_incomplete_pixel_body_from_the_wire() {
         wire
     }
     for (width, height) in [(0, 1), (1, 0), (8193, 1), (8192, 8192)] {
-        let json = format!(r#"{{"BrowserFrame":{{"width":{width},"height":{height}}}}}"#);
+        let json = format!(
+            r#"{{"BrowserFrame":{{"generation":1,"seq":1,"width":{width},"height":{height}}}}}"#
+        );
         let packet = header(json.as_bytes());
         assert_eq!(
             read_event(&packet[..]).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
     }
-    let mut packet = header(br#"{"BrowserFrame":{"width":2,"height":1}}"#);
+    let mut packet = header(br#"{"BrowserFrame":{"generation":1,"seq":1,"width":2,"height":1}}"#);
     packet.extend_from_slice(&[0; 7]);
     assert_eq!(
         read_event(&packet[..]).unwrap_err().kind(),
@@ -209,4 +217,16 @@ fn shortcut_commands_reject_unknown_actions_and_arguments() {
             std::io::ErrorKind::InvalidData
         );
     }
+}
+
+#[test]
+fn credited_frames_require_a_nonzero_sequence() {
+    let frame = BrowserFrame {
+        generation: 5,
+        seq: 0,
+        width: 1,
+        height: 1,
+        rgba: vec![0; 4],
+    };
+    assert!(frame_length(&frame).is_err());
 }

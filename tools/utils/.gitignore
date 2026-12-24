@@ -3,5 +3,6 @@
 
 !/fixtures/
 !/fixtures/browser-filter-cache.rs
+!/fixtures/browser-gpu-preferences
 !/fixtures/browser-keyring.py
 !/fixtures/private-browser-bus.conf

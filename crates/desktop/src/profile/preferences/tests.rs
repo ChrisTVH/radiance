@@ -793,3 +793,85 @@ fn legacy_defaults() -> Preferences {
         ..Preferences::default()
     }
 }
+
+#[test]
+fn browser_gpu_defaults_on_and_preserves_explicit_disable() {
+    use crate::profile::proxy::{ManualProxy, ProxySettings};
+    #[cfg(unix)]
+    use std::os::unix::fs::DirBuilderExt;
+    let root = std::env::temp_dir().join(format!(
+        "radiance-browser-gpu-prefs-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut directory = fs::DirBuilder::new();
+    #[cfg(unix)]
+    directory.mode(0o700);
+    directory.create(&root).unwrap();
+    let profile = Profile::open(&root).unwrap();
+    let path = root.join("categories");
+    let mut previous = Preferences {
+        proxy: ProxySettings::Manual(
+            ManualProxy::new("socks5h://proxy.example:1080".into(), true, false, true).unwrap(),
+        ),
+        quota_enabled: true,
+        ..Preferences::default()
+    };
+    assert!(previous.browser_gpu);
+    let mut draft = ShortcutSet::default().draft();
+    draft.swap(0, 1);
+    for custom_shortcuts in [false, true] {
+        if custom_shortcuts {
+            previous.browser_shortcuts = ShortcutSet::from_draft(&draft).unwrap();
+        }
+        previous.save(&profile).unwrap();
+        let original = fs::read_to_string(&path).unwrap();
+        assert!(original.starts_with(if custom_shortcuts { "21\n" } else { "20\n" }));
+        assert!(Preferences::load(&profile).unwrap() == previous);
+
+        let mut settings = previous.clone();
+        settings.browser_gpu = false;
+        settings.save(&profile).unwrap();
+        let record = fs::read_to_string(&path).unwrap();
+        assert!(record.starts_with("22\n"));
+        assert_eq!(record.lines().nth(5), Some("0"));
+        // Do not gate loading or writing on browser-gpu: software-only builds
+        // must retain the explicit choice for a future GPU-capable launch.
+        assert!(Preferences::load(&profile).unwrap() == settings);
+
+        let mut lines: Vec<_> = record.lines().collect();
+        lines[5] = "invalid";
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        assert!(Preferences::load(&profile).unwrap() == settings);
+
+        settings.browser_gpu = true;
+        settings.save(&profile).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+    // Keep the native GPU integration fixture aligned with the real reader.
+    fs::write(
+        &path,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/utils/fixtures/browser-gpu-preferences"
+        )),
+    )
+    .unwrap();
+    let fixture = Preferences::load(&profile).unwrap();
+    assert!(fixture.browser_gpu && fixture.browser_enabled);
+    assert!(fixture.browser_shortcuts.is_default());
+    assert_eq!(fixture.graphics, Backend::Software);
+    assert!(fixture.proxy == ProxySettings::Direct);
+    let record = fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<_> = record.lines().collect();
+    lines[5] = "0";
+    fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+    let disabled = Preferences::load(&profile).unwrap();
+    let mut expected = fixture;
+    expected.browser_gpu = false;
+    assert!(disabled == expected);
+    fs::remove_dir_all(root).unwrap();
+}

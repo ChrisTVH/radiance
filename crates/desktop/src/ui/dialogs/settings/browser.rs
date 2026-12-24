@@ -24,6 +24,8 @@ use radiance_desktop::{
 };
 use std::fmt;
 
+#[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
+mod gpu;
 #[cfg(all(feature = "browser", target_os = "linux"))]
 mod security;
 #[cfg(all(feature = "browser", target_os = "linux"))]
@@ -113,6 +115,12 @@ pub(super) fn browser<'a>(
         ]
         .spacing(8);
         if enabled {
+            #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
+            {
+                options = options
+                    .push(gpu::view(editor, catalog, colors))
+                    .push(hatched_rule(colors));
+            }
             options = options
                 .push(memory_saver(editor, catalog, colors))
                 .push(hatched_rule(colors))

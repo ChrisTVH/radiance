@@ -14,6 +14,7 @@ pub(super) fn exercise() {
     seat.focus_field(home);
     seat.paste("first tab");
     seat.copy("first tab");
+    super::settings::exercise(seat);
     let chord = |mods: &[u32], code| {
         seat.chord(mods, code);
         // Native focus is restored on the GTK main loop after switching tabs.
@@ -57,9 +58,18 @@ pub(super) fn exercise() {
     seat.copy("first tab");
     println!("PASS F11 expand/collapse and preserved focus");
     chord(&[29], 17);
-    seat.wait("last tab closes browser", |frame| {
+    let (_, toolbar_y) = seat.wait("last tab closes browser", |frame| {
         history_field(frame).filter(|_| frame.field(0, SIZE[0], 330, 650).is_none())
     });
     println!("PASS closing last tab returns to Iced");
-    session.quit();
+    if session.gpu_unavailable() {
+        let home = open_browser(seat, toolbar_y);
+        seat.focus_field(home);
+        seat.paste("software after reopening");
+        seat.copy("software after reopening");
+        println!("PASS fallback session reopens without another GPU attempt");
+        session.quit_after_browser_sessions(2);
+    } else {
+        session.quit();
+    }
 }

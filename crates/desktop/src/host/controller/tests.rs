@@ -867,12 +867,16 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
             )
         );
         let _ = state.presentation.submit(BrowserFrame {
+            generation: 0,
+            seq: 0,
             width: original_width,
             height: 720,
             rgba: vec![0; original_width as usize * 720 * 4],
         });
         assert!(state.presentation.pending_ticket().is_none());
         let _ = state.presentation.submit(BrowserFrame {
+            generation: state.frame_generation,
+            seq: 1,
             width: target_width,
             height: 720,
             rgba: vec![0; target_width as usize * 720 * 4],
@@ -1001,7 +1005,8 @@ fn resized_pane_keeps_old_pixels_but_rejects_input_until_the_new_frame_arrives()
         commands.as_slice(),
         [
             HostCommand::Input(BrowserInput::Focus(false)),
-            HostCommand::Viewport { .. }
+            HostCommand::Viewport { .. },
+            HostCommand::FrameGeneration(_)
         ]
     ));
     state.presentation.install_test_frame(frame(3));
@@ -1217,4 +1222,354 @@ fn only_blurring_the_current_window_cancels_pending_browser_refocus() {
         SurfaceEvent::Input(BrowserInput::Focus(true)),
     ));
     assert!(!state.browser_focused);
+}
+
+#[test]
+fn gpu_startup_failure_reopens_once_only_after_confirmed_cleanup() {
+    let mut state = open_demo();
+    state.app.preferences.browser_enabled = true;
+    state.app.preferences.browser_gpu = true;
+    state.app.browser_panel = BrowserPanelMode::Expanded;
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.phase = Phase::Booting;
+    state.gpu_active = true;
+    let generation = state.gen_id;
+    let origin = radiance_desktop::browser_bridge::BrowserOrigin {
+        page: "https://fixture.test/landing".into(),
+        suggested: "test.zip".into(),
+        profile_id: None,
+        profile_mode: radiance_browser::ProfileMode::Ephemeral,
+    };
+    state.replacement_navigation = Some(origin.clone());
+    let _ = state.update(Msg::Deadline(generation));
+    assert_eq!(state.phase, Phase::Reaping);
+    assert!(state.gpu_failed && !state.gpu_active);
+    assert!(!state.app.browser_gpu_fallback && !state.app.browser_host_failed);
+    assert!(state.app.preferences.browser_gpu);
+    assert_eq!(state.app.browser_panel, BrowserPanelMode::Expanded);
+    assert!(state.replacement_navigation.as_ref() == Some(&origin));
+    assert!(!state.can_open());
+
+    let _ = state.update(Msg::Reaped(generation.wrapping_sub(1), ReapOutcome::Exited));
+    assert!(!state.can_open());
+    let _ = state.update(Msg::Reaped(generation, ReapOutcome::CleanupFailed));
+    assert_eq!(state.phase, Phase::CleanupFailed);
+    assert!(!state.can_open());
+
+    // A successful explicit cleanup retry permits the software helper.
+    state.phase = Phase::Reaping;
+    let _ = state.update(Msg::Reaped(generation, ReapOutcome::Exited));
+    assert!(state.can_open());
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.phase = Phase::Booting;
+    let _ = state.native(HostEvent::Ready);
+    assert!(state.app.browser_gpu_fallback);
+    let _ = state.disconnected();
+    assert!(state.app.browser_host_failed);
+    assert_eq!(state.app.browser_panel, BrowserPanelMode::Hidden);
+}
+
+#[test]
+fn gpu_runtime_failure_drains_before_software_and_respects_closing_pane() {
+    let mut state = open_demo();
+    state.app.preferences.browser_enabled = true;
+    state.app.preferences.browser_gpu = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.phase = Phase::Native;
+    state.gpu_active = true;
+    let generation = state.gen_id;
+    let _ = state.transport_failure();
+    assert_eq!(state.phase, Phase::Retiring);
+    assert!(state.gpu_failed);
+    assert_eq!(state.app.browser_panel, BrowserPanelMode::Split);
+    let _ = state.native(HostEvent::Retired);
+    assert_eq!(state.phase, Phase::Draining);
+    assert!(state.connection.as_ref().unwrap().accepted);
+    assert!(!state.can_open());
+    let _ = state.message(Message::HideBrowser);
+    let _ = state.native(HostEvent::Drained);
+    assert_eq!(state.phase, Phase::Reaping);
+    let _ = state.update(Msg::Reaped(generation, ReapOutcome::Exited));
+    assert_eq!(state.phase, Phase::Light);
+    assert!(!state.can_open());
+    assert!(state.app.preferences.browser_gpu);
+}
+
+#[test]
+fn cancelling_gpu_startup_does_not_latch_failure() {
+    let mut state = open_demo();
+    state.app.preferences.browser_enabled = true;
+    state.app.preferences.browser_gpu = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.phase = Phase::Booting;
+    state.gpu_active = true;
+    let generation = state.gen_id;
+    let _ = state.message(Message::HideBrowser);
+    assert_eq!(state.phase, Phase::Reaping);
+    let _ = state.update(Msg::Deadline(generation));
+    let _ = state.update(Msg::Reaped(generation, ReapOutcome::Exited));
+    assert!(!state.can_open() && !state.gpu_failed);
+    assert!(state.app.preferences.browser_gpu);
+}
+
+#[test]
+fn settings_preserves_the_native_pane_and_commits_only_the_restored_geometry() {
+    use iced::{
+        Event, Font, Pixels, Rectangle, Renderer, Size,
+        advanced::{
+            Layout, Shell, clipboard, image::Renderer as _, layout, mouse, renderer::Headless,
+            widget::Tree,
+        },
+        futures::FutureExt,
+        widget::image::Handle,
+    };
+
+    // Test both a unchanged compact pane and a real window resize while it
+    // is covered by Settings. The real Iced widget measures each layout.
+    for resized in [false, true] {
+        let mut state = open_demo();
+        let (connection, _peer) = Connection::test_connection().unwrap();
+        state.connection = Some(connection);
+        state.phase = Phase::Native;
+        state.app.preferences.browser_enabled = true;
+        state.app.browser_panel = BrowserPanelMode::Split;
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .unwrap();
+        let id = state.app.presentation_window().unwrap();
+        let measure = |state: &Desktop, size: Size| {
+            let bounds = Rectangle::with_size(size);
+            let mut element = view(state, id);
+            let widget = element.as_widget_mut();
+            let mut tree = Tree::new(&*widget);
+            let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let mut messages = Vec::new();
+            widget.update(
+                &mut tree,
+                &Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            messages
+        };
+        let before_window = Size::new(1200., 720.);
+        let after_window = if resized {
+            Size::new(1440., 810.)
+        } else {
+            before_window
+        };
+        let initial = measure(&state, before_window)
+            .into_iter()
+            .find_map(|m| match m {
+                Msg::Surface(_, SurfaceEvent::Viewport { size, .. }) => Some(size),
+                _ => None,
+            })
+            .expect("original browser pane measurement");
+        let original = Viewport {
+            size: initial,
+            scale: 1.,
+            history_search: Some((380, true)),
+        };
+        state.viewport = original;
+        state.last_viewport = Some(original);
+        state.last_config = Some(state.config());
+        state.presentation.expect_size(initial);
+        state.presentation.install_test_frame(
+            renderer
+                .load_image(&Handle::from_rgba(
+                    initial[0],
+                    initial[1],
+                    vec![42; initial[0] as usize * initial[1] as usize * 4],
+                ))
+                .unwrap(),
+        );
+        let original_frame = state.presentation.frame().unwrap().clone();
+        state.browser_focused = true;
+        state.ime = Some(ImeSpec {
+            generation: 1,
+            secure: false,
+            cursor: [2, 3, 4, 5],
+        });
+        let old_seq = state.viewport_seq;
+        let old_epoch = state.surface_epoch;
+        let _ = state.message(Message::Preferences);
+        assert_eq!(state.display_mode(), BrowserPanelMode::Hidden);
+        assert!(!state.visible() && !state.browser_focused && state.ime.is_none());
+        assert_eq!(state.presentation.frame(), Some(&original_frame));
+        assert!(matches!(
+            state.connection.as_ref().unwrap().take_test_commands().as_slice(),
+            [HostCommand::Input(BrowserInput::Focus(false)), HostCommand::Configure(c)] if c.visible && c.blocked
+        ));
+        // No resize or stale scale/history measurement while Settings owns
+        // the entire window, even when the OS window itself is resized.
+        assert!(
+            measure(&state, after_window)
+                .iter()
+                .all(|m| !matches!(m, Msg::Surface(_, SurfaceEvent::Viewport { .. })))
+        );
+        let _ = state.update(Msg::Scale(state.gen_id, old_seq, 4.));
+        let _ = state.update(Msg::HistorySearch(state.gen_id, old_seq, Some((10, false))));
+        let _ = state.update(Msg::Surface(
+            old_epoch,
+            SurfaceEvent::Viewport {
+                size: [31, 29],
+                history_search: None,
+            },
+        ));
+        assert_eq!(state.viewport, original);
+        assert!(
+            state
+                .connection
+                .as_ref()
+                .unwrap()
+                .take_test_commands()
+                .is_empty()
+        );
+
+        let _ = state.message(Message::CloseAdd);
+        assert!(state.visible() && state.resume_geometry.is_some());
+        assert_eq!(state.phase, Phase::Native);
+        assert!(
+            state
+                .connection
+                .as_ref()
+                .unwrap()
+                .take_test_commands()
+                .is_empty()
+        );
+
+        // A second cover before the resumed widget has published its
+        // first measurement must still invalidate that widget's generation,
+        // even though the native configuration was already blocked.
+        let return_epoch = state.surface_epoch;
+        let _ = state.message(Message::Preferences);
+        let _ = state.message(Message::CloseAdd);
+        assert_ne!(state.surface_epoch, return_epoch);
+        let _ = state.update(Msg::Surface(
+            return_epoch,
+            SurfaceEvent::Viewport {
+                size: [7, 9],
+                history_search: None,
+            },
+        ));
+        assert_eq!(state.viewport, original);
+        assert!(
+            state
+                .connection
+                .as_ref()
+                .unwrap()
+                .take_test_commands()
+                .is_empty()
+        );
+
+        let msgs = measure(&state, after_window);
+        let final_size = msgs
+            .iter()
+            .find_map(|m| match m {
+                Msg::Surface(_, SurfaceEvent::Viewport { size, .. }) => Some(*size),
+                _ => None,
+            })
+            .expect("fresh geometry on return from Settings");
+        assert_eq!(final_size != initial, resized);
+        for msg in msgs {
+            let _ = state.update(msg);
+        }
+        assert_eq!(state.viewport, original);
+        let seq = state.viewport_seq;
+        let final_scale = if resized { 1.5 } else { original.scale };
+        let final_search = if resized {
+            Some((440, false))
+        } else {
+            original.history_search
+        };
+        let _ = state.update(Msg::HistorySearch(state.gen_id, old_seq, Some((2, false))));
+        let _ = state.update(Msg::Scale(state.gen_id, seq, final_scale));
+        let _ = state.surface(SurfaceEvent::Input(BrowserInput::Focus(true)));
+        assert!(
+            state
+                .connection
+                .as_ref()
+                .unwrap()
+                .take_test_commands()
+                .is_empty()
+        );
+        assert_eq!(state.viewport, original);
+        let _ = state.update(Msg::HistorySearch(state.gen_id, seq, final_search));
+        assert!(state.resume_geometry.is_none() && !state.browser_focused);
+        assert_eq!(state.presentation.frame(), Some(&original_frame));
+        let final_viewport = Viewport {
+            size: final_size,
+            scale: final_scale,
+            history_search: final_search,
+        };
+        assert_eq!(state.viewport, final_viewport);
+        assert_eq!(state.last_viewport, Some(final_viewport));
+        let commands = state.connection.as_ref().unwrap().take_test_commands();
+        if resized {
+            assert!(matches!(commands.as_slice(),
+                [HostCommand::Viewport { size, scale, history_search }, HostCommand::FrameGeneration(_), HostCommand::Configure(c), HostCommand::FrameGeneration(generation)] if *generation == state.frame_generation && *size == final_size && *scale == final_scale && *history_search == final_search && c.visible && !c.blocked
+            ));
+            assert!(!state.presentation.matches_viewport());
+        } else {
+            assert!(
+                matches!(commands.as_slice(), [HostCommand::Configure(c), HostCommand::FrameGeneration(generation)] if c.visible && !c.blocked && *generation == state.frame_generation)
+            );
+            assert!(!state.presentation.matches_viewport());
+        }
+        assert!(state.presentation.requires_fresh_frame());
+        let _ = state.surface(SurfaceEvent::Input(BrowserInput::Focus(true)));
+        assert!(!state.browser_focused);
+        assert!(
+            state
+                .connection
+                .as_ref()
+                .unwrap()
+                .take_test_commands()
+                .is_empty()
+        );
+
+        // Only a replacement allocation, not the old dimension-matching
+        // backdrop, may restore native interaction.
+        let [width, height] = radiance_platform::offscreen::frame_size(final_size, final_scale);
+        let rgba = vec![63; width as usize * height as usize * 4];
+        let _ = state
+            .presentation
+            .submit(radiance_desktop::browser_bridge::BrowserFrame {
+                generation: state.frame_generation - 1,
+                seq: 1,
+                width,
+                height,
+                rgba: rgba.clone(),
+            });
+        assert!(state.presentation.pending_ticket().is_none());
+        let _ = state
+            .presentation
+            .submit(radiance_desktop::browser_bridge::BrowserFrame {
+                generation: state.frame_generation,
+                seq: 2,
+                width,
+                height,
+                rgba: rgba.clone(),
+            });
+        let ticket = state.presentation.pending_ticket().unwrap();
+        let frame = renderer
+            .load_image(&Handle::from_rgba(width, height, rgba))
+            .unwrap();
+        let _ = state.update(Msg::FrameAllocated(ticket, Ok(frame)));
+        assert!(!state.presentation.requires_fresh_frame());
+        assert!(state.presentation.matches_viewport());
+        let _ = state.surface(SurfaceEvent::Input(BrowserInput::Focus(true)));
+        assert!(state.browser_focused);
+    }
 }

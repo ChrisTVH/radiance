@@ -1,13 +1,13 @@
 //! Resize the native browser once, then animate between allocated surfaces.
+use super::super::surface::DisplayedFrame;
 use super::*;
-use iced_runtime::image::Allocation;
 use std::time::{Duration, Instant};
 
 const DURATION: f32 = 0.20;
 
 pub(super) struct PanelTransition {
     pub(super) from: BrowserPanelMode,
-    pub(super) old: Allocation,
+    pub(super) old: DisplayedFrame,
     pub(super) progress: Option<f32>,
     pub(super) target_synced: bool,
     last_tick: Instant,
@@ -84,7 +84,7 @@ impl Desktop {
             .as_ref()
             .is_some_and(|t| t.id == id && !t.animating())
         {
-            if !self.visible() {
+            if !self.visible() || self.resume_geometry.is_some() {
                 return Task::future(async move {
                     tokio::time::sleep(Duration::from_secs(4)).await;
                     Msg::TransitionDeadline(id)

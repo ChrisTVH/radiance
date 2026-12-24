@@ -9,14 +9,17 @@ fail() {
 
 usage() {
     cat <<'HELP'
-Usage: build-release.sh [--system linux --arch x86_64|aarch64] [--runner EXECUTABLE] [--browser]
-       build-release.sh [--target RUST_TARGET] [--runner EXECUTABLE] [--browser]
+Usage: build-release.sh [--system linux --arch x86_64|aarch64] [--runner EXECUTABLE] [--browser | --browser-software]
+       build-release.sh [--target RUST_TARGET] [--runner EXECUTABLE] [--browser | --browser-software]
 
 Build an immutable release from a clean Git checkout. Native by default,
 unless a supported target is configured in Cargo.
 Supported targets: x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu.
 Architecture aliases: amd64 and arm64. Use --system and --arch together.
-Use --browser to build the optional native browser companion next to Radiance.
+Use --browser to build the optional native browser companion with GPU
+acceleration enabled by default when supported and a software fallback.
+Use --browser-software to omit the GPU backend entirely. With neither
+option, build only the download manager.
 Browser builds also require --vault-helper FILE --vault-sha256 SHA256
 and --vault-licenses DIRECTORY from a trusted, target-matching gocryptfs build.
 The optional runner receives each artifact path followed by --version.
@@ -29,6 +32,7 @@ system=
 arch=
 runner=
 browser=false
+browser_feature=
 vault_helper=
 vault_sha256=
 vault_licenses=
@@ -54,9 +58,14 @@ while (( $# )); do
             runner=$2
             shift 2
             ;;
-        --browser)
-            [[ $browser == false ]] || fail 'Use --browser once.'
+        --browser|--browser-software)
+            [[ $browser == false ]] || fail 'Use one of --browser or --browser-software once.'
             browser=true
+            if [[ $1 == --browser ]]; then
+                browser_feature=browser-gpu
+            else
+                browser_feature=browser
+            fi
             shift
             ;;
         --vault-helper)
@@ -99,7 +108,7 @@ if [[ $browser == true ]]; then
     vault_helper=$(realpath -- "$vault_helper")
     vault_licenses=$(realpath -- "$vault_licenses")
 else
-    [[ -z $vault_helper && -z $vault_sha256 && -z $vault_licenses ]] || fail 'Vault helper options require --browser.'
+    [[ -z $vault_helper && -z $vault_sha256 && -z $vault_licenses ]] || fail 'Vault helper options require --browser or --browser-software.'
 fi
 if [[ -n $target ]]; then
     require_supported_target "$target"
@@ -152,10 +161,10 @@ if [[ -z $target ]]; then
     require_supported_target "$host"
 fi
 
-args=(build --locked --release -p radiance-desktop
+args=(build --locked --release --no-default-features -p radiance-desktop
     --target-dir "$root/target" --message-format=json-render-diagnostics)
 if [[ $browser == true ]]; then
-    args+=(--features browser --bins)
+    args+=(--features "$browser_feature" --bins)
 else
     args+=(--bin radiance)
 fi
@@ -168,14 +177,17 @@ fi
 ) > "$scratch/build.jsonl"
 # Use Cargo's reported executable, not a guessed binary path. Verify the actual
 # target directory before running the artifact or reporting a release.
-python3 - "$scratch/build.jsonl" "$root/target" "$target" "$host" "$browser" > "$scratch/artifact" <<'PYJSON'
+python3 - "$scratch/build.jsonl" "$root/target" "$target" "$host" "$browser_feature" > "$scratch/artifact" <<'PYJSON'
 import json
 import os
 from pathlib import Path
 import sys
 
-log, target_dir, target, host, browser = sys.argv[1:]
-names = ["radiance", "radiance-browser-host"] if browser == "true" else ["radiance"]
+log, target_dir, target, host, browser_feature = sys.argv[1:]
+names = ["radiance", "radiance-browser-host"] if browser_feature else ["radiance"]
+expected_features = {"browser"} if browser_feature else set()
+if browser_feature == "browser-gpu":
+    expected_features.add("browser-gpu")
 try:
     with open(log, encoding="utf-8") as stream:
         matches = {name: [] for name in names}
@@ -187,6 +199,10 @@ try:
                 continue
             item = message["target"]
             if "bin" in item["kind"] and item["name"] in matches:
+                features = message["features"]
+                if not isinstance(features, list) or set(features) != expected_features:
+                    sys.exit(f"Unexpected {item['name']} build features: {features}; "
+                             f"expected {sorted(expected_features)}.")
                 matches[item["name"]].append(message["executable"])
 except (AttributeError, KeyError, TypeError, ValueError) as error:
     sys.exit(f"Invalid Cargo build output: {error}")
@@ -265,6 +281,7 @@ verify_artifact() {
 verify_artifact "$artifact"
 if [[ $browser == true ]]; then
     verify_artifact "${artifact_info[2]}"
+    printf 'Browser build feature: %s\n' "$browser_feature"
     # The vault helper is a separate distribution component,
     # not linked into Radiance. Check target architecture and package its
     # upstream license and dependency notices without downloading anything.

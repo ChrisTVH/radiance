@@ -122,6 +122,7 @@ pub(super) struct Chrome {
     pub hide: gtk::Button,
     viewer: gtk::Box,
     pub toolbar: gtk::Box,
+    toolbar_hatch: gtk::DrawingArea,
     pub back: gtk::Button,
     pub forward: gtk::Button,
     pub reload: gtk::Button,
@@ -203,6 +204,11 @@ impl Chrome {
         toolbar.append(&reload);
         toolbar.append(&address.widget);
         viewer.append(&toolbar);
+        let toolbar_hatch = hatched_rule();
+        toolbar_hatch.set_widget_name("radiance-browser-toolbar-hatch");
+        toolbar_hatch.add_css_class("browser-toolbar-hatch");
+        toolbar_hatch.set_visible(false);
+        viewer.append(&toolbar_hatch);
         let content = gtk::Stack::builder()
             .hexpand(true)
             .vexpand(true)
@@ -300,6 +306,7 @@ impl Chrome {
             hide,
             viewer,
             toolbar,
+            toolbar_hatch,
             back,
             forward,
             reload,
@@ -352,6 +359,7 @@ impl Chrome {
             }
         }
         self.toolbar.set_visible(visible);
+        self.toolbar_hatch.set_visible(visible);
     }
 
     pub fn scale(&self, scale: u16) {
@@ -360,8 +368,9 @@ impl Chrome {
         self.header.set_spacing(gap);
         self.tabs.set_spacing(gap);
         self.toolbar.set_spacing(gap);
-        self.hatch
-            .set_content_height(scaled(5, scale).round() as i32);
+        let hatch_height = scaled(5, scale).round() as i32;
+        self.hatch.set_content_height(hatch_height);
+        self.toolbar_hatch.set_content_height(hatch_height);
     }
 
     pub fn colors(&self, c: Colors, scale: u16) {
@@ -411,7 +420,7 @@ impl Chrome {
              .radiance-browser .browser-body {{margin:0 {p8}px {p5}px;}}
              .radiance-browser.browser-regular .browser-body {{margin:0 {p26}px {p20}px;}}
              .radiance-browser .browser-chrome, .radiance-browser .browser-status {{font-size:{percent}%;}}
-             .radiance-browser .browser-toolbar {{padding:{p3}px 0; border-bottom:{p1}px solid {line};}}
+             .radiance-browser .browser-toolbar {{padding:{p3}px 0;}}
              .radiance-browser .browser-header {{border:0;padding:0;margin:{p5}px 0 0;}}
              .radiance-browser .browser-hatch {{color:{line};margin:{p3}px 0;}}
              .radiance-browser.browser-regular .browser-header {{margin:{p20}px 0 0;}}
@@ -420,7 +429,8 @@ impl Chrome {
              .radiance-browser.browser-regular .browser-home {{padding:0 {p19}px;}}
              .radiance-browser .browser-viewer.web-card {{background:{panel};border-left:{p4}px solid {bar};padding:{p8}px;}}
              .radiance-browser.browser-regular .browser-viewer.web-card {{padding:{p19}px;}}
-             .radiance-browser .browser-viewer.web-card .browser-toolbar {{padding:0 0 {p8}px;margin-bottom:{p8}px;}}
+             .radiance-browser .browser-viewer.web-card .browser-toolbar {{padding:0 0 {p8}px;}}
+             .radiance-browser .browser-toolbar-hatch {{color:{line};margin:0 0 {p8}px;}}
              .radiance-browser .home-heading {{font-size:{}px;font-weight:300;color:{text};}}
              .radiance-browser .home-description {{font-size:{p16}px;color:{muted};}}
              .radiance-browser .home-mark,.radiance-browser .home-footer-icon {{color:{action};}}

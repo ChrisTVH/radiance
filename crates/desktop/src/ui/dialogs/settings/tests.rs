@@ -705,6 +705,8 @@ fn demo_settings_do_not_change_session_autostart() {
 #[cfg(all(feature = "browser", target_os = "linux"))]
 mod shortcuts;
 
+mod gpu;
+
 #[test]
 fn presentation_selectors_keep_system_and_builtins_visually_above_custom_resources() {
     use super::{appearance::theme_options, general::language_options};

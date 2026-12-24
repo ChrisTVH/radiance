@@ -22,7 +22,104 @@ impl Operation<Option<(i32, bool)>> for HistorySearch {
     }
 }
 
+/// Geometry is frozen while Settings or a modal covers the browser. Wait for
+/// the actual restored pane's measurement and its asynchronous companion
+/// queries before reopening the native host.
+pub(super) enum ResumeGeometry {
+    Covered,
+    AwaitLayout,
+    Measuring {
+        viewport: Viewport,
+        need_scale: bool,
+        need_search: bool,
+    },
+}
+
 impl Desktop {
+    pub(super) fn suspend_geometry(&mut self) {
+        if !matches!(self.resume_geometry, Some(ResumeGeometry::Covered)) {
+            self.viewport_seq = self.viewport_seq.wrapping_add(1);
+            self.surface_epoch = self.surface_epoch.wrapping_add(1);
+            self.resume_geometry = Some(ResumeGeometry::Covered);
+            self.presentation.require_fresh_frame();
+            if let Some(connection) = &self.connection {
+                let _ = connection.take_frame();
+            }
+        }
+    }
+
+    pub(super) fn resume_geometry(&mut self) {
+        if matches!(self.resume_geometry, Some(ResumeGeometry::Covered)) {
+            self.resume_geometry = Some(ResumeGeometry::AwaitLayout);
+        }
+    }
+
+    fn complete_resumed_geometry(&mut self) -> Task<Msg> {
+        let Some(ResumeGeometry::Measuring {
+            viewport,
+            need_scale: false,
+            need_search: false,
+        }) = self.resume_geometry.as_ref()
+        else {
+            return Task::none();
+        };
+        self.viewport = *viewport;
+        self.resume_geometry = None;
+        if let Some(t) = &mut self.transition {
+            t.target_synced = true;
+        }
+        // Drop any frame delivered into the local mailbox while covered,
+        // before permitting a new allocation after native unblocking.
+        if let Some(connection) = &self.connection {
+            let _ = connection.take_frame();
+        }
+        // Send only the final measured geometry while the native panel is
+        // still paused. Reconcile then unblocks it, avoiding a frame or
+        // configure at a stale intermediate scale/size.
+        let resized = self.sync_viewport();
+        Task::batch([
+            resized,
+            self.reconcile(),
+            self.flush_replacement_navigation(),
+        ])
+    }
+
+    pub(super) fn measured_scale(&mut self, scale: f32) -> Task<Msg> {
+        if let Some(ResumeGeometry::Measuring {
+            viewport,
+            need_scale,
+            ..
+        }) = &mut self.resume_geometry
+        {
+            if scale.is_finite() {
+                viewport.scale = scale.clamp(1., 4.);
+            }
+            *need_scale = false;
+            return self.complete_resumed_geometry();
+        }
+        if scale.is_finite() && self.resume_geometry.is_none() {
+            self.viewport.scale = scale.clamp(1., 4.);
+        }
+        self.sync_viewport()
+    }
+
+    pub(super) fn measured_search(&mut self, search: Option<(i32, bool)>) -> Task<Msg> {
+        if let Some(ResumeGeometry::Measuring {
+            viewport,
+            need_search,
+            ..
+        }) = &mut self.resume_geometry
+        {
+            viewport.history_search = search;
+            *need_search = false;
+            return self.complete_resumed_geometry();
+        }
+        if self.resume_geometry.is_none() {
+            self.viewport.history_search = search;
+        }
+        self.sync_viewport()
+    }
+
     pub(super) fn surface(&mut self, event: SurfaceEvent) -> Task<Msg> {
         match event {
             SurfaceEvent::Viewport {
@@ -32,17 +129,29 @@ impl Desktop {
                 if size.contains(&0) || size.iter().any(|n| *n > 8192) {
                     return Task::none();
                 }
-                self.viewport.size = size;
-                if let Some(t) = &mut self.transition {
-                    t.target_synced = true;
-                }
-                if self.app.browser_panel != BrowserPanelMode::Split {
-                    self.viewport.history_search = None;
+                let mut viewport = self.viewport;
+                viewport.size = size;
+                let split = self.app.browser_panel == BrowserPanelMode::Split;
+                if !split {
+                    viewport.history_search = None;
                 } else if history_search.is_some() {
-                    self.viewport.history_search = history_search;
+                    viewport.history_search = history_search;
                 }
                 self.viewport_seq = self.viewport_seq.wrapping_add(1);
-                let task = self.reconcile();
+                let task = if self.resume_geometry.is_some() {
+                    self.resume_geometry = Some(ResumeGeometry::Measuring {
+                        viewport,
+                        need_scale: true,
+                        need_search: split,
+                    });
+                    Task::none()
+                } else {
+                    self.viewport = viewport;
+                    if let Some(t) = &mut self.transition {
+                        t.target_synced = true;
+                    }
+                    self.reconcile()
+                };
                 let generation = self.gen_id;
                 let seq = self.viewport_seq;
                 let scale = self.app.preferences.text_size.factor();
@@ -68,6 +177,7 @@ impl Desktop {
             SurfaceEvent::Input(input)
                 if self.phase == Phase::Native
                     && self.visible()
+                    && self.resume_geometry.is_none()
                     && self.presentation.matches_viewport()
                     && self.transition.is_none() =>
             {
@@ -91,6 +201,7 @@ impl Desktop {
                 if self.phase == Phase::Native
                     && self.visible()
                     && self.browser_focused
+                    && self.resume_geometry.is_none()
                     && self.presentation.matches_viewport()
                     && self.transition.is_none() =>
             {
@@ -103,6 +214,7 @@ impl Desktop {
             SurfaceEvent::Divider(ratio)
                 if ratio.is_finite()
                     && self.visible()
+                    && self.resume_geometry.is_none()
                     && self.app.browser_panel == BrowserPanelMode::Split
                     && self.transition.is_none() =>
             {
@@ -115,6 +227,7 @@ impl Desktop {
     pub(super) fn sync_viewport(&mut self) -> Task<Msg> {
         if !matches!(self.phase, Phase::Booting | Phase::Native)
             || !self.visible()
+            || self.resume_geometry.is_some()
             || self.connection.is_none()
             || self.last_viewport == Some(self.viewport)
         {
@@ -128,8 +241,9 @@ impl Desktop {
         let was_current = self.presentation.matches_viewport();
         self.presentation
             .expect_size(radiance_platform::offscreen::frame_size(size, scale));
-        if was_current && !self.presentation.matches_viewport() {
-            // A retained image can depict controls at the old coordinates.
+        if was_current {
+            // Even an equal-size viewport can move controls (history-search
+            // layout). A retained image can depict the previous coordinates.
             // Release held input before changing the native viewport.
             self.surface_epoch = self.surface_epoch.wrapping_add(1);
             self.browser_focused = false;
@@ -146,6 +260,19 @@ impl Desktop {
             return self.transport_failure();
         }
         self.last_viewport = Some(self.viewport);
+        self.new_frame_generation()
+    }
+
+    pub(super) fn new_frame_generation(&mut self) -> Task<Msg> {
+        let Some(generation) = self.frame_generation.checked_add(1) else {
+            return self.transport_failure();
+        };
+        self.frame_generation = generation;
+        // A delayed equal-size frame from before a cover/resize cannot restore input.
+        self.presentation.expect_generation(generation);
+        if !self.send(HostCommand::FrameGeneration(generation)) {
+            return self.transport_failure();
+        }
         Task::none()
     }
 }

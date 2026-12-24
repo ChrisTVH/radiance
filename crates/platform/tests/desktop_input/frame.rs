@@ -15,6 +15,17 @@ impl Frame {
     }
 
     pub(super) fn field(&self, xmin: u32, xmax: u32, ymin: u32, ymax: u32) -> Option<[f32; 2]> {
+        let [x, y, right, bottom] = self.field_bounds(xmin, xmax, ymin, ymax)?;
+        Some([(x + right) as f32 / 2., (y + bottom) as f32 / 2.])
+    }
+
+    pub(super) fn field_bounds(
+        &self,
+        xmin: u32,
+        xmax: u32,
+        ymin: u32,
+        ymax: u32,
+    ) -> Option<[u32; 4]> {
         // The reproducible dark theme uses these two border colours. Require
         // four straight edges, rather than assuming a particular font metric.
         let near = |a: [u8; 3], b: [u8; 3]| a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 16);
@@ -44,12 +55,31 @@ impl Frame {
                         && (vertical(start) || vertical(start.saturating_sub(1)))
                         && (vertical(end) || (end + 1 < self.width && vertical(end + 1)))
                     {
-                        return Some([(start + end) as f32 / 2., (y + bottom) as f32 / 2.]);
+                        return Some([start, y, end, bottom]);
                     }
                 }
             }
         }
         None
+    }
+
+    /// Locate a long vertical rule independent of font glyphs and anti-aliased
+    /// edges. A software divider blends into two pixels, whereas Vulkan can
+    /// draw the unblended theme color in one pixel.
+    pub(super) fn vertical_rule(&self, from: u32, to: u32, colors: &[[u8; 3]]) -> Option<u32> {
+        if self.height < 400 {
+            return None;
+        }
+        (from..to.min(self.width)).find(|&x| {
+            (150..self.height - 150).step_by(20).all(|y| {
+                colors.iter().any(|color| {
+                    self.pixel(x, y)
+                        .into_iter()
+                        .zip(color)
+                        .all(|(a, &b)| a.abs_diff(b) <= 8)
+                })
+            })
+        })
     }
 
     pub(super) fn marker(&self, color: [u8; 3]) -> Option<[f32; 2]> {
@@ -62,6 +92,23 @@ impl Frame {
             }
         }
         (count > 500).then(|| [x as f32 / count as f32, y as f32 / count as f32])
+    }
+
+    pub(super) fn marker_bounds(&self, color: [u8; 3]) -> Option<[u32; 4]> {
+        let mut bounds = [self.width, self.height, 0, 0];
+        let mut count = 0;
+        for (i, pixel) in self.rgba.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[..3] == color {
+                let x = i as u32 % self.width;
+                let y = i as u32 / self.width;
+                bounds[0] = bounds[0].min(x);
+                bounds[1] = bounds[1].min(y);
+                bounds[2] = bounds[2].max(x);
+                bounds[3] = bounds[3].max(y);
+                count += 1;
+            }
+        }
+        (count > 500).then_some(bounds)
     }
 
     pub(super) fn capture(&self, name: &str) {

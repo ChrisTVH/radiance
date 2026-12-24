@@ -82,6 +82,47 @@ impl Outbox {
     }
 }
 
+fn release_frame(outbox: &Outbox, frame: &BrowserFrame) -> bool {
+    frame.generation == 0
+        || outbox.send(HostCommand::FrameRelease {
+            generation: frame.generation,
+            seq: frame.seq,
+        })
+}
+
+// The read half stays authoritative for retirement and accepted native
+// downloads even when the write half is closed. A failed credit return
+// prevents further publication, not delivery of reliable events.
+fn receive_events(
+    mut reader: impl io::Read,
+    frame_slot: &Mutex<Option<BrowserFrame>>,
+    outbox: &Outbox,
+    mut sink: mpsc::Sender<Incoming>,
+) {
+    if wire::read_hello(&mut reader).is_ok() {
+        while let Ok(event) = wire::read_event(&mut reader) {
+            let incoming = match event {
+                HostEvent::BrowserFrame(frame) => {
+                    let replaced = frame_slot
+                        .lock()
+                        .expect("browser frame slot")
+                        .replace(frame);
+                    if let Some(old) = replaced {
+                        let _ = release_frame(outbox, &old);
+                        continue;
+                    }
+                    Incoming::FrameAvailable
+                }
+                event => Incoming::Event(event),
+            };
+            if block_on(sink.send(incoming)).is_err() {
+                return;
+            }
+        }
+    }
+    let _ = block_on(sink.send(Incoming::Disconnected));
+}
+
 pub(super) struct Connection {
     /// A validated shell may own an accepted native download. EOF retires it
     /// without a two-second kill deadline; still reap it when it finishes.
@@ -114,7 +155,7 @@ impl Connection {
         self.outbox.queue.lock().unwrap().items.drain(..).collect()
     }
 
-    pub(super) fn open() -> io::Result<(Self, mpsc::Receiver<Incoming>)> {
+    pub(super) fn open(gpu: bool) -> io::Result<(Self, mpsc::Receiver<Incoming>)> {
         let host = radiance_platform::fs::trusted_sibling_executable("radiance-browser-host")?;
         let display = DisplaySocket::new()?;
         let mut command = Command::new(host);
@@ -125,9 +166,8 @@ impl Connection {
             .env("GTK_IM_MODULE", "wayland")
             .env("WAYLAND_DISPLAY", display.path())
             .env_remove("WAYLAND_SOCKET")
-            .env_remove("DISPLAY")
-            .env("GSK_RENDERER", "cairo")
-            .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            .env_remove("DISPLAY");
+        configure_renderer(&mut command, gpu);
         let (
             child,
             ParentChannel {
@@ -139,6 +179,7 @@ impl Connection {
         let outbox = Arc::new(Outbox::default());
         let latest_frame = Arc::new(Mutex::new(None));
         let frame_slot = latest_frame.clone();
+        let frame_outbox = outbox.clone();
         let this = Self {
             accepted: false,
             child: Some(child),
@@ -149,7 +190,7 @@ impl Connection {
         };
         let (mut sink, events) = mpsc::channel(32);
         let mut notify_write = sink.clone();
-        thread::Builder::new()
+        let writer = thread::Builder::new()
             .name("browser-presentation-write".into())
             .spawn(move || {
                 let mut tx = BufWriter::new(tx);
@@ -164,38 +205,32 @@ impl Connection {
                 if result.is_err() {
                     let _ = block_on(notify_write.send(Incoming::WriteFailed));
                 }
-            })?;
-        thread::Builder::new()
+            });
+        if writer.is_err() {
+            this.close_input();
+            let _ = sink.try_send(Incoming::Disconnected);
+            return Ok((this, events));
+        }
+        let mut failure = sink.clone();
+        let reader = thread::Builder::new()
             .name("browser-presentation-read".into())
             .spawn(move || {
-                let mut rx = BufReader::new(rx);
-                if wire::read_hello(&mut rx).is_ok() {
-                    while let Ok(event) = wire::read_event(&mut rx) {
-                        let incoming = match event {
-                            HostEvent::BrowserFrame(frame) => {
-                                let already_pending = frame_slot
-                                    .lock()
-                                    .expect("browser frame slot")
-                                    .replace(frame)
-                                    .is_some();
-                                if already_pending {
-                                    continue;
-                                }
-                                Incoming::FrameAvailable
-                            }
-                            event => Incoming::Event(event),
-                        };
-                        if block_on(sink.send(incoming)).is_err() {
-                            return;
-                        }
-                    }
-                }
-                let _ = block_on(sink.send(Incoming::Disconnected));
-            })?;
+                receive_events(BufReader::new(rx), &frame_slot, &frame_outbox, sink);
+            });
+        if reader.is_err() {
+            this.close_input();
+            let _ = failure.try_send(Incoming::Disconnected);
+        }
         Ok((this, events))
     }
     pub(super) fn take_frame(&self) -> Option<BrowserFrame> {
-        self.latest_frame.lock().expect("browser frame slot").take()
+        let frame = self
+            .latest_frame
+            .lock()
+            .expect("browser frame slot")
+            .take()?;
+        let _ = release_frame(&self.outbox, &frame);
+        Some(frame)
     }
     pub(super) fn close_input(&self) {
         self.outbox.close();
@@ -252,6 +287,21 @@ impl Drop for Connection {
     }
 }
 
+// Select the backend in the child's environment before any GTK/WebKit
+// threads start. No inherited software override may leak into a GPU attempt.
+fn configure_renderer(command: &mut Command, gpu: bool) {
+    if gpu {
+        command
+            .arg("--gpu")
+            .env("GSK_RENDERER", "gl")
+            .env_remove("WEBKIT_DISABLE_DMABUF_RENDERER");
+    } else {
+        command
+            .env("GSK_RENDERER", "cairo")
+            .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +326,102 @@ mod tests {
         wire::write_hello(&mut parent).unwrap();
         wire::read_hello(&child).unwrap();
     }
+    #[test]
+    fn renderer_selection_overrides_inherited_environment_only_for_child() {
+        let mut software = Command::new("radiance-browser-host");
+        software.env("GSK_RENDERER", "ngl");
+        configure_renderer(&mut software, false);
+        assert_eq!(software.get_args().count(), 0);
+        let variables: std::collections::HashMap<_, _> = software.get_envs().collect();
+        assert_eq!(
+            variables[std::ffi::OsStr::new("GSK_RENDERER")],
+            Some(std::ffi::OsStr::new("cairo"))
+        );
+        assert_eq!(
+            variables[std::ffi::OsStr::new("WEBKIT_DISABLE_DMABUF_RENDERER")],
+            Some(std::ffi::OsStr::new("1"))
+        );
+
+        let mut gpu = Command::new("radiance-browser-host");
+        gpu.env("GSK_RENDERER", "cairo")
+            .env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        configure_renderer(&mut gpu, true);
+        assert_eq!(
+            gpu.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new("--gpu")]
+        );
+        let variables: std::collections::HashMap<_, _> = gpu.get_envs().collect();
+        assert_eq!(
+            variables[std::ffi::OsStr::new("GSK_RENDERER")],
+            Some(std::ffi::OsStr::new("gl"))
+        );
+        assert_eq!(
+            variables[std::ffi::OsStr::new("WEBKIT_DISABLE_DMABUF_RENDERER")],
+            None
+        );
+    }
+
+    #[test]
+    fn closing_write_half_cannot_drop_later_download_or_retirement_events() {
+        use iced::futures::StreamExt;
+        let outbox = Outbox::default();
+        outbox.close();
+        let mut input = Vec::new();
+        wire::write_hello(&mut input).unwrap();
+        for seq in [1, 2] {
+            wire::write_event(
+                &mut input,
+                &HostEvent::BrowserFrame(BrowserFrame {
+                    generation: 1,
+                    seq,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![seq as u8; 4],
+                }),
+            )
+            .unwrap();
+        }
+        wire::write_event(&mut input, &HostEvent::Retired).unwrap();
+        wire::write_event(
+            &mut input,
+            &HostEvent::DownloadOffer(wire::DownloadOffer {
+                url: "https://example.test/file".into(),
+                suggested: "file".into(),
+                origin: None,
+                user_agent: None,
+                referer: None,
+                cookie: None,
+            }),
+        )
+        .unwrap();
+        wire::write_event(&mut input, &HostEvent::Drained).unwrap();
+        let (sender, mut events) = mpsc::channel(8);
+        let slot = Mutex::new(None);
+        receive_events(&input[..], &slot, &outbox, sender);
+        assert!(matches!(
+            block_on(events.next()),
+            Some(Incoming::FrameAvailable)
+        ));
+        assert_eq!(slot.lock().unwrap().as_ref().unwrap().seq, 2);
+        assert!(matches!(
+            block_on(events.next()),
+            Some(Incoming::Event(HostEvent::Retired))
+        ));
+        assert!(matches!(
+            block_on(events.next()),
+            Some(Incoming::Event(HostEvent::DownloadOffer(_)))
+        ));
+        assert!(matches!(
+            block_on(events.next()),
+            Some(Incoming::Event(HostEvent::Drained))
+        ));
+        assert!(matches!(
+            block_on(events.next()),
+            Some(Incoming::Disconnected)
+        ));
+        assert!(block_on(events.next()).is_none());
+    }
+
     fn viewport(n: u32) -> HostCommand {
         HostCommand::Viewport {
             size: [n, 480],

@@ -11,19 +11,26 @@ impl Desktop {
             }
             Phase::ExitUnconfirmed => catalog.browser_exit_unconfirmed.as_ref(),
             Phase::CleanupFailed => catalog.browser_cleanup_failed.as_ref(),
+            _ if self.app.browser_gpu_fallback && self.app.preferences.browser_gpu => {
+                catalog.browser_gpu_fallback.as_ref()
+            }
             _ => catalog.browser_loading.as_ref(),
         }
     }
+    /// A temporary cover pauses rendering without hiding the native GTK subtree.
+    fn native_visible(&self) -> bool {
+        self.app.browser_enabled()
+            && self.app.presentation_window().is_some()
+            && self.app.browser_panel != BrowserPanelMode::Hidden
+    }
+
     /// Display the last composed browser frame under floating dialogs, while
-    /// settings retains its dedicated full-window layout.
+    /// Settings retains its dedicated full-window layout.
     pub(super) fn display_mode(&self) -> BrowserPanelMode {
-        if !self.app.browser_enabled()
-            || self.app.presentation_window().is_none()
-            || self.app.settings.is_some()
-        {
-            BrowserPanelMode::Hidden
-        } else {
+        if self.native_visible() && self.app.settings.is_none() {
             self.app.browser_panel
+        } else {
+            BrowserPanelMode::Hidden
         }
     }
 
@@ -43,24 +50,44 @@ impl Desktop {
                 self.presentation.clear();
                 self.last_config = None;
                 self.last_viewport = None;
+                self.resume_geometry = None;
                 self.wait_for_exit(false)
             }
             Phase::Native if !self.app.browser_enabled() || self.app.shutdown_requested => {
                 self.retire()
             }
             Phase::Booting | Phase::Native => {
+                if !self.visible() {
+                    if self.native_visible() {
+                        self.suspend_geometry();
+                    } else {
+                        self.resume_geometry = None;
+                    }
+                } else {
+                    self.resume_geometry();
+                }
                 let config = self.config();
+                let uncover = config.visible
+                    && !config.blocked
+                    && self
+                        .last_config
+                        .as_ref()
+                        .is_some_and(|old| !old.visible || old.blocked);
                 if self.last_config.as_ref() != Some(&config) {
                     if !config.visible || config.blocked {
-                        // Retain the last displayed image only when a floating
-                        // dialog covers the pane. The child still pauses rendering.
-                        if self.display_mode() == BrowserPanelMode::Hidden {
+                        // Conceal the native surface, not its GTK subtree,
+                        // while a dialog or Settings covers it. Preserve the
+                        // last frame and its native layout for resumed browsing.
+                        if !config.visible {
                             self.presentation.clear();
                             self.transition = None;
                         } else {
                             self.presentation.suspend();
                         }
                         self.surface_epoch = self.surface_epoch.wrapping_add(1);
+                        if !config.visible {
+                            self.viewport_seq = self.viewport_seq.wrapping_add(1);
+                        }
                         self.browser_focused = false;
                         self.focus_after_transition = false;
                         self.ime = None;
@@ -71,7 +98,14 @@ impl Desktop {
                     }
                     self.last_config = Some(config);
                 }
-                self.sync_viewport()
+                let viewport = self.sync_viewport();
+                if uncover
+                    && self.connection.is_some()
+                    && matches!(self.phase, Phase::Native | Phase::Booting)
+                {
+                    return Task::batch([viewport, self.new_frame_generation()]);
+                }
+                viewport
             }
             _ => Task::none(),
         }
@@ -97,8 +131,8 @@ impl Desktop {
             enabled: self.app.browser_enabled(),
             memory_saver_secs: self.app.browser_memory_saver().map(|d| d.as_secs()),
             expanded: self.app.browser_panel == BrowserPanelMode::Expanded,
-            blocked: self.display_mode() != BrowserPanelMode::Hidden && self.app.has_modal(),
-            visible: self.display_mode() != BrowserPanelMode::Hidden,
+            blocked: self.native_visible() && (!self.visible() || self.resume_geometry.is_some()),
+            visible: self.native_visible(),
             text_scale: self.app.preferences.text_size.factor(),
             size: self
                 .last_config
@@ -108,15 +142,20 @@ impl Desktop {
     }
     pub(super) fn start(&mut self) -> Task<Msg> {
         self.app.browser_host_failed = false;
+        self.app.browser_gpu_fallback = false;
         self.gen_id = self.gen_id.wrapping_add(1);
         self.surface_epoch = self.surface_epoch.wrapping_add(1);
-        let Ok((connection, events)) = Connection::open() else {
+        self.gpu_active =
+            cfg!(feature = "browser-gpu") && self.app.preferences.browser_gpu && !self.gpu_failed;
+        self.phase = Phase::Booting;
+        let Ok((connection, events)) = Connection::open(self.gpu_active) else {
             return self.restore(true, false);
         };
         self.connection = Some(connection);
-        self.phase = Phase::Booting;
+        self.frame_generation = 0;
         self.last_config = None;
         self.last_viewport = None;
+        self.resume_geometry = None;
         let generation = self.gen_id;
         Task::batch([
             self.reconcile(),
@@ -153,13 +192,15 @@ impl Desktop {
             return Task::none();
         }
         self.cancel_pending_upload();
+        let fallback = self.phase != Phase::Retiring && self.degrade_gpu();
         self.recovering = true;
-        if self.phase != Phase::Retiring {
+        if self.phase != Phase::Retiring && !fallback {
             self.app.browser_panel = BrowserPanelMode::Hidden;
         }
         self.phase = Phase::Retiring;
         self.presentation.clear();
         self.transition = None;
+        self.resume_geometry = None;
         self.browser_focused = false;
         self.focus_after_transition = false;
         self.ime = None;
@@ -173,6 +214,7 @@ impl Desktop {
         self.phase = Phase::Retiring;
         self.presentation.clear();
         self.transition = None;
+        self.resume_geometry = None;
         self.browser_focused = false;
         self.focus_after_transition = false;
         self.ime = None;
@@ -216,11 +258,34 @@ impl Desktop {
         let root = self.app.browser_profile_root();
         Task::future(async move { Msg::Reaped(generation, recover_vaults(root).await) })
     }
+    // Latch the fallback for this desktop process, not the stored preference.
+    // A later GPU failure must not cause repeated hardware launches.
+    fn degrade_gpu(&mut self) -> bool {
+        if !self.gpu_active || self.app.shutdown_requested || !self.app.browser_enabled() {
+            return false;
+        }
+        if !self.gpu_failed {
+            self.gpu_failed = true;
+            eprintln!("Radiance: GPU browser failed; falling back to software rendering.");
+        }
+        true
+    }
+
     pub(super) fn restore(&mut self, failed: bool, drain: bool) -> Task<Msg> {
-        self.replacement_navigation = None;
-        let replacement = self.app.cancel_browser_replacement().map(Msg::App);
+        let fallback =
+            failed && (self.phase != Phase::Retiring || self.gpu_failed) && self.degrade_gpu();
+        self.gpu_active = false;
+        // Only replay replacement navigation that has not yet been dispatched.
+        // A native page or a signed download URL may have performed effects,
+        // and cannot safely be restored from an unknown failed process.
+        let replacement = if fallback && self.replacement_navigation.is_some() {
+            Task::none()
+        } else {
+            self.replacement_navigation = None;
+            self.app.cancel_browser_replacement().map(Msg::App)
+        };
         self.cancel_pending_upload();
-        if failed && self.phase != Phase::Retiring {
+        if failed && !fallback && self.phase != Phase::Retiring {
             self.app.browser_panel = BrowserPanelMode::Hidden;
         }
         let exit = if drain && self.connection.is_some() {
@@ -230,12 +295,14 @@ impl Desktop {
         } else {
             self.wait_for_exit(false)
         };
-        self.app.browser_host_failed = failed;
+        self.app.browser_host_failed = failed && !fallback;
+        self.app.browser_gpu_fallback = false;
         self.recovering = false;
         self.presentation.clear();
         self.transition = None;
         self.last_config = None;
         self.last_viewport = None;
+        self.resume_geometry = None;
         self.cursor = "default".to_owned();
         self.browser_focused = false;
         self.focus_after_transition = false;

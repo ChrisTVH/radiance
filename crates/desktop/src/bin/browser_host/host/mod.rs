@@ -13,7 +13,22 @@ use std::path::PathBuf;
 use std::{cell::RefCell, io, sync::mpsc as sync, thread, time::Duration};
 use window::Host;
 
+#[cfg(test)]
 fn private_compositor(sink: &EventSink, size: [u32; 2]) -> io::Result<Compositor> {
+    start_compositor(sink, size, gpu_smoke_requested())
+}
+
+#[cfg(test)]
+fn gpu_smoke_requested() -> bool {
+    let requested = std::env::var("RADIANCE_GTK_SMOKE_GPU").as_deref() == Ok("1");
+    assert!(
+        !requested || cfg!(feature = "browser-gpu"),
+        "GPU smoke test requires the browser-gpu feature"
+    );
+    requested
+}
+
+fn start_compositor(sink: &EventSink, size: [u32; 2], gpu: bool) -> io::Result<Compositor> {
     let path = std::env::var_os("WAYLAND_DISPLAY")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -24,34 +39,45 @@ fn private_compositor(sink: &EventSink, size: [u32; 2]) -> io::Result<Compositor
         return Err(io::Error::other("private Wayland display required"));
     }
     let sink = sink.clone();
-    Compositor::start(
-        &path,
-        size.map(|v| v.clamp(1, 8192)),
-        move |event| match event {
-            CompositorEvent::Frame {
-                width,
-                height,
-                rgba,
-            } => sink.emit(HostEvent::BrowserFrame(BrowserFrame {
-                width,
-                height,
-                rgba,
-            })),
-            CompositorEvent::Ime(state) => {
-                sink.emit(HostEvent::BrowserIme(state.map(|spec| bridge::ImeSpec {
-                    generation: spec.generation,
-                    cursor: spec.cursor,
-                    secure: spec.secure,
-                })))
-            }
-            CompositorEvent::Cursor(s) => sink.emit(HostEvent::BrowserCursor(s)),
-            CompositorEvent::Clipboard(s) => sink.emit(HostEvent::BrowserClipboard(s)),
-            CompositorEvent::Failed(_) => sink.fail("The private browser compositor stopped."),
-        },
-    )
+    let size = size.map(|v| v.clamp(1, 8192));
+    let callback = move |event| match event {
+        CompositorEvent::Frame {
+            generation,
+            seq,
+            width,
+            height,
+            rgba,
+        } => sink.emit(HostEvent::BrowserFrame(BrowserFrame {
+            generation,
+            seq,
+            width,
+            height,
+            rgba,
+        })),
+        CompositorEvent::Ime(state) => {
+            sink.emit(HostEvent::BrowserIme(state.map(|spec| bridge::ImeSpec {
+                generation: spec.generation,
+                cursor: spec.cursor,
+                secure: spec.secure,
+            })))
+        }
+        CompositorEvent::Cursor(s) => sink.emit(HostEvent::BrowserCursor(s)),
+        CompositorEvent::Clipboard(s) => sink.emit(HostEvent::BrowserClipboard(s)),
+        CompositorEvent::Failed(_) => sink.fail("The private browser compositor stopped."),
+    };
+    if gpu {
+        #[cfg(feature = "browser-gpu")]
+        return Compositor::start_gpu(&path, size, callback);
+        #[cfg(not(feature = "browser-gpu"))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "GPU browser backend is not compiled in",
+        ));
+    }
+    Compositor::start(&path, size, callback)
 }
 
-pub(super) fn run() -> io::Result<()> {
+pub(super) fn run(gpu: bool) -> io::Result<()> {
     bridge::read_hello(io::stdin().lock())?;
     let mut output =
         radiance_platform::process::ipc::InheritedOutput::open(Duration::from_secs(3))?;
@@ -64,7 +90,12 @@ pub(super) fn run() -> io::Result<()> {
     };
     glib::set_prgname(Some("radiance"));
     let (sink, failed) = EventSink::new();
-    let compositor = match private_compositor(&sink, config.size).and_then(|c| {
+    let diagnostics = cfg!(debug_assertions)
+        || std::env::var("RADIANCE_BROWSER_DIAGNOSTICS").as_deref() == Ok("1");
+    if gpu && diagnostics {
+        eprintln!("Radiance: initializing GPU browser compositor.");
+    }
+    let compositor = match start_compositor(&sink, config.size, gpu).and_then(|c| {
         gtk::init().map_err(io::Error::other)?;
         Ok(c)
     }) {
@@ -78,6 +109,13 @@ pub(super) fn run() -> io::Result<()> {
         }
     };
 
+    if diagnostics {
+        if gpu {
+            eprintln!("Radiance: GPU browser compositor initialized.");
+        } else {
+            eprintln!("Radiance: software browser compositor initialized.");
+        }
+    }
     let (mut sender, commands) = mpsc::channel(0);
     thread::Builder::new()
         .name("browser-commands".into())

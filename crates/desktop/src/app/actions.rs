@@ -61,6 +61,8 @@ impl App {
                     == State::Failed(Failure::TransientNetwork),
                 restart_reason: None,
                 browser_suggested: None,
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                browser_catalog_unavailable: false,
             };
             self.selected = Some(id);
             self.selected_by_click = false;
@@ -163,6 +165,8 @@ impl App {
             connection_problem: false,
             restart_reason: Some(reason),
             browser_suggested: None,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_catalog_unavailable: false,
         });
         Task::none()
     }

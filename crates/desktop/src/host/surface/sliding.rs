@@ -31,8 +31,8 @@ impl<M> Widget<M, Theme, Renderer> for SlidingHistory<'_, M> {
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(self.content.as_widget())]
     }
-    fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_ref(&self.content));
+    fn diff(&self, _: &mut Tree) {
+        // Reconcile only if layout will actually visit the child.
     }
     fn layout(
         &mut self,
@@ -41,6 +41,15 @@ impl<M> Widget<M, Theme, Renderer> for SlidingHistory<'_, M> {
         limits: &layout::Limits,
     ) -> layout::Node {
         let size = limits.resolve(Length::Fixed(self.width), Length::Fill, Size::ZERO);
+        if size.width == 0. && !self.measure {
+            // A fully covered history keeps its widget tree, but its responsive
+            // subtree (including row labels) is not constructed or laid out.
+            // Transitions still measure at the final width, even at zero extent.
+            return layout::Node::new(size);
+        }
+        // The hidden branch may have skipped reconciliation; compare against
+        // the actual retained tree before laying out newly visible content.
+        tree.diff_children(std::slice::from_ref(&self.content));
         let full = Size::new(self.full_width, size.height);
         let child = self
             .content
@@ -154,7 +163,7 @@ impl<M> Widget<M, Theme, Renderer> for SlidingHistory<'_, M> {
         viewport: &Rectangle,
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'a, M, Theme, Renderer>> {
-        if self.interactive {
+        if self.interactive && layout.bounds().width > 0. {
             self.content.as_widget_mut().overlay(
                 &mut tree.children[0],
                 layout.children().next().expect("history"),
@@ -216,5 +225,86 @@ impl Widget<SurfaceEvent, Theme, Renderer> for TransitionDivider {
             },
             crate::color(self.colors.rule),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{Font, Pixels, advanced::renderer::Headless, futures::FutureExt};
+
+    struct Probe;
+    impl Widget<(), Theme, Renderer> for Probe {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<usize>()
+        }
+        fn state(&self) -> tree::State {
+            tree::State::new(0usize)
+        }
+        fn layout(
+            &mut self,
+            tree: &mut Tree,
+            _: &Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            *tree.state.downcast_mut::<usize>() += 1;
+            layout::Node::new(limits.max())
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    #[test]
+    fn fully_hidden_history_defers_layout_without_resetting_child_state() {
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .unwrap();
+        let limits = layout::Limits::new(Size::ZERO, Size::new(1200., 720.));
+        let build =
+            |width, measure| sliding_history(Element::new(Probe), width, 600., width > 0., measure);
+        let mut initial = build(600., true);
+        let mut tree = Tree::new(initial.as_widget());
+        initial
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(*tree.children[0].state.downcast_ref::<usize>(), 1);
+        for _ in 0..8 {
+            let mut hidden = build(0., false);
+            tree.diff(hidden.as_widget());
+            let node = hidden.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            assert_eq!(node.size(), Size::new(0., 720.));
+            assert!(Layout::new(&node).children().next().is_none());
+            assert_eq!(*tree.children[0].state.downcast_ref::<usize>(), 1);
+        }
+        // During transition, zero visible width still needs the real geometry.
+        let mut measuring = build(0., true);
+        tree.diff(measuring.as_widget());
+        let node = measuring
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            Layout::new(&node).children().next().unwrap().bounds().width,
+            600.
+        );
+        assert_eq!(*tree.children[0].state.downcast_ref::<usize>(), 2);
+        let mut visible = build(600., true);
+        tree.diff(visible.as_widget());
+        visible
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(*tree.children[0].state.downcast_ref::<usize>(), 3);
     }
 }

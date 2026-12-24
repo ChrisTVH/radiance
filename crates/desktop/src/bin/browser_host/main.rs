@@ -15,8 +15,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     #[cfg(target_os = "linux")]
-    if args.len() == 1 && args[0] == "--stdio-private" {
-        return match host::run() {
+    if (args.len() == 1 || (args.len() == 2 && args[1] == "--gpu")) && args[0] == "--stdio-private"
+    {
+        let gpu = args.len() == 2;
+        return match host::run(gpu) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Radiance: browser presentation unavailable: {error}");

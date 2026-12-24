@@ -23,6 +23,28 @@ impl App {
                 .is_some_and(|editor| editor.page == SettingsPage::Browser)
     }
 
+    fn refresh_browser_editor_catalog(&mut self) {
+        if self
+            .settings
+            .as_ref()
+            .is_some_and(|editor| editor.browser_profiles.catalog.is_some())
+        {
+            // Keep the editor's optimistic-write base stable when switching
+            // sections with an outstanding draft or deletion confirmation.
+            return;
+        }
+        self.request_browser_catalog(super::super::browser_profiles::CatalogRequest::Refresh);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let security = self.browser_security_state();
+        if let Some(editor) = &mut self.settings {
+            editor.browser_profiles.catalog = self.browser_profiles.clone();
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            {
+                editor.browser_profiles.security.busy = security.busy;
+            }
+        }
+    }
+
     pub(super) fn update_settings(&mut self, message: Message) -> Task<Message> {
         // Ordinary and page-specific entry points share the same editor.
         let message = match message {
@@ -59,6 +81,21 @@ impl App {
                     }
                 } else if let Some(editor) = &mut self.settings {
                     editor.values.browser_enabled = self.preferences.browser_enabled;
+                }
+                if self.browser_settings_open() && self.browser_enabled() {
+                    self.refresh_browser_editor_catalog();
+                }
+            }
+            #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
+            Message::SettingsBrowserGpu(enabled) => {
+                // This choice is read only when a new browser helper starts.
+                // Changing it must neither close the panel nor retire a host.
+                if self.browser_settings_open()
+                    && self.browser_enabled()
+                    && !self.edit_preferences_checked(|prefs, _| prefs.browser_gpu = enabled)
+                    && let Some(editor) = &mut self.settings
+                {
+                    editor.values.browser_gpu = self.preferences.browser_gpu;
                 }
             }
             #[cfg(all(feature = "browser", target_os = "linux"))]
@@ -122,16 +159,12 @@ impl App {
                     .set_active_credentials(&self.proxy_credentials);
                 editor.autostart = startup_status(self.engine);
                 editor.browser_profiles.busy = self.browser_deletion.busy();
-                let profile_storage_busy = editor.browser_profiles.busy;
-                #[cfg(all(feature = "browser", target_os = "linux"))]
-                let profile_storage_busy = profile_storage_busy || self.browser_access.busy();
-                if !profile_storage_busy && let Some(profile) = &self.profile {
-                    self.browser_profiles =
-                        radiance_browser::ProfileStore::new(profile.directory())
-                            .load()
-                            .ok();
+                if page == SettingsPage::Browser {
+                    self.request_browser_catalog(
+                        super::super::browser_profiles::CatalogRequest::Refresh,
+                    );
+                    editor.browser_profiles.catalog = self.browser_profiles.clone();
                 }
-                editor.browser_profiles.catalog = self.browser_profiles.clone();
                 #[cfg(all(feature = "browser", target_os = "linux"))]
                 {
                     editor.browser_profiles.security = self.browser_security_state();
@@ -162,6 +195,9 @@ impl App {
                     editor.page = page;
                     if page == SettingsPage::General {
                         editor.autostart = startup_status(self.engine);
+                    }
+                    if page == SettingsPage::Browser {
+                        self.refresh_browser_editor_catalog();
                     }
                     let scroll = iced::widget::operation::snap_to(
                         crate::ui::dialogs::settings::OPTIONS_SCROLL,

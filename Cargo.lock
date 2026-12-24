@@ -2940,6 +2940,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "iced",
+ "iced_renderer",
  "iced_runtime",
  "radiance-browser",
  "radiance-core",
@@ -2951,6 +2952,14 @@ dependencies = [
  "serde_json",
  "tokio",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "radiance-gpu-context"
+version = "0.0.0"
+dependencies = [
+ "rustix 1.1.6",
+ "smithay",
 ]
 
 [[package]]
@@ -2966,6 +2975,7 @@ name = "radiance-platform"
 version = "0.0.0"
 dependencies = [
  "gtk4",
+ "radiance-gpu-context",
  "ring",
  "rustix 1.1.6",
  "smithay",
@@ -3540,8 +3550,10 @@ dependencies = [
  "downcast-rs",
  "drm-fourcc",
  "errno",
+ "gl_generator",
  "indexmap",
  "libc",
+ "libloading",
  "pixman",
  "profiling",
  "rand 0.9.5",

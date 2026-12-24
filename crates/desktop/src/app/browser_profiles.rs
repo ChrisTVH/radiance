@@ -51,7 +51,43 @@ impl Deletion {
     }
 }
 
+pub(super) enum CatalogRequest {
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    Ensure,
+    Refresh,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    Retry,
+}
+
 impl App {
+    /// Load only for a requested browser operation. A failed access remains
+    /// closed until an explicit retry, rather than prompting twice when the
+    /// browser button opens its security settings.
+    pub(super) fn request_browser_catalog(&mut self, request: CatalogRequest) {
+        if self.browser_deletion.busy()
+            || match request {
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                CatalogRequest::Ensure => self.browser_catalog_requested,
+                CatalogRequest::Refresh => {
+                    self.browser_catalog_requested && self.browser_profiles.is_none()
+                }
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                CatalogRequest::Retry => self.browser_profiles.is_some(),
+            }
+        {
+            return;
+        }
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if self.browser_access.busy() || !self.browser_enabled() {
+            return;
+        }
+        let Some(profile) = &self.profile else {
+            return;
+        };
+        self.browser_catalog_requested = true;
+        self.browser_profiles = ProfileStore::new(profile.directory()).load().ok();
+    }
+
     pub(super) fn update_browser_profiles(&mut self, action: ProfileAction) -> Option<DeleteJob> {
         if self.browser_deletion.busy() {
             return None;

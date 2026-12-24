@@ -136,6 +136,8 @@ pub enum Message {
     BrowserSecurityFinished(u64, Box<Result<radiance_browser::ProfileCatalog, ()>>),
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserEnabled(bool),
+    #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
+    SettingsBrowserGpu(bool),
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserMemorySaver(bool),
     #[cfg(all(feature = "browser", target_os = "linux"))]
@@ -299,6 +301,8 @@ impl fmt::Debug for Message {
             Self::BrowserSecurityFinished(..) => "BrowserSecurityFinished",
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserEnabled(_) => "SettingsBrowserEnabled",
+            #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
+            Self::SettingsBrowserGpu(_) => "SettingsBrowserGpu",
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserMemorySaver(_) => "SettingsBrowserMemorySaver",
             #[cfg(all(feature = "browser", target_os = "linux"))]
@@ -442,6 +446,8 @@ impl App {
             | Message::SettingsBrowserShortcut(_)
             | Message::SettingsBrowserSecurity(_)
             | Message::BrowserSecurityFinished(..)) => return self.update_settings(message),
+            #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
+            message @ Message::SettingsBrowserGpu(_) => return self.update_settings(message),
             message @ (Message::SettingsMinimizeToTray(..)
             | Message::Preferences
             | Message::PreferencesPage(..)
@@ -546,10 +552,14 @@ impl App {
                     // a temporary browser for the user's persistent profile.
                     if matches!(message, Message::ToggleBrowser)
                         && self.browser_panel == BrowserPanelMode::Hidden
-                        && self.browser_profiles.is_none()
                     {
-                        return self
-                            .update_settings(Message::PreferencesPage(SettingsPage::Browser));
+                        self.request_browser_catalog(
+                            super::browser_profiles::CatalogRequest::Ensure,
+                        );
+                        if self.browser_profiles.is_none() {
+                            return self
+                                .update_settings(Message::PreferencesPage(SettingsPage::Browser));
+                        }
                     }
                     self.browser_panel = match (message, self.browser_panel) {
                         (Message::ToggleBrowser, BrowserPanelMode::Hidden)

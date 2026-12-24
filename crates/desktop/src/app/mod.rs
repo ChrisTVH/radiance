@@ -247,6 +247,8 @@ pub struct ReplacementPrompt {
     pub connection_problem: bool,
     pub(crate) restart_reason: Option<RestartReason>,
     pub(crate) browser_suggested: Option<String>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) browser_catalog_unavailable: bool,
 }
 
 pub(crate) const MAX_AUTO_RETRIES: u8 = 3;
@@ -298,10 +300,13 @@ pub struct App {
     pub(crate) browser_panel: BrowserPanelMode,
     #[cfg(all(feature = "browser", target_os = "linux"))]
     pub(crate) browser_host_failed: bool,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) browser_gpu_fallback: bool,
     browser_deletion: browser_profiles::Deletion,
     #[cfg(all(feature = "browser", target_os = "linux"))]
     browser_access: browser_security::Access,
     pub(crate) browser_profiles: Option<radiance_browser::ProfileCatalog>,
+    browser_catalog_requested: bool,
     pub(crate) proxy_credentials: proxy::ProxySession,
     connection: ConnectionControl,
     notifications: notifications::State,

@@ -18,7 +18,7 @@ impl App {
         {
             return None;
         }
-        let prompt = self.replacement.take()?;
+        let mut prompt = self.replacement.take()?;
         if prompt.restart_reason.is_some()
             || !self.entries.iter().any(|entry| {
                 entry.transfer.id() == prompt.id && is_manually_resumable(entry.transfer.state())
@@ -33,6 +33,20 @@ impl App {
             self.replacement = Some(prompt);
             return None;
         };
+        self.request_browser_catalog(if prompt.browser_catalog_unavailable {
+            super::browser_profiles::CatalogRequest::Retry
+        } else {
+            super::browser_profiles::CatalogRequest::Ensure
+        });
+        if self.profile.is_some() && self.browser_profiles.is_none() {
+            // Do not substitute a temporary session for an unreadable browser
+            // catalog. A further explicit request can retry without requiring
+            // the user to discard the original replacement dialog.
+            prompt.browser_catalog_unavailable = true;
+            self.replacement = Some(prompt);
+            return None;
+        }
+        prompt.browser_catalog_unavailable = false;
         self.replacement_contexts.remove(&prompt.id);
         self.replacement_context = None;
         self.showing_progress = None;
@@ -316,6 +330,58 @@ mod tests {
         fresh.suggested = "renamed.zip".into();
         assert!(app.offer_browser_replacement(&fresh).is_none());
         assert!(app.replacement_context.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unavailable_browser_catalog_preserves_replacement_and_allows_explicit_retry() {
+        let root = std::env::temp_dir().join(format!(
+            "radiance-replacement-catalog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (mut app, id) = fixture();
+        let profile = Profile::open(&root).unwrap();
+        let marker = root.join("browser-profiles.json");
+        std::fs::write(&marker, b"legacy catalog").unwrap();
+        app.profile = Some(profile);
+        app.replacement.as_mut().unwrap().url = FRESH.into();
+
+        assert!(app.begin_browser_replacement().is_none());
+        assert!(app.replacement_waiting.is_none());
+        assert_eq!(app.browser_panel, BrowserPanelMode::Hidden);
+        assert_eq!(app.browser_origins[&id], origin());
+        assert!(app.browser_contexts[&id].matches(OLD));
+        let prompt = app.replacement.as_ref().unwrap();
+        assert!(prompt.browser_catalog_unavailable);
+        assert_eq!(prompt.url, FRESH);
+
+        // A failed second explicit attempt is still closed, including when
+        // a temporary browser was already open.
+        app.browser_panel = BrowserPanelMode::Split;
+        assert!(app.begin_browser_replacement().is_none());
+        assert!(app.replacement_waiting.is_none());
+        assert!(
+            app.replacement
+                .as_ref()
+                .unwrap()
+                .browser_catalog_unavailable
+        );
+        assert!(app.browser_contexts[&id].matches(OLD));
+
+        // Simulate restoring catalog access; the next button press can retry
+        // in this very dialog, not substitute an origin-less request.
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(app.begin_browser_replacement(), Some(origin()));
+        let waiting = app.replacement_waiting.as_ref().unwrap();
+        assert!(!waiting.browser_catalog_unavailable);
+        assert_eq!(waiting.url, FRESH);
+        assert!(app.browser_contexts[&id].matches(OLD));
+        assert_eq!(app.entries[0].transfer.progress().received(), 75);
+        drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -1,6 +1,6 @@
 //! Native endpoint smoke test. No user profile, external site, or live clipboard is used.
 use super::*;
-use crate::host::private_compositor;
+use crate::host::{gpu_smoke_requested, private_compositor};
 use radiance_browser::webkit::{WebView, prelude::*};
 use radiance_desktop::browser_bridge::{self as bridge, BrowserFrame};
 use radiance_platform::{offscreen::DisplaySocket, process::ipc};
@@ -35,6 +35,10 @@ fn configure_test(cmd: &mut Command, display: &DisplaySocket) {
         .env("XDG_DATA_HOME", root.join("data"))
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_STATE_HOME", root.join("state"));
+    if gpu_smoke_requested() {
+        cmd.env("GSK_RENDERER", "gl")
+            .env_remove("WEBKIT_DISABLE_DMABUF_RENDERER");
+    }
 }
 #[path = "../../../test_support/keyring.rs"]
 mod keyring;
@@ -591,13 +595,13 @@ fn assert_browser_insets(host: &Host, name: &str, horizontal: f32, bottom: f32, 
                 return false;
             }
         }
-        if loaded
-            && !aligned(
-                "radiance-browser-toolbar",
-                horizontal + accent + inset,
-                horizontal + inset,
-            )
-        {
+        if loaded {
+            for widget_name in ["radiance-browser-toolbar", "radiance-browser-toolbar-hatch"] {
+                if !aligned(widget_name, horizontal + accent + inset, horizontal + inset) {
+                    return false;
+                }
+            }
+        } else if bounds("radiance-browser-toolbar-hatch").is_some() {
             return false;
         }
         let Some(viewer) = bounds("radiance-browser-viewer") else {
@@ -615,8 +619,15 @@ fn assert_browser_insets(host: &Host, name: &str, horizontal: f32, bottom: f32, 
             let Some(toolbar) = bounds("radiance-browser-toolbar") else {
                 return false;
             };
+            let Some(hatch) = bounds("radiance-browser-toolbar-hatch") else {
+                return false;
+            };
+            let tab_hatch = named(host, "radiance-browser-hatch")[0].height();
+            let toolbar_hatch = named(host, "radiance-browser-toolbar-hatch")[0].height();
             if (toolbar.y() - viewer.y() - vertical).abs() > 1.5
-                || content.y() < toolbar.y() + toolbar.height()
+                || tab_hatch != toolbar_hatch
+                || hatch.y() < toolbar.y() + toolbar.height()
+                || content.y() < hatch.y() + hatch.height()
             {
                 return false;
             }
@@ -736,6 +747,7 @@ fn capture_when(host: &Host, name: &str, accept: impl Fn(&BrowserFrame) -> bool)
         width,
         height,
         rgba,
+        ..
     } = result.unwrap();
     assert_eq!(rgba.len(), width as usize * height as usize * 4);
     if let Some(directory) = std::env::var_os("RADIANCE_GTK_SMOKE_SNAPSHOT") {
@@ -770,6 +782,9 @@ fn verify_wire(config: &Config, close: [f32; 2]) {
     let mut cmd = Command::new(exe);
     configure_test(&mut cmd, &socket);
     cmd.arg("--stdio-private").stderr(Stdio::inherit());
+    if gpu_smoke_requested() {
+        cmd.arg("--gpu");
+    }
     let (mut child, mut io) = ipc::spawn(cmd).unwrap();
     io.reader
         .set_read_timeout(Some(Duration::from_secs(15)))
@@ -4182,3 +4197,6 @@ mod filter_fixture {
         "/../../tools/utils/fixtures/browser-filter-cache.rs"
     ));
 }
+
+#[path = "smoke/separators.rs"]
+mod separators;

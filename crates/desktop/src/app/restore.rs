@@ -238,17 +238,16 @@ impl App {
             browser_panel: BrowserPanelMode::default(),
             #[cfg(all(feature = "browser", target_os = "linux"))]
             browser_host_failed: false,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_gpu_fallback: false,
             browser_deletion: Default::default(),
             #[cfg(all(feature = "browser", target_os = "linux"))]
             browser_access: Default::default(),
-            browser_profiles: profile.as_ref().map_or_else(
-                || (engine != Engine::Real).then(radiance_browser::ProfileCatalog::default),
-                |profile| {
-                    radiance_browser::ProfileStore::new(profile.directory())
-                        .load()
-                        .ok()
-                },
-            ),
+            // The browser catalog may require Secret Service and may replay a
+            // pending deletion. Do not access it for ordinary transfers.
+            browser_profiles: (profile.is_none() && engine != Engine::Real)
+                .then(radiance_browser::ProfileCatalog::default),
+            browser_catalog_requested: false,
             proxy_credentials: proxy::ProxySession::default(),
             connection,
             notifications: notifications::State::default(),
