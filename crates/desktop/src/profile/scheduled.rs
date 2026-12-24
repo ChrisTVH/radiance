@@ -1,10 +1,12 @@
 //! Private, bounded queue for immediate, one-shot and recurring downloads.
 
-use radiance_platform::fs as native_fs;
+mod codec;
+
+use radiance_platform::{browser_storage, fs as native_fs};
 use std::{
     collections::HashSet,
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, BufWriter, Read, Write},
+    io::{self, Read, Write},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -19,13 +21,23 @@ const NAME: &str = "scheduled-downloads";
 const V1: &str = "1\n";
 const V2: &str = "2\n";
 const V3: &str = "3\n";
+const V4: &str = "4\n";
+const PURPOSE: &str = "radiance.browser-download-queue.v1";
+const MAX_ORIGIN: usize = 64 * 1024;
 const MAX_BASENAME: usize = 255;
 const MAX_PATH: usize = 4096;
 const MAX_HEADER: usize = 128;
 const MAX_URL: usize = 64 * 1024;
 pub(crate) const MAX_SCHEDULED: usize = 128;
 const MAX_RECORD: usize = V3.len()
-    + MAX_SCHEDULED * (MAX_HEADER + 2 + MAX_URL + MAX_PATH + MAX_DESCRIPTION_BYTES + MAX_BASENAME);
+    + MAX_SCHEDULED
+        * (MAX_HEADER
+            + 2
+            + MAX_URL
+            + MAX_PATH
+            + MAX_DESCRIPTION_BYTES
+            + 2 * MAX_BASENAME
+            + MAX_ORIGIN);
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, PartialEq, Eq)]
@@ -41,6 +53,33 @@ pub(crate) struct Scheduled {
     pub launched: bool,
     // None: untried; Some(None): checked; Some(Some(name)): verified basename.
     pub name_probe: Option<Option<String>>,
+    pub browser: Option<BrowserSource>,
+}
+
+/// Only non-credential browser metadata may survive a restart. Lightweight
+/// builds retain the bounded landing-page record without interpreting it.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct BrowserSource {
+    pub filename: String,
+    pub origin: Option<String>,
+}
+
+impl BrowserSource {
+    fn valid(&self) -> bool {
+        valid_basename(&self.filename)
+            && self.origin.as_deref().is_none_or(|origin| {
+                let bounded = !origin.is_empty()
+                    && origin.len() <= MAX_ORIGIN
+                    && !origin.chars().any(char::is_control);
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                let bounded = bounded
+                    && serde_json::from_str::<radiance_desktop::browser_bridge::BrowserOrigin>(
+                        origin,
+                    )
+                    .is_ok_and(|value| value.valid());
+                bounded
+            })
+    }
 }
 
 /// Keep this handle for the scheduler's lifetime. The file stays in place
@@ -93,7 +132,7 @@ pub(crate) fn acquire_owner(profile: &Profile) -> io::Result<Owner> {
 pub(crate) fn load(profile: &Profile) -> io::Result<Vec<Scheduled>> {
     let directory = native_fs::open_directory(profile.directory())?;
     directory.lock_shared()?;
-    read(&profile.directory().join(NAME))
+    read(&profile.directory().join(NAME)).map(|(jobs, _)| jobs)
 }
 
 /// Publish only if the on-disk queue still matches the caller's previous view.
@@ -113,7 +152,8 @@ pub(crate) fn save(
     let directory = native_fs::open_directory(dir)?;
     directory.lock()?;
     let destination = dir.join(NAME);
-    if read(&destination)? != expected {
+    let (current, previous) = read(&destination)?;
+    if current != expected {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "download schedule changed",
@@ -123,7 +163,7 @@ pub(crate) fn save(
         return Ok(());
     }
 
-    let (file, temporary) = loop {
+    let (mut file, temporary) = loop {
         let nonce = SERIAL.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!(
             ".scheduled-downloads-{}-{nonce}",
@@ -137,36 +177,15 @@ pub(crate) fn save(
     };
     let result = (|| {
         native_fs::set_private_file_permissions(&file)?;
-        let mut out = BufWriter::new(&file);
-        out.write_all(V3.as_bytes())?;
-        for record in next {
-            let category = record.category.map_or(Category::ALL.len(), Category::index);
-            let name_bytes = record.name_probe.as_ref().and_then(Option::as_deref);
-            let name_len = record.name_probe.as_ref().map_or_else(
-                || "-".to_owned(),
-                |_| name_bytes.map_or(0, str::len).to_string(),
-            );
-            writeln!(
-                out,
-                "{} {} {category} {} {} {} {} {} {name_len} {}",
-                record.id,
-                record.when,
-                u8::from(record.configured_destination),
-                u8::from(record.launched),
-                record.url.len(),
-                record.destination.len(),
-                record.description.len(),
-                recurrence_code(record.recurrence)
-            )?;
-            out.write_all(record.url.as_bytes())?;
-            out.write_all(record.destination.as_bytes())?;
-            out.write_all(record.description.as_bytes())?;
-            if let Some(name) = name_bytes {
-                out.write_all(name.as_bytes())?;
-            }
-            out.write_all(b"\n")?;
+        let protected = next.iter().any(|job| job.browser.is_some());
+        let encoded = codec::encode(next, protected)?;
+        if protected {
+            let ciphertext = browser_storage::seal_record(PURPOSE, previous.as_deref(), &encoded)?;
+            file.write_all(V4.as_bytes())?;
+            file.write_all(&ciphertext)?;
+        } else {
+            file.write_all(&encoded)?;
         }
-        out.flush()?;
         file.sync_all()?;
         fs::rename(&temporary, &destination)?;
         native_fs::sync_directory_handle(&directory)
@@ -184,17 +203,18 @@ fn invalid() -> io::Error {
     )
 }
 
-fn read(path: &Path) -> io::Result<Vec<Scheduled>> {
+fn read(path: &Path) -> io::Result<(Vec<Scheduled>, Option<Vec<u8>>)> {
+    let limit = MAX_RECORD as u64 + V4.len() as u64 + browser_storage::OVERHEAD;
     let private = |info: &Metadata| {
         info.is_file()
             && native_fs::unix_mode(info) & 0o7777 == 0o600
             && native_fs::link_count(info) == 1
-            && info.len() <= MAX_RECORD as u64
+            && info.len() <= limit
     };
     let before = match fs::symlink_metadata(path) {
         Ok(info) if private(&info) => info,
         Ok(_) => return Err(invalid()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
         Err(error) => return Err(error),
     };
     let file = File::open(path)?;
@@ -203,113 +223,19 @@ fn read(path: &Path) -> io::Result<Vec<Scheduled>> {
         return Err(invalid());
     }
     let mut bytes = Vec::new();
-    file.take(MAX_RECORD as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_RECORD {
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
         return Err(invalid());
     }
-    let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-    decode(text).ok_or_else(invalid)
-}
-
-fn decode(text: &str) -> Option<Vec<Scheduled>> {
-    let (mut rest, version) = if let Some(rest) = text.strip_prefix(V3) {
-        (rest, 3)
-    } else if let Some(rest) = text.strip_prefix(V2) {
-        (rest, 2)
+    if bytes.starts_with(V4.as_bytes()) {
+        let ciphertext = bytes.split_off(V4.len());
+        let clear = browser_storage::open_record(PURPOSE, &ciphertext)?;
+        let text = std::str::from_utf8(&clear).map_err(|_| invalid())?;
+        let jobs = codec::decode(text, true).ok_or_else(invalid)?;
+        Ok((jobs, Some(ciphertext)))
     } else {
-        (text.strip_prefix(V1)?, 1)
-    };
-    let mut queue = Vec::new();
-    while !rest.is_empty() {
-        if queue.len() == MAX_SCHEDULED {
-            return None;
-        }
-        let (header, payload) = rest.split_once('\n')?;
-        if header.len() > MAX_HEADER {
-            return None;
-        }
-        let mut fields = header.split(' ');
-        let id = fields.next()?.parse().ok()?;
-        let when = fields.next()?.parse().ok()?;
-        let category = match fields.next()?.parse::<usize>().ok()? {
-            index if index == Category::ALL.len() => None,
-            index => Some(*Category::ALL.get(index)?),
-        };
-        let configured_destination = flag(fields.next()?)?;
-        let launched = flag(fields.next()?)?;
-        let (url, payload) = take_field(payload, fields.next()?, MAX_URL)?;
-        let (destination, payload) = take_field(payload, fields.next()?, MAX_PATH)?;
-        let (description, tail) = take_field(payload, fields.next()?, MAX_DESCRIPTION_BYTES)?;
-        let (name_probe, tail) = if version >= 2 {
-            match fields.next()? {
-                "-" => (None, tail),
-                "0" => (Some(None), tail),
-                length => {
-                    let length = length.parse::<usize>().ok()?;
-                    if !(1..=MAX_BASENAME).contains(&length) {
-                        return None;
-                    }
-                    let (name, tail) = tail.split_at_checked(length)?;
-                    (Some(Some(name.to_owned())), tail)
-                }
-            }
-        } else {
-            (None, tail)
-        };
-        let recurrence = if version == 3 {
-            parse_recurrence(fields.next()?)?
-        } else {
-            Recurrence::Once
-        };
-        if fields.next().is_some() {
-            return None;
-        }
-        rest = tail.strip_prefix('\n')?;
-        queue.push(Scheduled {
-            id,
-            when,
-            recurrence,
-            url: url.into(),
-            destination: destination.into(),
-            description: description.into(),
-            category,
-            configured_destination,
-            launched,
-            name_probe,
-        });
-    }
-    valid(&queue).then_some(queue)
-}
-
-fn take_field<'a>(payload: &'a str, length: &str, max: usize) -> Option<(&'a str, &'a str)> {
-    let length = length.parse::<usize>().ok()?;
-    (length <= max)
-        .then(|| payload.split_at_checked(length))
-        .flatten()
-}
-
-fn recurrence_code(recurrence: Recurrence) -> &'static str {
-    match recurrence {
-        Recurrence::Once => "0",
-        Recurrence::Daily => "1",
-        Recurrence::Weekly => "2",
-    }
-}
-
-fn parse_recurrence(value: &str) -> Option<Recurrence> {
-    match value {
-        "0" => Some(Recurrence::Once),
-        "1" => Some(Recurrence::Daily),
-        "2" => Some(Recurrence::Weekly),
-        _ => None,
-    }
-}
-
-fn flag(value: &str) -> Option<bool> {
-    match value {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        Ok((codec::decode(text, false).ok_or_else(invalid)?, None))
     }
 }
 
@@ -325,6 +251,7 @@ fn valid(queue: &[Scheduled]) -> bool {
                     .ok()
                     .and_then(chrono::DateTime::from_timestamp_secs)
                     .is_some()
+                && entry.browser.as_ref().is_none_or(BrowserSource::valid)
                 && entry.url.len() <= MAX_URL
                 && sources::valid_url(&entry.url)
                 && entry.destination.len() <= MAX_PATH
@@ -387,6 +314,7 @@ mod tests {
             configured_destination: true,
             launched: false,
             name_probe: None,
+            browser: None,
         }
     }
 
@@ -518,6 +446,47 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires isolated Secret Service fixture"]
+    fn browser_queue_is_authenticated_before_downgrading_to_an_ordinary_queue() {
+        crate::test_keyring::assert_isolated();
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        let path = profile.directory().join(NAME);
+        let ordinary = sample();
+        let mut browser = sample();
+        browser.id += 1;
+        browser.browser = Some(BrowserSource {
+            filename: "private.zip".into(),
+            origin: None,
+        });
+        browser.url = "https://example.test/secret?signature=synthetic-token".into();
+        let queue = [ordinary.clone(), browser.clone()];
+        save(profile, &[], &queue).unwrap();
+        let sealed = fs::read(&path).unwrap();
+        assert!(sealed.starts_with(V4.as_bytes()));
+        for private in [browser.url.as_bytes(), b"private.zip".as_slice()] {
+            assert!(
+                !sealed
+                    .windows(private.len())
+                    .any(|window| window == private)
+            );
+        }
+        assert!(load(profile).unwrap() == queue);
+        let mut missing = sealed.clone();
+        missing[V4.len() + 8..V4.len() + 24].fill(0);
+        fs::write(&path, &missing).unwrap();
+        assert!(load(profile).is_err());
+        assert!(save(profile, &queue, std::slice::from_ref(&ordinary)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), missing);
+        fs::write(&path, &sealed).unwrap();
+        save(profile, &queue, std::slice::from_ref(&ordinary)).unwrap();
+        let plain = fs::read_to_string(path).unwrap();
+        assert!(plain.starts_with(V3));
+        assert!(!plain.contains("synthetic-token"));
+        assert!(load(profile).unwrap() == [ordinary]);
+    }
+
+    #[test]
     fn recurring_downloads_require_a_folder_destination() {
         let mut job = sample();
         job.recurrence = Recurrence::Weekly;
@@ -575,10 +544,10 @@ mod tests {
 
     #[test]
     fn bounded_fields_require_valid_utf8_boundaries() {
-        assert_eq!(take_field("áZ", "2", 2), Some(("á", "Z")));
-        assert!(take_field("áZ", "1", 3).is_none());
-        assert!(take_field("áZ", "2", 1).is_none());
-        assert!(take_field("áZ", "4", 4).is_none());
+        assert_eq!(codec::take_field("áZ", "2", 2), Some(("á", "Z")));
+        assert!(codec::take_field("áZ", "1", 3).is_none());
+        assert!(codec::take_field("áZ", "2", 1).is_none());
+        assert!(codec::take_field("áZ", "4", 4).is_none());
     }
 
     #[test]

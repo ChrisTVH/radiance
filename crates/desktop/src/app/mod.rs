@@ -1,6 +1,11 @@
 mod actions;
 mod batch;
+#[cfg(all(feature = "browser", target_os = "linux"))]
+mod browser_download;
 mod browser_profiles;
+#[cfg(all(feature = "browser", target_os = "linux"))]
+mod browser_security;
+mod browser_upload;
 pub(crate) mod completed_files;
 mod destination;
 mod history_projection;
@@ -9,7 +14,7 @@ mod notification_sounds;
 mod notifications;
 pub(crate) mod proxy;
 mod restore;
-pub(crate) mod schedule_time;
+pub(crate) use scheduled::time as schedule_time;
 mod scheduled;
 mod settings;
 mod site_auth;
@@ -57,6 +62,15 @@ use std::{
     },
     time::{Duration, Instant, SystemTime},
 };
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum BrowserPanelMode {
+    #[default]
+    Hidden,
+    Split,
+    Expanded,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum StatusFilter {
@@ -143,12 +157,34 @@ pub struct Draft {
     pub category: Option<Category>,
     pub destination_user_set: bool,
     pub remember_category_folder: bool,
+    browser_context: Option<radiance_http::BrowserRequestContext>,
+    pub(crate) browser_filename: Option<String>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    browser_origin: Option<radiance_desktop::browser_bridge::BrowserOrigin>,
     destination_probe: Option<destination::DestinationProbe>,
     clipboard_request: Option<u64>,
     configured_destination: bool,
 }
 
 impl Draft {
+    pub(crate) fn is_browser_offer(&self) -> bool {
+        self.browser_filename.is_some()
+    }
+
+    pub(crate) fn batch_available(&self) -> bool {
+        self.schedule_available && !self.is_browser_offer()
+    }
+
+    pub(crate) fn focus_field(&self) -> &'static str {
+        if self.is_browser_offer() {
+            crate::ui::dialogs::DESTINATION_FIELD
+        } else if self.batch.is_some() {
+            crate::ui::dialogs::BATCH_LINK_FIELD
+        } else {
+            crate::ui::dialogs::URL_FIELD
+        }
+    }
+
     pub fn destination(&self) -> Option<Destination> {
         // Paths taken from category/remembered-folder settings are always
         // directory choices, even if they vanish before the user clicks Start.
@@ -207,6 +243,7 @@ pub struct ReplacementPrompt {
     pub invalid: bool,
     pub connection_problem: bool,
     pub(crate) restart_reason: Option<RestartReason>,
+    pub(crate) browser_suggested: Option<String>,
 }
 
 pub(crate) const MAX_AUTO_RETRIES: u8 = 3;
@@ -238,11 +275,26 @@ pub struct App {
     pub show_progress_details: bool,
     pub delete_prompt: Option<DeletePrompt>,
     pub replacement: Option<ReplacementPrompt>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) replacement_waiting: Option<ReplacementPrompt>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    replacement_context: Option<radiance_http::BrowserRequestContext>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    replacement_contexts: HashMap<DownloadId, radiance_http::BrowserRequestContext>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    browser_origins: HashMap<DownloadId, radiance_desktop::browser_bridge::BrowserOrigin>,
     pub settings: Option<Editor>,
     pub picker: Option<Picker>,
+    browser_upload_result: Option<(u64, radiance_desktop::upload::UploadFiles)>,
     chosen_folders: Vec<PathBuf>,
     pub preferences: Preferences,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) browser_panel: BrowserPanelMode,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) browser_host_failed: bool,
     browser_deletion: browser_profiles::Deletion,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    browser_access: browser_security::Access,
     pub(crate) browser_profiles: Option<radiance_browser::ProfileCatalog>,
     pub(crate) proxy_credentials: proxy::ProxySession,
     connection: ConnectionControl,
@@ -272,6 +324,7 @@ pub struct App {
     replacement_attempt: HashMap<DownloadId, String>,
     resuming_attempt: HashSet<DownloadId>,
     sources: HashMap<DownloadId, String>,
+    browser_contexts: HashMap<DownloadId, radiance_http::BrowserRequestContext>,
     original_sources: HashMap<DownloadId, String>,
     source_actions: source_actions::State,
     completed_files: HashMap<DownloadId, (PathBuf, completed_files::Availability)>,
@@ -279,12 +332,39 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) fn browser_enabled(&self) -> bool {
+        self.preferences.browser_enabled
+    }
+
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) fn browser_memory_saver(&self) -> Option<std::time::Duration> {
+        (self.browser_enabled() && self.preferences.browser_memory_saver)
+            .then(|| self.preferences.browser_memory_mode.inactivity())
+    }
+
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) fn browser_profile_root(&self) -> Option<PathBuf> {
+        self.profile
+            .as_ref()
+            .map(|profile| profile.directory().to_owned())
+    }
+
     pub fn history_is_local(&self) -> bool {
         self.profile.is_some()
     }
 
     pub fn has_modal(&self) -> bool {
         self.showing_progress.is_some() || self.other_modal()
+    }
+
+    pub(crate) fn dialog_draft(&self) -> Option<(&Draft, bool)> {
+        self.draft.as_ref().map(|d| (d, false)).or_else(|| {
+            let id = self.showing_progress?;
+            self.pending_source
+                .get(&id)
+                .map(|pending| (&pending.draft, true))
+        })
     }
 
     fn other_modal(&self) -> bool {

@@ -1,0 +1,329 @@
+//! Present the disposable browser inside the existing Iced toplevel.
+mod divider;
+mod ime;
+mod input;
+mod keymap;
+mod loading;
+mod sliding;
+pub(crate) use sliding::{sliding_history, transition_divider};
+
+pub(crate) use divider::{divider, split_width};
+use iced::{
+    ContentFit, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme,
+    advanced::{
+        Clipboard, Layout, Shell, Widget, clipboard, layout, mouse, renderer,
+        widget::{Operation, Tree, operation::Focusable, tree},
+    },
+    keyboard,
+    widget::image,
+    window,
+};
+use iced_runtime::image::Allocation;
+use radiance_desktop::{
+    browser_bridge::{BrowserInput, ImeInput, ImeSpec},
+    theme::Colors,
+};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub(crate) enum SurfaceEvent {
+    Viewport {
+        size: [u32; 2],
+        history_search: Option<(i32, bool)>,
+    },
+    Input(BrowserInput),
+    Divider(f32),
+}
+pub(crate) fn divider_width(text_scale: f32) -> f32 {
+    6.0 / safe_scale(text_scale)
+}
+
+fn safe_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+pub(crate) struct FrameView<'a> {
+    pub allocation: Option<&'a Allocation>,
+    pub interactive: bool,
+    pub revealed_at: Option<Instant>,
+    pub loading_label: &'static str,
+    pub transition: Option<TransitionView<'a>>,
+}
+
+pub(crate) struct TransitionView<'a> {
+    pub old: &'a Allocation,
+    pub progress: f32,
+    pub old_width: f32,
+    pub target_width: f32,
+    pub animating: bool,
+}
+
+pub(crate) fn view<'a>(
+    frame: FrameView<'a>,
+    cursor_name: &'a str,
+    ime: Option<&'a ImeSpec>,
+    text_scale: f32,
+    colors: Colors,
+    generation: u64,
+) -> Element<'a, SurfaceEvent> {
+    Element::new(Surface {
+        frame,
+        cursor_name,
+        ime,
+        scale: safe_scale(text_scale),
+        colors,
+        generation,
+    })
+}
+struct Surface<'a> {
+    frame: FrameView<'a>,
+    cursor_name: &'a str,
+    ime: Option<&'a ImeSpec>,
+    scale: f32,
+    colors: Colors,
+    generation: u64,
+}
+#[derive(Default)]
+struct State {
+    generation: Option<u64>,
+    size: Option<[u32; 2]>,
+    focused: bool,
+    reported_focus: bool,
+    ime: ime::Session,
+    pointer: Option<[f32; 2]>,
+    keys: Vec<u32>,
+    buttons: Vec<u16>,
+    finger: Option<iced::touch::Finger>,
+}
+impl Focusable for State {
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+    fn focus(&mut self) {
+        self.focused = true;
+    }
+    fn unfocus(&mut self) {
+        self.focused = false;
+    }
+}
+impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::ZERO))
+    }
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if self.frame.transition.is_none() && self.frame.interactive {
+            operation.focusable(None, layout.bounds(), tree.state.downcast_mut::<State>());
+        }
+    }
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, SurfaceEvent>,
+        viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<State>();
+        let bounds = layout.bounds();
+        if state.generation != Some(self.generation) {
+            *state = State {
+                generation: Some(self.generation),
+                ..Default::default()
+            };
+        }
+        let width = self
+            .frame
+            .transition
+            .as_ref()
+            .map_or(bounds.width, |t| t.target_width);
+        let dimensions =
+            [width, bounds.height].map(|v| (v * self.scale).round().clamp(0., 32768.) as u32);
+        if !dimensions.contains(&0)
+            && (state.size != Some(dimensions)
+                || matches!(event, Event::Window(window::Event::Rescaled(_))))
+        {
+            state.size = Some(dimensions);
+            shell.publish(SurfaceEvent::Viewport {
+                size: dimensions,
+                history_search: None,
+            });
+        }
+        if let Some(t) = &self.frame.transition {
+            if t.animating {
+                shell.request_redraw();
+            }
+            return;
+        }
+        if !self.frame.interactive {
+            return;
+        }
+        if let Some(start) = self.frame.revealed_at
+            && loading::opacity(start, Instant::now()) < 1.
+        {
+            shell.request_redraw();
+        }
+        state.sync_focus(shell);
+        let spec = self.ime.filter(|_| state.focused);
+        state
+            .ime
+            .select(spec.filter(|s| !s.secure).map(|s| s.generation), shell);
+        if state.ime.update(event, spec, bounds, self.scale, shell) {
+            return;
+        }
+        state.input(
+            event, bounds, cursor, *viewport, self.scale, clipboard, shell,
+        );
+    }
+    fn draw(
+        &self,
+        _: &Tree,
+        r: &mut Renderer,
+        _: &Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        let Some(clipped) = layout.bounds().intersection(viewport) else {
+            return;
+        };
+        r.fill_quad(
+            renderer::Quad {
+                bounds: clipped,
+                ..Default::default()
+            },
+            crate::color(self.colors.background),
+        );
+        if let Some(t) = &self.frame.transition {
+            let bounds = layout.bounds();
+            let draw = |r: &mut Renderer, image: &Allocation, width: f32, opacity| {
+                use iced::advanced::image::Renderer as _;
+                let rect = Rectangle {
+                    x: bounds.x + bounds.width - width,
+                    y: bounds.y,
+                    width,
+                    height: bounds.height,
+                };
+                r.draw_image(
+                    iced::advanced::image::Image::new(image.handle())
+                        .opacity(opacity)
+                        .snap(true),
+                    rect,
+                    clipped,
+                );
+            };
+            r.with_layer(clipped, |r| {
+                if let Some(target) = self.frame.allocation.filter(|_| t.animating) {
+                    let p = t.progress * t.progress * (3. - 2. * t.progress);
+                    // Always draw the wider surface first, so no gap is exposed
+                    // while the narrower surface is revealed or dissolved.
+                    if t.target_width >= t.old_width {
+                        draw(r, target, t.target_width, 1.);
+                        draw(r, t.old, t.old_width, 1. - p);
+                    } else {
+                        draw(r, t.old, t.old_width, 1.);
+                        draw(r, target, t.target_width, p);
+                    }
+                } else {
+                    draw(r, t.old, t.old_width, 1.);
+                }
+            });
+            return;
+        }
+        let opacity = self
+            .frame
+            .revealed_at
+            .map_or(0., |start| loading::opacity(start, Instant::now()));
+        if opacity < 1. || self.frame.allocation.is_none() {
+            loading::draw(
+                r,
+                layout.bounds(),
+                clipped,
+                self.colors,
+                self.frame.loading_label,
+            );
+        }
+        if let Some(frame) = self.frame.allocation {
+            r.with_layer(clipped, |r| {
+                image::draw(
+                    r,
+                    layout,
+                    frame.handle(),
+                    None,
+                    Default::default(),
+                    ContentFit::Contain,
+                    image::FilterMethod::Linear,
+                    Default::default(),
+                    opacity,
+                    1.,
+                )
+            });
+        }
+    }
+    fn mouse_interaction(
+        &self,
+        _: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        _: &Renderer,
+    ) -> mouse::Interaction {
+        if !cursor.is_over(layout.bounds()) || !cursor.is_over(*viewport) {
+            return mouse::Interaction::None;
+        }
+        use mouse::Interaction::*;
+        if !self.frame.interactive || self.frame.transition.is_some() {
+            return Wait;
+        }
+        match self.cursor_name {
+            "none" => Hidden,
+            "text" | "vertical-text" | "xterm" => Text,
+            "pointer" | "hand2" => Pointer,
+            "crosshair" => Crosshair,
+            "grab" | "openhand" => Grab,
+            "grabbing" | "closedhand" => Grabbing,
+            "move" | "fleur" => Move,
+            "ew-resize" | "e-resize" | "w-resize" | "sb_h_double_arrow" => ResizingHorizontally,
+            "col-resize" => ResizingColumn,
+            "ns-resize" | "n-resize" | "s-resize" | "sb_v_double_arrow" => ResizingVertically,
+            "row-resize" => ResizingRow,
+            "ne-resize" | "sw-resize" | "nesw-resize" => ResizingDiagonallyUp,
+            "nw-resize" | "se-resize" | "nwse-resize" => ResizingDiagonallyDown,
+            "wait" | "watch" => Wait,
+            "progress" => Progress,
+            "help" => Help,
+            "copy" => Copy,
+            "alias" => Alias,
+            "not-allowed" => NotAllowed,
+            "no-drop" => NoDrop,
+            "context-menu" => ContextMenu,
+            "all-scroll" => AllScroll,
+            "cell" => Cell,
+            "zoom-in" => ZoomIn,
+            "zoom-out" => ZoomOut,
+            _ => Idle,
+        }
+    }
+}

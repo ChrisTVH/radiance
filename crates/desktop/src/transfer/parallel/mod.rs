@@ -13,7 +13,7 @@ use radiance_http::{Error as HttpError, RangeClient};
 use radiance_storage::RecoverablePartial;
 use std::{
     collections::BTreeMap,
-    io::{self, Write},
+    io::{self, Read, Write},
     sync::{atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
@@ -157,10 +157,11 @@ pub(crate) fn copy_eligible(
     // Share one connection pool across the probe and all workers. Building a
     // blocking HTTP client per lane starts redundant runtimes even for an
     // origin that ultimately supports only the original stream.
-    let client = match RangeClient::with_proxy(
+    let client = match RangeClient::with_browser_context(
         &options.user_agent,
         options.credentials.as_ref(),
         &options.proxy,
+        options.browser_context.as_ref(),
     ) {
         Ok(client) => client,
         Err(_) => return copy_checkpointed(initial, part, stop, options, notify),
@@ -177,12 +178,16 @@ pub(crate) fn copy_eligible(
     emit_quota_warning(options, notify);
     let first = match first {
         Ok(bytes) => bytes,
-        Err(error) if probe_can_fall_back(&error, stop) => {
-            return copy_checkpointed(initial, part, stop, options, notify);
+        Err(error) if admission_can_fall_back(&error, stop) => {
+            return fallback_initial(initial, part, &[], error, stop, options, notify);
         }
         Err(error) => return Err(error),
     };
-    drop(initial);
+    // Keep the admitted connection until a full opening cohort succeeds.
+    // Reserve its socket within the configured ceiling, and retain only the
+    // contiguous committed bytes needed to align that same stream on fallback.
+    let mut original = Some(initial);
+    let opening_capacity = window.capacity.min(usize::from(options.limit.get()) - 1);
     check_stop(stop)?;
     notify(TransferUpdate::Connections(window.capacity as u8));
     let mut telemetry = Telemetry {
@@ -192,9 +197,9 @@ pub(crate) fn copy_eligible(
     telemetry.report(0, probe, probe.len(), ConnectionPhase::Buffered, notify);
     let durable = commit(&mut part, probe, &first, total, notify)?;
     telemetry.saved(durable, notify);
-    drop(first);
+    let mut original_prefix = vec![first];
 
-    thread::scope(|scope| -> io::Result<()> {
+    let parallel = thread::scope(|scope| -> io::Result<()> {
         let (results, received) = mpsc::channel();
         let mut workers = Vec::with_capacity(ceiling);
         for id in 0..ceiling {
@@ -230,16 +235,23 @@ pub(crate) fn copy_eligible(
         let mut written = probe.end;
         let mut planned = written;
         let mut failure = None;
+        let mut opening_started = false;
 
         while written < total {
             if let Err(error) = check_stop(stop) {
                 failure = Some(error);
             }
-            if failure.is_none() {
+            let opening = original.is_some();
+            if failure.is_none() && (!opening || !opening_started) {
                 // Reassign a free client while there is room in the sliding
                 // window. A slow early span cannot cause unbounded buffering.
                 let limit = total.min(written.saturating_add(window.bytes()));
-                for (id, (busy, task)) in workers.iter_mut().take(window.capacity).enumerate() {
+                let capacity = if opening {
+                    opening_capacity
+                } else {
+                    window.capacity
+                };
+                for (id, (busy, task)) in workers.iter_mut().take(capacity).enumerate() {
                     if !*busy && planned < limit {
                         let span = Span::next(planned, limit);
                         task.send(span)
@@ -249,6 +261,7 @@ pub(crate) fn copy_eligible(
                         planned = span.end;
                     }
                 }
+                opening_started = true;
             }
             let active = workers.iter().filter(|(busy, _)| *busy).count() as u8;
             if active == 0 {
@@ -301,15 +314,121 @@ pub(crate) fn copy_eligible(
                 let durable = commit(&mut part, span, &bytes, total, notify)?;
                 telemetry.saved(durable, notify);
                 written = span.end;
+                if original.is_some() {
+                    original_prefix.push(bytes);
+                }
+            }
+            if original.is_some()
+                && failure.is_none()
+                && written == planned
+                && workers.iter().all(|(busy, _)| !*busy)
+            {
+                // Every request in the first cohort completed with the
+                // validated representation. Only now retire the original.
+                drop(original.take());
+                original_prefix.clear();
             }
         }
         Ok(())
-    })?;
+    });
+    if let Err(error) = parallel {
+        if let Some(original) = original
+            && admission_can_fall_back(&error, stop)
+        {
+            return fallback_initial(
+                original,
+                part,
+                &original_prefix,
+                error,
+                stop,
+                options,
+                notify,
+            );
+        }
+        return Err(error);
+    }
+    drop(original);
     check_stop(stop)?;
     super::resume::apply_remote_modified(&part, options)?;
     part.publish()?;
     telemetry.saved(total, notify);
     Ok(total)
+}
+
+/// A rejected extra request cannot revoke an already admitted response. No
+/// fresh GET is made. Compare its prefix with committed range bytes before
+/// consuming the remainder; never splice two inconsistent representations.
+fn fallback_initial(
+    mut initial: MeteredResponse<'_>,
+    part: RecoverablePartial,
+    prefix: &[Vec<u8>],
+    reason: io::Error,
+    stop: &AtomicBool,
+    options: &TransferOptions,
+    notify: &mut impl FnMut(TransferUpdate<'_>),
+) -> io::Result<u64> {
+    let result = (|| {
+        check_stop(stop)?;
+        notify(TransferUpdate::Connections(1));
+        let mut buffer = [0u8; 32 * 1024];
+        for bytes in prefix {
+            for expected in bytes.chunks(buffer.len()) {
+                check_stop(stop)?;
+                let actual = &mut buffer[..expected.len()];
+                initial.read_exact(actual)?;
+                emit_quota_warning(options, notify);
+                if actual != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        HttpError::RepresentationChanged,
+                    ));
+                }
+            }
+        }
+        copy_checkpointed(initial, part, stop, options, notify)
+    })();
+    result.map_err(|failure| fallback_error(reason, failure, stop))
+}
+
+pub(super) fn throttled(error: &io::Error) -> bool {
+    matches!(http_error(error), Some(HttpError::RetryLater(429)))
+}
+
+// Preserve a throttle if the retained stream also breaks, but never mask
+// cancellation, data-integrity errors or a local storage/quota failure.
+pub(super) fn fallback_error(
+    reason: io::Error,
+    failure: io::Error,
+    stop: &AtomicBool,
+) -> io::Error {
+    if throttled(&reason)
+        && check_stop(stop).is_ok()
+        && !is_quota_error(&failure)
+        && matches!(
+            failure.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::NetworkDown
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NotConnected
+        )
+    {
+        reason
+    } else {
+        failure
+    }
+}
+
+fn admission_can_fall_back(error: &io::Error, stop: &AtomicBool) -> bool {
+    check_stop(stop).is_ok()
+        && !is_quota_error(error)
+        && (matches!(http_error(error), Some(HttpError::RetryLater(429)))
+            || probe_can_fall_back(error, stop))
 }
 
 struct RangeContext<'a> {

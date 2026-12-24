@@ -8,6 +8,11 @@ impl App {
         attempt: AttemptId,
         notice: Notice,
     ) -> Task<Message> {
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let current_replacement = self.replacement_contexts.contains_key(&id)
+            && self.entries.iter().any(|entry| {
+                entry.transfer.id() == id && entry.transfer.active_attempt() == Some(attempt)
+            });
         let current_site_attempt = self.using_site_credentials(id)
             && self.entries.iter().any(|entry| {
                 entry.transfer.id() == id && entry.transfer.active_attempt() == Some(attempt)
@@ -55,6 +60,32 @@ impl App {
         };
         let published = checking && matches!(&notice, Notice::Event(Event::Published(_)));
         let update = self.apply_transfer_notice(id, attempt, notice);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if current_replacement
+            && self.entries.iter().all(|entry| {
+                entry.transfer.id() != id
+                    || !matches!(
+                        entry.transfer.state(),
+                        State::Downloading | State::WaitingToRetry
+                    )
+            })
+            && !self
+                .replacement
+                .as_ref()
+                .is_some_and(|prompt| prompt.id == id && prompt.restart_reason.is_some())
+            && !(self.waiting_site_credentials(id) && self.replacement_attempt.contains_key(&id))
+        {
+            self.replacement_contexts.remove(&id);
+        }
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.transfer.id() == id && entry.transfer.state() == State::Completed)
+        {
+            self.browser_contexts.remove(&id);
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            self.replacement_contexts.remove(&id);
+        }
         let state = valid_attempt
             .then(|| {
                 self.entries
@@ -230,7 +261,7 @@ impl App {
                 self.recoverable.insert(id);
                 entry.telemetry.checkpoint.get_or_insert(0);
             }
-            Notice::Connections(active) => entry.telemetry.connections = active,
+            Notice::Connections(active) => entry.telemetry.set_connections(active),
             Notice::ConnectionProgress(lane) => {
                 if entry
                     .transfer
@@ -279,6 +310,8 @@ impl App {
                     if let Some(url) = self.replacement_attempt.remove(&id) {
                         self.remember_source(id, &url);
                     }
+                    #[cfg(all(feature = "browser", target_os = "linux"))]
+                    self.commit_browser_replacement_context(id);
                     self.notify_restart(id, attempt);
                 }
                 return Task::none();
@@ -289,6 +322,8 @@ impl App {
                 if let Some(url) = self.replacement_attempt.remove(&id) {
                     self.remember_source(id, &url);
                 }
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                self.commit_browser_replacement_context(id);
                 return Task::none();
             }
             Notice::QuotaWarning => {

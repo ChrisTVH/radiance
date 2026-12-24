@@ -35,10 +35,11 @@ impl<'a> PrefixRanges<'a> {
         if capacity < 2 || offset <= 2 * CHECKPOINT_BYTES || !options.connection.can_cover(total) {
             return Ok(None);
         }
-        let client = RangeClient::with_proxy(
+        let client = RangeClient::with_browser_context(
             &options.user_agent,
             options.credentials.as_ref(),
             &options.proxy,
+            options.browser_context.as_ref(),
         )
         .map_err(source_error)?;
         let context = RangeContext {
@@ -59,7 +60,8 @@ impl<'a> PrefixRanges<'a> {
             client,
             offset,
             next: first.end,
-            window: Window::new(capacity),
+            // Reserve one connection for the admitted full response.
+            window: Window::new(capacity - 1),
             queued: [Cursor::new(bytes)].into(),
         }))
     }

@@ -133,7 +133,7 @@ fn continue_from(
     if let Some(url) = replacement {
         if url == part.url() && offset > 0 {
             let ranged = checked_response(
-                radiance_http::get_range_with_proxy(
+                radiance_http::get_range_with_browser_context(
                     url,
                     offset,
                     part.etag(),
@@ -141,6 +141,7 @@ fn continue_from(
                     &options.user_agent,
                     options.credentials.as_ref(),
                     &options.proxy,
+                    options.browser_context.as_ref(),
                 ),
                 stop,
             );
@@ -165,11 +166,12 @@ fn continue_from(
         }
         options.connection.check_quota()?;
         let response = checked_response(
-            radiance_http::get_with_proxy(
+            radiance_http::get_with_browser_context(
                 url,
                 &options.user_agent,
                 options.credentials.as_ref(),
                 &options.proxy,
+                options.browser_context.as_ref(),
             ),
             stop,
         )?;
@@ -179,18 +181,23 @@ fn continue_from(
             .ok_or_else(|| source_error(radiance_http::Error::RepresentationChanged))?
             .to_owned();
         let modified = response.last_modified();
-        let prefix = super::parallel::PrefixRanges::probe(
-            url,
-            &etag,
-            total,
-            offset,
-            stop,
-            options,
-            &mut notify,
-        );
-        emit_quota_warning(options, &mut notify);
-        if let Some(mut prefix) = prefix? {
-            drop(response);
+        // Keep the admitted GET through prefix verification and suffix admission.
+        // A provider may throttle extra ranges while this response is still usable.
+        let mut verified = false;
+        let remainder = (|| {
+            let prefix = super::parallel::PrefixRanges::probe(
+                url,
+                &etag,
+                total,
+                offset,
+                stop,
+                options,
+                &mut notify,
+            );
+            emit_quota_warning(options, &mut notify);
+            let Some(mut prefix) = prefix? else {
+                return Ok(None);
+            };
             verify_replacement(
                 &mut part,
                 url,
@@ -200,10 +207,11 @@ fn continue_from(
                 options,
                 &mut notify,
             )?;
+            verified = true;
             notify(TransferUpdate::VerifiedNewLink);
             options.connection.check_quota()?;
-            let remainder = checked_response(
-                radiance_http::get_range_with_proxy(
+            checked_response(
+                radiance_http::get_range_with_browser_context(
                     url,
                     offset,
                     &etag,
@@ -211,35 +219,58 @@ fn continue_from(
                     &options.user_agent,
                     options.credentials.as_ref(),
                     &options.proxy,
+                    options.browser_context.as_ref(),
                 ),
                 stop,
-            )?;
-            if let Some(modified) = remainder.last_modified() {
-                part.remember_remote_modified(Some(modified))?;
+            )
+            .map(Some)
+        })();
+        let throttle = match remainder {
+            Ok(Some(remainder)) => {
+                drop(response);
+                if let Some(modified) = remainder.last_modified() {
+                    part.remember_remote_modified(Some(modified))?;
+                }
+                let remainder = MeteredResponse::new(remainder, stop, &options.connection);
+                return super::parallel::copy_eligible(remainder, part, stop, options, &mut notify);
             }
-            let remainder = MeteredResponse::new(remainder, stop, &options.connection);
-            return super::parallel::copy_eligible(remainder, part, stop, options, &mut notify);
-        }
-        let mut response = MeteredResponse::new(response, stop, &options.connection);
-        verify_replacement(
-            &mut part,
-            url,
-            (&etag, modified),
-            &mut response,
-            stop,
-            options,
-            &mut notify,
-        )?;
-        notify(TransferUpdate::VerifiedNewLink);
-        return copy_checkpointed(response, part, stop, options, &mut notify);
+            Ok(None) => None,
+            Err(error) if super::parallel::throttled(&error) => Some(error),
+            Err(error) => return Err(error),
+        };
+        let result = (|| {
+            let mut response = MeteredResponse::new(response, stop, &options.connection);
+            // Compare the retained response itself, even if the earlier parallel
+            // verifier succeeded: it must be safe to continue from this stream.
+            verify_replacement(
+                &mut part,
+                url,
+                (&etag, modified),
+                &mut response,
+                stop,
+                options,
+                &mut notify,
+            )?;
+            if !verified {
+                notify(TransferUpdate::VerifiedNewLink);
+            }
+            copy_checkpointed(response, part, stop, options, &mut notify)
+        })();
+        return match throttle {
+            Some(reason) => {
+                result.map_err(|failure| super::parallel::fallback_error(reason, failure, stop))
+            }
+            None => result,
+        };
     }
     let response = if offset == 0 {
         let response = checked_response(
-            radiance_http::get_with_proxy(
+            radiance_http::get_with_browser_context(
                 part.url(),
                 &options.user_agent,
                 options.credentials.as_ref(),
                 &options.proxy,
+                options.browser_context.as_ref(),
             ),
             stop,
         )?;
@@ -249,7 +280,7 @@ fn continue_from(
         response
     } else {
         checked_response(
-            radiance_http::get_range_with_proxy(
+            radiance_http::get_range_with_browser_context(
                 part.url(),
                 offset,
                 part.etag(),
@@ -257,6 +288,7 @@ fn continue_from(
                 &options.user_agent,
                 options.credentials.as_ref(),
                 &options.proxy,
+                options.browser_context.as_ref(),
             )
             .map_err(|error| match error {
                 radiance_http::Error::UnexpectedStatus(

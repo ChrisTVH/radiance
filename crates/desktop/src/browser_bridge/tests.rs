@@ -1,0 +1,120 @@
+use super::codec::frame_length;
+use super::*;
+
+#[test]
+fn rejects_wrong_version_without_accepting_commands() {
+    let mut buf = Vec::new();
+    write_hello(&mut buf).unwrap();
+    *buf.last_mut().unwrap() ^= 1;
+    assert!(read_hello(&buf[..]).is_err());
+}
+#[test]
+fn frames_are_exact_and_do_not_consume_the_next_packet() {
+    let mut output = Vec::new();
+    let frame = BrowserFrame {
+        width: 2,
+        height: 1,
+        rgba: vec![255, 0, 1, 2, 3, 4, 5, 6],
+    };
+    write_event(&mut output, &HostEvent::BrowserFrame(frame)).unwrap();
+    write_event(&mut output, &HostEvent::Retired).unwrap();
+    let mut source = &output[..];
+    let HostEvent::BrowserFrame(frame) = read_event(&mut source).unwrap() else {
+        panic!()
+    };
+    assert_eq!(frame.rgba, [255, 0, 1, 2, 3, 4, 5, 6]);
+    assert!(matches!(read_event(&mut source), Ok(HostEvent::Retired)));
+    assert!(source.is_empty());
+}
+#[test]
+fn unbounded_lengths_and_short_frames_fail() {
+    assert!(read_event(&u32::MAX.to_be_bytes()[..]).is_err());
+    let mut output = Vec::new();
+    let mut frame = BrowserFrame {
+        width: 10000,
+        height: 10000,
+        rgba: vec![],
+    };
+    assert!(frame_length(&frame).is_err());
+    frame.width = 1;
+    frame.height = 2;
+    assert!(write_event(&mut output, &HostEvent::BrowserFrame(frame)).is_err());
+    assert!(output.is_empty());
+}
+#[test]
+fn pointer_commands_round_trip() {
+    let mut buf = Vec::new();
+    let input = BrowserInput::Pointer(Some([10., 20.]));
+    write_command(&mut buf, &HostCommand::Input(input.clone())).unwrap();
+    let HostCommand::Input(decoded) = read_command(&buf[..]).unwrap() else {
+        panic!()
+    };
+    assert_eq!(decoded, input);
+}
+
+#[test]
+fn uploads_are_bounded_and_redacted_in_diagnostics() {
+    let files = UploadFiles(vec!["/home/example/private.txt".into()]);
+    assert!(files.valid(false));
+    assert!(!format!("{files:?}").contains("private"));
+    assert!(!UploadFiles(vec!["relative.txt".into()]).valid(true));
+    assert!(!UploadFiles(vec!["/bad\npath".into()]).valid(true));
+    assert!(!UploadFiles(vec!["/a".into(), "/b".into()]).valid(false));
+    let mut buf = Vec::new();
+    write_command(&mut buf, &HostCommand::UploadResult { id: 7, files }).unwrap();
+    let HostCommand::UploadResult { id, files } = read_command(&buf[..]).unwrap() else {
+        panic!()
+    };
+    assert_eq!(id, 7);
+    assert_eq!(files.0, vec!["/home/example/private.txt"]);
+}
+
+#[test]
+fn clipboard_text_is_private_in_both_directions() {
+    let sample = "private clipboard fixture";
+    for diagnostic in [
+        format!(
+            "{:?}",
+            HostCommand::Input(BrowserInput::Clipboard(sample.into()))
+        ),
+        format!("{:?}", HostEvent::BrowserClipboard(sample.into())),
+    ] {
+        assert!(diagnostic.contains("Clipboard"));
+        assert!(!diagnostic.contains(sample));
+    }
+}
+
+#[test]
+fn oversize_escaped_command_writes_no_header_or_partial_payload() {
+    let mut wire = Vec::new();
+    // Every NUL becomes six JSON bytes. Reject the expansion before emission.
+    let command = HostCommand::Input(BrowserInput::Clipboard("\0".repeat(400_000)));
+    assert_eq!(
+        write_command(&mut wire, &command).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert!(wire.is_empty());
+}
+
+#[test]
+fn rejects_invalid_frame_dimensions_and_incomplete_pixel_body_from_the_wire() {
+    fn header(json: &[u8]) -> Vec<u8> {
+        let mut wire = (json.len() as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(json);
+        wire
+    }
+    for (width, height) in [(0, 1), (1, 0), (8193, 1), (8192, 8192)] {
+        let json = format!(r#"{{"BrowserFrame":{{"width":{width},"height":{height}}}}}"#);
+        let packet = header(json.as_bytes());
+        assert_eq!(
+            read_event(&packet[..]).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+    let mut packet = header(br#"{"BrowserFrame":{"width":2,"height":1}}"#);
+    packet.extend_from_slice(&[0; 7]);
+    assert_eq!(
+        read_event(&packet[..]).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+}

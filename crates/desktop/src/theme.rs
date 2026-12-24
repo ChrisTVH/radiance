@@ -29,6 +29,7 @@ pub enum Appearance {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "browser", derive(serde::Serialize, serde::Deserialize))]
 pub struct Colors {
     pub background: Rgb,
     pub panel: Rgb,

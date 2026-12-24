@@ -22,6 +22,7 @@ use iced::{
 use radiance_desktop::{i18n::Language, theme::Colors};
 
 pub const URL_FIELD: &str = "add-download-url";
+pub(crate) const DESTINATION_FIELD: &str = "add-download-destination";
 pub(crate) const BATCH_LINK_FIELD: &str = "add-batch-url";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,6 +43,7 @@ pub fn add<'a>(
     fallback: Option<Category>,
     language: Language,
     colors: Colors,
+    checking: bool,
 ) -> Element<'a, Message> {
     responsive(move |size| {
         add_form(
@@ -52,11 +54,13 @@ pub fn add<'a>(
             colors,
             size.width < 500.0,
             size.height,
+            checking,
         )
     })
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn add_form<'a>(
     draft: &'a Draft,
     preferences: &Preferences,
@@ -65,6 +69,7 @@ pub(super) fn add_form<'a>(
     colors: Colors,
     compact: bool,
     viewport_height: f32,
+    checking: bool,
 ) -> Element<'a, Message> {
     let catalog = language.catalog();
     let short = compact && viewport_height < 360.0;
@@ -115,17 +120,19 @@ pub(super) fn add_form<'a>(
         .batch
         .as_ref()
         .map(|content| (content, draft.batch_summary()));
-    let submit_message = (batch.as_ref().map_or(preview.can_submit, |(_, summary)| {
-        draft.schedule_available
-            && summary.valid > 0
-            && draft.valid_description()
-            && destination
-                .as_ref()
-                .is_some_and(|choice| choice.is_folder())
-    }) && draft
-        .schedule
-        .as_ref()
-        .is_none_or(|schedule| schedule.valid_fields()))
+    let submit_message = (!checking
+        && batch.as_ref().map_or(preview.can_submit, |(_, summary)| {
+            draft.schedule_available
+                && summary.valid > 0
+                && draft.valid_description()
+                && destination
+                    .as_ref()
+                    .is_some_and(|choice| choice.is_folder())
+        })
+        && draft
+            .schedule
+            .as_ref()
+            .is_none_or(|schedule| schedule.valid_fields()))
     .then_some(Message::Start);
     // Only the dedicated queue button may submit a batch. Enter in the
     // batch link field only adds a row; destination and description do not submit.
@@ -246,6 +253,49 @@ pub(super) fn add_form<'a>(
             .align_y(Alignment::Center)
             .into()
     };
+    let initial_error = draft.initial_issue.map(|(failure, diagnostic)| {
+        use crate::runtime::Diagnostic;
+        use radiance_core::download::Failure;
+        match (failure, diagnostic) {
+            (_, Some(Diagnostic::HttpStatus(429))) => text_for(
+                "Provider rate limited requests (HTTP 429). Wait before retrying.",
+                "El proveedor limitó solicitudes (HTTP 429). Espera antes de reintentar.",
+            )
+            .into(),
+            (_, Some(Diagnostic::HttpStatus(code))) => format!(
+                "{} (HTTP {code}).",
+                text_for(
+                    "The link did not provide a download",
+                    "El enlace no ofreció una descarga"
+                )
+            ),
+            (_, Some(Diagnostic::QuotaReached)) => text_for(
+                "The download quota was reached. Try again when it resets.",
+                "Se alcanzó la cuota de descarga. Vuelve a intentarlo cuando se renueve.",
+            )
+            .into(),
+            (Failure::DestinationExists, _) => text_for(
+                "A file already exists at this destination.",
+                "Ya existe un archivo en este destino.",
+            )
+            .into(),
+            (Failure::Storage, _) => text_for(
+                "Could not start the download. Check the destination.",
+                "No se pudo iniciar la descarga. Comprueba el destino.",
+            )
+            .into(),
+            (Failure::TransientNetwork, _) => text_for(
+                "Could not connect. Check your connection and try again.",
+                "No se pudo conectar. Comprueba tu conexión e inténtalo de nuevo.",
+            )
+            .into(),
+            _ => text_for(
+                "The link did not provide a download. Check it and try again.",
+                "El enlace no ofreció una descarga. Revísalo e inténtalo de nuevo.",
+            )
+            .into(),
+        }
+    });
     let url = editable_text(
         flat_input(catalog.url, &draft.url, colors)
             .id(URL_FIELD)
@@ -319,53 +369,33 @@ pub(super) fn add_form<'a>(
             );
         }
         fields.into()
-    } else if let Some((failure, diagnostic)) = draft.initial_issue {
-        use crate::runtime::Diagnostic;
-        use radiance_core::download::Failure;
-        let error = match (failure, diagnostic) {
-            (_, Some(Diagnostic::HttpStatus(code))) => format!(
-                "{} (HTTP {code}).",
-                text_for(
-                    "The link did not provide a download",
-                    "El enlace no ofreció una descarga"
-                )
-            ),
-            (_, Some(Diagnostic::QuotaReached)) => text_for(
-                "The download quota was reached. Try again when it resets.",
-                "Se alcanzó la cuota de descarga. Vuelve a intentarlo cuando se renueve.",
-            )
-            .into(),
-            (Failure::DestinationExists, _) => text_for(
-                "A file already exists at this destination.",
-                "Ya existe un archivo en este destino.",
-            )
-            .into(),
-            (Failure::Storage, _) => text_for(
-                "Could not start the download. Check the destination.",
-                "No se pudo iniciar la descarga. Comprueba el destino.",
-            )
-            .into(),
-            (Failure::TransientNetwork, _) => text_for(
-                "Could not connect. Check your connection and try again.",
-                "No se pudo conectar. Comprueba tu conexión e inténtalo de nuevo.",
-            )
-            .into(),
-            _ => text_for(
-                "The link did not provide a download. Check it and try again.",
-                "El enlace no ofreció una descarga. Revísalo e inténtalo de nuevo.",
-            )
-            .into(),
-        };
-        column![url, text(error).size(13).color(color(colors.error))]
-            .spacing(4)
-            .into()
     } else {
         url
     };
+    let status_message = if checking {
+        text_for("Checking the download…", "Comprobando la descarga…").to_owned()
+    } else {
+        initial_error.clone().unwrap_or_default()
+    };
+    let status_color = if !checking && initial_error.is_some() {
+        colors.error
+    } else {
+        colors.muted
+    };
+    // Reserve enough room for a wrapped message on compact windows, so neither
+    // a new diagnostic nor a retry changes the form's position.
+    let status_slot = container(
+        text(status_message)
+            .size(13)
+            .line_height(Pixels(18.0))
+            .color(color(status_color)),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(if compact { 36. } else { 18. }));
     let form = column![
         text(if batch.is_some() {
             text_for("Batch downloads", "Descargas por lote")
-        } else if short {
+        } else if short && !draft.is_browser_offer() {
             text_for("Add URL", "Agregar URL")
         } else {
             text_for("Download information", "Información de la descarga")
@@ -374,13 +404,13 @@ pub(super) fn add_form<'a>(
         .size(if short { 20 } else { 28 })
         .line_height(Pixels(if short { 24.0 } else { 34.0 })),
         hatched_rule(colors),
-        draft.schedule_available.then(|| checkbox(
+        draft.batch_available().then(|| checkbox(
             text_for("Add multiple links", "Agregar varios enlaces"),
             batch.is_some(),
             Message::ToggleBatch,
             colors,
         )),
-        form_field(
+        (!draft.is_browser_offer()).then(|| form_field(
             if batch.is_some() {
                 text_for("Links", "Enlaces")
             } else {
@@ -389,7 +419,8 @@ pub(super) fn add_form<'a>(
             url_field,
             colors,
             compact
-        ),
+        )),
+        batch.is_none().then_some(status_slot),
         form_field(
             text_for("Category", "Categoría"),
             categories.into(),
@@ -463,6 +494,12 @@ pub(super) fn add_form<'a>(
             .schedule
             .as_ref()
             .map(|form| schedule::selected(form, language, colors)),
+        (draft.is_browser_offer() && draft.schedule.is_some()).then(|| text(text_for(
+            "Radiance loses the session when it exits. The provider may invalidate the link before the scheduled time.",
+            "Radiance pierde la sesión al salir. El proveedor puede invalidar el enlace antes de la hora programada.",
+        ))
+        .size(13)
+        .color(color(colors.muted))),
         draft.schedule_issue.map(|issue| {
             use crate::app::ScheduledIssue;
             text(match issue {
@@ -482,6 +519,7 @@ pub(super) fn add_form<'a>(
     .spacing(if short { 5 } else { 10 });
 
     let actions = dialog_actions([cancel, submit]);
+    let form = super::background(form.into(), checking);
     if short {
         // Keep both the initial URL field and the actions within reach at
         // the smallest supported logical viewport.
@@ -518,9 +556,9 @@ pub(super) fn add_form<'a>(
         viewport_height < 500.0 + rows * 28.0 + compact_fields + schedule + error
     });
     if pinned_footer {
-        modal_with_footer(form.into(), actions, colors, 650)
+        modal_with_footer(form, actions, colors, 650)
     } else {
-        modal_with_width(form.push(actions).into(), colors, 650)
+        modal_with_width(column![form, actions].spacing(10).into(), colors, 650)
     }
 }
 

@@ -11,6 +11,67 @@ use std::{
 use radiance_core::download::DownloadId;
 use radiance_desktop::resume::Profile;
 
+#[cfg(all(feature = "browser", target_os = "linux"))]
+use radiance_desktop::browser_bridge::BrowserOrigin;
+
+mod browser;
+
+/// A browser offer is protected before the engine starts, without recording
+/// its unverified URL. Existing protected downloads use the same check.
+pub(crate) fn prepare_protection(
+    profile: &Profile,
+    id: DownloadId,
+    browser_offer: bool,
+) -> io::Result<bool> {
+    let directory = native_fs::open_directory(profile.directory())?;
+    directory.lock()?;
+    browser::prepare(profile.directory(), &directory, id, browser_offer)
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub(crate) fn save_browser(
+    profile: &Profile,
+    id: DownloadId,
+    url: &str,
+    origin: Option<&BrowserOrigin>,
+) -> io::Result<()> {
+    if !valid_url(url) || origin.is_some_and(|origin| !origin.valid()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid browser source",
+        ));
+    }
+    let serialized = origin
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(io::Error::other)?;
+    let directory = native_fs::open_directory(profile.directory())?;
+    directory.lock()?;
+    browser::prepare(profile.directory(), &directory, id, true)?;
+    browser::save(profile.directory(), &directory, id, url, serialized)
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub fn load_browser_origin(profile: &Profile, id: DownloadId) -> io::Result<Option<BrowserOrigin>> {
+    let directory = native_fs::open_directory(profile.directory())?;
+    directory.lock_shared()?;
+    if !browser::protected(profile.directory(), id)? {
+        return Ok(None);
+    }
+    let Some(data) = browser::load_origin(profile.directory(), id)? else {
+        return Ok(None);
+    };
+    let origin: BrowserOrigin = serde_json::from_str(&data)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid browser origin"))?;
+    if !origin.valid() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid browser origin",
+        ));
+    }
+    Ok(Some(origin))
+}
+
 const MAX_SOURCE: usize = 64 * 1024;
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -71,8 +132,11 @@ pub fn save(profile: &Profile, id: DownloadId, url: &str) -> io::Result<()> {
         ));
     }
     let directory = native_fs::open_directory(profile.directory())?;
-    // Keep legacy migration and publication serialized across app processes.
+    // Keep source conversion and publication serialized across app processes.
     directory.lock()?;
+    if browser::protected(profile.directory(), id)? {
+        return browser::save(profile.directory(), &directory, id, url, None);
+    }
     let destination = filename(profile, id);
     let original = original_filename(profile, id);
     let had_current = entry(&destination)?.is_some();
@@ -131,12 +195,18 @@ fn write_source(profile: &Profile, destination: &Path, url: &str, replace: bool)
 pub fn load(profile: &Profile, id: DownloadId) -> io::Result<Option<String>> {
     let directory = native_fs::open_directory(profile.directory())?;
     directory.lock_shared()?;
+    if browser::protected(profile.directory(), id)? {
+        return browser::load(profile.directory(), id, false);
+    }
     read_source(&filename(profile, id))
 }
 
 pub fn load_original(profile: &Profile, id: DownloadId) -> io::Result<Option<String>> {
     let directory = native_fs::open_directory(profile.directory())?;
     directory.lock_shared()?;
+    if browser::protected(profile.directory(), id)? {
+        return browser::load(profile.directory(), id, true);
+    }
     match read_source(&original_filename(profile, id))? {
         Some(original) => Ok(Some(original)),
         None => read_source(&filename(profile, id)),
@@ -144,6 +214,17 @@ pub fn load_original(profile: &Profile, id: DownloadId) -> io::Result<Option<Str
 }
 
 fn read_source(path: &Path) -> io::Result<Option<String>> {
+    let url = read_private_text(path)?;
+    if url.as_ref().is_some_and(|url| !valid_url(url)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid download source",
+        ));
+    }
+    Ok(url)
+}
+
+fn read_private_text(path: &Path) -> io::Result<Option<String>> {
     let Some(before) = entry(path)? else {
         return Ok(None);
     };
@@ -161,31 +242,61 @@ fn read_source(path: &Path) -> io::Result<Option<String>> {
     }
     let mut url = String::new();
     file.take(MAX_SOURCE as u64 + 1).read_to_string(&mut url)?;
-    if !valid_url(&url) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid download source",
-        ));
+    if url.len() > MAX_SOURCE {
+        return Err(invalid_entry());
     }
     Ok(Some(url))
+}
+
+// Keep deletion preflight identical to the later removal validation, including
+// the ordinary source files' existing private regular-file requirements.
+fn removal_paths(profile: &Profile, id: DownloadId) -> io::Result<[(PathBuf, bool); 4]> {
+    let checked = |path: PathBuf| -> io::Result<(PathBuf, bool)> {
+        let exists = entry(&path)?.is_some();
+        Ok((path, exists))
+    };
+    Ok([
+        checked(filename(profile, id))?,
+        checked(original_filename(profile, id))?,
+        checked(browser::legacy_path(profile.directory(), id))?,
+        checked(browser::marker_path(profile.directory(), id))?,
+    ])
+}
+
+/// Authenticate available source metadata before deleting the user's file.
+/// This preflight never changes the bundle or creates a key.
+pub(crate) fn check_removal(profile: &Profile, id: DownloadId) -> io::Result<()> {
+    let directory = native_fs::open_directory(profile.directory())?;
+    directory.lock_shared()?;
+    removal_paths(profile, id)?;
+    if browser::protected(profile.directory(), id)? {
+        browser::check_removal(profile.directory())?;
+    }
+    Ok(())
 }
 
 pub fn remove(profile: &Profile, id: DownloadId) -> io::Result<()> {
     let directory = native_fs::open_directory(profile.directory())?;
     directory.lock()?;
-    let current = filename(profile, id);
-    let original = original_filename(profile, id);
-    // Validate both before deleting either; do not follow or remove foreign entries.
-    let paths = [(&current, entry(&current)?), (&original, entry(&original)?)];
+    let [current, original, origin, (marker, marker_exists)] = removal_paths(profile, id)?;
+    if browser::protected(profile.directory(), id)? {
+        browser::remove(profile.directory(), &directory, id)?;
+    }
+    let paths = [current, original, origin];
     for (path, existing) in paths {
-        if existing.is_some()
+        if existing
             && let Err(error) = fs::remove_file(path)
             && error.kind() != io::ErrorKind::NotFound
         {
             return Err(error);
         }
     }
-    native_fs::sync_directory_handle(&directory)
+    native_fs::sync_directory_handle(&directory)?;
+    if marker_exists {
+        fs::remove_file(marker)?;
+        native_fs::sync_directory_handle(&directory)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -242,10 +353,214 @@ mod tests {
         );
         assert_eq!(fs::read_dir(profile.directory()).unwrap().count(), 2);
 
+        check_removal(profile, ID).unwrap();
+        assert_eq!(load(profile, ID).unwrap().as_deref(), Some(next));
         remove(profile, ID).unwrap();
+        check_removal(profile, ID).unwrap();
         remove(profile, ID).unwrap();
         assert_eq!(load(profile, ID).unwrap(), None);
         assert_eq!(load_original(profile, ID).unwrap(), None);
+    }
+
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture"]
+    fn browser_origin_roundtrips_privately_with_legacy_sources() {
+        assert_test_keyring();
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        let original = "https://example.test/original?token=original";
+        save(profile, ID, original).unwrap();
+        assert!(load_browser_origin(profile, ID).unwrap().is_none());
+        let origin = BrowserOrigin {
+            page: "https://example.test/share?token=landing".into(),
+            suggested: "file.zip".into(),
+            profile_id: Some(4),
+            profile_mode: radiance_browser::ProfileMode::Persistent,
+        };
+        save_browser(profile, ID, URL, Some(&origin)).unwrap();
+        let path = profile.directory().join("browser-download-sources.sealed");
+        let ciphertext = fs::read(&path).unwrap();
+        assert!(
+            !ciphertext
+                .windows(URL.len())
+                .any(|bytes| bytes == URL.as_bytes())
+        );
+        assert!(
+            !ciphertext
+                .windows(origin.page.len())
+                .any(|bytes| bytes == origin.page.as_bytes())
+        );
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(
+            load_browser_origin(profile, ID).unwrap(),
+            Some(origin.clone())
+        );
+        assert_eq!(load(profile, ID).unwrap().as_deref(), Some(URL));
+        assert_eq!(
+            load_original(profile, ID).unwrap().as_deref(),
+            Some(original)
+        );
+        let mut invalid = origin.clone();
+        invalid.page = "https://user:secret@example.test/share".into();
+        assert!(save_browser(profile, ID, URL, Some(&invalid)).is_err());
+        assert_eq!(load_browser_origin(profile, ID).unwrap(), Some(origin));
+        assert_eq!(fs::read_to_string(filename(profile, ID)).unwrap(), original);
+        remove(profile, ID).unwrap();
+        assert!(!filename(profile, ID).exists());
+        assert!(!browser::marker_path(profile.directory(), ID).exists());
+        assert_eq!(load(profile, ID).unwrap(), None);
+    }
+
+    fn assert_test_keyring() {
+        let output = std::process::Command::new("/usr/bin/dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                "string:org.radiance.TestKeyring",
+            ])
+            .output()
+            .expect("isolated fixture");
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("boolean true")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture"]
+    fn browser_sources_without_origin_cannot_fall_back_to_plaintext() {
+        assert_test_keyring();
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        prepare_protection(profile, ID, true).unwrap();
+        save(profile, ID, URL).unwrap();
+        assert_eq!(load(profile, ID).unwrap().as_deref(), Some(URL));
+        assert!(!filename(profile, ID).exists());
+        assert!(!original_filename(profile, ID).exists());
+        let path = profile.directory().join("browser-download-sources.sealed");
+        let ciphertext = fs::read(&path).unwrap();
+        assert!(
+            !ciphertext
+                .windows(URL.len())
+                .any(|bytes| bytes == URL.as_bytes())
+        );
+        let next = "https://example.test/file.zip?token=new";
+        save(profile, ID, next).unwrap();
+        let updated = fs::read(&path).unwrap();
+        assert_eq!(&ciphertext[8..24], &updated[8..24]);
+        assert_ne!(ciphertext, updated);
+        assert_eq!(load_original(profile, ID).unwrap().as_deref(), Some(URL));
+        assert_eq!(load(profile, ID).unwrap().as_deref(), Some(next));
+        // Simulate tampering and missing ciphertext, even in a lightweight build.
+        fs::write(&path, b"corrupt").unwrap();
+        assert!(load(profile, ID).is_err());
+        assert!(save(profile, ID, URL).is_err());
+        fs::remove_file(path).unwrap();
+        assert!(save(profile, ID, URL).is_err());
+        assert!(!filename(profile, ID).exists());
+    }
+
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture"]
+    fn failed_browser_conversion_keeps_ordinary_sources_authoritative() {
+        assert_test_keyring();
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        const OTHER: DownloadId = DownloadId(8);
+        const UPDATED: &str = "https://example.test/ordinary-updated.zip";
+        const LATEST: &str = "https://example.test/ordinary-latest.zip";
+        const BROWSER: &str = "https://example.test/browser.zip?token=sensitive";
+        prepare_protection(profile, OTHER, true).unwrap();
+        save(profile, OTHER, URL).unwrap();
+        save(profile, ID, URL).unwrap();
+        let path = profile.directory().join("browser-download-sources.sealed");
+        let authenticated = fs::read(&path).unwrap();
+        let mut missing = authenticated.clone();
+        missing[8..24].fill(0);
+        if missing == authenticated {
+            missing[8..24].fill(1);
+        }
+        fs::write(&path, &missing).unwrap();
+        assert!(prepare_protection(profile, ID, true).is_err());
+        assert!(!browser::marker_path(profile.directory(), ID).exists());
+        assert_eq!(load(profile, ID).unwrap().as_deref(), Some(URL));
+        save(profile, ID, UPDATED).unwrap();
+        assert_eq!(load_original(profile, ID).unwrap().as_deref(), Some(URL));
+        assert_eq!(fs::read(&path).unwrap(), missing);
+        fs::write(&path, &authenticated).unwrap();
+        prepare_protection(profile, ID, true).unwrap();
+
+        // A crash after sealed publication but before the marker leaves a
+        // stale authenticated snapshot. Retry must import the newer raw URL.
+        fs::remove_file(browser::marker_path(profile.directory(), ID)).unwrap();
+        save(profile, ID, LATEST).unwrap();
+        prepare_protection(profile, ID, true).unwrap();
+        assert_eq!(load(profile, ID).unwrap().as_deref(), Some(LATEST));
+        assert_eq!(load_original(profile, ID).unwrap().as_deref(), Some(URL));
+        save(profile, ID, BROWSER).unwrap();
+        assert_eq!(load(profile, ID).unwrap().as_deref(), Some(BROWSER));
+        assert_eq!(fs::read_to_string(filename(profile, ID)).unwrap(), LATEST);
+        assert_eq!(load(profile, OTHER).unwrap().as_deref(), Some(URL));
+    }
+
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture"]
+    fn protected_removal_preflight_rejects_missing_key_without_changes() {
+        assert_test_keyring();
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        prepare_protection(profile, ID, true).unwrap();
+        save(profile, ID, URL).unwrap();
+        let path = profile.directory().join("browser-download-sources.sealed");
+        let authenticated = fs::read(&path).unwrap();
+        check_removal(profile, ID).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), authenticated);
+        // The header's key ID selects a credential. Point to a nonexistent
+        // credential without altering the shared mock keyring or other tests.
+        let mut missing = authenticated.clone();
+        missing[8..24].fill(0);
+        if missing == authenticated {
+            missing[8..24].fill(1);
+        }
+        fs::write(&path, &missing).unwrap();
+        assert_eq!(
+            check_removal(profile, ID).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(&path).unwrap(), missing);
+        assert!(browser::marker_path(profile.directory(), ID).exists());
+        assert!(!filename(profile, ID).exists());
+        fs::write(&path, &authenticated).unwrap();
+        check_removal(profile, ID).unwrap();
+        assert_eq!(load(profile, ID).unwrap().as_deref(), Some(URL));
+        remove(profile, ID).unwrap();
+    }
+
+    #[test]
+    fn legacy_browser_origin_blocks_plaintext_fallback_without_modification() {
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        save(profile, ID, URL).unwrap();
+        let legacy = browser::legacy_path(profile.directory(), ID);
+        let origin = "synthetic-legacy-origin";
+        write_source(profile, &legacy, origin, false).unwrap();
+        assert!(load(profile, ID).is_err());
+        assert!(load_original(profile, ID).is_err());
+        assert!(save(profile, ID, URL).is_err());
+        assert!(prepare_protection(profile, ID, true).is_err());
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), origin);
+        assert_eq!(fs::read_to_string(filename(profile, ID)).unwrap(), URL);
+        assert!(
+            !profile
+                .directory()
+                .join("browser-download-sources.sealed")
+                .exists()
+        );
+        assert!(!browser::marker_path(profile.directory(), ID).exists());
     }
 
     #[test]
@@ -326,6 +641,7 @@ mod tests {
         assert!(load(profile, ID).is_err());
         assert!(save(profile, ID, URL).is_err());
         assert!(remove(profile, ID).is_err());
+        assert!(check_removal(profile, ID).is_err());
         assert_eq!(fs::read_to_string(target).unwrap(), URL);
         fs::remove_file(&path).unwrap();
 
@@ -333,11 +649,13 @@ mod tests {
         assert!(load(profile, ID).is_err());
         assert!(save(profile, ID, URL).is_err());
         assert!(remove(profile, ID).is_err());
+        assert!(check_removal(profile, ID).is_err());
         drop(socket);
         fs::remove_file(&path).unwrap();
 
         fs::write(&path, URL).unwrap();
         fs::set_permissions(path, Permissions::from_mode(0o644)).unwrap();
         assert!(load(profile, ID).is_err());
+        assert!(check_removal(profile, ID).is_err());
     }
 }

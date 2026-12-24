@@ -29,6 +29,7 @@ pub(super) fn destination_input<'a>(
     super::editable_text(
         Element::new(Marquee {
             child: flat_input("", value, colors)
+                .id(super::DESTINATION_FIELD)
                 .on_input(Message::DestinationChanged)
                 .on_submit_maybe(submit)
                 .into(),

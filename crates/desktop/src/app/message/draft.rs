@@ -23,7 +23,17 @@ impl App {
         let Some(draft) = &mut self.draft else {
             return Task::none();
         };
+        if draft.is_browser_offer() {
+            return Task::none();
+        }
         draft.clipboard_request = None;
+        if draft
+            .browser_context
+            .as_ref()
+            .is_some_and(|context| !context.matches(&value))
+        {
+            draft.browser_context = None;
+        }
         draft.url = value;
         draft.initial_issue = None;
         refresh_draft_folder(draft, &self.preferences, self.category);
@@ -76,6 +86,8 @@ impl App {
                 {
                     return Task::none();
                 }
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                self.discard_replacement_context();
                 if self.delete_prompt.take().is_some() || self.replacement.take().is_some() {
                     return Task::none();
                 }
@@ -84,16 +96,18 @@ impl App {
                 {
                     return picker.apply(PickerAction::CancelFolder);
                 }
+                if self.dismiss_browser_upload() {
+                    return Task::none();
+                }
                 if self.picker.take().is_some() {
                     return if let Some(draft) = &self.draft {
-                        iced::widget::operation::focus(if draft.batch.is_some() {
-                            crate::ui::dialogs::BATCH_LINK_FIELD
-                        } else {
-                            crate::ui::dialogs::URL_FIELD
-                        })
+                        iced::widget::operation::focus(draft.focus_field())
                     } else {
                         Task::none()
                     };
+                }
+                if let Some(task) = self.cancel_pending_source_form() {
+                    return task;
                 }
                 self.draft = None;
                 self.showing_properties = false;
@@ -200,7 +214,7 @@ impl App {
                 if let Some(draft) = &self.draft {
                     let purpose = if draft.requires_queue_folder() {
                         Purpose::Destination
-                    } else if draft.destination.is_empty() {
+                    } else if draft.destination.is_empty() || draft.is_browser_offer() {
                         Purpose::Save { start_after: false }
                     } else {
                         Purpose::Destination

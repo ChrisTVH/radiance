@@ -1,18 +1,43 @@
-Radiance
+Radiance — Linux download manager
 Copyright 2026 Christofer Wander Herasme
+Apache-2.0 (see LICENSE).
 
-Radiance is a download manager for Linux.
+Third-party browser components:
+- EasyList and EasyPrivacy — EasyList authors (https://easylist.to/).
+  https://easylist.to/easylist/easylist.txt
+  https://easylist.to/easylist/easyprivacy.txt
+- EasyList Spanish — Felippe Santos and contributors (https://github.com/easylist/easylistspanish).
+  https://easylist-downloads.adblockplus.org/easylistspanish.txt
+  All three lists are unmodified snapshots under CC BY-SA 3.0:
+  https://creativecommons.org/licenses/by-sa/3.0/
+- uBlock Origin first-party filter lists — uAssets contributors (GPL-3.0).
+  Retrieved at runtime, not bundled with Radiance: https://github.com/uBlockOrigin/uAssets
+- adblock-rust 0.13.7 — Brave; unmodified source under MPL 2.0.
+  License: https://www.mozilla.org/en-US/MPL/2.0/
+  Source: https://static.crates.io/crates/adblock/adblock-0.13.7.crate
+- gocryptfs — MIT (https://github.com/rfjakob/gocryptfs). Distributed as a separate executable with its own upstream license and dependency notices.
+- Smithay — MIT (https://github.com/Smithay/smithay).
 
+Smithay — MIT license
+---------------------
+MIT License
 
-Third-party browser filter lists (unmodified source snapshots):
-EasyList and EasyPrivacy — The EasyList authors (https://easylist.to/).
-EasyList Spanish — Felippe Santos and contributors (https://github.com/easylist/easylistspanish).
-Distributed under Creative Commons Attribution-ShareAlike 3.0 Unported
-(https://creativecommons.org/licenses/by-sa/3.0/).
-Source: https://easylist.to/easylist/easylist.txt
-        https://easylist.to/easylist/easyprivacy.txt
-        https://easylist-downloads.adblockplus.org/easylistspanish.txt
-The original list headers identify the versions and sources.
+Copyright (c) 2017 Victor Berger and Victoria Brekenfeld
 
-The adblock library is provided by Brave under MPL-2.0:
-https://github.com/brave/adblock-rust (unmodified dependency).
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

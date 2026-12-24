@@ -2,3 +2,5 @@
 !/assets/easylist.txt
 !/assets/easyprivacy.txt
 !/assets/easylistspanish.txt
+
+!/src/blocking/scriptlets/click_layers.js

@@ -56,6 +56,10 @@ impl App {
         if self.browser_deletion.busy() {
             return None;
         }
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if self.browser_access.busy() {
+            return None;
+        }
         let editor = self
             .settings
             .as_mut()

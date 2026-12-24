@@ -557,6 +557,7 @@ mod tests {
                 configured_destination: true,
                 launched: false,
                 name_probe: None,
+                browser: None,
             })
             .collect::<Vec<_>>();
         let running = std::collections::HashSet::new();
@@ -625,6 +626,7 @@ mod tests {
             configured_destination: true,
             launched: false,
             name_probe: None,
+            browser: None,
         };
         assert_eq!(queue_name(&item, Language::Spanish), "manual.pdf");
         item.name_probe = Some(None);

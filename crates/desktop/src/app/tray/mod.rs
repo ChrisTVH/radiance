@@ -1,0 +1,224 @@
+#[cfg(test)]
+mod tests;
+mod window_lifecycle;
+use super::{App, Duration, Engine, Message, Subscription, Task, mpsc};
+use crate::runtime::{
+    notifications::NotificationKind::{
+        self, ActionRequired, Completed, NetworkFailed, Restarted, Started,
+    },
+    tray::{Event, Tray},
+    tray_icons,
+};
+use iced::{Point, Size, window};
+use std::time::Instant;
+
+// The login task can run before the panel. Allow multiple watcher probes,
+// but never leave the user without a window on desktops with no tray.
+const STARTUP_TRAY_TIMEOUT: Duration = Duration::from_secs(5);
+
+const TURN_STEP: Duration = Duration::from_millis(100);
+
+const PRIORITY: [NotificationKind; NotificationKind::ALL.len()] =
+    [ActionRequired, NetworkFailed, Restarted, Completed, Started];
+
+#[derive(Default)]
+pub(super) struct State {
+    backend: Option<Tray>,
+    waiting_for_startup_tray: bool,
+    window: Option<window::Id>,
+    size: Option<Size>,
+    position: Option<Point>,
+    probes: u8,
+    pending: PendingNotices,
+    activity: Activity,
+}
+
+#[derive(Default)]
+struct Activity {
+    frame: Option<usize>,
+    started: Option<Instant>,
+}
+
+impl Activity {
+    fn advance(&mut self, active: bool, animate: bool, now: Instant) -> bool {
+        let previous = self.frame;
+        if !active {
+            self.started = None;
+            self.frame = None;
+        } else if !animate {
+            self.started = None;
+            self.frame = Some(0);
+        } else {
+            if self.frame.is_none() {
+                self.started = Some(now);
+            }
+            self.frame = Some(self.started.map_or(0, |start| {
+                let frame =
+                    now.saturating_duration_since(start).as_millis() / TURN_STEP.as_millis();
+                if frame >= tray_icons::TURN_FRAMES as u128 {
+                    self.started = None;
+                    0
+                } else {
+                    frame as usize
+                }
+            }));
+        }
+        self.frame != previous
+    }
+}
+
+impl App {
+    pub(crate) fn start_session(mut self, login_start: bool) -> (Self, Task<Message>) {
+        // Recover abandoned encrypted mounts without starting WebKit, prompting
+        // for the keyring, or blocking the desktop window. Active profile locks
+        // are respected; failed normal unmounts are never forced.
+        if self.engine == Engine::Real
+            && let Some(profile) = &self.profile
+        {
+            let root = profile.directory().to_owned();
+            let _ = std::thread::Builder::new()
+                .name("radiance-vault-recovery".into())
+                .spawn(move || {
+                    if radiance_platform::browser_storage::recover_stale_vaults(&root).is_err() {
+                        eprintln!("Radiance: an encrypted browser vault could not be closed; it will not be reused until normal cleanup succeeds.");
+                    }
+                });
+        }
+        let window = self.initial_window(login_start);
+        let tray = if self.engine == Engine::Real {
+            let (sender, receiver) = mpsc::unbounded();
+            let backend = Tray::start(move |event| {
+                let _ = sender.unbounded_send(event);
+            });
+            self.tray.backend = Some(backend);
+            self.refresh_tray_icon();
+            Task::run(receiver, Message::TrayEvent)
+        } else {
+            Task::none()
+        };
+        (self, Task::batch([window, tray]))
+    }
+
+    pub(super) fn tray_subscription(&self) -> Subscription<Message> {
+        let windows = window::events().filter_map(|(id, event)| {
+            matches!(
+                event,
+                window::Event::CloseRequested
+                    | window::Event::Closed
+                    | window::Event::Moved(_)
+                    | window::Event::Resized(_)
+                    | window::Event::Focused
+                    | window::Event::Unfocused
+            )
+            .then_some(Message::TrayWindow(id, event))
+        });
+        let probes = if self.tray.probes > 0 {
+            iced::time::every(Duration::from_millis(100)).map(|_| Message::TrayProbe)
+        } else {
+            Subscription::none()
+        };
+        let quit = iced::event::listen_with(|event, _, _| match event {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. })
+                if key.as_ref() == iced::keyboard::Key::Character("q")
+                    && modifiers == iced::keyboard::Modifiers::CTRL =>
+            {
+                Some(Message::Quit)
+            }
+            _ => None,
+        });
+        let startup = if self.tray.waiting_for_startup_tray {
+            iced::time::every(STARTUP_TRAY_TIMEOUT).map(|_| Message::TrayStartupTimeout)
+        } else {
+            Subscription::none()
+        };
+        let activity = if self.tray.activity.started.is_some() {
+            iced::time::every(TURN_STEP).map(|_| Message::TrayFrame)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([windows, probes, startup, quit, activity])
+    }
+
+    pub(super) fn tray_alert(&mut self, kind: NotificationKind) {
+        if self.tray.pending.add(kind) {
+            self.refresh_tray_icon();
+        }
+    }
+
+    pub(super) fn clear_tray_alerts(&mut self) {
+        if self.tray.pending.clear() {
+            self.refresh_tray_icon();
+        }
+    }
+
+    pub(super) fn update_tray_activity(&mut self) {
+        if self.tray.backend.is_none() {
+            return;
+        }
+        // The worker registry excludes queued jobs and retry delays. A stop
+        // request ceases to count even before the worker acknowledges it.
+        let active = !self.shutdown_requested
+            && self
+                .worker
+                .values()
+                .any(|stop| !stop.load(std::sync::atomic::Ordering::Relaxed));
+        let animate = self.tray_registered();
+        if self.tray.activity.advance(active, animate, Instant::now()) {
+            self.refresh_tray_icon();
+        }
+    }
+
+    pub(super) fn refresh_tray_icon(&self) {
+        if let Some(backend) = &self.tray.backend {
+            let enabled = NotificationKind::ALL.map(|kind| self.notification_enabled(kind));
+            let pending = self.tray.pending.urgent(enabled);
+            let title = pending.map_or("Radiance", |kind| {
+                super::notifications::message(kind, self.language).0
+            });
+            backend.set_icon(
+                tray_icons::icons(pending, self.tray.activity.frame),
+                title,
+                self.language == radiance_desktop::i18n::Language::Spanish,
+                self.tray.pending.count(enabled),
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingNotices([u16; NotificationKind::ALL.len()]);
+
+impl PendingNotices {
+    fn add(&mut self, kind: NotificationKind) -> bool {
+        let count = &mut self.0[kind.index()];
+        if let Some(next) = count.checked_add(1) {
+            *count = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) -> bool {
+        if self.0 == [0; NotificationKind::ALL.len()] {
+            return false;
+        }
+        self.0 = [0; NotificationKind::ALL.len()];
+        true
+    }
+
+    fn count(&self, enabled: [bool; NotificationKind::ALL.len()]) -> u16 {
+        self.0
+            .into_iter()
+            .zip(enabled)
+            .filter_map(|(count, on)| on.then_some(count))
+            .fold(0, u16::saturating_add)
+    }
+
+    fn urgent(&self, enabled: [bool; NotificationKind::ALL.len()]) -> Option<NotificationKind> {
+        PRIORITY.into_iter().find(|kind| {
+            let index = kind.index();
+            enabled[index] && self.0[index] != 0
+        })
+    }
+}

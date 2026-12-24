@@ -1,0 +1,458 @@
+//! A native WebKit panel embedded alongside the Iced download manager.
+mod address_bar;
+mod chrome;
+mod context_style;
+mod downloads;
+mod emoji_style;
+mod home;
+mod home_footer_layout;
+mod home_layout;
+mod icons;
+mod page_dialogs;
+mod profile_menu;
+mod rules;
+mod scrollbar_style;
+mod tabs;
+
+use chrome::{Chrome, tr};
+use radiance_browser::{
+    ProfileCatalog,
+    gtk::{self, prelude::*},
+};
+use radiance_desktop::{i18n::Language, theme::Colors};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tabs::Tab;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PanelConfig {
+    pub language: Language,
+    pub units: radiance_desktop::i18n::ByteUnits,
+    /// Additional UI scale in thousandths. Never used as a website zoom.
+    pub text_scale_millis: u16,
+    pub colors: Colors,
+    pub profile_root: Option<PathBuf>,
+    pub profiles: ProfileCatalog,
+    pub enabled: bool,
+    pub memory_saver: Option<std::time::Duration>,
+    pub expanded: bool,
+    pub blocked: bool,
+    pub visible: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum PanelEvent {
+    Hide,
+    LastTabClosed,
+    DownloadOffer(radiance_desktop::browser_bridge::DownloadOffer),
+    ChooseUpload { id: u64, multiple: bool },
+    CancelUpload(u64),
+    ExpandToggle,
+    ManageProfiles,
+}
+
+pub(crate) struct BrowserPanel(Rc<Inner>);
+struct Inner {
+    ui: Chrome,
+    config: RefCell<Option<PanelConfig>>,
+    tabs: RefCell<Vec<Rc<Tab>>>,
+    hover_session: tabs::hover_card::HoverSession,
+    active: Cell<Option<u64>>,
+    pins_loaded_root: RefCell<Option<PathBuf>>,
+    next: Cell<u64>,
+    closing_last: Cell<bool>,
+    retiring: Cell<bool>,
+    search_width: Cell<i32>,
+    gate: iced::futures::lock::Mutex<()>,
+    ready: RefCell<Option<rules::Ready>>,
+    filter_cancel: RefCell<Arc<AtomicBool>>,
+    generation: Cell<u64>,
+    work: RefCell<Vec<gtk::glib::JoinHandle<()>>>,
+    refresh_timer: RefCell<Option<gtk::glib::SourceId>>,
+    memory_timer: RefCell<Option<gtk::glib::SourceId>>,
+    capture: RefCell<Option<(u64, radiance_browser::Download)>>,
+    next_capture: Cell<u64>,
+    owner_gone: Cell<bool>,
+    page_dialog: Cell<bool>,
+    upload: RefCell<Option<page_dialogs::PendingUpload>>,
+    next_upload: Cell<u64>,
+    on_event: Box<dyn Fn(PanelEvent)>,
+}
+impl BrowserPanel {
+    pub(crate) fn open_replacement(&self, origin: radiance_desktop::browser_bridge::BrowserOrigin) {
+        self.0.open_replacement(origin);
+    }
+
+    pub(crate) fn new(on_event: impl Fn(PanelEvent) + 'static) -> Self {
+        let panel = Rc::new(Inner {
+            ui: Chrome::new(),
+            config: Default::default(),
+            tabs: Default::default(),
+            hover_session: Default::default(),
+            active: Cell::new(None),
+            pins_loaded_root: Default::default(),
+            next: Cell::new(1),
+            closing_last: Cell::new(false),
+            retiring: Cell::new(false),
+            search_width: Cell::new(home_layout::DEFAULT_WIDTH),
+            gate: iced::futures::lock::Mutex::new(()),
+            ready: Default::default(),
+            filter_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
+            generation: Cell::new(0),
+            work: Default::default(),
+            refresh_timer: Default::default(),
+            memory_timer: Default::default(),
+            capture: Default::default(),
+            next_capture: Cell::new(1),
+            owner_gone: Cell::new(false),
+            page_dialog: Cell::new(false),
+            upload: Default::default(),
+            next_upload: Cell::new(1),
+            on_event: Box::new(on_event),
+        });
+        let bind = |button: &gtk::Button, f: fn(&Rc<Inner>)| {
+            let weak = Rc::downgrade(&panel);
+            button.connect_clicked(move |_| {
+                if let Some(p) = weak.upgrade()
+                    && p.enabled()
+                {
+                    f(&p);
+                }
+            });
+        };
+        bind(&panel.ui.add, |p| {
+            if let Some(c) = p.current() {
+                p.add_tab(c.profiles.default_id());
+            }
+        });
+        panel.bind_profile_menu();
+        bind(&panel.ui.hide, |p| (p.on_event)(PanelEvent::Hide));
+        bind(&panel.ui.resize, |p| (p.on_event)(PanelEvent::ExpandToggle));
+        bind(&panel.ui.back, |p| p.web_action(tabs::WebAction::Back));
+        bind(&panel.ui.forward, |p| {
+            p.web_action(tabs::WebAction::Forward)
+        });
+        bind(&panel.ui.reload, |p| p.web_action(tabs::WebAction::Reload));
+        let weak = Rc::downgrade(&panel);
+        panel.ui.address.entry.connect_activate(move |entry| {
+            if let Some(p) = weak.upgrade()
+                && let Some(id) = p.active.get()
+            {
+                p.navigate(id, entry.text().as_str());
+            }
+        });
+        Self(panel)
+    }
+    pub(crate) fn retire(&self) {
+        self.0.retiring.set(true);
+        self.0.closing_last.set(true);
+        self.0.close_all();
+    }
+    pub(crate) fn finish_upload(
+        &self,
+        id: u64,
+        files: radiance_desktop::browser_bridge::UploadFiles,
+    ) {
+        self.0.finish_upload(id, files);
+    }
+    pub(crate) fn owner_gone(&self) {
+        self.0.cancel_upload(None);
+        self.0.owner_gone.set(true);
+        let offered = self.0.capture.take();
+        if let Some((_, download)) = offered {
+            download.cancel();
+        }
+    }
+    pub(crate) fn is_drained(&self) -> bool {
+        self.0.capture.borrow().is_none() && !radiance_browser::Browser::has_active_downloads()
+    }
+    pub(crate) fn widget(&self) -> &gtk::Box {
+        &self.0.ui.root
+    }
+    pub(crate) fn connect_geometry(&self, on_resize: impl Fn() + 'static) {
+        // The full-width hatch also observes browser-only resizes, when the
+        // Iced pane is hidden and its allocation cannot notify the host.
+        self.0.ui.hatch.connect_resize(move |_, _, _| on_resize());
+    }
+    pub(crate) fn set_regular_layout(&self, regular: bool) {
+        let ui = &self.0.ui;
+        if ui.root.has_css_class("browser-regular") != regular {
+            if regular {
+                ui.root.add_css_class("browser-regular");
+            } else {
+                ui.root.remove_css_class("browser-regular");
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn refresh_filters_for_test(&self) {
+        self.0.refresh_filters_for_test();
+    }
+    #[cfg(test)]
+    pub(crate) fn installed_content_for_test(&self) -> Option<radiance_browser::FilterContentKey> {
+        self.0.installed_content_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_search_width(&self) -> i32 {
+        self.0.search_width.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sweep_memory_for_test(&self, elapsed: std::time::Duration) -> usize {
+        self.0.sweep_memory(std::time::Instant::now() + elapsed)
+    }
+
+    pub(crate) fn set_history_search_geometry(&self, width: i32, compact: bool) {
+        let panel = &self.0;
+        if width > 0 && panel.search_width.replace(width) != width {
+            for tab in panel.tabs.borrow().iter() {
+                tab.home_layout.set_preferred_width(width);
+            }
+        }
+        for (class, enabled) in [
+            ("history-search-compact", compact),
+            ("history-search-regular", !compact),
+        ] {
+            if panel.ui.root.has_css_class(class) != enabled {
+                if enabled {
+                    panel.ui.root.add_css_class(class);
+                } else {
+                    panel.ui.root.remove_css_class(class);
+                }
+            }
+        }
+    }
+    pub(crate) fn sync(&self, config: PanelConfig) {
+        let panel = &self.0;
+        {
+            let previous = panel.config.borrow();
+            if previous.as_ref() == Some(&config) {
+                return;
+            }
+        }
+        let previous = panel.config.replace(Some(config.clone()));
+        let previous_generation = panel.generation.get();
+        if previous.as_ref().is_some_and(|old| {
+            old.language != config.language
+                || old.profile_root != config.profile_root
+                || (old.enabled && !config.enabled)
+                || (old.visible && !config.visible)
+        }) {
+            panel.cancel_filter_work();
+        }
+        if !config.enabled || !config.visible || config.blocked {
+            panel.ui.hide_status();
+        }
+        if !config.enabled || !config.visible {
+            panel.cancel_upload(None);
+            panel.closing_last.set(false);
+        }
+        if config.expanded || !config.visible {
+            panel.ui.root.remove_css_class("history-search-compact");
+            panel.ui.root.remove_css_class("history-search-regular");
+        }
+        panel.ui.root.set_visible(config.enabled && config.visible);
+        // The host and parent block input separately. Do not change GTK sensitivity
+        // or unmap the layout while a floating dialog covers an allocated pane.
+        panel.ui.root.set_sensitive(config.enabled);
+        panel.retiring.set(!config.enabled);
+        if !config.enabled {
+            panel.close_all();
+        }
+        let scale_changed = previous
+            .as_ref()
+            .is_none_or(|c| c.text_scale_millis != config.text_scale_millis);
+        if scale_changed {
+            let old = previous
+                .as_ref()
+                .map_or(1000, |c| c.text_scale_millis)
+                .max(1);
+            let preferred = (f64::from(panel.search_width.get())
+                * f64::from(config.text_scale_millis)
+                / f64::from(old))
+            .round() as i32;
+            panel.search_width.set(preferred);
+            for tab in panel.tabs.borrow().iter() {
+                tab.home_layout.set_preferred_width(preferred);
+                tab.scale_home(config.text_scale_millis);
+            }
+            panel.ui.scale(config.text_scale_millis);
+        }
+        if scale_changed || previous.as_ref().is_none_or(|c| c.colors != config.colors) {
+            panel.ui.colors(config.colors, config.text_scale_millis);
+            for tab in panel.tabs.borrow().iter() {
+                tab.set_search_color(config.colors.muted);
+            }
+        }
+        if previous
+            .as_ref()
+            .is_none_or(|c| c.expanded != config.expanded || c.language != config.language)
+        {
+            panel.ui.labels(config.language, config.expanded);
+            for tab in panel.tabs.borrow().iter() {
+                tab.labels(config.language, panel.ready.borrow().is_some());
+            }
+        }
+        if scale_changed
+            || config.blocked
+            || !config.enabled
+            || !config.visible
+            || previous
+                .as_ref()
+                .is_none_or(|c| c.profiles != config.profiles || c.language != config.language)
+        {
+            panel.ui.profile_menu.popdown();
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|c| c.profile_root != config.profile_root)
+        {
+            panel.pins_loaded_root.take();
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|c| c.profiles != config.profiles || c.profile_root != config.profile_root)
+        {
+            panel.reconcile_profiles(&config);
+        }
+        panel.sync_memory_timer();
+        if panel.enabled() {
+            panel.restore_pins();
+        }
+        if panel.enabled() && panel.active.get().is_none() {
+            panel.add_tab(config.profiles.default_id());
+        }
+        // Prepare the first filter group as soon as the browser becomes
+        // available, without creating a WebView for the blank home tab.
+        // Appearance, geometry and unrelated profile changes must not queue
+        // duplicate preparations while the initial worker is still running.
+        if previous.as_ref().is_none_or(|old| {
+            !old.enabled
+                || !old.visible
+                || old.blocked
+                || old.language != config.language
+                || old.profile_root != config.profile_root
+        }) || previous_generation != panel.generation.get()
+        {
+            panel.preload_protection();
+        }
+    }
+}
+impl Drop for BrowserPanel {
+    fn drop(&mut self) {
+        self.0.close_all();
+    }
+}
+
+impl Inner {
+    fn preload_protection(self: &Rc<Self>) {
+        let Some(key) = self.filter_key() else {
+            return;
+        };
+        if self
+            .ready
+            .borrow()
+            .as_ref()
+            .is_some_and(|ready| ready.key == key)
+        {
+            return;
+        }
+        let generation = self.generation.get();
+        let cancel = self.filter_cancel.borrow().clone();
+        let weak = Rc::downgrade(self);
+        self.spawn_work(async move {
+            let Some(panel) = weak.upgrade() else {
+                return;
+            };
+            // A navigation initiated before preloading finishes uses the same
+            // gate and reuses the prepared filter instead of recompiling it.
+            let _guard = panel.gate.lock().await;
+            let current = || {
+                panel.work_is_current(generation, &key) && !cancel.load(Ordering::Relaxed)
+            };
+            if !current()
+                || panel
+                    .ready
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ready| ready.key == key)
+            {
+                return;
+            }
+            if panel.protection(&key, generation).await.is_err() && current() {
+                if panel.ready.borrow().is_some() {
+                    panel.notice(
+                        "Could not update protection; previous filters remain active.",
+                        "No se pudo actualizar la protección; los filtros anteriores siguen activos.",
+                    );
+                } else {
+                    panel.notice(
+                        "Could not prepare browser protection. Try navigating to retry.",
+                        "No se pudo preparar la protección del navegador. Navega para reintentar.",
+                    );
+                }
+            }
+        });
+    }
+
+    fn spawn_work(&self, future: impl std::future::Future<Output = ()> + 'static) {
+        let mut work = self.work.borrow_mut();
+        work.retain(|task| !task.source().is_destroyed());
+        work.push(gtk::glib::spawn_future_local(future));
+    }
+
+    fn cancel_filter_work(&self) {
+        self.filter_cancel
+            .replace(Arc::new(AtomicBool::new(false)))
+            .store(true, Ordering::Relaxed);
+    }
+
+    fn release_resources(&self) {
+        self.cancel_filter_work();
+        self.generation.set(self.generation.get().wrapping_add(1));
+        if let Some(timer) = self.refresh_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        for task in self.work.borrow_mut().drain(..) {
+            task.abort();
+        }
+        if let Some(timer) = self.memory_timer.borrow_mut().take() {
+            timer.remove();
+        }
+        self.ready.replace(None);
+        self.ui.set_web_view_visible(false);
+        self.ui.hide_status();
+        self.ui.address.set_uri(None, "");
+    }
+
+    fn current(&self) -> Option<PanelConfig> {
+        self.config.borrow().clone()
+    }
+    fn enabled(&self) -> bool {
+        !self.closing_last.get()
+            && self
+                .config
+                .borrow()
+                .as_ref()
+                .is_some_and(|c| c.enabled && c.visible && !c.blocked)
+    }
+    fn pending_notice(&self, en: &'static str, es: &'static str) {
+        if let Some(c) = self.config.borrow().as_ref() {
+            self.ui.show_status(tr(c.language, en, es), false);
+        }
+    }
+
+    fn notice(&self, en: &'static str, es: &'static str) {
+        if let Some(c) = self.config.borrow().as_ref() {
+            self.ui.show_status(tr(c.language, en, es), true);
+        }
+    }
+}

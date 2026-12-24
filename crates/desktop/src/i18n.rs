@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "browser", derive(serde::Serialize, serde::Deserialize))]
 pub enum Language {
     English,
     Spanish,
@@ -9,6 +10,7 @@ pub enum Language {
 
 /// Presentation only; all transfer state remains measured in bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "browser", derive(serde::Serialize, serde::Deserialize))]
 pub enum ByteUnits {
     #[default]
     Iec,
@@ -181,6 +183,7 @@ include!(concat!(env!("OUT_DIR"), "/catalogs.rs"));
 pub struct Catalog {
     pub queue: &'static str,
     pub add_url: &'static str,
+    pub integrated_browser: &'static str,
     pub close: &'static str,
     pub download: &'static str,
     pub url: &'static str,
@@ -233,6 +236,16 @@ pub struct Catalog {
     pub tray_fallback: &'static str,
     pub settings_general: &'static str,
     pub settings_browser: &'static str,
+    pub browser_enabled: &'static str,
+    pub browser_disabled_hint: &'static str,
+    pub browser_host_hint: &'static str,
+    pub browser_loading: &'static str,
+    pub browser_host_failed: &'static str,
+    pub browser_memory_saver: &'static str,
+    pub browser_memory_saver_hint: &'static str,
+    pub browser_memory_moderate: &'static str,
+    pub browser_memory_balanced: &'static str,
+    pub browser_memory_maximum: &'static str,
     pub browser_profiles: &'static str,
     pub browser_profiles_hint: &'static str,
     pub browser_default_profile: &'static str,
@@ -248,7 +261,7 @@ pub struct Catalog {
     pub browser_ephemeral_hint: &'static str,
     pub browser_persistent_hint: &'static str,
     pub browser_profile_color: &'static str,
-    pub browser_profile_colors: [&'static str; 6],
+    pub browser_profile_colors: [&'static str; radiance_browser::ProfileColor::ALL.len()],
     pub browser_save_profile: &'static str,
     pub browser_invalid_profile: &'static str,
     pub browser_profile_changed: &'static str,
@@ -256,6 +269,12 @@ pub struct Catalog {
     pub browser_profile_deleting: &'static str,
     pub browser_profile_error: &'static str,
     pub browser_profiles_unavailable: &'static str,
+    pub browser_security_working: &'static str,
+    pub browser_security_failed: &'static str,
+    pub browser_security_locked: &'static str,
+    pub browser_security_retry: &'static str,
+    pub browser_security_temporary: &'static str,
+    pub browser_security_temporary_hint: &'static str,
     pub text_size: &'static str,
     pub text_size_hint: &'static str,
     pub text_size_default: &'static str,

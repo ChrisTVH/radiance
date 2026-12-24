@@ -89,28 +89,42 @@ pub fn replacement<'a>(
     prompt: &'a ReplacementPrompt,
     language: Language,
     colors: Colors,
+    browser_enabled: bool,
 ) -> Element<'a, Message> {
-    responsive(move |size| replacement_view(prompt, language, colors, size.height < 430.0)).into()
+    responsive(move |size| {
+        replacement_view(
+            prompt,
+            language,
+            colors,
+            browser_enabled,
+            size.height < 430.0,
+        )
+    })
+    .into()
 }
 
 fn replacement_view<'a>(
     prompt: &'a ReplacementPrompt,
     language: Language,
     colors: Colors,
+    browser_enabled: bool,
     short_window: bool,
 ) -> Element<'a, Message> {
     let tr = |en, es| translated(language, en, es);
     let submit = (!prompt.url.trim().is_empty()).then_some(Message::SubmitReplacement);
     let restart = prompt.restart_reason;
+    let captured = prompt.browser_suggested.is_some() && restart.is_none();
     let mut form = column![
         text(if restart.is_some() {
             tr("Restart from zero?", "¿Reiniciar desde cero?")
+        } else if captured {
+            tr("New link captured", "Nuevo enlace capturado")
         } else {
             tr("Update download link", "Actualizar enlace de descarga")
         })
             .font(HEADING)
-            .size(28)
-            .line_height(Pixels(34.0)),
+            .size(if short_window { 22 } else { 28 })
+            .line_height(Pixels(if short_window { 28.0 } else { 34.0 })),
         hatched_rule(colors),
         ellipsized_label(display_text(&prompt.name), 16.0, 20.0, None),
         text(match restart {
@@ -121,6 +135,10 @@ fn replacement_view<'a>(
             Some(RestartReason::UnverifiedPartial) => tr(
                 "Radiance could not verify that the saved bytes match the file at this link.",
                 "Radiance no pudo verificar que el avance guardado corresponda al archivo de este enlace.",
+            ),
+            None if captured => tr(
+                "The filename matches. Radiance will verify the saved data before resuming.",
+                "El nombre coincide. Radiance verificará el avance guardado antes de reanudar.",
             ),
             None => tr(
                 "Paste a new HTTP or HTTPS link. Radiance will check whether it can reuse the saved data.",
@@ -140,7 +158,13 @@ fn replacement_view<'a>(
         ),
     ]
     .spacing(10);
-    if prompt.connection_problem {
+    if captured
+        && let Some(suggested) = &prompt.browser_suggested
+        && suggested != &prompt.name
+    {
+        form = form.push(ellipsized_label(display_text(suggested), 14.0, 18.0, None));
+    }
+    if prompt.connection_problem && !captured {
         form = form.push(
             text(tr(
                 "The transfer could not complete. If the connection is back, close this dialog and choose Resume to retry the current link.",
@@ -169,6 +193,20 @@ fn replacement_view<'a>(
             .color(color(colors.muted)),
         );
     }
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    if browser_enabled && restart.is_none() && prompt.browser_suggested.is_none() {
+        form = form.push(
+            fitted_dialog_button(
+                tr(
+                    "Find new link in browser",
+                    "Buscar nuevo enlace en el navegador",
+                ),
+                colors,
+            )
+            .on_press(Message::BrowseReplacement),
+        );
+    }
+    let _ = browser_enabled;
     let actions = dialog_actions([
         fitted_dialog_button(
             if restart.is_some() {

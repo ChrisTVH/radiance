@@ -10,16 +10,23 @@ use crate::{
     ui::{
         components::hatched_rule,
         dialogs::{dialog_button, flat_input, picker_icons},
-        style::control_border,
+        style::{control_border, panel_pick_list, panel_pick_menu},
     },
 };
 use iced::{
     Alignment, Element, Length,
-    widget::{column, container, pick_list, row, text},
+    widget::{Space, column, container, pick_list, row, text},
 };
 use radiance_browser::{ProfileCatalog, ProfileColor, ProfileDraft, ProfileMode};
 use radiance_desktop::{i18n::Catalog, theme::Colors};
 use std::fmt;
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+mod security;
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub use security::Action as BrowserSecurityAction;
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub(crate) use security::State as BrowserSecurityState;
 
 #[derive(Clone, Debug)]
 pub enum ProfileAction {
@@ -36,7 +43,9 @@ pub enum ProfileAction {
     CancelDelete,
 }
 
+pub(crate) const PROFILE_SECTION: &str = "radiance.browser-profile.section";
 pub(crate) const PROFILE_EDITOR: &str = "radiance.browser-profile.editor";
+pub(crate) const PROFILE_DEFAULT_SELECTOR: &str = "radiance.browser-profile.default";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProfileFeedback {
@@ -52,6 +61,8 @@ pub(crate) struct BrowserEditor {
     pub(crate) pending_delete: Option<u64>,
     pub(crate) feedback: Option<ProfileFeedback>,
     pub(crate) busy: bool,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) security: BrowserSecurityState,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -67,6 +78,91 @@ impl fmt::Display for DefaultChoice {
 }
 
 pub(super) fn browser<'a>(
+    editor: &'a Editor,
+    catalog: &'static Catalog,
+    colors: Colors,
+) -> Element<'a, Message> {
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    {
+        let enabled = editor.values.browser_enabled;
+        let toggle = super::super::checkbox(
+            catalog.browser_enabled,
+            enabled,
+            Message::SettingsBrowserEnabled(!enabled),
+            colors,
+        );
+        let mut options = column![
+            toggle,
+            text(catalog.browser_host_hint)
+                .size(13)
+                .line_height(iced::Pixels(19.0))
+                .color(color(colors.muted)),
+            hatched_rule(colors)
+        ]
+        .spacing(8);
+        if enabled {
+            options = options
+                .push(memory_saver(editor, catalog, colors))
+                .push(hatched_rule(colors))
+                .push(container(browser_profiles(editor, catalog, colors)).id(PROFILE_SECTION));
+        } else {
+            options = options.push(
+                text(catalog.browser_disabled_hint)
+                    .size(13)
+                    .line_height(iced::Pixels(19.0))
+                    .color(color(colors.muted)),
+            );
+        }
+        options.into()
+    }
+    #[cfg(not(all(feature = "browser", target_os = "linux")))]
+    container(browser_profiles(editor, catalog, colors))
+        .id(PROFILE_SECTION)
+        .into()
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+fn memory_saver(
+    editor: &Editor,
+    catalog: &'static Catalog,
+    colors: Colors,
+) -> Element<'static, Message> {
+    use crate::profile::preferences::BrowserMemoryMode;
+
+    let enabled = editor.values.browser_memory_saver;
+    let mut controls = column![
+        super::super::checkbox(
+            catalog.browser_memory_saver,
+            enabled,
+            Message::SettingsBrowserMemorySaver(!enabled),
+            colors,
+        ),
+        text(catalog.browser_memory_saver_hint)
+            .size(13)
+            .line_height(iced::Pixels(19.0))
+            .color(color(colors.muted)),
+    ]
+    .spacing(8);
+    if enabled {
+        let mut modes = row![].spacing(5);
+        for (mode, name) in [
+            (BrowserMemoryMode::Moderate, catalog.browser_memory_moderate),
+            (BrowserMemoryMode::Balanced, catalog.browser_memory_balanced),
+            (BrowserMemoryMode::Maximum, catalog.browser_memory_maximum),
+        ] {
+            modes = modes.push(item(
+                name,
+                mode == editor.values.browser_memory_mode,
+                Message::SettingsBrowserMemoryMode(mode),
+                colors,
+            ));
+        }
+        controls = controls.push(modes.wrap());
+    }
+    controls.into()
+}
+
+fn browser_profiles<'a>(
     editor: &'a Editor,
     catalog: &'static Catalog,
     colors: Colors,
@@ -99,6 +195,16 @@ pub(super) fn browser<'a>(
         })
     };
     let Some(profiles) = state.catalog.as_ref() else {
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        return column![
+            heading(catalog.browser_profiles),
+            message(catalog.browser_profiles_unavailable),
+            hatched_rule(colors),
+            security::view(&state.security, catalog, colors)
+        ]
+        .spacing(8)
+        .into();
+        #[cfg(not(all(feature = "browser", target_os = "linux")))]
         return column![
             heading(catalog.browser_profiles),
             message(catalog.browser_profiles_unavailable)
@@ -127,14 +233,16 @@ pub(super) fn browser<'a>(
     .text_line_height(iced::Pixels(18.0))
     .padding([7, 8])
     .handle(picker_icons::handle())
-    .style(move |_, status| profile_select_style(colors, status))
-    .menu_style(move |_| profile_menu_style(colors));
+    .style(move |_, status| panel_pick_list(colors, status))
+    .menu_style(move |_| panel_pick_menu(colors));
     let mut content = column![
         heading(catalog.browser_profiles),
         message(catalog.browser_profiles_hint),
         hatched_rule(colors),
         label(catalog.browser_default_profile),
-        default_selection,
+        container(default_selection)
+            .width(Length::Fill)
+            .id(PROFILE_DEFAULT_SELECTOR),
         hatched_rule(colors),
     ]
     .spacing(8)
@@ -146,7 +254,7 @@ pub(super) fn browser<'a>(
     for profile in profiles.profiles() {
         let id = profile.id();
         let title = row![
-            text("●").size(17).color(color(profile.color().rgb())),
+            profile_swatch(profile.color(), 8),
             text(profile.name())
                 .size(18)
                 .width(Length::Fill)
@@ -207,7 +315,7 @@ pub(super) fn browser<'a>(
         }
         content = content.push(container(profile_row).padding(7).width(Length::Fill).style(
             move |_| iced::widget::container::Style {
-                border: crate::ui::style::control_border(color(colors.rule), 1.0),
+                border: control_border(color(colors.rule), 1.0),
                 snap: true,
                 ..iced::widget::container::Style::default()
             },
@@ -241,17 +349,10 @@ pub(super) fn browser<'a>(
             .zip(catalog.browser_profile_colors)
             .map(|(value, name)| {
                 let selected = draft.color == value;
-                let button = iced::widget::button(
-                    row![
-                        text("●").color(color(value.rgb())).size(14),
-                        text(name).size(13)
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 7])
-                .style(move |_, state| profile_color_style(colors, state, selected))
-                .on_press(action(ProfileAction::Color(value)));
+                let button = iced::widget::button(profile_color_label(value, name))
+                    .padding([5, 7])
+                    .style(move |_, state| profile_color_style(colors, state, selected))
+                    .on_press(action(ProfileAction::Color(value)));
                 button.into()
             }))
         .spacing(4)
@@ -261,39 +362,43 @@ pub(super) fn browser<'a>(
                 .valid_draft(*id, draft)
                 .then_some(action(ProfileAction::Save)),
         );
-        let mut form = column![
-            hatched_rule(colors),
-            text(catalog.browser_profile_name)
-                .size(14)
-                .line_height(iced::Pixels(20.0))
-        ]
-        .spacing(8)
-        .width(Length::Fill)
-        .push(name)
-        .push(
-            text(catalog.browser_profile_mode)
-                .size(14)
-                .line_height(iced::Pixels(20.0)),
-        )
-        .push(modes)
-        .push(message(match draft.mode {
-            ProfileMode::Ephemeral => catalog.browser_ephemeral_hint,
-            ProfileMode::Persistent => catalog.browser_persistent_hint,
-        }))
-        .push(
-            text(catalog.browser_profile_color)
-                .size(14)
-                .line_height(iced::Pixels(20.0)),
-        )
-        .push(color_options)
-        .push(
-            row![
-                dialog_button(catalog.close, colors).on_press(action(ProfileAction::Cancel)),
-                save
-            ]
-            .spacing(5)
-            .wrap(),
-        );
+        // The default selector already ends with a rule. Only add a second
+        // separator when profile rows actually intervene before the editor.
+        let mut form = column![].spacing(8).width(Length::Fill);
+        if !profiles.profiles().is_empty() {
+            form = form.push(hatched_rule(colors));
+        }
+        let mut form = form
+            .push(
+                text(catalog.browser_profile_name)
+                    .size(14)
+                    .line_height(iced::Pixels(20.0)),
+            )
+            .push(name)
+            .push(
+                text(catalog.browser_profile_mode)
+                    .size(14)
+                    .line_height(iced::Pixels(20.0)),
+            )
+            .push(modes)
+            .push(message(match draft.mode {
+                ProfileMode::Ephemeral => catalog.browser_ephemeral_hint,
+                ProfileMode::Persistent => catalog.browser_persistent_hint,
+            }))
+            .push(
+                text(catalog.browser_profile_color)
+                    .size(14)
+                    .line_height(iced::Pixels(20.0)),
+            )
+            .push(color_options)
+            .push(
+                row![
+                    dialog_button(catalog.close, colors).on_press(action(ProfileAction::Cancel)),
+                    save
+                ]
+                .spacing(5)
+                .wrap(),
+            );
         form = form.extend(feedback().map(Into::into));
         if !draft.name.trim().is_empty() && !profiles.valid_draft(*id, draft) {
             form = form.push(
@@ -310,6 +415,32 @@ pub(super) fn browser<'a>(
         content = content.push(add);
     }
     content.into()
+}
+
+// A geometric circle has no font baseline or bearing to shift it vertically.
+fn profile_swatch(value: ProfileColor, diameter: u16) -> Element<'static, Message> {
+    container(Space::new())
+        .width(u32::from(diameter))
+        .height(u32::from(diameter))
+        .style(move |_| container::Style {
+            background: Some(color(value.rgb()).into()),
+            border: iced::Border {
+                radius: (f32::from(diameter) / 2.0).into(),
+                ..iced::Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn profile_color_label(value: ProfileColor, name: &str) -> Element<'_, Message> {
+    row![
+        profile_swatch(value, 6),
+        text(name).size(13).line_height(iced::Pixels(17.0)),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn profile_color_style(
@@ -329,38 +460,62 @@ fn profile_color_style(
     style
 }
 
-fn profile_select_style(colors: Colors, status: pick_list::Status) -> pick_list::Style {
-    let (ink, border) = match status {
-        pick_list::Status::Active => (colors.action, colors.rule),
-        pick_list::Status::Hovered => (colors.action_hover, colors.rule),
-        pick_list::Status::Opened { is_hovered } => (
-            if is_hovered {
-                colors.action_hover
-            } else {
-                colors.action
-            },
-            colors.bar,
-        ),
-    };
-    pick_list::Style {
-        text_color: color(ink),
-        placeholder_color: color(colors.muted),
-        handle_color: color(ink),
-        background: color(colors.panel).into(),
-        border: control_border(color(border), 1.0),
-    }
-}
-
-fn profile_menu_style(colors: Colors) -> iced::overlay::menu::Style {
-    let mut style = super::super::picker::menu_style(colors);
-    style.text_color = color(colors.action);
-    style
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use radiance_desktop::theme::Appearance;
+
+    #[test]
+    fn profile_color_samples_share_the_label_center() {
+        use iced::{
+            Color, Font, Pixels, Rectangle, Renderer, Size, Theme,
+            advanced::{Layout, Renderer as _, layout, mouse, renderer::Headless, widget::Tree},
+            futures::FutureExt,
+        };
+        use radiance_desktop::i18n::Language;
+
+        let mut renderer =
+            <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+                .now_or_never()
+                .flatten()
+                .expect("headless renderer");
+        let size = Size::new(120.0, 36.0);
+        let viewport = Rectangle::with_size(size);
+        for language in [Language::Spanish, Language::English] {
+            for (value, name) in ProfileColor::ALL
+                .into_iter()
+                .zip(language.catalog().browser_profile_colors)
+            {
+                let mut label = profile_color_label(value, name);
+                let mut tree = Tree::new(label.as_widget());
+                let widget = label.as_widget_mut();
+                let node =
+                    widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+                let root = Layout::new(&node);
+                let swatch = root.child(0).bounds();
+                let text = root.child(1).bounds();
+                assert_eq!(swatch.size(), Size::new(6.0, 6.0));
+                assert!((swatch.center_y() - text.center_y()).abs() <= 0.5);
+                assert_eq!(text.x - (swatch.x + swatch.width), 4.0);
+
+                renderer.reset(viewport);
+                widget.draw(
+                    &tree,
+                    &mut renderer,
+                    &Theme::Dark,
+                    &iced::advanced::renderer::Style {
+                        text_color: Color::WHITE,
+                    },
+                    root,
+                    mouse::Cursor::Unavailable,
+                    &viewport,
+                );
+                let image = renderer.screenshot(Size::new(120, 36), 1.0, Color::TRANSPARENT);
+                let center = (swatch.center_y() as usize * 120 + swatch.center_x() as usize) * 4;
+                assert_eq!(&image[center..center + 3], &value.rgb());
+            }
+        }
+    }
 
     #[test]
     fn color_selection_is_an_outline_without_a_fill() {
@@ -388,18 +543,17 @@ mod tests {
     fn profile_selector_follows_the_application_palette() {
         for appearance in [Appearance::Dark, Appearance::Light] {
             let colors = *appearance.colors();
-            let active = profile_select_style(colors, pick_list::Status::Active);
+            let active = panel_pick_list(colors, pick_list::Status::Active);
             assert_eq!(active.background, color(colors.panel).into());
             assert_eq!(active.text_color, color(colors.action));
             assert_eq!(active.handle_color, color(colors.action));
             assert_eq!(active.border, control_border(color(colors.rule), 1.0));
-            let hovered = profile_select_style(colors, pick_list::Status::Hovered);
+            let hovered = panel_pick_list(colors, pick_list::Status::Hovered);
             assert_eq!(hovered.text_color, color(colors.action_hover));
             assert_eq!(hovered.background, active.background);
-            let opened =
-                profile_select_style(colors, pick_list::Status::Opened { is_hovered: false });
+            let opened = panel_pick_list(colors, pick_list::Status::Opened { is_hovered: false });
             assert_eq!(opened.border, control_border(color(colors.bar), 1.0));
-            let menu = profile_menu_style(colors);
+            let menu = panel_pick_menu(colors);
             assert_eq!(menu.border, control_border(color(colors.rule), 1.0));
             assert_eq!(menu.background, color(colors.background).into());
             assert_eq!(menu.text_color, color(colors.action));

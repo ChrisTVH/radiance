@@ -297,10 +297,12 @@ QUESTION = (
     + stroke((11.69, 14.13), (10.7, 14.6), (10.7, 15.25))
     + [disc(10.7, 18.4, 1)]
 )
-GLOBE = (
-    [disc(12, 12, 9.5), ellipse(12, 12, 4.5, 9)] + stroke((3.5, 12), (20.5, 12)),
-    [disc(12, 12, 7.5), ellipse(12, 12, 2.5, 7)],
-)
+# Browser chrome: a single tab and an open viewport.
+BROWSER, BROWSER_HOLE = box(4, 4, 16, 16, 2)
+BROWSER += stroke((4, 8), (20, 8)) + stroke((8, 4), (8, 8))
+# Tabler search: radius-seven ring centered at (10, 10), diagonal handle.
+SEARCH = [disc(10, 10, 8)] + stroke((21, 21), (15, 15))
+SEARCH_HOLE = [disc(10, 10, 6)]
 
 # E600–E610. Keep order and metrics compatible with the existing UI.
 GLYPHS = [
@@ -339,7 +341,8 @@ GLYPHS = [
     (PROGRAM, WINDOW_HOLE),
     (VIDEO, MOVIE_HOLE),
     (PAGE + QUESTION, PAGE_HOLE),
-    GLOBE,
+    (BROWSER, BROWSER_HOLE),
+    (SEARCH, SEARCH_HOLE),
 ]
 
 

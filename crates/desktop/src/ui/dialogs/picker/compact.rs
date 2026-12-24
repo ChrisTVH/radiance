@@ -221,6 +221,9 @@ fn location(picker: &Picker, language: Language, colors: Colors) -> Element<'sta
         .clip(true)
         .width(Length::Fill);
     let mut location = row![path].spacing(4).align_y(Alignment::Center);
+    if picker.purpose.uploads() {
+        location = location.push(text(super::upload_count(picker, language)).size(13));
+    }
     let pages = picker.pages();
     if pages > 1 {
         let page =

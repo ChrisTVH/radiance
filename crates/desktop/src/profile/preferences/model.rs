@@ -32,11 +32,51 @@ pub(crate) const DEFAULT_MAX_ACTIVE_PER_HOST: u8 = 2;
 pub(super) const DEFAULT_MAX_ACTIVE_QUEUED: u8 = 1;
 pub(crate) const MAX_ACTIVE_DOWNLOADS: u8 = 16;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrowserMemoryMode {
+    Moderate,
+    #[default]
+    Balanced,
+    Maximum,
+}
+
+impl BrowserMemoryMode {
+    pub(super) const fn id(self) -> &'static str {
+        match self {
+            Self::Moderate => "moderate",
+            Self::Balanced => "balanced",
+            Self::Maximum => "maximum",
+        }
+    }
+
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "moderate" => Self::Moderate,
+            "balanced" => Self::Balanced,
+            "maximum" => Self::Maximum,
+            _ => return None,
+        })
+    }
+
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) const fn inactivity(self) -> std::time::Duration {
+        let minutes = match self {
+            Self::Moderate => 30,
+            Self::Balanced => 10,
+            Self::Maximum => 3,
+        };
+        std::time::Duration::from_secs(minutes * 60)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Preferences {
     pub rules: [Rule; 6],
     pub default: Category,
     pub remember: bool,
+    pub browser_enabled: bool,
+    pub browser_memory_saver: bool,
+    pub browser_memory_mode: BrowserMemoryMode,
     pub last_folder: String,
     pub theme: Appearance,
     pub language: Option<Language>,
@@ -108,6 +148,9 @@ impl Default for Preferences {
             rules: std::array::from_fn(|_| Rule::default()),
             default: Category::Other,
             remember: true,
+            browser_enabled: true,
+            browser_memory_saver: true,
+            browser_memory_mode: BrowserMemoryMode::Balanced,
             last_folder: String::new(),
             theme: Appearance::default(),
             language: None,

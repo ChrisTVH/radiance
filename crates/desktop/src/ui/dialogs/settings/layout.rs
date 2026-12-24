@@ -38,10 +38,7 @@ pub(crate) fn view<'a>(
         let authentication = editor.proxy_draft.authentication.as_ref();
         // Keep the settings as the same first child while the modal opens and
         // closes, so Iced retains the options scroller's widget state.
-        let layers = stack![super::super::credentials::background(
-            settings,
-            authentication.is_some()
-        )];
+        let layers = stack![super::super::background(settings, authentication.is_some())];
         if let Some((slot, draft)) = authentication {
             layers.push(opaque(super::proxy::dialog(*slot, draft, catalog, colors)))
         } else {

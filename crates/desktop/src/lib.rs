@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub mod browser_bridge;
 pub mod i18n;
 pub mod theme;
 pub mod transfer;
+pub mod upload;
 
 pub use transfer::{
     ConnectionControl, ConnectionLimit, ConnectionLimits, ConnectionPhase, ConnectionProgress,

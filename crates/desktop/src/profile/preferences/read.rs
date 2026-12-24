@@ -17,8 +17,8 @@ use radiance_desktop::{
 use std::{io, path::PathBuf};
 
 use super::{
-    DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST, FILE_NAME, HistoryLayout,
-    MAX_ACTIVE_DOWNLOADS, Preferences, Rule,
+    BrowserMemoryMode, DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST, FILE_NAME,
+    HistoryLayout, MAX_ACTIVE_DOWNLOADS, Preferences, Rule,
     model::{
         DEFAULT_MAX_ACTIVE_QUEUED, DEFAULT_MINIMIZE_TO_TRAY, DEFAULT_QUOTA_HOURS, DEFAULT_QUOTA_MB,
         DEFAULT_SPEED_LIMIT_KBPS, valid_path,
@@ -56,7 +56,21 @@ impl Preferences {
 
     fn parse(raw: &str) -> Option<Self> {
         let mut v = raw.lines();
-        let version = v.next()?;
+        let record = v.next()?;
+        // Browser preferences precede the version 17 fields in both layouts.
+        let browser_enabled = match record {
+            "18" | "19" => parse_flag(v.next()?)?,
+            _ => true,
+        };
+        let (browser_memory_saver, browser_memory_mode) = if record == "19" {
+            (parse_flag(v.next()?)?, BrowserMemoryMode::parse(v.next()?)?)
+        } else {
+            (true, BrowserMemoryMode::Balanced)
+        };
+        let version = match record {
+            "18" | "19" => "17",
+            legacy => legacy,
+        };
         let (theme, language, max_connections, units) = match version {
             "1" => (
                 Appearance::default(),
@@ -296,6 +310,9 @@ impl Preferences {
             rules,
             default,
             remember,
+            browser_enabled,
+            browser_memory_saver,
+            browser_memory_mode,
             last_folder,
             theme,
             language,

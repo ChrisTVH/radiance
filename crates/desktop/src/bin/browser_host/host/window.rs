@@ -1,0 +1,241 @@
+//! Private GTK surface for the browser pane. The shared desktop never maps this window.
+use super::EventSink;
+use crate::panel::{BrowserPanel, PanelConfig, PanelEvent};
+use radiance_browser::gtk::{self, gio, glib, prelude::*};
+use radiance_desktop::browser_bridge::{BrowserInput, Config, HostCommand, HostEvent, ImeInput};
+use radiance_platform::offscreen::{Compositor, ImeInput as NativeIme, Input};
+use std::{cell::Cell, rc::Rc, time::Duration};
+
+pub(super) struct Host {
+    application: gtk::Application,
+    window: gtk::ApplicationWindow,
+    panel: BrowserPanel,
+    compositor: Compositor,
+    sink: EventSink,
+    presented: Cell<bool>,
+    enabled_visible: Cell<bool>,
+    text_scale: Cell<f32>,
+    retired: Cell<bool>,
+}
+impl Host {
+    pub(super) fn new(
+        application: &gtk::Application,
+        sink: EventSink,
+        config: Config,
+        compositor: Compositor,
+    ) -> Rc<Self> {
+        let window = gtk::ApplicationWindow::builder()
+            .application(application)
+            .title("Radiance browser pane")
+            .decorated(false)
+            .default_width(config.size[0].clamp(1, 8192) as i32)
+            .default_height(config.size[1].clamp(1, 8192) as i32)
+            .build();
+        let panel = BrowserPanel::new({
+            let sink = sink.clone();
+            move |event| {
+                sink.emit(match event {
+                    PanelEvent::Hide => HostEvent::Hide,
+                    PanelEvent::LastTabClosed => HostEvent::LastTabClosed,
+                    PanelEvent::ExpandToggle => HostEvent::ExpandToggle,
+                    PanelEvent::ManageProfiles => HostEvent::ManageProfiles,
+                    PanelEvent::DownloadOffer(offer) => HostEvent::DownloadOffer(offer),
+                    PanelEvent::ChooseUpload { id, multiple } => {
+                        HostEvent::ChooseUpload { id, multiple }
+                    }
+                    PanelEvent::CancelUpload(id) => HostEvent::CancelUpload(id),
+                })
+            }
+        });
+        window.set_child(Some(panel.widget()));
+        let quit = gio::SimpleAction::new("radiance-quit", None);
+        quit.connect_activate({
+            let sink = sink.clone();
+            move |_, _| sink.emit(HostEvent::Quit)
+        });
+        application.add_action(&quit);
+        application.set_accels_for_action("app.radiance-quit", &["<Control>q"]);
+        window.connect_close_request({
+            let sink = sink.clone();
+            move |_| {
+                sink.emit(HostEvent::Close);
+                glib::Propagation::Stop
+            }
+        });
+        let host = Rc::new(Self {
+            application: application.clone(),
+            window,
+            panel,
+            compositor,
+            sink,
+            presented: Cell::new(false),
+            enabled_visible: Cell::new(false),
+            text_scale: Cell::new(1.),
+            retired: Cell::new(false),
+        });
+        let weak = Rc::downgrade(&host);
+        host.panel.connect_geometry(move || {
+            if let Some(host) = weak.upgrade() {
+                host.regular_layout();
+            }
+        });
+        host.configure(config);
+        host
+    }
+    pub(super) fn ready(&self) {
+        self.sink.emit(HostEvent::Ready);
+    }
+    fn configure(&self, c: Config) {
+        self.text_scale.set(if c.text_scale.is_finite() {
+            c.text_scale.clamp(0.5, 4.)
+        } else {
+            1.
+        });
+        let visible = c.enabled && c.visible && !c.blocked;
+        if !visible {
+            // Deliver GtkText's focus-out before hiding its containing widgets.
+            self.clear_focus();
+            self.compositor.set_visible(false);
+        }
+        self.enabled_visible.set(visible);
+        self.panel.sync(PanelConfig {
+            language: c.language,
+            units: c.units,
+            text_scale_millis: (self.text_scale.get() * 1000.).round() as u16,
+            colors: c.colors,
+            profiles: c.profiles,
+            profile_root: c
+                .profile_root
+                .map(radiance_platform::process::ipc::path_from_bytes),
+            enabled: c.enabled,
+            memory_saver: c.memory_saver_secs.map(Duration::from_secs),
+            expanded: c.expanded,
+            blocked: c.blocked,
+            visible: c.enabled && c.visible,
+        });
+
+        self.sync_visibility();
+        if c.visible {
+            self.regular_layout();
+        }
+    }
+    fn regular_layout(&self) {
+        self.panel
+            .set_regular_layout(self.panel.widget().width() as f32 / self.text_scale.get() >= 640.);
+    }
+    fn clear_focus(&self) {
+        gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+    }
+
+    fn sync_visibility(&self) {
+        let shown = self.presented.get() && self.enabled_visible.get() && !self.retired.get();
+        if !shown && self.window.is_visible() {
+            self.clear_focus();
+        }
+        self.compositor.set_visible(shown);
+        if shown && !self.window.is_visible() {
+            self.window.present();
+        } else if self.retired.get() && self.window.is_visible() {
+            self.window.set_visible(false);
+        }
+        // The private toplevel is not a desktop window. Retain its Wayland
+        // surface across temporary concealment, pausing compositor frames and
+        // keeping the allocated children mapped during floating dialogs. Unmapping it here can leave
+        // old GDK frame callbacks outstanding when the same window remaps.
+    }
+    pub(super) fn command(self: &Rc<Self>, cmd: HostCommand) {
+        match cmd {
+            HostCommand::Stop => self.owner_gone(),
+            _ if self.retired.get() => {}
+            HostCommand::Configure(c) => self.configure(*c),
+            HostCommand::Present | HostCommand::Conceal => {
+                self.presented.set(matches!(cmd, HostCommand::Present));
+                self.sync_visibility();
+            }
+            HostCommand::Viewport {
+                size,
+                scale,
+                history_search,
+            } => {
+                if size.contains(&0)
+                    || size.iter().any(|&n| n > 8192)
+                    || !scale.is_finite()
+                    || !(0.25..=16.).contains(&scale)
+                {
+                    return;
+                }
+                self.compositor.resize(size, scale);
+                if !self.window.is_mapped() {
+                    self.window.set_default_size(size[0] as i32, size[1] as i32);
+                }
+                if let Some((w, compact)) = history_search {
+                    self.panel.set_history_search_geometry(w, compact);
+                }
+            }
+            HostCommand::Input(ev) => {
+                // Install the system keymap even before the first frame or while hidden.
+                if !(self.presented.get() && self.enabled_visible.get())
+                    && !matches!(&ev, BrowserInput::Keymap(_))
+                {
+                    return;
+                }
+                self.compositor.input(match ev {
+                    BrowserInput::Ime { generation, input } => Input::Ime {
+                        generation,
+                        input: match input {
+                            ImeInput::Preedit(text, selection) => {
+                                NativeIme::Preedit(text, selection)
+                            }
+                            ImeInput::Commit(text) => NativeIme::Commit(text),
+                            ImeInput::Closed => NativeIme::Closed,
+                        },
+                    },
+                    BrowserInput::Keymap(map) => Input::Keymap(map),
+                    BrowserInput::Pointer(p) => Input::Pointer(p),
+                    BrowserInput::Button { button, pressed } => Input::Button { button, pressed },
+                    BrowserInput::Scroll { x, y, lines } => Input::Scroll { x, y, lines },
+                    BrowserInput::Key { code, pressed } => Input::Key { code, pressed },
+                    BrowserInput::Focus(value) => Input::Focus(value),
+                    BrowserInput::Clipboard(s) => Input::Clipboard(s),
+                });
+            }
+            HostCommand::UploadResult { id, files } => self.panel.finish_upload(id, files),
+            HostCommand::OpenReplacement(origin) => self.panel.open_replacement(origin),
+            HostCommand::Retire => self.retire(),
+        }
+    }
+    pub(super) fn owner_gone(self: &Rc<Self>) {
+        self.panel.owner_gone();
+        self.retire();
+    }
+    pub(super) fn retire(self: &Rc<Self>) {
+        if self.retired.replace(true) {
+            return;
+        }
+        self.sync_visibility();
+        self.panel.retire();
+        self.sink.emit(HostEvent::Retired);
+        if self.finish_if_drained() {
+            return;
+        }
+        let host = self.clone();
+        glib::timeout_add_local(Duration::from_millis(200), move || {
+            if host.finish_if_drained() {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+    fn finish_if_drained(&self) -> bool {
+        if !self.panel.is_drained() || !radiance_platform::browser_storage::vaults_drained() {
+            return false;
+        }
+        self.sink.emit(HostEvent::Drained);
+        self.application.quit();
+        true
+    }
+}
+#[cfg(test)]
+#[path = "smoke.rs"]
+mod smoke;

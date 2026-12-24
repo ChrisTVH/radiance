@@ -1,6 +1,4 @@
-mod background;
 mod password;
-pub(crate) use background::background;
 pub(crate) use password::private_field;
 
 use super::{ACTION_HEIGHT, checkbox, dialog_actions, dialog_button, modal_panel};

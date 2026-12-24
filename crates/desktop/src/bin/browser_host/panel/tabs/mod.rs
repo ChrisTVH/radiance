@@ -1,0 +1,483 @@
+//! Browser tabs, including their native widgets, profile selection and lifetime.
+mod context_menu;
+pub(super) mod hover_card;
+mod icon;
+mod labels;
+mod memory;
+mod navigation;
+mod pinned;
+#[cfg(test)]
+mod tests;
+use super::{
+    Inner,
+    chrome::{hint, icon, profile_accent_class, tr},
+    downloads,
+    home::Home,
+    home_layout::HomeLayout,
+    icons::SearchPaintable,
+};
+use radiance_browser::{
+    Browser, ProfileColor, ProfileMode, ProfileStore, SessionProfile, SuspendedTab,
+    gtk::{self, gio, prelude::*},
+    open_prepared_profile,
+    webkit::{self, prelude::*},
+};
+use radiance_desktop::i18n::Language;
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, PartialEq, Eq)]
+struct Identity {
+    root: Option<PathBuf>,
+    id: Option<u64>,
+    mode: ProfileMode,
+}
+pub(super) enum WebAction {
+    Back,
+    Forward,
+    Reload,
+}
+pub(super) struct Tab {
+    id: u64,
+    identity: Identity,
+    page: gtk::Box,
+    home: gtk::Box,
+    home_view: Home,
+    pub(super) home_layout: HomeLayout,
+    search: gtk::Entry,
+    segment: gtk::Box,
+    strip: gtk::Box,
+    separator: gtk::DrawingArea,
+    menu: RefCell<Option<gtk::PopoverMenu>>,
+    activate: gtk::Button,
+    close: gtk::Button,
+    title: gtk::Label,
+    icon: icon::TabIcon,
+    pin: RefCell<Option<radiance_browser::PinnedTab>>,
+    hibernated: Cell<bool>,
+    ticket: Cell<u64>,
+    pub browser: RefCell<Option<Rc<Browser>>>,
+    pub(super) suspended: RefCell<Option<SuspendedTab>>,
+    last_activity: Cell<Instant>,
+    interacted: Cell<bool>,
+    non_get_navigation: Cell<bool>,
+    pin_main_response: Cell<Option<bool>>,
+    pin_committed_safe: Cell<bool>,
+    popup_opener: RefCell<Option<(u64, String)>>,
+}
+impl Tab {
+    fn set_profile_accent(&self, _name: &str, color: ProfileColor) {
+        for choice in ProfileColor::ALL {
+            self.strip.remove_css_class(profile_accent_class(choice));
+        }
+        self.strip.add_css_class(profile_accent_class(color));
+    }
+
+    pub(super) fn set_search_color(&self, color: [u8; 3]) {
+        let icon = SearchPaintable::new(color);
+        self.search
+            .set_icon_from_paintable(gtk::EntryIconPosition::Primary, Some(&icon));
+    }
+
+    pub(super) fn scale_home(&self, scale: u16) {
+        self.home_view.scale(scale);
+        self.icon.scale(scale, self.is_pinned());
+    }
+
+    pub fn labels(&self, lang: Language, ready: bool) {
+        self.home_view.labels(lang, ready);
+        let new = tr(lang, "New tab", "Nueva pestaña");
+        hint(&self.close, tr(lang, "Close tab", "Cerrar pestaña"));
+        let prompt = tr(lang, "Search or enter a URL", "Busca o introduce una URL");
+        self.search.set_placeholder_text(Some(prompt));
+        hint(&self.search, prompt);
+        if self.browser.borrow().is_none() && self.suspended.borrow().is_none() && !self.is_pinned()
+        {
+            self.title.set_text(new);
+        }
+    }
+}
+
+impl Inner {
+    pub(super) fn download_origin(
+        &self,
+        download: &radiance_browser::Download,
+        suggested: &str,
+        target: &str,
+    ) -> Option<radiance_desktop::browser_bridge::BrowserOrigin> {
+        let view = download.web_view()?;
+        let uri = view.uri()?;
+        let page = uri.split('#').next()?.to_owned();
+        if page == target {
+            return None;
+        }
+        let tabs = self.tabs.borrow();
+        let tab = tabs.iter().find(|tab| {
+            tab.browser
+                .borrow()
+                .as_ref()
+                .is_some_and(|browser| browser.widget() == &view)
+        })?;
+        let origin = radiance_desktop::browser_bridge::BrowserOrigin {
+            page,
+            suggested: suggested.to_owned(),
+            profile_id: tab.identity.id,
+            profile_mode: tab.identity.mode,
+        };
+        origin.valid().then_some(origin)
+    }
+
+    pub(super) fn open_replacement(
+        self: &Rc<Self>,
+        origin: radiance_desktop::browser_bridge::BrowserOrigin,
+    ) {
+        if !origin.valid() || !self.enabled() {
+            return;
+        }
+        let Some(config) = self.current() else {
+            return;
+        };
+        if origin.profile_id.is_some_and(|id| {
+            config
+                .profiles
+                .get(id)
+                .is_none_or(|profile| profile.mode() != origin.profile_mode)
+        }) {
+            self.notice(
+                "The original profile is unavailable. Cancel capture and enter a new link manually.",
+                "El perfil original no está disponible. Cancela la captura e introduce el enlace manualmente.",
+            );
+            return;
+        }
+        // Reuse a live matching tab, preserving even an ephemeral session.
+        let existing =
+            self.tabs
+                .borrow()
+                .iter()
+                .find(|tab| {
+                    tab.identity.id == origin.profile_id
+                        && tab.identity.mode == origin.profile_mode
+                        && tab.browser.borrow().as_ref().is_some_and(|browser| {
+                            browser.widget().uri().as_ref().is_some_and(|uri| {
+                                uri.split('#').next() == Some(origin.page.as_str())
+                            })
+                        })
+                })
+                .map(|tab| tab.id);
+        if let Some(id) = existing {
+            self.select(id);
+        } else if let Some(tab) = self.add_tab(origin.profile_id) {
+            self.navigate(tab.id, &origin.page);
+        }
+    }
+    pub(super) fn owns_view(&self, id: u64, view: &webkit::WebView) -> bool {
+        self.tab(id).is_some_and(|tab| {
+            tab.browser
+                .borrow()
+                .as_ref()
+                .is_some_and(|browser| browser.widget() == view)
+        })
+    }
+
+    fn tab(&self, id: u64) -> Option<Rc<Tab>> {
+        self.tabs.borrow().iter().find(|t| t.id == id).cloned()
+    }
+    pub fn add_tab(self: &Rc<Self>, profile_id: Option<u64>) -> Option<Rc<Tab>> {
+        if !self.enabled() {
+            return None;
+        }
+        let config = self.current()?;
+        let profile = profile_id.and_then(|id| config.profiles.get(id));
+        if profile_id.is_some() && profile.is_none() {
+            return None;
+        }
+        let identity = Identity {
+            id: profile_id,
+            mode: profile.map_or(ProfileMode::Ephemeral, |p| p.mode()),
+            root: config.profile_root,
+        };
+        Some(self.make_tab(
+            identity,
+            profile.map(|p| (p.name(), p.color())),
+            config.language,
+            true,
+        ))
+    }
+    fn make_tab(
+        self: &Rc<Self>,
+        identity: Identity,
+        profile: Option<(&str, ProfileColor)>,
+        language: Language,
+        select: bool,
+    ) -> Rc<Tab> {
+        let id = self.next.get();
+        self.next.set(id.checked_add(1).expect("tab ID overflow"));
+        let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        // Clip old WebKit buffers during allocation changes to preserve the
+        // shared browser gutters while the replacement frame arrives.
+        page.set_overflow(gtk::Overflow::Hidden);
+        let home_view = Home::new(self.search_width.get());
+        let home = home_view.widget.clone();
+        let home_layout = home_view.layout.clone();
+        let search = home_view.search.clone();
+        page.append(&home);
+        let strip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        strip.add_css_class("browser-tab");
+        strip.set_widget_name("radiance-browser-tab");
+        let activate = gtk::Button::new();
+        activate.set_widget_name("radiance-browser-select-tab");
+        activate.set_has_frame(false);
+        activate.add_css_class("tab-select");
+        activate.set_focus_on_click(false);
+        let title = gtk::Label::new(None);
+        title.set_single_line_mode(true);
+        title.add_css_class("tab-title");
+        title.set_widget_name("radiance-browser-tab-title");
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_max_width_chars(15);
+        let tab_icon = icon::TabIcon::new();
+        let label = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        label.append(&tab_icon.widget);
+        label.append(&title);
+        activate.set_child(Some(&label));
+        let close = icon("window-close-symbolic");
+        close.set_widget_name("radiance-browser-close-tab");
+        close.add_css_class("tab-close");
+        strip.append(&activate);
+        strip.append(&close);
+        let separator = gtk::DrawingArea::new();
+        separator.add_css_class("browser-tab-separator");
+        separator.set_widget_name("radiance-browser-tab-separator");
+        separator.set_can_target(false);
+        separator.set_valign(gtk::Align::Center);
+        let segment = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        segment.append(&strip);
+        segment.append(&separator);
+        let tab = Rc::new(Tab {
+            id,
+            identity,
+            page,
+            home,
+            home_view,
+            home_layout,
+            search,
+            segment,
+            strip,
+            separator,
+            menu: Default::default(),
+            activate,
+            close,
+            title,
+            icon: tab_icon,
+            pin: Default::default(),
+            hibernated: Default::default(),
+            ticket: Cell::new(0),
+            browser: Default::default(),
+            suspended: Default::default(),
+            last_activity: Cell::new(Instant::now()),
+            interacted: Cell::new(false),
+            non_get_navigation: Cell::new(false),
+            pin_main_response: Cell::new(None),
+            pin_committed_safe: Cell::new(false),
+            popup_opener: RefCell::new(None),
+        });
+        if let Some((name, color)) = profile {
+            tab.set_profile_accent(name, color);
+        }
+        if let Some(config) = self.current() {
+            tab.set_search_color(config.colors.muted);
+            tab.scale_home(config.text_scale_millis);
+        }
+        tab.labels(language, self.ready.borrow().is_some());
+        self.bind_tab_context_menu(&tab);
+        self.bind_tab_hover_card(&tab);
+        let weak = Rc::downgrade(self);
+        tab.activate.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade()
+                && p.enabled()
+            {
+                p.select(id);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        tab.close.connect_clicked(move |_| {
+            if let Some(p) = weak.upgrade()
+                && p.enabled()
+            {
+                p.close(id, true);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        tab.search.connect_activate(move |e| {
+            if let Some(p) = weak.upgrade() {
+                p.navigate(id, e.text().as_str());
+            }
+        });
+        self.ui.tabs.append(&tab.segment);
+        self.ui.content.add_named(&tab.page, Some(&id.to_string()));
+        self.tabs.borrow_mut().push(Rc::clone(&tab));
+        if select {
+            self.select(id);
+        }
+        tab
+    }
+
+    fn select(self: &Rc<Self>, id: u64) {
+        let Some(tab) = self.tab(id) else {
+            return;
+        };
+        if self.active.get() != Some(id) {
+            self.ui.hide_status();
+            self.cancel_upload(None);
+        }
+        let now = Instant::now();
+        if let Some(previous) = self.active.get().and_then(|id| self.tab(id)) {
+            previous.last_activity.set(now);
+        }
+        tab.last_activity.set(now);
+        self.active.set(Some(id));
+        self.ui.content.set_visible_child(&tab.page);
+        for t in self.tabs.borrow().iter() {
+            if t.id == id {
+                t.strip.add_css_class("active-tab");
+            } else {
+                t.strip.remove_css_class("active-tab");
+            }
+        }
+        self.sync_tab_separators();
+        if tab.hibernated.get() {
+            let url = tab.pin.borrow().as_ref().map(|pin| pin.page.url.clone());
+            if let Some(url) = url {
+                self.update_view(&tab, true);
+                self.navigate(id, &url);
+                return;
+            }
+        }
+        // Restore a discarded tab before offering address input. Its session
+        // survives, but WebKit reloads the current history item if needed.
+        let restored = tab.suspended.borrow().as_ref().map(SuspendedTab::restore);
+        if let Some(restored) = restored {
+            if let Some(browser) = restored {
+                tab.suspended.take();
+                self.attach(&tab, browser);
+                if let Some(browser) = tab.browser.borrow().as_ref() {
+                    browser.load_restored_page();
+                }
+            } else {
+                self.notice(
+                    "This tab could not be restored. Select it again to retry.",
+                    "No se pudo restaurar esta pestaña. Selecciónala de nuevo para reintentar.",
+                );
+            }
+            return;
+        }
+        self.update_view(&tab, true);
+        if tab.browser.borrow().is_none() {
+            tab.search.grab_focus();
+        }
+    }
+    pub(super) fn reconcile_profiles(self: &Rc<Self>, config: &super::PanelConfig) {
+        let tabs = self.tabs.borrow().clone();
+        for tab in tabs {
+            if tab.identity.root != config.profile_root {
+                self.close_internal(tab.id, false);
+            } else if let Some(id) = tab.identity.id {
+                match config.profiles.get(id) {
+                    Some(profile) if profile.mode() == tab.identity.mode => {
+                        tab.set_profile_accent(profile.name(), profile.color())
+                    }
+                    _ => self.close_internal(tab.id, false),
+                }
+            }
+        }
+    }
+
+    fn detach_tab(&self, tab: &Tab) {
+        tab.dismiss_menu();
+        self.cancel_upload(Some(tab.id));
+        if let Some(root) = tab.page.root()
+            && let Some(focus) = root.focus()
+            && (focus.is_ancestor(&tab.page) || focus.is_ancestor(&tab.strip))
+        {
+            // Remove focus while the text or WebKit widget is still rooted.
+            root.set_focus(None::<&gtk::Widget>);
+        }
+        tab.suspended.take();
+        if let Some(browser) = tab.browser.borrow_mut().take() {
+            tab.page.remove(browser.widget());
+        }
+        self.ui.content.remove(&tab.page);
+        self.ui.tabs.remove(&tab.segment);
+    }
+
+    pub(super) fn close_all(&self) {
+        self.cancel_upload(None);
+        self.active.set(None);
+        self.pins_loaded_root.take();
+        let tabs = self.tabs.take();
+        for tab in tabs {
+            self.detach_tab(&tab);
+        }
+        self.release_resources();
+    }
+
+    fn close(self: &Rc<Self>, id: u64, hide_if_last: bool) {
+        let Some(tab) = self.tab(id) else {
+            return;
+        };
+        if !self.forget_pin(&tab) {
+            return;
+        }
+        self.close_internal(id, hide_if_last);
+    }
+
+    fn close_internal(self: &Rc<Self>, id: u64, hide_if_last: bool) {
+        let (tab, neighbor) = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(index) = tabs.iter().position(|t| t.id == id) else {
+                return;
+            };
+            let tab = tabs.remove(index);
+            let neighbor = tabs
+                .get(index..)
+                .into_iter()
+                .flatten()
+                .chain(tabs[..index].iter().rev())
+                .find(|t| !t.hibernated.get())
+                .map(|t| t.id);
+            (tab, neighbor)
+        };
+        self.detach_tab(&tab);
+        self.sync_tab_separators();
+        if neighbor.is_none() && self.tabs.borrow().is_empty() {
+            self.release_resources();
+        }
+        let another_active = self
+            .active
+            .get()
+            .is_some_and(|active| active != id && self.tab(active).is_some());
+        if hide_if_last && neighbor.is_none() && !another_active {
+            self.active.set(None);
+            self.closing_last.set(true);
+            (self.on_event)(super::PanelEvent::LastTabClosed);
+            return;
+        }
+        if self.active.get() == Some(id) {
+            self.active.set(None);
+            if let Some(next) = neighbor {
+                self.select(next);
+            } else if hide_if_last {
+                self.closing_last.set(true);
+                (self.on_event)(super::PanelEvent::LastTabClosed);
+            } else if self.enabled()
+                && let Some(c) = self.current()
+            {
+                self.add_tab(c.profiles.default_id());
+            }
+        }
+    }
+}

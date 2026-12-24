@@ -1,10 +1,7 @@
 //! Native implementations for Linux.
 
-pub mod browser_storage;
+pub(super) mod browser;
 pub mod fs;
-
-#[cfg(feature = "browser")]
-pub mod browser;
 
 #[cfg(feature = "desktop")]
 pub mod dirs;

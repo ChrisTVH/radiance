@@ -141,6 +141,21 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
     let hint = match &picker.hint {
         Some(Hint::Tool(label)) => (*label).to_owned(),
         Some(Hint::Entry(path)) => display(path.file_name().unwrap_or_default()),
+        None if picker.purpose.uploads() => format!(
+            "{} · {}",
+            super::upload_count(picker, language),
+            if matches!(
+                picker.purpose,
+                crate::ui::picker::Purpose::Upload { multiple: true, .. }
+            ) {
+                label(
+                    "Click a file to select or deselect it.",
+                    "Haz clic en un archivo para seleccionarlo o desmarcarlo.",
+                )
+            } else {
+                label("Select a file.", "Selecciona un archivo.")
+            }
+        ),
         None if picker.purpose.chooses_sound() => label(
             "Select a WAV file to use for this event.",
             "Selecciona un archivo WAV para este evento.",

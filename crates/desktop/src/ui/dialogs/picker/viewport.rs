@@ -190,9 +190,7 @@ fn tile<'a>(
     } else {
         localized(language, "File", "Archivo")
     };
-    let selected = picker
-        .selection()
-        .is_some_and(|selected| std::ptr::eq(selected, entry));
+    let selected = picker.is_selected(entry);
     let hint = Hint::Entry(entry.path.clone());
     let hovered = picker.hint.as_ref() == Some(&hint);
     let text_color = color(if selected {

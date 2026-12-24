@@ -43,14 +43,20 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-struct FindInput {
+struct FindBounds {
     id: Id,
     bounds: Option<Rectangle>,
 }
 
-impl Operation<()> for FindInput {
+impl Operation<()> for FindBounds {
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<()>)) {
         visit(self);
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&self.id) {
+            self.bounds = Some(bounds);
+        }
     }
 
     fn text_input(&mut self, id: Option<&Id>, bounds: Rectangle, _state: &mut dyn TextInput) {
@@ -119,8 +125,27 @@ impl Fixture {
                 ),
             );
         }
+        if name.starts_with("browser-download") {
+            let mut url = FindBounds {
+                id: Id::new(super::URL_FIELD),
+                bounds: None,
+            };
+            let mut destination = FindBounds {
+                id: Id::new(super::DESTINATION_FIELD),
+                bounds: None,
+            };
+            let mut batch = FindBounds {
+                id: Id::new(super::BATCH_LINK_FIELD),
+                bounds: None,
+            };
+            widget.operate(&mut tree, Layout::new(&node), renderer, &mut url);
+            widget.operate(&mut tree, Layout::new(&node), renderer, &mut destination);
+            widget.operate(&mut tree, Layout::new(&node), renderer, &mut batch);
+            assert!(url.bounds.is_none() && batch.bounds.is_none());
+            assert!(destination.bounds.is_some());
+        }
         let pointer = if name == "add-url-context-menu" {
-            let mut input = FindInput {
+            let mut input = FindBounds {
                 id: Id::new(super::URL_FIELD),
                 bounds: None,
             };
@@ -139,7 +164,14 @@ impl Fixture {
             );
             cursor
         } else if name == "settings-browser-menu" {
-            let cursor = mouse::Cursor::Available(Point::new(730.0, 273.0));
+            let mut selector = FindBounds {
+                id: Id::new(super::settings::PROFILE_DEFAULT_SELECTOR),
+                bounds: None,
+            };
+            widget.operate(&mut tree, Layout::new(&node), renderer, &mut selector);
+            let selector = selector.bounds.expect("default profile selector");
+            let cursor =
+                mouse::Cursor::Available(Point::new(selector.center_x(), selector.center_y()));
             widget.update(
                 &mut tree,
                 &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
@@ -282,6 +314,26 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
     prompt.connection_problem = false;
     compact_spanish.capture(&output, &mut renderer, "restart-from-zero", &app, false);
 
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    for (pixels, label) in [
+        (Size::new(520, 720), "split-dark-es"),
+        (Size::new(320, 650), "split-compact-dark-es"),
+    ] {
+        let fixture = Fixture {
+            appearance: Appearance::Dark,
+            language: Language::Spanish,
+            scale: 1.0,
+            pixels,
+            label,
+        };
+        let mut app = fixture.app();
+        app.entries.push(entry());
+        app.selected = Some(DownloadId(41));
+        app.showing_progress = app.selected;
+        let _ = app.update(Message::OfferReplacement);
+        let _ = app.update(Message::BrowseReplacement);
+        fixture.capture(&output, &mut renderer, "replacement-waiting", &app, false);
+    }
     for fixture in [
         Fixture {
             appearance: Appearance::Dark,
@@ -319,6 +371,22 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
         );
         let _ = app.update(Message::ReplacementChanged(URL.into()));
         capture("replace-url", &app, false);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        {
+            let _ = app.update(Message::BrowseReplacement);
+            capture("replacement-waiting", &app, false);
+            let captured = radiance_desktop::browser_bridge::DownloadOffer {
+                url: URL.into(),
+                suggested: NAME.into(),
+                origin: None,
+                user_agent: None,
+                referer: None,
+                cookie: None,
+            };
+            assert!(app.offer_browser_replacement(&captured).is_some());
+            capture("replacement-confirmation", &app, false);
+            app.replacement.as_mut().unwrap().browser_suggested = None;
+        }
         let prompt = app.replacement.as_mut().unwrap();
         prompt.restart_reason = Some(crate::app::RestartReason::UnverifiedPartial);
         prompt.connection_problem = false;
@@ -359,6 +427,7 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
             configured_destination: true,
             launched: false,
             name_probe: Some(Some(NAME.into())),
+            browser: None,
         });
         app.showing_scheduled = true;
         capture("schedule-queue", &app, false);
@@ -478,3 +547,105 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
 }
 
 mod pointer;
+
+#[test]
+fn capture_browser_download_form() {
+    let Some(output) = std::env::var_os("RADIANCE_BROWSER_DIALOG_AUDIT_DIR").map(PathBuf::from)
+    else {
+        return;
+    };
+    assert!(output.is_absolute() && output.is_dir());
+    iced::advanced::graphics::text::font_system()
+        .write()
+        .unwrap()
+        .load_font(std::borrow::Cow::Borrowed(super::picker_icons::BYTES));
+    let mut renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("software renderer");
+    for fixture in [
+        Fixture {
+            appearance: Appearance::Dark,
+            language: Language::Spanish,
+            scale: 1.,
+            pixels: Size::new(1110, 720),
+            label: "browser-dark-es",
+        },
+        Fixture {
+            appearance: Appearance::Light,
+            language: Language::Spanish,
+            scale: 1.,
+            pixels: Size::new(480, 650),
+            label: "browser-compact-light-es",
+        },
+    ] {
+        let mut app = fixture.app();
+        let mut draft = Draft::default();
+        draft.url = "https://example.test/file?signature=synthetic".into();
+        draft.destination = "/fixture/Downloads/amethyst.png".into();
+        draft.browser_filename = Some("amethyst.png".into());
+        draft.schedule_available = true;
+        assert!(!draft.batch_available());
+        app.draft = Some(draft);
+        fixture.capture(&output, &mut renderer, "browser-download", &app, false);
+        app.draft.as_mut().unwrap().schedule = Some(ScheduleForm::new(ClockFormat::H12));
+        fixture.capture(
+            &output,
+            &mut renderer,
+            "browser-download-scheduled",
+            &app,
+            false,
+        );
+    }
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[test]
+fn capture_browser_security_with_synthetic_data() {
+    let Some(output) = std::env::var_os("RADIANCE_BROWSER_SECURITY_AUDIT_DIR").map(PathBuf::from)
+    else {
+        return;
+    };
+    assert!(output.is_absolute() && output.is_dir());
+    iced::advanced::graphics::text::font_system()
+        .write()
+        .unwrap()
+        .load_font(std::borrow::Cow::Borrowed(super::picker_icons::BYTES));
+    let mut renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("software renderer");
+    for fixture in [
+        Fixture {
+            appearance: Appearance::Dark,
+            language: Language::Spanish,
+            scale: 1.,
+            pixels: Size::new(1000, 700),
+            label: "security-dark-es",
+        },
+        Fixture {
+            appearance: Appearance::Light,
+            language: Language::English,
+            scale: 1.5,
+            pixels: Size::new(660, 720),
+            label: "security-compact-light-en",
+        },
+    ] {
+        let mut app = fixture.app();
+        let _ = app.update(Message::PreferencesPage(Page::Browser));
+        let state = &mut app.settings.as_mut().unwrap().browser_profiles;
+        state.catalog = None;
+        fixture.capture(&output, &mut renderer, "locked", &app, false);
+        app.settings
+            .as_mut()
+            .unwrap()
+            .browser_profiles
+            .security
+            .busy = true;
+        fixture.capture(&output, &mut renderer, "retrying", &app, false);
+        let state = &mut app.settings.as_mut().unwrap().browser_profiles;
+        state.security.busy = false;
+        state.catalog = Some(radiance_browser::ProfileCatalog::default());
+        fixture.capture(&output, &mut renderer, "normal", &app, false);
+    }
+}

@@ -1,0 +1,368 @@
+use super::*;
+use iced::touch;
+
+fn send(shell: &mut Shell<'_, SurfaceEvent>, event: BrowserInput) {
+    shell.publish(SurfaceEvent::Input(event));
+}
+fn point(p: Point, bounds: Rectangle, scale: f32) -> [f32; 2] {
+    [(p.x - bounds.x) * scale, (p.y - bounds.y) * scale]
+}
+fn button_id(b: mouse::Button) -> u16 {
+    match b {
+        mouse::Button::Left => 1,
+        mouse::Button::Middle => 2,
+        mouse::Button::Right => 3,
+        mouse::Button::Back => 8,
+        mouse::Button::Forward => 9,
+        mouse::Button::Other(n) => n,
+    }
+}
+impl State {
+    fn pointer(&mut self, p: Option<[f32; 2]>, shell: &mut Shell<'_, SurfaceEvent>) {
+        if self.pointer != p {
+            self.pointer = p;
+            send(shell, BrowserInput::Pointer(p));
+        }
+    }
+    fn key(&mut self, code: u32, pressed: bool, shell: &mut Shell<'_, SurfaceEvent>) {
+        if pressed && !self.keys.contains(&code) {
+            self.keys.push(code);
+            send(shell, BrowserInput::Key { code, pressed });
+        } else if !pressed && let Some(i) = self.keys.iter().position(|k| *k == code) {
+            self.keys.swap_remove(i);
+            send(shell, BrowserInput::Key { code, pressed });
+        }
+    }
+    fn button(&mut self, button: u16, pressed: bool, shell: &mut Shell<'_, SurfaceEvent>) {
+        if pressed && !self.buttons.contains(&button) {
+            self.buttons.push(button);
+            send(shell, BrowserInput::Button { button, pressed });
+        } else if !pressed && let Some(i) = self.buttons.iter().position(|b| *b == button) {
+            self.buttons.swap_remove(i);
+            send(shell, BrowserInput::Button { button, pressed });
+        }
+    }
+    pub(super) fn sync_focus(&mut self, shell: &mut Shell<'_, SurfaceEvent>) {
+        if self.reported_focus == self.focused {
+            return;
+        }
+        if !self.focused {
+            self.ime.select(None, shell);
+            for code in self.keys.drain(..) {
+                send(
+                    shell,
+                    BrowserInput::Key {
+                        code,
+                        pressed: false,
+                    },
+                );
+            }
+            for button in self.buttons.drain(..) {
+                send(
+                    shell,
+                    BrowserInput::Button {
+                        button,
+                        pressed: false,
+                    },
+                );
+            }
+            self.finger = None;
+        }
+        shell.request_redraw();
+        self.reported_focus = self.focused;
+        send(shell, BrowserInput::Focus(self.focused));
+    }
+    fn set_focus(&mut self, focus: bool, shell: &mut Shell<'_, SurfaceEvent>) {
+        self.focused = focus;
+        self.sync_focus(shell);
+    }
+    fn modifiers(
+        &mut self,
+        mods: keyboard::Modifiers,
+        press_missing: bool,
+        shell: &mut Shell<'_, SurfaceEvent>,
+    ) {
+        // A modifier may already be held when an explicit click moves focus here.
+        for (active, left, right) in [
+            (mods.control(), 29, 97),
+            (mods.shift(), 42, 54),
+            (mods.alt(), 56, 100),
+            (mods.logo(), 125, 126),
+        ] {
+            if press_missing && active && !self.keys.contains(&left) && !self.keys.contains(&right)
+            {
+                self.key(left, true, shell);
+            }
+            if !active {
+                self.key(left, false, shell);
+                self.key(right, false, shell);
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn input(
+        &mut self,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        viewport: Rectangle,
+        scale: f32,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, SurfaceEvent>,
+    ) {
+        let hit = |p: Point| bounds.contains(p) && viewport.contains(p);
+        let at = cursor
+            .position()
+            .filter(|p| hit(*p))
+            .map(|p| point(p, bounds, scale));
+        match event {
+            Event::Window(window::Event::Unfocused) => {
+                self.set_focus(false, shell);
+                self.pointer(None, shell);
+            }
+            Event::Mouse(mouse::Event::CursorLeft) if self.buttons.is_empty() => {
+                self.pointer(None, shell)
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let dragging = !self.buttons.is_empty() && self.finger.is_none();
+                let over = hit(*position) && !cursor.is_levitating();
+                self.pointer(
+                    (over || dragging).then(|| point(*position, bounds, scale)),
+                    shell,
+                );
+                if over || dragging {
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(b)) => {
+                self.set_focus(at.is_some(), shell);
+                if let Some(p) = at {
+                    self.pointer(Some(p), shell);
+                    if *b == mouse::Button::Right {
+                        // The native context menu also offers Paste. Refresh the
+                        // private selection before the menu calculates its actions.
+                        let text = clipboard
+                            .read(clipboard::Kind::Standard)
+                            .filter(|s| s.len() <= 256 * 1024)
+                            .unwrap_or_default();
+                        send(shell, BrowserInput::Clipboard(text));
+                    }
+                    self.button(button_id(*b), true, shell);
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(b))
+                if self.buttons.contains(&button_id(*b)) =>
+            {
+                self.button(button_id(*b), false, shell);
+                self.pointer(at, shell);
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) if at.is_some() => {
+                self.pointer(at, shell);
+                let (x, y, lines) = match *delta {
+                    mouse::ScrollDelta::Lines { x, y } => (x, y, true),
+                    mouse::ScrollDelta::Pixels { x, y } => (x * scale, y * scale, false),
+                };
+                send(shell, BrowserInput::Scroll { x, y, lines });
+                shell.capture_event();
+            }
+            Event::Touch(touch::Event::FingerPressed { id, position }) if self.finger.is_none() => {
+                self.set_focus(hit(*position), shell);
+                if self.focused {
+                    self.finger = Some(*id);
+                    self.pointer(Some(point(*position, bounds, scale)), shell);
+                    self.button(1, true, shell);
+                    shell.capture_event();
+                }
+            }
+            Event::Touch(touch::Event::FingerMoved { id, position })
+                if self.finger == Some(*id) =>
+            {
+                self.pointer(Some(point(*position, bounds, scale)), shell);
+                shell.capture_event();
+            }
+            Event::Touch(
+                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
+            ) if self.finger == Some(*id) => {
+                self.button(1, false, shell);
+                self.pointer(None, shell);
+                self.finger = None;
+                shell.capture_event();
+            }
+            // Winit sends consumed text through InputMethod, not through its
+            // keyboard text payload. Never synthesize a second text event.
+            Event::Keyboard(
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Process),
+                    ..
+                }
+                | keyboard::Event::KeyReleased {
+                    key: keyboard::Key::Named(keyboard::key::Named::Process),
+                    ..
+                },
+            ) if self.focused && self.ime.selected() => shell.capture_event(),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                repeat,
+                ..
+            }) if self.focused => {
+                let Some(code) = keymap::evdev(*physical_key) else {
+                    return;
+                };
+                // The private keyboard seat owns repeat; do not replay both.
+                if !*repeat {
+                    if ![29, 97, 42, 54, 56, 100, 125, 126].contains(&code) {
+                        self.modifiers(*modifiers, true, shell);
+                    }
+                    let paste = matches!(key.as_ref(), keyboard::Key::Character("v"))
+                        && modifiers.command()
+                        && !modifiers.alt()
+                        || code == 110 && modifiers.shift();
+                    let context_menu = code == 127 || (code == 68 && modifiers.shift());
+                    if context_menu && !paste {
+                        let text = clipboard
+                            .read(clipboard::Kind::Standard)
+                            .filter(|s| s.len() <= 256 * 1024)
+                            .unwrap_or_default();
+                        send(shell, BrowserInput::Clipboard(text));
+                    }
+                    if paste {
+                        // Keep both sides of the private clipboard within the
+                        // same bound. Never paste a stale selection in place
+                        // of an oversized selection from the user's desktop.
+                        let text = clipboard
+                            .read(clipboard::Kind::Standard)
+                            .unwrap_or_default();
+                        if text.len() > 256 * 1024 {
+                            shell.capture_event();
+                            return;
+                        }
+                        send(shell, BrowserInput::Clipboard(text));
+                    }
+                    self.key(code, true, shell);
+                }
+                shell.capture_event();
+            }
+            Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) if self.focused => {
+                if let Some(code) = keymap::evdev(*physical_key) {
+                    self.key(code, false, shell);
+                    shell.capture_event();
+                }
+            }
+            Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) if self.focused => {
+                self.modifiers(*mods, false, shell)
+            }
+            _ => {}
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn focus_loss_releases_held_inputs_once_before_blur() {
+        let mut state = State::default();
+        let mut events = vec![];
+        let mut shell = Shell::new(&mut events);
+        state.set_focus(true, &mut shell);
+        state.key(29, true, &mut shell);
+        state.key(29, true, &mut shell);
+        state.button(1, true, &mut shell);
+        state.set_focus(false, &mut shell);
+        state.set_focus(false, &mut shell);
+        let inputs: Vec<_> = events
+            .into_iter()
+            .filter_map(|e| {
+                if let SurfaceEvent::Input(i) = e {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            inputs,
+            [
+                BrowserInput::Focus(true),
+                BrowserInput::Key {
+                    code: 29,
+                    pressed: true
+                },
+                BrowserInput::Button {
+                    button: 1,
+                    pressed: true
+                },
+                BrowserInput::Key {
+                    code: 29,
+                    pressed: false
+                },
+                BrowserInput::Button {
+                    button: 1,
+                    pressed: false
+                },
+                BrowserInput::Focus(false)
+            ]
+        );
+    }
+    #[test]
+    fn context_menu_receives_current_clipboard_before_the_click() {
+        struct TestClipboard;
+        impl Clipboard for TestClipboard {
+            fn read(&self, _: clipboard::Kind) -> Option<String> {
+                Some("current desktop selection".into())
+            }
+            fn write(&mut self, _: clipboard::Kind, _: String) {}
+        }
+        let mut state = State::default();
+        let mut messages = vec![];
+        let mut shell = Shell::new(&mut messages);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(400., 300.));
+        state.input(
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            bounds,
+            mouse::Cursor::Available(Point::new(10., 10.)),
+            bounds,
+            1.,
+            &mut TestClipboard,
+            &mut shell,
+        );
+        let inputs: Vec<_> = messages
+            .into_iter()
+            .filter_map(|e| match e {
+                SurfaceEvent::Input(i) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            inputs,
+            [
+                BrowserInput::Focus(true),
+                BrowserInput::Pointer(Some([10., 10.])),
+                BrowserInput::Clipboard("current desktop selection".into()),
+                BrowserInput::Button {
+                    button: 3,
+                    pressed: true
+                },
+            ]
+        );
+    }
+    #[test]
+    fn offsets_are_relative_to_the_pane_in_os_units() {
+        assert_eq!(
+            point(
+                Point::new(570., 60.),
+                Rectangle {
+                    x: 540.,
+                    y: 20.,
+                    width: 300.,
+                    height: 200.
+                },
+                1.5
+            ),
+            [45., 60.]
+        );
+    }
+}

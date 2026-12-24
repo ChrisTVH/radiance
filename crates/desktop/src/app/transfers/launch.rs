@@ -36,8 +36,18 @@ impl App {
             user_agent: radiance_http::UserAgent::parse(&self.preferences.user_agent)
                 .unwrap_or_default(),
             credentials: self.site_transfer_credentials(id, &request),
+            browser_context: self.browser_contexts.get(&id).cloned(),
             proxy: radiance_http::ProxyPolicy::default(),
         };
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if let Request::Replace { url, .. } | Request::Restart { url, .. } = &request
+            && let Some(context) = self
+                .replacement_contexts
+                .get(&id)
+                .filter(|ctx| ctx.matches(url))
+        {
+            options.browser_context = Some(context.clone());
+        }
         if options.credentials.is_some() {
             self.track_site_attempt(id, attempt);
         }
@@ -80,6 +90,18 @@ impl App {
         let fresh = matches!(&request, Request::New { .. });
         let awaiting_source = self.awaiting_source(id);
         let profile = self.profile.clone();
+        // Browser offers without a landing-page origin and browser-renewed
+        // links are sensitive too. Protection is checked before running HTTP.
+        let browser_derived = options.browser_context.is_some()
+            || self
+                .pending_source
+                .get(&id)
+                .is_some_and(|pending| pending.draft.is_browser_offer());
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let browser_origin = self
+            .pending_source
+            .get(&id)
+            .and_then(|pending| pending.draft.browser_origin.clone());
         self.worker.insert(id, stop.clone());
         let _worker = std::thread::Builder::new()
             .name("radiance-download".into())
@@ -87,34 +109,98 @@ impl App {
                 if engine == Engine::Real && !stop.load(Ordering::Relaxed) {
                     options.proxy = crate::app::proxy::resolve(&proxy_settings, &proxy_credentials);
                 }
+                let storage_failure = || {
+                    let _ = send.unbounded_send(vec![Notice::Event(Event::Failed {
+                        attempt,
+                        reason: Failure::Storage,
+                    })]);
+                };
+                let protected_source = match &profile {
+                    Some(profile) => match crate::profile::sources::prepare_protection(
+                        profile,
+                        id,
+                        browser_derived,
+                    ) {
+                        Ok(protected) => protected,
+                        Err(_) => {
+                            storage_failure();
+                            return;
+                        }
+                    },
+                    None if browser_derived => {
+                        storage_failure();
+                        return;
+                    }
+                    None => false,
+                };
+                let persist_source = |profile: &_, url: &str| {
+                    #[cfg(all(feature = "browser", target_os = "linux"))]
+                    if browser_derived {
+                        return crate::profile::sources::save_browser(
+                            profile,
+                            id,
+                            url,
+                            browser_origin.as_ref(),
+                        );
+                    }
+                    crate::profile::sources::save(profile, id, url)
+                };
                 let write_start = || {
                     if let Some(profile) = &profile {
                         if (fresh || awaiting_source)
                             && let Some(url) = &source
+                            && persist_source(profile, url).is_err()
+                            && protected_source
                         {
-                            let _ = crate::profile::sources::save(profile, id, url);
+                            return false;
                         }
                         if let Some(history) = &history {
                             let _ = crate::profile::history::write_encoded(profile, id, history);
                         }
                     }
+                    true
                 };
-                if !awaiting_source {
-                    write_start();
+                if !awaiting_source && !write_start() {
+                    storage_failure();
+                    return;
                 }
                 let mut awaiting_source = awaiting_source;
                 let mut batcher = NoticeBatcher::default();
                 let mut quota = crate::profile::quota::Writer::new(profile.as_ref());
                 let mut sent_terminal = false;
+                let mut source_failed = false;
                 engine.run(request, attempt, &stop, &options, |notice| {
-                    if awaiting_source && source_accepted(&notice) {
+                    let published = matches!(&notice, Notice::Event(Event::Published(_)));
+                    if !source_failed && awaiting_source && source_accepted(&notice) {
                         awaiting_source = false;
-                        write_start();
+                        if !write_start() {
+                            source_failed = true;
+                        }
                     }
-                    if matches!(&notice, Notice::Restarted | Notice::VerifiedNewLink)
+                    if !source_failed
+                        && matches!(&notice, Notice::Restarted | Notice::VerifiedNewLink)
                         && let (Some(profile), Some(url)) = (&profile, &source)
+                        && persist_source(profile, url).is_err()
+                        && protected_source
                     {
-                        let _ = crate::profile::sources::save(profile, id, url);
+                        source_failed = true;
+                    }
+                    if source_failed && !published {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    if source_failed && !records_file_state(&notice) {
+                        return;
+                    }
+                    if source_failed && published {
+                        // An admitted zero-byte file (or a final publication
+                        // racing cancellation) already exists. Never hide its
+                        // successful publication behind a source-metadata error.
+                        source_failed = false;
+                        if let Some(batch) =
+                            batcher.push(Notice::Diagnostic(Diagnostic::Storage), Instant::now())
+                        {
+                            let _ = send.unbounded_send(batch);
+                        }
                     }
                     let now = Instant::now();
                     let terminal = matches!(
@@ -142,6 +228,9 @@ impl App {
                 if let Some(batch) = batcher.flush(Instant::now()) {
                     let _ = send.unbounded_send(batch);
                 }
+                if source_failed {
+                    storage_failure();
+                }
             });
         // If a worker stops without a terminal event, do not leave the row active.
         // A normal terminal event clears the attempt before the fallback arrives.
@@ -159,5 +248,79 @@ impl App {
                 Message::TransferBatch(id, attempt, notices)
             }
         })
+    }
+}
+
+// The source record and the destination have different lifetimes. If saving
+// the former fails, still report every committed file change while stopping;
+// otherwise a retained partial can become unreachable or a published file
+// can be reported incomplete because its last progress event went missing.
+fn records_file_state(notice: &Notice) -> bool {
+    matches!(
+        notice,
+        Notice::RetainedPartial(_)
+            | Notice::Checkpoint(_)
+            | Notice::DurableOffset { .. }
+            | Notice::Restarted
+            | Notice::VerifiedNewLink
+            | Notice::Event(Event::Progress { .. } | Event::Published(_))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_failure_keeps_written_bytes_but_not_a_spurious_terminal_notice() {
+        let mut transfer = Download::new(DownloadId(1));
+        transfer
+            .command(Command::Start, SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let attempt = transfer.active_attempt().unwrap();
+        assert!(records_file_state(&Notice::RetainedPartial(
+            crate::runtime::worker::RetainedPartial {
+                path: "partial.bin".into(),
+                missing_resume_validator: true,
+            }
+        )));
+        assert!(records_file_state(&Notice::Checkpoint(1)));
+        assert!(records_file_state(&Notice::Event(Event::Progress {
+            attempt,
+            received: 1,
+            total: Some(1),
+        })));
+        for bytes in [0, 9] {
+            let mut transfer = Download::new(DownloadId(2));
+            let now = SystemTime::UNIX_EPOCH;
+            transfer.command(Command::Start, now).unwrap();
+            let attempt = transfer.active_attempt().unwrap();
+            for notice in [
+                Notice::Event(Event::Progress {
+                    attempt,
+                    received: 0,
+                    total: Some(bytes),
+                }),
+                Notice::Event(Event::Progress {
+                    attempt,
+                    received: bytes,
+                    total: Some(bytes),
+                }),
+                Notice::Event(Event::Published(attempt)),
+            ]
+            .into_iter()
+            .filter(records_file_state)
+            {
+                if let Notice::Event(event) = notice {
+                    transfer.event(event, now).unwrap();
+                }
+            }
+            assert_eq!(transfer.state(), State::Completed);
+            assert_eq!(transfer.progress().received(), bytes);
+        }
+        assert!(!records_file_state(&Notice::Paused));
+        assert!(!records_file_state(&Notice::Event(Event::Interrupted(
+            attempt
+        ))));
     }
 }

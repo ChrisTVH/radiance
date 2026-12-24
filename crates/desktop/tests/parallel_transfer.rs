@@ -234,6 +234,8 @@ fn respond_to_batch_with_agent(
 }
 
 fn respond_to_batches(listener: &TcpListener, mut next: usize) {
+    // The first group reserves one socket for the original response.
+    next = respond_to_batch(listener, next, (SIZE - next).div_ceil(BLOCK).min(3));
     while next < SIZE {
         next = respond_to_batch(listener, next, (SIZE - next).div_ceil(BLOCK).min(4));
     }
@@ -275,7 +277,7 @@ fn choosing_two_overlaps_two_requests_and_never_opens_a_third_lane() {
         assert_eq!((start, end), (0, BLOCK));
         bytes(probe, start, end);
         drop(original);
-        let mut next = BLOCK;
+        let mut next = respond_to_batch_with_agent(&listener, BLOCK, 1, Some(AGENT));
         while next < SIZE {
             next = respond_to_batch_with_agent(
                 &listener,
@@ -476,6 +478,168 @@ fn a_cut_probe_body_keeps_the_original_stream_and_discards_probe_bytes() {
 }
 
 #[test]
+fn rate_limited_capability_probe_finishes_the_admitted_stream_without_more_requests() {
+    let fixture = Fixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        // The initial GET is authorized. This origin declines a second
+        // connection while that response remains open.
+        let mut original = discovery(&listener);
+        let (start, end, mut probe) = request(&listener);
+        assert_eq!((start, end), (0, BLOCK));
+        probe.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nRetry-After: 60\r\nConnection: close\r\n\r\n").unwrap();
+        drop(probe);
+        write_body(&mut original, 0, SIZE);
+    });
+    let (path, result) = fixture.run_with_limit(8, |notice| {
+        assert!(!matches!(notice, TransferUpdate::Connections(active) if active > 1));
+        assert!(!matches!(notice, TransferUpdate::ConnectionProgress(_)));
+    });
+    assert_eq!(result.unwrap(), SIZE as u64);
+    assert_payload(&path);
+    server.join().unwrap();
+    fixture.assert_no_more_requests();
+}
+
+#[test]
+fn interrupted_original_after_throttled_probe_preserves_the_throttle() {
+    let fixture = Fixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        let mut original = discovery(&listener);
+        let (_, _, mut probe) = request(&listener);
+        probe.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nRetry-After: 60\r\nConnection: close\r\n\r\n").unwrap();
+        drop(probe);
+        // The accepted stream itself is then interrupted. Do not transform
+        // the known server throttle into a transient retryable network error.
+        write_body(&mut original, 0, 1024);
+    });
+    let (path, result) = fixture.run_with_limit(8, |_| {});
+    let error = result.unwrap_err();
+    assert_eq!(
+        error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<radiance_http::Error>(),
+        Some(&radiance_http::Error::RetryLater(429))
+    );
+    assert!(!path.exists());
+    server.join().unwrap();
+    fixture.assert_no_more_requests();
+}
+
+#[test]
+fn opening_cohort_keeps_original_open_and_falls_back_on_throttle() {
+    let fixture = Fixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        let mut original = discovery(&listener);
+        let (start, end, probe) = request(&listener);
+        bytes(probe, start, end);
+        // With a limit of four, at most three additional sockets open while
+        // retaining the original as a fallback.
+        let mut batch: Vec<_> = (0..3).map(|_| request(&listener)).collect();
+        original.set_nonblocking(true).unwrap();
+        assert_eq!(
+            original.peek(&mut [0u8; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        original.set_nonblocking(false).unwrap();
+        batch.sort_by_key(|(start, _, _)| *start);
+        let (start, _, mut refused) = batch.remove(1);
+        assert_eq!(start, 2 * BLOCK);
+        refused.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nRetry-After: 60\r\nConnection: close\r\n\r\n").unwrap();
+        drop(refused);
+        for (start, end, stream) in batch.into_iter().rev() {
+            bytes(stream, start, end);
+        }
+        write_body(&mut original, 0, SIZE);
+    });
+    let mut capacity = Vec::new();
+    let (path, result) = fixture.run_with_limit(4, |notice| {
+        if let TransferUpdate::Connections(n) = notice {
+            capacity.push(n);
+        }
+    });
+    assert_eq!(result.unwrap(), SIZE as u64);
+    assert!(capacity.contains(&4) && capacity.last() == Some(&1));
+    assert_payload(&path);
+    server.join().unwrap();
+    fixture.assert_no_more_requests();
+}
+
+#[test]
+fn opening_cohort_never_splices_a_mismatching_original_response() {
+    let fixture = Fixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        let mut original = discovery(&listener);
+        let (start, end, probe) = request(&listener);
+        bytes(probe, start, end);
+        let mut batch: Vec<_> = (0..3).map(|_| request(&listener)).collect();
+        batch.sort_by_key(|(start, _, _)| *start);
+        let (_, _, mut refused) = batch.remove(1);
+        refused
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        drop(refused);
+        for (start, end, stream) in batch.into_iter().rev() {
+            bytes(stream, start, end);
+        }
+        // The server incorrectly gave both representations the same validator.
+        // Never combine the already validated ranges with a different stream.
+        original.write_all(&[0xff; 32 * 1024]).unwrap();
+    });
+    let (path, result) = fixture.run_with_limit(4, |_| {});
+    assert_eq!(
+        result
+            .unwrap_err()
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<radiance_http::Error>(),
+        Some(&radiance_http::Error::RepresentationChanged)
+    );
+    assert!(!path.exists());
+    assert_eq!(fixture.checkpoint(), (2 * BLOCK) as u64);
+    server.join().unwrap();
+    fixture.assert_no_more_requests();
+}
+
+#[test]
+fn successful_opening_cohort_retires_original_before_opening_more() {
+    let fixture = Fixture::new();
+    let listener = fixture.listener.try_clone().unwrap();
+    let server = thread::spawn(move || {
+        let mut original = discovery(&listener);
+        let (start, end, probe) = request(&listener);
+        bytes(probe, start, end);
+        let mut batch: Vec<_> = (0..3).map(|_| request(&listener)).collect();
+        original.set_nonblocking(true).unwrap();
+        assert_eq!(
+            original.peek(&mut [0u8; 1]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        original.set_nonblocking(false).unwrap();
+        batch.sort_by_key(|(start, _, _)| *start);
+        for (start, end, stream) in batch.into_iter().rev() {
+            bytes(stream, start, end);
+        }
+        assert_eq!(original.read(&mut [0u8; 1]).unwrap(), 0);
+        let mut next = 4 * BLOCK;
+        while next < SIZE {
+            next = respond_to_batch(&listener, next, (SIZE - next).div_ceil(BLOCK).min(4));
+        }
+    });
+    let (path, result) = fixture.run_with_limit(4, |_| {});
+    assert_eq!(result.unwrap(), SIZE as u64);
+    assert_payload(&path);
+    server.join().unwrap();
+    fixture.assert_no_more_requests();
+}
+
+#[test]
 fn throttling_preserves_only_the_contiguous_checkpoint() {
     let fixture = Fixture::new();
     let listener = fixture.listener.try_clone().unwrap();
@@ -558,7 +722,7 @@ fn check_parallel_resume(proxied: bool) {
         assert_eq!((start, end), (0, BLOCK));
         bytes(probe, start, end);
         drop(original);
-        let mut batch: Vec<_> = (0..4).map(|_| request(&listener)).collect();
+        let mut batch: Vec<_> = (0..3).map(|_| request(&listener)).collect();
         batch.sort_by_key(|(start, _, _)| *start);
         for (start, end, stream) in batch.into_iter().rev() {
             bytes(stream, start, end);

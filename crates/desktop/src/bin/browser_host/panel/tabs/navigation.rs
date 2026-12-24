@@ -1,0 +1,612 @@
+//! Validate addresses and attach native WebViews to the owning tab.
+use super::*;
+// An explicit web address stays an address, including its original signed
+// path and query. Only unambiguous text input is sent to Startpage.
+pub(super) fn address(input: &str) -> Option<String> {
+    use gtk::glib::{Uri, UriFlags};
+
+    if input.chars().any(char::is_control) {
+        return None;
+    }
+    let input = input.trim();
+    if input.is_empty() {
+        return None;
+    }
+    if input == "about:blank" {
+        return Some(input.to_owned());
+    }
+    let scheme = Uri::parse_scheme(input);
+    if let Some(scheme) = &scheme {
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            // Never turn an invalid explicit URL into a third-party search.
+            return input[scheme.len() + 1..]
+                .starts_with("//")
+                .then(|| input.to_owned());
+        }
+        if input[scheme.len() + 1..].starts_with("//") {
+            return None;
+        }
+    }
+    if ["/", "\\", "./", "../", "~/"]
+        .iter()
+        .any(|prefix| input.starts_with(prefix))
+    {
+        return None;
+    }
+    let authority = input.split(['/', '?', '#']).next()?;
+    if !authority.is_empty() && !authority.chars().any(char::is_whitespace) {
+        // Credentials and local paths must not leak to a search provider.
+        if authority.contains(['@', '\\']) {
+            return None;
+        }
+        let candidate = format!("https://{input}");
+        if let Ok(uri) = Uri::parse(&candidate, UriFlags::ENCODED | UriFlags::PARSE_RELAXED)
+            && let Some(host) = uri.host()
+        {
+            let host = host.trim_end_matches('.');
+            if host.eq_ignore_ascii_case("localhost")
+                || host.parse::<std::net::IpAddr>().is_ok()
+                || (host.contains('.')
+                    && host.split('.').all(|label| {
+                        !label.is_empty()
+                            && label
+                                .chars()
+                                .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+                    }))
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    // Unknown/external protocols and filesystem addresses remain blocked.
+    if scheme.is_some() || authority.starts_with('[') {
+        return None;
+    }
+    let query = Uri::escape_string(input, None, false);
+    Some(format!("https://www.startpage.com/sp/search?query={query}"))
+}
+
+impl Inner {
+    pub(super) fn update_view(&self, tab: &Tab, address_changed: bool) {
+        let browser = tab.browser.borrow().clone();
+        if let Some(b) = browser.as_ref()
+            && let Some(config) = self.config.borrow().as_ref()
+        {
+            let title = labels::document_title(
+                b.widget().title().as_deref(),
+                b.widget().uri().as_deref(),
+                tr(config.language, "New tab", "Nueva pestaña"),
+            );
+            if tab.title.text().as_str() != title {
+                tab.title.set_text(&title);
+            }
+        }
+        if self.active.get() != Some(tab.id) {
+            return;
+        }
+        let view = browser.as_ref().map(|b| b.widget());
+        self.ui.set_web_view_visible(view.is_some());
+        self.ui
+            .back
+            .set_sensitive(view.is_some_and(|w| w.can_go_back()));
+        self.ui
+            .forward
+            .set_sensitive(view.is_some_and(|w| w.can_go_forward()));
+        if address_changed {
+            self.ui.address.set_uri(
+                Some(tab.id),
+                view.and_then(|w| w.uri()).as_deref().unwrap_or(""),
+            );
+        }
+    }
+    pub fn web_action(&self, action: WebAction) {
+        if let Some(tab) = self.active.get().and_then(|id| self.tab(id))
+            && let Some(browser) = tab.browser.borrow().clone()
+        {
+            match action {
+                WebAction::Back => browser.widget().go_back(),
+                WebAction::Forward => browser.widget().go_forward(),
+                WebAction::Reload => browser.widget().reload(),
+            }
+        }
+    }
+    fn open_profile_tab(
+        self: &Rc<Self>,
+        opener: &Tab,
+        opener_uri: Option<String>,
+        native: Browser,
+        select: bool,
+    ) -> Option<webkit::WebView> {
+        let view = native.widget().clone();
+        let config = self.current()?;
+        let profile = opener.identity.id.and_then(|id| config.profiles.get(id));
+        let tab = self.make_tab(
+            opener.identity.clone(),
+            profile.map(|profile| (profile.name(), profile.color())),
+            config.language,
+            select,
+        );
+        tab.popup_opener
+            .replace(opener_uri.map(|uri| (opener.id, uri)));
+        self.attach(&tab, native);
+        Some(view)
+    }
+
+    pub(super) fn attach(self: &Rc<Self>, tab: &Rc<Tab>, browser: Browser) {
+        let browser = Rc::new(browser);
+        tab.pin_main_response.set(None);
+        tab.pin_committed_safe.set(false);
+        tab.browser.replace(Some(Rc::clone(&browser)));
+        if tab.hibernated.replace(false)
+            && let Some(config) = self.current()
+        {
+            tab.show_pin(config.text_scale_millis);
+        }
+        let view = browser.widget();
+        view.set_widget_name("radiance-browser-webview");
+        view.set_hexpand(true);
+        view.set_vexpand(true);
+        let id = tab.id;
+        crate::panel::page_dialogs::install(view, self, id);
+        let weak = Rc::downgrade(self);
+        let input = gtk::EventControllerLegacy::new();
+        input.set_propagation_phase(gtk::PropagationPhase::Capture);
+        input.connect_event(move |_, event| {
+            if matches!(
+                event.event_type(),
+                gtk::gdk::EventType::ButtonPress
+                    | gtk::gdk::EventType::KeyPress
+                    | gtk::gdk::EventType::TouchBegin
+                    | gtk::gdk::EventType::Scroll
+                    | gtk::gdk::EventType::DropStart
+            ) && let Some(panel) = weak.upgrade()
+                && let Some(tab) = panel.tab(id)
+            {
+                tab.interacted.set(true);
+                tab.last_activity.set(Instant::now());
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        view.add_controller(input);
+        let weak = Rc::downgrade(self);
+        view.connect_decide_policy(move |view, decision, kind| {
+            // Only the main document response establishes whether its URL can
+            // be reopened as a fresh request. POSTs in an embedded frame must
+            // not permanently prevent an otherwise safe page from being pinned.
+            if kind == webkit::PolicyDecisionType::Response {
+                if let Some(response) = decision.downcast_ref::<webkit::ResponsePolicyDecision>()
+                    && response.is_main_frame_main_resource()
+                    && let Some(panel) = weak.upgrade()
+                    && let Some(tab) = panel.tab(id)
+                    && tab
+                        .browser
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|b| b.widget() == view)
+                {
+                    tab.pin_main_response.set(Some(
+                        response
+                            .request()
+                            .and_then(|r| r.http_method())
+                            .is_some_and(|method| matches!(method.as_str(), "GET" | "HEAD")),
+                    ));
+                }
+                return false;
+            }
+            let Some(action) = decision
+                .downcast_ref::<webkit::NavigationPolicyDecision>()
+                .and_then(|d| d.navigation_action())
+            else {
+                return false;
+            };
+            let Some(request) = action.request() else {
+                return false;
+            };
+            let Some(panel) = weak.upgrade() else {
+                return false;
+            };
+            let Some(tab) = panel.tab(id) else {
+                return false;
+            };
+            let method = request.http_method();
+            // Only a newly opened window is subject to popup-specific rules.
+            // Preserve its opener through about:blank and HTTP redirect chains,
+            // but never treat ordinary same-tab navigation as a popup.
+            let popup_opener = tab.popup_opener.borrow().clone();
+            if kind == webkit::PolicyDecisionType::NavigationAction
+                && let Some((opener_id, opener_uri)) = popup_opener
+                && let Some(target) = request.uri()
+                && panel.blocks_popup(&opener_uri, &target, method.as_deref().unwrap_or("GET"))
+            {
+                decision.ignore();
+                let weak = Rc::downgrade(&panel);
+                gtk::glib::idle_add_local_once(move || {
+                    if let Some(panel) = weak.upgrade()
+                        && panel
+                            .tab(id)
+                            .is_some_and(|tab| tab.popup_opener.borrow().is_some())
+                    {
+                        if panel.active.get() == Some(id) && panel.tab(opener_id).is_some() {
+                            panel.select(opener_id);
+                        }
+                        panel.close(id, false);
+                    }
+                });
+                return true;
+            }
+            // Some WebKit link activations arrive as ordinary navigation
+            // decisions rather than create-window requests. Redirect only a
+            // trusted middle-button HTTP(S) GET into a related background view.
+            if matches!(
+                kind,
+                webkit::PolicyDecisionType::NavigationAction
+                    | webkit::PolicyDecisionType::NewWindowAction
+            ) && tab.popup_opener.borrow().is_none()
+                && panel.enabled()
+                && action.is_user_gesture()
+                && !action.is_redirect()
+                && action.navigation_type() == webkit::NavigationType::LinkClicked
+                && action.mouse_button() == 2
+                && method.as_deref().unwrap_or("GET") == "GET"
+                && let Some(target) = request.uri()
+                && gtk::glib::Uri::parse(&target, gtk::glib::UriFlags::ENCODED).is_ok_and(|uri| {
+                    matches!(uri.scheme().as_str(), "http" | "https") && uri.host().is_some()
+                })
+            {
+                decision.ignore();
+                let source = view.uri().map(|uri| uri.to_string());
+                if source
+                    .as_ref()
+                    .is_some_and(|source| panel.blocks_popup(source, &target, "GET"))
+                {
+                    return true;
+                }
+                let peer = tab
+                    .browser
+                    .borrow()
+                    .as_ref()
+                    .map(|browser| browser.new_tab());
+                if let Some(peer) = peer
+                    && let Some(view) = panel.open_profile_tab(&tab, source, peer, false)
+                {
+                    view.load_request(&request);
+                }
+                return true;
+            }
+            // Never discard a tab whose history may replay a non-idempotent request.
+            if method.is_some_and(|m| !matches!(m.as_str(), "GET" | "HEAD")) {
+                tab.non_get_navigation.set(true);
+            }
+            false
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_uri_notify(move |_| {
+            if let Some(p) = weak.upgrade()
+                && let Some(t) = p.tab(id)
+            {
+                p.update_view(&t, true);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_title_notify(move |_| {
+            if let Some(p) = weak.upgrade()
+                && let Some(t) = p.tab(id)
+            {
+                p.update_view(&t, false);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_favicon_notify(move |view| {
+            if let Some(p) = weak.upgrade()
+                && let Some(t) = p.tab(id)
+                && t.browser
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|b| b.widget() == view)
+            {
+                t.icon.update(view.favicon().as_ref(), view.is_loading());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_is_loading_notify(move |view| {
+            if let Some(p) = weak.upgrade()
+                && let Some(t) = p.tab(id)
+                && t.browser
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|b| b.widget() == view)
+            {
+                t.icon.set_loading(view.is_loading());
+            }
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_load_changed(move |view, event| {
+            if let Some(p) = weak.upgrade()
+                && let Some(t) = p.tab(id)
+            {
+                if !t
+                    .browser
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|b| b.widget() == view)
+                {
+                    return;
+                }
+                if event == webkit::LoadEvent::Started {
+                    t.pin_main_response.set(None);
+                    t.pin_committed_safe.set(false);
+                }
+                if event == webkit::LoadEvent::Committed {
+                    // Cache/history navigations may not have a response-policy
+                    // event. Preserve the conservative history guard in that case.
+                    t.pin_committed_safe.set(
+                        t.pin_main_response
+                            .take()
+                            .unwrap_or(!t.non_get_navigation.get()),
+                    );
+                    // Never carry the old document's icon into the new one.
+                    t.icon.update(None, view.is_loading());
+                    if view.uri().is_some_and(|uri| {
+                        uri.starts_with("http://") || uri.starts_with("https://")
+                    }) {
+                        t.popup_opener.take();
+                    }
+                    t.interacted.set(false);
+                    t.last_activity.set(Instant::now());
+                }
+                if event == webkit::LoadEvent::Finished {
+                    t.icon.update(view.favicon().as_ref(), false);
+                    p.update_view(&t, false);
+                    p.refresh_pin(&t);
+                }
+                p.update_view(&t, false);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_create(move |view, action| {
+            let p = weak.upgrade()?;
+            if !action.is_user_gesture() || !p.enabled() {
+                return None;
+            }
+            let opener_uri = view.uri();
+            if let Some(source) = opener_uri.as_ref()
+                && let Some(request) = action.request()
+                && let Some(target) = request.uri()
+                && p.blocks_popup(
+                    source,
+                    &target,
+                    request.http_method().as_deref().unwrap_or("GET"),
+                )
+            {
+                return None;
+            }
+            let opener = p.tab(id)?;
+            // Native new-window navigation already owns the request. Returning
+            // a related view preserves its session and avoids duplicate loads.
+            let select = action.mouse_button() != 2;
+            let native = opener.browser.borrow().as_ref()?.new_related_tab();
+            p.open_profile_tab(
+                &opener,
+                opener_uri.map(|uri| uri.to_string()),
+                native,
+                select,
+            )
+            .map(|view| view.upcast::<gtk::Widget>())
+        });
+        let transfer_focus = self.active.get() == Some(id)
+            && tab
+                .page
+                .root()
+                .and_then(|root| root.focus())
+                .is_some_and(|focus| focus.is_ancestor(&tab.home) || focus == tab.search);
+        tab.page.append(view);
+        if transfer_focus {
+            view.grab_focus();
+        }
+        tab.home.set_visible(false);
+        self.update_view(tab, true);
+        self.sync_memory_timer();
+    }
+    fn load_address(&self, browser: &Browser, url: &str) {
+        if browser.navigate(url).is_err() {
+            self.notice(
+                "Enter an HTTP or HTTPS address.",
+                "Introduce una dirección HTTP o HTTPS.",
+            );
+        } else {
+            self.ui.hide_status();
+        }
+    }
+    pub fn navigate(self: &Rc<Self>, id: u64, raw: &str) {
+        if !self.enabled() {
+            return;
+        }
+        let Some(url) = address(raw) else {
+            self.notice(
+                "Enter a search or an HTTP or HTTPS address.",
+                "Introduce una búsqueda o una dirección HTTP o HTTPS.",
+            );
+            return;
+        };
+        let Some(tab) = self.tab(id) else {
+            return;
+        };
+        tab.popup_opener.take();
+        if let Some(browser) = tab.browser.borrow().clone() {
+            self.load_address(&browser, &url);
+            return;
+        }
+        let ticket = tab.ticket.get().wrapping_add(1);
+        tab.ticket.set(ticket);
+        self.pending_notice(
+            "Preparing browser protection…",
+            "Preparando la protección del navegador…",
+        );
+        let weak = Rc::downgrade(self);
+        let generation = self.generation.get();
+        self.spawn_work(async move {
+            let Some(p) = weak.upgrade() else {
+                return;
+            };
+            let _guard = p.gate.lock().await;
+            let current = || {
+                p.enabled()
+                    && p.generation.get() == generation
+                    && p.tab(id).is_some_and(|t| t.ticket.get() == ticket)
+            };
+            if !current() {
+                return;
+            }
+            let Some(key) = p.filter_key() else {
+                return;
+            };
+            let Ok(filter) = p.protection(&key, generation).await else {
+                if current() {
+                    p.notice(
+                        "Protection could not be prepared. Navigation was not started.",
+                        "No se pudo preparar la protección. No se inició la navegación.",
+                    );
+                }
+                return;
+            };
+            if !current() {
+                return;
+            }
+            let Some(tab) = p.tab(id) else {
+                return;
+            };
+            let identity = &tab.identity;
+            let Some(c) = p.current() else {
+                return;
+            };
+            if identity.root != c.profile_root
+                || identity.id.is_some_and(|id| {
+                    c.profiles
+                        .get(id)
+                        .is_none_or(|profile| profile.mode() != identity.mode)
+                })
+            {
+                p.notice(
+                    "The profile changed. Open a new tab.",
+                    "El perfil ha cambiado. Abre una pestaña nueva.",
+                );
+                return;
+            }
+            let peer = identity.id.and_then(|_| {
+                p.tabs
+                    .borrow()
+                    .iter()
+                    .filter(|t| t.identity == *identity)
+                    .find_map(|t| {
+                        t.browser
+                            .borrow()
+                            .as_ref()
+                            .map(|browser| browser.new_tab())
+                            .or_else(|| t.suspended.borrow().as_ref().map(SuspendedTab::new_tab))
+                    })
+            });
+            let browser = if let Some(peer) = peer {
+                peer
+            } else {
+                let requested = identity.clone();
+                let profile = match (requested.id, requested.root) {
+                    (None, _) => Ok(SessionProfile::Ephemeral),
+                    (Some(profile_id), Some(root)) => {
+                        // A just-closed WebKit session may still hold its lease
+                        // while native cancellation and destruction finish.
+                        // Let the main loop dispatch those events, retrying only
+                        // contention and never bypassing the exclusive lock.
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        loop {
+                            if !current() || p.filter_key().as_ref() != Some(&key) {
+                                return;
+                            }
+                            let root = root.clone();
+                            let opening = radiance_platform::browser_storage::begin_vault_operation();
+                            let result = gio::spawn_blocking(move || {
+                                let _opening = opening;
+                                ProfileStore::new(&root).session(Some(profile_id))
+                            })
+                            .await
+                            .unwrap_or_else(|_| Err(std::io::Error::other("profile worker stopped")));
+                            if !current() || p.filter_key().as_ref() != Some(&key) {
+                                return;
+                            }
+                            if !result.as_ref().is_err_and(|err| {
+                                err.kind() == std::io::ErrorKind::WouldBlock
+                            }) || Instant::now() >= deadline
+                            {
+                                break result;
+                            }
+                            if p.active.get() == Some(id) {
+                                p.pending_notice(
+                                    "Waiting for the browser profile to become available…",
+                                    "Esperando a que se libere el perfil del navegador…",
+                                );
+                            }
+                            gtk::glib::timeout_future(Duration::from_millis(100)).await;
+                        }
+                    }
+                    (Some(_), None) => Err(std::io::ErrorKind::NotFound.into()),
+                };
+                if !current() || p.filter_key().as_ref() != Some(&key) {
+                    return;
+                }
+                if profile.as_ref().is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock) {
+                    p.notice(
+                        "This profile is still in use. Wait for the previous browser session to close or close the other instance, then try again.",
+                        "Este perfil sigue en uso. Espera a que se cierre la sesión anterior del navegador o cierra la otra instancia y vuelve a intentarlo.",
+                    );
+                    return;
+                }
+                let profile = match profile {
+                    Ok(profile) => profile,
+                    Err(error) => {
+                        match error.kind() {
+                            std::io::ErrorKind::Unsupported => p.notice(
+                                "This profile uses an unsupported storage format. Its files were left unchanged.",
+                                "Este perfil usa un formato de almacenamiento no compatible. Sus archivos no se modificaron.",
+                            ),
+                            std::io::ErrorKind::NotFound => p.notice(
+                                "The profile or its encryption key is missing. Restore the original key if needed; no replacement was created.",
+                                "No se encontró el perfil o su clave de cifrado. Si es necesario, restaura la clave original; no se creó otra.",
+                            ),
+                            _ => p.notice(
+                                "Could not open encrypted browsing storage. Unlock the system keyring and check vault availability.",
+                                "No se pudo abrir el almacenamiento cifrado. Desbloquea el llavero del sistema y comprueba que la bóveda esté disponible.",
+                            ),
+                        }
+                        return;
+                    }
+                };
+                if matches!(profile, SessionProfile::Persistent(_))
+                    != (requested.mode == ProfileMode::Persistent)
+                {
+                    p.notice(
+                        "This profile is unavailable. No alternate profile was used.",
+                        "Este perfil no está disponible. No se utilizó otro perfil.",
+                    );
+                    return;
+                }
+                let weak = Rc::downgrade(&p);
+                let Ok(browser) = open_prepared_profile(filter, profile, move |download, name| {
+                    if let Some(p) = weak.upgrade() {
+                        downloads::choose(&p, download, name);
+                    } else {
+                        download.cancel();
+                    }
+                }) else {
+                    p.notice(
+                        "Could not open the browser session.",
+                        "No se pudo abrir la sesión del navegador.",
+                    );
+                    return;
+                };
+                browser
+            };
+            p.attach(&tab, browser);
+            let browser = tab.browser.borrow().clone().expect("attached browser");
+            p.load_address(&browser, &url);
+        });
+    }
+}

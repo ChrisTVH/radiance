@@ -2,7 +2,7 @@
 
 use radiance_desktop::{
     TransferUpdate, download_recoverable, resolve_destination, restart_download,
-    resume::{Profile, continue_transfer, continue_with_link},
+    resume::{Profile, continue_transfer},
 };
 use std::{
     fs,
@@ -397,7 +397,7 @@ fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
     let address = listener.local_addr().unwrap();
     let old_url = format!("http://{address}/old");
     let wrong_url = format!("http://{address}/wrong");
-    let fresh_url = format!("http://{address}/fresh");
+    let fresh_url = format!("http://{address}/fresh?token=renewed");
     let server = thread::spawn(move || {
         let mut first = accept(&listener);
         assert!(read_headers(&mut first).starts_with("get /old "));
@@ -413,6 +413,7 @@ fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
         let mut wrong = accept(&listener);
         let headers = read_headers(&mut wrong);
         assert!(headers.starts_with("get /wrong "));
+        assert!(!headers.contains("cookie: fresh="));
         assert!(!headers.contains("\r\nrange:"));
         write!(
             wrong,
@@ -425,7 +426,8 @@ fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
 
         let mut fresh = accept(&listener);
         let headers = read_headers(&mut fresh);
-        assert!(headers.starts_with("get /fresh "));
+        assert!(headers.starts_with("get /fresh?token=renewed "));
+        assert!(headers.contains("cookie: fresh=private"));
         assert!(!headers.contains("\r\nrange:"));
         write!(
             fresh,
@@ -438,7 +440,8 @@ fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
 
         let mut again = accept(&listener);
         let headers = read_headers(&mut again);
-        assert!(headers.starts_with("get /fresh "));
+        assert!(headers.starts_with("get /fresh?token=renewed "));
+        assert!(headers.contains("cookie: fresh=private"));
         assert!(headers.contains(&format!("\r\nrange: bytes={NEXT}-\r\n")));
         assert!(headers.contains("\r\nif-range: \"v2\"\r\n"));
         write!(again, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {NEXT}-{}/{}\r\nContent-Length: {}\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n", BODY.len() - 1, BODY.len(), BODY.len() - NEXT).unwrap();
@@ -456,10 +459,26 @@ fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
         std::io::ErrorKind::UnexpectedEof
     );
 
+    let options = radiance_desktop::TransferOptions {
+        limit: radiance_desktop::ConnectionLimit::SINGLE,
+        browser_context: radiance_http::BrowserRequestContext::new(
+            &fresh_url,
+            None,
+            None,
+            Some("fresh=private"),
+        ),
+        ..Default::default()
+    };
     let original = fs::read(&journal).unwrap();
-    let failure = continue_with_link(&journal, &wrong_url, &stop, |notice| {
-        assert!(!matches!(notice, TransferUpdate::VerifiedNewLink));
-    })
+    let failure = radiance_desktop::resume::continue_link_with_options(
+        &journal,
+        &wrong_url,
+        &stop,
+        &options,
+        |notice| {
+            assert!(!matches!(notice, TransferUpdate::VerifiedNewLink));
+        },
+    )
     .unwrap_err();
     assert!(matches!(
         failure
@@ -473,18 +492,24 @@ fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
 
     let mut notified = false;
     let mut verified_prefix = Vec::new();
-    let failure = continue_with_link(&journal, &fresh_url, &stop, |notice| match notice {
-        TransferUpdate::VerifyingPrefix { matched, total } => {
-            assert!(!notified);
-            assert!(matched <= total);
-            verified_prefix.push((matched, total));
-        }
-        TransferUpdate::VerifiedNewLink => {
-            assert_eq!(verified_prefix.last(), Some(&(CUT as u64, CUT as u64)));
-            notified = true;
-        }
-        _ => {}
-    })
+    let failure = radiance_desktop::resume::continue_link_with_options(
+        &journal,
+        &fresh_url,
+        &stop,
+        &options,
+        |notice| match notice {
+            TransferUpdate::VerifyingPrefix { matched, total } => {
+                assert!(!notified);
+                assert!(matched <= total);
+                verified_prefix.push((matched, total));
+            }
+            TransferUpdate::VerifiedNewLink => {
+                assert_eq!(verified_prefix.last(), Some(&(CUT as u64, CUT as u64)));
+                notified = true;
+            }
+            _ => {}
+        },
+    )
     .unwrap_err();
     assert_eq!(failure.kind(), std::io::ErrorKind::UnexpectedEof);
     assert!(notified);
@@ -493,7 +518,7 @@ fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
     assert_eq!(profile.restart_source(ID).unwrap().unwrap().0, fresh_url);
     assert!(!target.exists());
     assert_eq!(
-        continue_transfer(&journal, &stop, |_| {}).unwrap(),
+        radiance_desktop::resume::continue_with_options(&journal, &stop, &options, |_| {}).unwrap(),
         BODY.len() as u64
     );
     assert_eq!(fs::read(target).unwrap(), BODY);
@@ -511,7 +536,14 @@ fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
     let _fixture = FIXTURES.lock().unwrap_or_else(|poison| poison.into_inner());
     let offset = (4 * CHECKPOINT_BYTES) as usize;
     let body: Vec<u8> = (0..offset + 8192).map(|n| (n % 251) as u8).collect();
-    for mode in ["same", "valid", "corrupt"] {
+    for mode in [
+        "same",
+        "valid",
+        "corrupt",
+        "throttled-probe",
+        "throttled-prefix",
+        "throttled-suffix",
+    ] {
         let root = std::env::temp_dir().join(format!("rd-link-{mode}-{}", std::process::id()));
         let profile = Profile::open(&root.join("state")).unwrap();
         let journal = profile.journal(ID);
@@ -557,15 +589,25 @@ fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
                                     let Some((start, end)) = headers.lines().find_map(|line| {
                                         line.strip_prefix("range: bytes=")?.split_once('-')
                                     }) else {
-                                        sent_full.store(true, Ordering::Relaxed);
-                                        // The full response stays available as a fallback but no
-                                        // verification bytes should be read from it here.
+                                        assert!(!sent_full.swap(true, Ordering::Relaxed), "unexpected replacement GET");
+                                        // Only throttle cases need the body of the retained stream.
                                         write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"shared\"\r\nConnection: close\r\n\r\n", remote.len()).unwrap();
+                                        if mode.starts_with("throttled-") {
+                                            socket.set_write_timeout(Some(Duration::from_secs(8))).unwrap();
+                                            socket.write_all(remote).unwrap();
+                                        }
                                         return;
                                     };
                                     assert!(headers.contains("\r\nif-range: \"shared\"\r\n"));
                                     let start = start.parse::<usize>().unwrap();
                                     let end = end.parse::<usize>().unwrap_or(remote.len() - 1);
+                                    if (mode == "throttled-probe" && start == 0)
+                                        || (mode == "throttled-prefix" && start > 0 && end < offset)
+                                        || (mode == "throttled-suffix" && start == offset)
+                                    {
+                                        write!(socket, "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                                        return;
+                                    }
                                     if end < offset {
                                         missing_prefix.fetch_add(end - start + 1, Ordering::Relaxed);
                                     }
@@ -603,7 +645,15 @@ fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
             server.join().unwrap();
             (result, verified)
         });
-        if mode != "same" {
+        if mode.starts_with("throttled-") {
+            assert!(sent_full.load(Ordering::Relaxed));
+            let expected_prefix = match mode {
+                "throttled-probe" => 0,
+                "throttled-prefix" => CHECKPOINT_BYTES as usize,
+                _ => offset,
+            };
+            assert_eq!(missing_prefix.load(Ordering::Relaxed), expected_prefix);
+        } else if mode != "same" {
             assert!(max_active.load(Ordering::Relaxed) >= 2);
             assert_eq!(missing_prefix.load(Ordering::Relaxed), offset);
             assert!(sent_full.load(Ordering::Relaxed));

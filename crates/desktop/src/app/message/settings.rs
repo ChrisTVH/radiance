@@ -14,15 +14,79 @@ use crate::{
 use radiance_platform::autostart;
 
 impl App {
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    fn browser_settings_open(&self) -> bool {
+        self.picker.is_none()
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|editor| editor.page == SettingsPage::Browser)
+    }
+
     pub(super) fn update_settings(&mut self, message: Message) -> Task<Message> {
+        // Ordinary and page-specific entry points share the same editor.
+        let message = match message {
+            Message::Preferences => Message::PreferencesPage(SettingsPage::General),
+            other => other,
+        };
         match message {
             Message::SettingsMinimizeToTray(value) => {
                 self.edit_preferences(|prefs, _| prefs.minimize_to_tray = value);
             }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::SettingsBrowserSecurity(action) => {
+                if let Some(job) = self.update_browser_security(action) {
+                    return Task::future(job.run());
+                }
+            }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::BrowserSecurityFinished(serial, result) => {
+                self.finish_browser_security(serial, *result)
+            }
             Message::BrowserProfileDeleted(serial, result) => {
                 self.finish_browser_delete(serial, *result)
             }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::SettingsBrowserEnabled(enabled) => {
+                if self.browser_settings_open()
+                    && self.edit_preferences_checked(|prefs, _| prefs.browser_enabled = enabled)
+                    && !enabled
+                {
+                    self.browser_panel = crate::app::BrowserPanelMode::Hidden;
+                    if let Some(editor) = &mut self.settings {
+                        editor.browser_profiles.draft = None;
+                        editor.browser_profiles.pending_delete = None;
+                    }
+                } else if let Some(editor) = &mut self.settings {
+                    editor.values.browser_enabled = self.preferences.browser_enabled;
+                }
+            }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::SettingsBrowserMemorySaver(enabled) => {
+                if self.browser_settings_open()
+                    && self.browser_enabled()
+                    && !self
+                        .edit_preferences_checked(|prefs, _| prefs.browser_memory_saver = enabled)
+                    && let Some(editor) = &mut self.settings
+                {
+                    editor.values.browser_memory_saver = self.preferences.browser_memory_saver;
+                }
+            }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::SettingsBrowserMemoryMode(mode) => {
+                if self.browser_settings_open()
+                    && self.browser_memory_saver().is_some()
+                    && !self.edit_preferences_checked(|prefs, _| prefs.browser_memory_mode = mode)
+                    && let Some(editor) = &mut self.settings
+                {
+                    editor.values.browser_memory_mode = self.preferences.browser_memory_mode;
+                }
+            }
             Message::SettingsBrowserProfile(action) => {
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                if !self.browser_enabled() {
+                    return Task::none();
+                }
                 let reveal = matches!(
                     &action,
                     crate::ui::dialogs::settings::ProfileAction::New
@@ -42,7 +106,7 @@ impl App {
                     );
                 }
             }
-            Message::Preferences if !self.has_modal() => {
+            Message::PreferencesPage(page) if !self.has_modal() => {
                 self.history_scroll_y.set(0.0);
                 let mut editor = Editor::new(
                     self.preferences.clone(),
@@ -54,20 +118,31 @@ impl App {
                     .set_active_credentials(&self.proxy_credentials);
                 editor.autostart = startup_status(self.engine);
                 editor.browser_profiles.busy = self.browser_deletion.busy();
-                if !editor.browser_profiles.busy
-                    && let Some(profile) = &self.profile
-                {
+                let profile_storage_busy = editor.browser_profiles.busy;
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                let profile_storage_busy = profile_storage_busy || self.browser_access.busy();
+                if !profile_storage_busy && let Some(profile) = &self.profile {
                     self.browser_profiles =
                         radiance_browser::ProfileStore::new(profile.directory())
                             .load()
                             .ok();
                 }
                 editor.browser_profiles.catalog = self.browser_profiles.clone();
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                {
+                    editor.browser_profiles.security = self.browser_security_state();
+                }
                 editor.notification_sounds = self.notification_sounds.clone();
                 editor.notification_sounds_available =
                     self.engine == Engine::Real && self.profile.is_some();
                 editor.notification_sound_busy = self.sound_import.is_pending();
+                editor.page = page;
                 self.settings = Some(editor);
+                if page == SettingsPage::Browser {
+                    return crate::ui::dialogs::settings::reveal_form(
+                        crate::ui::dialogs::settings::PROFILE_SECTION,
+                    );
+                }
             }
             Message::SettingsPage(page) => {
                 if self.picker.is_none()
@@ -236,7 +311,7 @@ impl App {
                 let remember = !self.preferences.remember;
                 self.edit_preferences(|prefs, _| prefs.set_remember(remember));
             }
-            Message::Preferences => {}
+            Message::Preferences | Message::PreferencesPage(_) => {}
             Message::SettingsPreserveRemoteModified(_) | Message::SettingsResetPartialDirectory => {
             }
             _ => unreachable!("router only passes settings messages"),

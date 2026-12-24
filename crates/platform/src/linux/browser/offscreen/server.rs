@@ -1,0 +1,305 @@
+use super::{
+    Command, Event, Queue,
+    render::{Canvas, Dimensions},
+    selection::Clipboard,
+};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use smithay::{
+    backend::renderer::utils::on_commit_buffer_handler,
+    desktop::{PopupManager, Window},
+    input::{Seat, SeatState},
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::wayland_server::{
+        Client, Display, DisplayHandle, ListeningSocket,
+        backend::{ClientData, ClientId, DisconnectReason},
+        protocol::{wl_buffer, wl_surface::WlSurface},
+    },
+    utils::{Clock, Monotonic, Transform},
+    wayland::{
+        buffer::BufferHandler,
+        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        cursor_shape::CursorShapeManagerState,
+        fractional_scale::{
+            FractionalScaleHandler, FractionalScaleManagerState, with_fractional_scale,
+        },
+        selection::data_device::DataDeviceState,
+        shell::xdg::XdgShellState,
+        shm::{ShmHandler, ShmState},
+        viewporter::ViewporterState,
+    },
+};
+use std::{
+    collections::HashSet,
+    io::{self, Read},
+    os::unix::net::UnixStream,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+#[derive(Default)]
+struct ClientState(CompositorClientState);
+impl ClientData for ClientState {
+    fn initialized(&self, _: ClientId) {}
+    fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
+}
+pub(super) struct State {
+    pub(super) compositor: CompositorState,
+    pub(super) xdg: XdgShellState,
+    shm: ShmState,
+    pub(super) seats: SeatState<Self>,
+    pub(super) seat: Seat<Self>,
+    pub(super) output: Output,
+    pub(super) data: DataDeviceState,
+    pub(super) clipboard: Clipboard,
+    pub(super) ime: super::ime::TextInput,
+    pub(super) handle: DisplayHandle,
+    pub(super) callback: Box<dyn Fn(Event) + Send>,
+    pub(super) windows: Vec<Window>,
+    pub(super) popups: PopupManager,
+    pub(super) dims: Dimensions,
+    pub(super) visible: bool,
+    pub(super) focused: bool,
+    pub(super) dirty: bool,
+    pub(super) pointer: Option<[f32; 2]>,
+    pub(super) buttons: HashSet<u32>,
+    pub(super) keymap: Option<String>,
+    pub(super) clock: Clock<Monotonic>,
+}
+pub(super) struct Server {
+    display: Display<State>,
+    listener: ListeningSocket,
+    state: State,
+    canvas: Canvas,
+}
+impl Server {
+    pub(super) fn new(
+        path: &Path,
+        size: [u32; 2],
+        callback: Box<dyn Fn(Event) + Send>,
+    ) -> io::Result<Self> {
+        let listener = super::socket::bind(path)?;
+        let display = Display::new().map_err(io::Error::other)?;
+        let handle = display.handle();
+        let mut seats = SeatState::new();
+        let mut seat = seats.new_wl_seat(&handle, "Radiance browser");
+        seat.add_keyboard(Default::default(), 400, 25)
+            .map_err(io::Error::other)?;
+        seat.add_pointer();
+        let output = Output::new(
+            "browser".into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "Radiance".into(),
+                model: "Browser pane".into(),
+            },
+        );
+        output.create_global::<State>(&handle);
+        super::ime::init(&handle);
+        CursorShapeManagerState::new::<State>(&handle);
+        ViewporterState::new::<State>(&handle);
+        FractionalScaleManagerState::new::<State>(&handle);
+        let state = State {
+            compositor: CompositorState::new::<State>(&handle),
+            xdg: XdgShellState::new::<State>(&handle),
+            shm: ShmState::new::<State>(&handle, vec![]),
+            data: DataDeviceState::new::<State>(&handle),
+            seats,
+            seat,
+            output,
+            clipboard: Clipboard::default(),
+            ime: Default::default(),
+            handle,
+            callback,
+            windows: vec![],
+            popups: PopupManager::default(),
+            dims: Dimensions::new(size, 1.),
+            visible: true,
+            focused: false,
+            dirty: false,
+            pointer: None,
+            buttons: HashSet::new(),
+            keymap: None,
+            clock: Clock::new(),
+        };
+        state.update_output();
+        let canvas = Canvas::new(&state)?;
+        Ok(Self {
+            display,
+            listener,
+            state,
+            canvas,
+        })
+    }
+    pub(super) fn fail(&self, err: io::Error) {
+        (self.state.callback)(Event::Failed(err.to_string()));
+    }
+    pub(super) fn run(&mut self, mut wake: UnixStream, queue: &Mutex<Queue>) -> io::Result<()> {
+        let mut frame_at = Instant::now();
+        loop {
+            let commands = {
+                let mut q = queue.lock().expect("display commands");
+                if q.stopped {
+                    return Ok(());
+                }
+                if q.overflow {
+                    return Err(io::Error::other("offscreen input backlog exceeded"));
+                }
+                std::mem::take(&mut q.items)
+            };
+            for command in commands {
+                match command {
+                    Command::Resize(size, scale) => {
+                        let dims = Dimensions::new(size, scale);
+                        if dims != self.state.dims {
+                            self.state.dims = dims;
+                            self.state.update_output();
+                            self.canvas.invalidate(&self.state);
+                            self.state.configure_windows();
+                            self.state.dirty = true;
+                        }
+                    }
+                    Command::Visible(visible) => {
+                        if visible != self.state.visible {
+                            self.state.visible = visible;
+                            if !visible {
+                                self.state.focus(false);
+                            } else {
+                                self.canvas.invalidate(&self.state);
+                            }
+                            self.state.dirty = true;
+                        }
+                    }
+                    Command::Input(i) => self.state.input(i),
+                }
+            }
+            for _ in 0..16 {
+                let Some(stream) = self.listener.accept()? else {
+                    break;
+                };
+                if !super::socket::private_peer(&stream) {
+                    continue;
+                }
+                self.display
+                    .handle()
+                    .insert_client(stream, Arc::new(ClientState::default()))?;
+            }
+            self.display.dispatch_clients(&mut self.state)?;
+            self.state.drive_clipboard();
+            self.state.report_ime(false);
+            self.state.popups.cleanup();
+            if self.state.visible && self.state.dirty && Instant::now() >= frame_at {
+                self.state.dirty = false;
+                self.canvas.draw(&self.state)?;
+                frame_at = Instant::now() + Duration::from_millis(16);
+            }
+            self.display.flush_clients()?;
+            let deadline = self
+                .state
+                .clipboard
+                .deadline()
+                .into_iter()
+                .chain((self.state.visible && self.state.dirty).then_some(frame_at))
+                .min();
+            let timeout = deadline.map(|t| {
+                let d = t.saturating_duration_since(Instant::now());
+                Timespec {
+                    tv_sec: d.as_secs() as _,
+                    tv_nsec: d.subsec_nanos() as _,
+                }
+            });
+            {
+                let mut fds = vec![
+                    PollFd::new(&wake, PollFlags::IN),
+                    PollFd::new(&self.listener, PollFlags::IN),
+                    PollFd::new(&self.display, PollFlags::IN),
+                ];
+                fds.extend(self.state.clipboard.pollfds());
+                if let Err(e) = poll(&mut fds, timeout.as_ref())
+                    && e != rustix::io::Errno::INTR
+                {
+                    return Err(e.into());
+                }
+            }
+            let mut buffer = [0; 512];
+            loop {
+                match wake.read(&mut buffer) {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+}
+impl State {
+    fn update_output(&self) {
+        let mode = Mode {
+            size: self.dims.physical.into(),
+            refresh: 60000,
+        };
+        let old = self.output.current_mode();
+        self.output.change_current_state(
+            Some(mode),
+            Some(Transform::Normal),
+            Some(Scale::Fractional(self.dims.scale)),
+            Some((0, 0).into()),
+        );
+        self.output.set_preferred(mode);
+        if let Some(old) = old
+            && old != mode
+        {
+            self.output.delete_mode(old);
+        }
+        for win in &self.windows {
+            win.with_surfaces(|_, states| {
+                with_fractional_scale(states, |f| f.set_preferred_scale(self.dims.scale))
+            });
+        }
+    }
+}
+impl BufferHandler for State {
+    fn buffer_destroyed(&mut self, _: &wl_buffer::WlBuffer) {}
+}
+impl CompositorHandler for State {
+    fn compositor_state(&mut self) -> &mut CompositorState {
+        &mut self.compositor
+    }
+    fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+        &client
+            .get_data::<ClientState>()
+            .expect("private display client")
+            .0
+    }
+    fn commit(&mut self, surface: &WlSurface) {
+        on_commit_buffer_handler::<Self>(surface);
+        self.output.enter(surface);
+        self.popups.commit(surface);
+        for window in &self.windows {
+            window.on_commit();
+        }
+        self.dirty = true;
+    }
+}
+impl ShmHandler for State {
+    fn shm_state(&self) -> &ShmState {
+        &self.shm
+    }
+}
+impl FractionalScaleHandler for State {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        smithay::wayland::compositor::with_states(&surface, |s| {
+            with_fractional_scale(s, |f| f.set_preferred_scale(self.dims.scale))
+        });
+    }
+}
+impl smithay::wayland::output::OutputHandler for State {}
+impl smithay::wayland::tablet_manager::TabletSeatHandler for State {}
+smithay::delegate_output!(State);
+smithay::delegate_compositor!(State);
+smithay::delegate_shm!(State);
+smithay::delegate_viewporter!(State);
+smithay::delegate_fractional_scale!(State);
+smithay::delegate_cursor_shape!(State);

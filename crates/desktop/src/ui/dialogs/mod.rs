@@ -6,6 +6,8 @@ pub(crate) mod credentials;
 pub mod management;
 pub(crate) mod marquee;
 mod modal;
+mod modal_background;
+pub(crate) use modal_background::background;
 pub mod picker;
 pub(crate) mod picker_icons;
 pub mod progress;
@@ -25,9 +27,9 @@ use controls::{ACTION_HEIGHT, checkbox, dialog_actions, dialog_button};
 use modal::{modal, modal_panel, picker_modal};
 use picker_icons::disclosure;
 
-pub(crate) use add_download::BATCH_LINK_FIELD;
 pub use add_download::URL_FIELD;
 pub use add_download::add;
+pub(crate) use add_download::{BATCH_LINK_FIELD, DESTINATION_FIELD};
 pub(crate) use controls::flat_input;
 pub use properties::properties;
 

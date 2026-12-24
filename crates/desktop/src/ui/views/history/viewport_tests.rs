@@ -436,6 +436,7 @@ fn wheel_scroll_keeps_the_full_extent_of_a_virtualized_history() {
         configured_destination: false,
         launched: false,
         name_probe: None,
+        browser: None,
     };
     let labels = scheduled_labels(&app, &pending);
     assert_eq!(&*labels[5], "—", "a queued job has no previous attempt");

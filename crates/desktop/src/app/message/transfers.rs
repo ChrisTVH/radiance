@@ -90,10 +90,13 @@ impl App {
                 }
             }
             Message::ReplacementChanged(url) => {
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                self.discard_replacement_context();
                 if let Some(prompt) = &mut self.replacement {
                     prompt.url = url;
                     prompt.invalid = false;
                     prompt.restart_reason = None;
+                    prompt.browser_suggested = None;
                 }
             }
             Message::OfferReplacement if self.can_offer_replacement() => {

@@ -2,8 +2,13 @@
 
 mod app;
 mod graphics;
+#[cfg(all(feature = "browser", target_os = "linux"))]
+mod host;
 mod profile;
 mod runtime;
+#[cfg(test)]
+#[path = "test_support/keyring.rs"]
+mod test_keyring;
 mod ui;
 
 use graphics::{Backend, WORKER_ARG};
@@ -93,6 +98,12 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(all(feature = "browser", target_os = "linux"))]
+fn run(engine: runtime::worker::Engine, backend: Backend, login_start: bool) -> iced::Result {
+    host::run(engine, backend, login_start)
+}
+
+#[cfg(not(all(feature = "browser", target_os = "linux")))]
 fn run(engine: runtime::worker::Engine, backend: Backend, login_start: bool) -> iced::Result {
     iced::daemon(
         move || {
@@ -112,6 +123,7 @@ fn run(engine: runtime::worker::Engine, backend: Backend, login_start: bool) -> 
     .run()
 }
 
+#[cfg(not(all(feature = "browser", target_os = "linux")))]
 fn daemon_view(app: &app::App, _: iced::window::Id) -> iced::Element<'_, app::Message> {
     ui::views::view(app)
 }

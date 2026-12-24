@@ -1,0 +1,311 @@
+//! Position, draw and apply context-menu commands.
+use super::shortcuts::{PasteClipboard, shortcut_events};
+use super::*;
+use iced::advanced::{Renderer as _, text::Renderer as _};
+pub(super) const MENU_WIDTH: f32 = 213.0;
+pub(super) const ROW_HEIGHT: f32 = 30.0;
+pub(super) const PAD: f32 = 4.0;
+
+pub(super) struct Menu<'a, 'widget> {
+    pub(super) anchor: Point,
+    pub(super) state: &'a mut State,
+    pub(super) input: &'a mut dyn Widget<Message, Theme, Renderer>,
+    pub(super) tree: &'a mut Tree,
+    pub(super) input_layout: Layout<'widget>,
+    pub(super) input_viewport: Rectangle,
+    pub(super) paste: PasteMode,
+    pub(super) has_text: bool,
+    pub(super) language: Language,
+    pub(super) colors: Colors,
+}
+
+impl Menu<'_, '_> {
+    pub(super) fn row_height(bounds: Rectangle) -> f32 {
+        ((bounds.height - 2.0 * PAD).max(0.0) / Action::ALL.len() as f32).min(ROW_HEIGHT)
+    }
+
+    fn rows(bounds: Rectangle) -> impl Iterator<Item = (Action, Rectangle)> {
+        let height = Self::row_height(bounds);
+        Action::ALL
+            .into_iter()
+            .enumerate()
+            .map(move |(index, action)| {
+                (
+                    action,
+                    Rectangle {
+                        x: bounds.x + PAD,
+                        y: bounds.y + PAD + index as f32 * height,
+                        width: (bounds.width - 2.0 * PAD).max(0.0),
+                        height,
+                    },
+                )
+            })
+    }
+
+    fn active_row(&self, bounds: Rectangle, cursor: mouse::Cursor) -> Option<Action> {
+        let position = cursor.position()?;
+        Self::rows(bounds).find_map(|(action, row)| {
+            (self.state.actions.enabled(action) && row.contains(position)).then_some(action)
+        })
+    }
+
+    fn dispatch(
+        &mut self,
+        action: Action,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if matches!(action, Action::Paste) {
+            // The system clipboard may have changed since the menu opened.
+            // Pass the exact value just validated to the editor; a second OS
+            // read could be empty and Iced would delete the current selection.
+            let Some(content) = self.paste.read(clipboard) else {
+                return;
+            };
+            if matches!(self.paste, PasteMode::BatchLinks) {
+                shell.publish(Message::BatchPasteFromMenu(content));
+            } else {
+                self.edit(action, renderer, &mut PasteClipboard(content), shell);
+            }
+        } else {
+            self.edit(action, renderer, clipboard, shell);
+        }
+    }
+
+    fn edit(
+        &mut self,
+        action: Action,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Some(editor) = editor_state_mut(self.tree) else {
+            return;
+        };
+        let selection = editor_cursor(editor, self.has_text);
+        // Iced deletes a grapheme on Cut without a selection. Check again
+        // here instead of assuming the state still matches the open menu.
+        if matches!(action, Action::Cut | Action::Copy)
+            && !matches!(selection, cursor::State::Selection { .. })
+        {
+            return;
+        }
+        let temporary_focus = !editor.is_focused();
+        if temporary_focus {
+            // Iced's focus() moves the caret to the end. Restore the native
+            // position and selection (including its direction) before editing.
+            editor.focus();
+            match selection {
+                cursor::State::Index(index) => editor.move_cursor_to(index),
+                cursor::State::Selection { start, end } => editor.select_range(start, end),
+            }
+        }
+        for event in shortcut_events(action, self.state.modifiers) {
+            self.input.update(
+                self.tree,
+                &Event::Keyboard(event),
+                self.input_layout,
+                mouse::Cursor::Unavailable,
+                renderer,
+                clipboard,
+                shell,
+                &self.input_viewport,
+            );
+        }
+
+        if temporary_focus && let Some(editor) = editor_state_mut(self.tree) {
+            editor.unfocus();
+        }
+    }
+}
+
+impl overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_> {
+    fn layout(&mut self, _: &Renderer, available: Size) -> layout::Node {
+        let size = Size::new(
+            MENU_WIDTH.min(available.width),
+            (2.0 * PAD + ROW_HEIGHT * Action::ALL.len() as f32).min(available.height),
+        );
+        let x = self
+            .anchor
+            .x
+            .clamp(0.0, (available.width - size.width).max(0.0));
+        let y = if self.anchor.y + size.height > available.height {
+            (self.anchor.y - size.height).max(0.0)
+        } else {
+            self.anchor.y.max(0.0)
+        };
+        layout::Node::new(size).move_to(Point::new(x, y))
+    }
+
+    fn draw(
+        &self,
+        renderer: &mut Renderer,
+        _: &Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+    ) {
+        let bounds = layout.bounds();
+        // Fill two rectangles so the software renderer does not soften
+        // the corners when stroking a one-pixel border.
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                snap: true,
+                ..renderer::Quad::default()
+            },
+            color(self.colors.rule),
+        );
+        let panel = bounds.shrink(1.0);
+        if panel.width > 0.0 && panel.height > 0.0 {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: panel,
+                    snap: true,
+                    ..renderer::Quad::default()
+                },
+                color(self.colors.panel),
+            );
+        }
+        let active = self.active_row(bounds, cursor);
+        for (action, row) in Self::rows(bounds) {
+            let height = row.height;
+            let enabled = self.state.actions.enabled(action);
+            let hovered = Some(action) == active;
+            if hovered {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: row,
+                        ..renderer::Quad::default()
+                    },
+                    color(self.colors.selected),
+                );
+            }
+            let ink = color(if hovered {
+                self.colors.on_selected
+            } else if enabled {
+                self.colors.text
+            } else {
+                self.colors.muted
+            });
+            let (label, key, modifier) = action.labels(self.language);
+            draw_text(
+                renderer,
+                label.into(),
+                Point::new(row.x + 8.0, row.y + height / 2.0),
+                row,
+                ink,
+                alignment::Horizontal::Left,
+            );
+            draw_text(
+                renderer,
+                format!("{modifier}{key}"),
+                Point::new(row.x + (row.width - 8.0).max(0.0), row.y + height / 2.0),
+                row,
+                ink,
+                alignment::Horizontal::Right,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        // An event batch can retain this overlay briefly after it closes.
+        if self.state.anchor.is_none() {
+            return;
+        }
+        match event {
+            Event::Mouse(
+                mouse::Event::CursorMoved { .. }
+                | mouse::Event::CursorEntered
+                | mouse::Event::CursorLeft,
+            ) => {
+                let row = if matches!(event, Event::Mouse(mouse::Event::CursorLeft)) {
+                    None
+                } else {
+                    self.active_row(layout.bounds(), cursor)
+                };
+                if self.state.hovered != row {
+                    self.state.hovered = row;
+                    shell.request_redraw();
+                }
+                return;
+            }
+            Event::Window(iced::window::Event::RedrawRequested(_)) => {
+                self.state.hovered = self.active_row(layout.bounds(), cursor);
+                return;
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(action) = self.active_row(layout.bounds(), cursor) {
+                    self.dispatch(action, renderer, clipboard, shell);
+                }
+                shell.capture_event();
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Mouse(mouse::Event::WheelScrolled { .. })
+            | Event::Window(iced::window::Event::Unfocused) => {}
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) => shell.capture_event(),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                self.state.modifiers = *modifiers;
+                return;
+            }
+            _ => return,
+        }
+        self.state.anchor = None;
+        self.state.hovered = None;
+        shell.request_redraw();
+    }
+
+    fn mouse_interaction(
+        &self,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &Renderer,
+    ) -> mouse::Interaction {
+        if self.state.anchor.is_none() || !cursor.is_over(layout.bounds()) {
+            mouse::Interaction::None
+        } else if self.active_row(layout.bounds(), cursor).is_some() {
+            mouse::Interaction::Pointer
+        } else {
+            // A disabled row or padding still belongs to the opaque menu.
+            mouse::Interaction::Idle
+        }
+    }
+}
+
+fn draw_text(
+    renderer: &mut Renderer,
+    content: String,
+    position: Point,
+    bounds: Rectangle,
+    ink: Color,
+    align_x: alignment::Horizontal,
+) {
+    renderer.fill_text(
+        text::Text {
+            content,
+            bounds: bounds.size(),
+            size: Pixels(13.0),
+            line_height: text::LineHeight::default(),
+            font: Font::DEFAULT,
+            align_x: align_x.into(),
+            align_y: alignment::Vertical::Center,
+            shaping: text::Shaping::Advanced,
+            wrapping: text::Wrapping::None,
+        },
+        position,
+        ink,
+        bounds,
+    );
+}

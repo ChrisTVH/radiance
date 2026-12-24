@@ -1,0 +1,399 @@
+use super::*;
+
+use crate::test_keyring as keyring;
+
+#[test]
+#[ignore = "requires isolated Secret Service and FUSE fixture"]
+fn browser_profiles_are_editable_and_deletion_requires_confirmation() {
+    keyring::assert_isolated();
+    use crate::ui::dialogs::settings::ProfileAction;
+    use radiance_browser::{ProfileColor, ProfileMode, ProfileStore};
+    use radiance_platform::browser_storage::ProfileStorage;
+
+    let root = std::env::temp_dir().join(format!(
+        "radiance-browser-settings-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+    let action = Message::SettingsBrowserProfile;
+    let _ = app.update(Message::Preferences);
+    // Profile actions outside their settings page have no effect.
+    let _ = app.update(action(ProfileAction::New));
+    assert!(
+        app.settings
+            .as_ref()
+            .unwrap()
+            .browser_profiles
+            .draft
+            .is_none()
+    );
+
+    let _ = app.update(Message::SettingsPage(SettingsPage::Browser));
+    let _ = app.update(action(ProfileAction::New));
+    let _ = app.update(action(ProfileAction::Name("Games".into())));
+    let _ = app.update(action(ProfileAction::Mode(ProfileMode::Persistent)));
+    let _ = app.update(action(ProfileAction::Color(ProfileColor::Purple)));
+    let _ = app.update(action(ProfileAction::Save));
+    let first = app.browser_profiles.as_ref().unwrap().profiles()[0].id();
+
+    let _ = app.update(action(ProfileAction::New));
+    let _ = app.update(action(ProfileAction::Name("Research".into())));
+    let _ = app.update(action(ProfileAction::Save));
+    let second = app.browser_profiles.as_ref().unwrap().profiles()[1].id();
+
+    let _ = app.update(action(ProfileAction::Default(Some(first))));
+    let _ = app.update(action(ProfileAction::Edit(first)));
+    let _ = app.update(action(ProfileAction::Name("Games and downloads".into())));
+    let _ = app.update(action(ProfileAction::Save));
+    let saved = ProfileStore::new(profile.directory()).load().unwrap();
+    assert_eq!(saved.default_id(), Some(first));
+    assert_eq!(saved.get(first).unwrap().name(), "Games and downloads");
+    assert_eq!(saved.get(first).unwrap().mode(), ProfileMode::Persistent);
+    assert_eq!(saved.get(first).unwrap().color(), ProfileColor::Purple);
+    assert_eq!(saved.get(second).unwrap().mode(), ProfileMode::Ephemeral);
+
+    // A concurrent change must not leave the editor permanently stale or discard a draft.
+    let store = ProfileStore::new(profile.directory());
+    let _ = app.update(action(ProfileAction::Edit(first)));
+    let _ = app.update(action(ProfileAction::Name("Games revised".into())));
+    let mut external = saved.clone();
+    let mut changed = saved.get(first).unwrap().draft();
+    changed.color = ProfileColor::Green;
+    external.upsert(Some(first), changed).unwrap();
+    store.replace(&saved, &external).unwrap();
+    let _ = app.update(action(ProfileAction::Save));
+    let editor = &app.settings.as_ref().unwrap().browser_profiles;
+    assert_eq!(
+        editor.feedback,
+        Some(crate::ui::dialogs::settings::ProfileFeedback::Changed)
+    );
+    let (_, draft) = editor.draft.as_ref().unwrap();
+    assert_eq!(draft.name, "Games revised");
+    assert_eq!(draft.color, ProfileColor::Green);
+    assert_eq!(store.load().unwrap(), external);
+    let _ = app.update(action(ProfileAction::Save));
+    assert_eq!(
+        store.load().unwrap().get(first).unwrap().name(),
+        "Games revised"
+    );
+
+    let lease = ProfileStorage::new(profile.directory(), first)
+        .open()
+        .unwrap();
+    let data = lease.data.clone();
+    std::fs::write(data.join("test"), b"synthetic profile data").unwrap();
+    let _ = app.update(action(ProfileAction::Delete(first)));
+    assert!(data.exists());
+    assert!(app.browser_profiles.as_ref().unwrap().get(first).is_some());
+    let _ = app.update(action(ProfileAction::CancelDelete));
+    let _ = app.update(action(ProfileAction::ConfirmDelete(first)));
+    assert!(data.exists());
+    let _ = app.update(action(ProfileAction::Delete(first)));
+    let job = app
+        .update_browser_profiles(ProfileAction::ConfirmDelete(first))
+        .expect("confirmed deletion");
+    assert!(app.settings.as_ref().unwrap().browser_profiles.busy);
+    assert!(
+        app.update_browser_profiles(ProfileAction::ConfirmDelete(first))
+            .is_none()
+    );
+    let _ = app.update(job.execute());
+    let editor = &app.settings.as_ref().unwrap().browser_profiles;
+    assert!(!editor.busy);
+    assert!(editor.feedback.is_some());
+    assert_eq!(editor.pending_delete, Some(first));
+    assert!(data.exists());
+    drop(lease);
+    // An unmounted private filesystem intentionally no longer has a visible
+    // data directory. Check the sealed directory and reopen for the content.
+    let vault = root
+        .join("browser-profiles")
+        .join(first.to_string())
+        .join("ciphertext");
+    assert!(vault.is_dir());
+    {
+        let recovered = ProfileStorage::new(profile.directory(), first)
+            .open()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(recovered.data.join("test")).unwrap(),
+            b"synthetic profile data"
+        );
+    }
+
+    // A renamed profile invalidates any confirmation that described its old identity.
+    let old = store.load().unwrap();
+    let mut changed = old.clone();
+    let mut replacement = old.get(first).unwrap().draft();
+    replacement.name = "Other name".into();
+    changed.upsert(Some(first), replacement).unwrap();
+    store.replace(&old, &changed).unwrap();
+    let job = app
+        .update_browser_profiles(ProfileAction::ConfirmDelete(first))
+        .expect("previous confirmation");
+    let _ = app.update(job.execute());
+    assert_eq!(
+        app.settings
+            .as_ref()
+            .unwrap()
+            .browser_profiles
+            .pending_delete,
+        None
+    );
+    assert!(
+        app.update_browser_profiles(ProfileAction::ConfirmDelete(first))
+            .is_none()
+    );
+    assert!(vault.is_dir());
+    let _ = app.update(action(ProfileAction::Delete(first)));
+    let job = app
+        .update_browser_profiles(ProfileAction::ConfirmDelete(first))
+        .expect("new confirmation");
+    let _ = app.update(job.execute());
+    assert!(
+        !root
+            .join("browser-profiles")
+            .join(first.to_string())
+            .exists()
+    );
+    let saved = ProfileStore::new(profile.directory()).load().unwrap();
+    assert!(saved.get(first).is_none());
+    assert!(saved.get(second).is_some());
+    assert_eq!(saved.default_id(), None);
+
+    let _ = app.update(Message::CloseAdd);
+    let reloaded = App::with_profile(Engine::Real, Some(profile));
+    assert_eq!(reloaded.browser_profiles.as_ref(), Some(&saved));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[test]
+fn the_browser_setting_immediately_hides_the_panel_and_blocks_reopening() {
+    use crate::ui::dialogs::settings::ProfileAction;
+
+    let root =
+        std::env::temp_dir().join(format!("radiance-browser-disabled-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let demo = Engine::Demo(crate::runtime::worker::Demo::Complete);
+    let mut app = App::with_profile(demo, Some(profile.clone()));
+    let _ = app.update(Message::ToggleBrowser);
+    let _ = app.update(Message::ExpandBrowser);
+    assert_eq!(app.browser_panel, BrowserPanelMode::Expanded);
+
+    let _ = app.update(Message::Preferences);
+    let _ = app.update(Message::SettingsBrowserEnabled(false));
+    assert!(
+        app.browser_enabled(),
+        "settings action must be scoped to the browser page"
+    );
+    let _ = app.update(Message::SettingsPage(SettingsPage::Browser));
+    let _ = app.update(Message::SettingsBrowserEnabled(false));
+    assert!(!app.browser_enabled());
+    assert_eq!(app.browser_panel, BrowserPanelMode::Hidden);
+    let _ = app.update(Message::SettingsBrowserProfile(ProfileAction::New));
+    assert!(
+        app.settings
+            .as_ref()
+            .unwrap()
+            .browser_profiles
+            .draft
+            .is_none()
+    );
+    let _ = app.update(Message::CloseAdd);
+    for message in [Message::ToggleBrowser, Message::ExpandBrowser] {
+        let _ = app.update(message);
+        assert_eq!(app.browser_panel, BrowserPanelMode::Hidden);
+    }
+
+    let mut reopened = App::with_profile(demo, Some(profile));
+    assert!(!reopened.browser_enabled());
+    let _ = reopened.update(Message::Preferences);
+    let _ = reopened.update(Message::SettingsPage(SettingsPage::Browser));
+    let _ = reopened.update(Message::SettingsBrowserEnabled(true));
+    assert!(reopened.browser_enabled());
+    assert_eq!(reopened.browser_panel, BrowserPanelMode::Hidden);
+    let _ = reopened.update(Message::CloseAdd);
+    let _ = reopened.update(Message::ToggleBrowser);
+    assert_eq!(reopened.browser_panel, BrowserPanelMode::Split);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[test]
+fn browser_memory_saver_applies_immediately_and_remembers_its_level() {
+    use crate::profile::preferences::BrowserMemoryMode;
+
+    let minutes = |minutes: u64| std::time::Duration::from_secs(minutes * 60);
+    let mut app = App::with_profile(Engine::Demo(crate::runtime::worker::Demo::Complete), None);
+    assert_eq!(app.browser_memory_saver(), Some(minutes(10)));
+    let _ = app.update(Message::SettingsBrowserMemorySaver(false));
+    assert_eq!(app.browser_memory_saver(), Some(minutes(10)));
+    let _ = app.update(Message::Preferences);
+    let _ = app.update(Message::SettingsPage(SettingsPage::Browser));
+    for (mode, timeout) in [
+        (BrowserMemoryMode::Moderate, 30),
+        (BrowserMemoryMode::Balanced, 10),
+        (BrowserMemoryMode::Maximum, 3),
+    ] {
+        let _ = app.update(Message::SettingsBrowserMemoryMode(mode));
+        assert_eq!(app.browser_memory_saver(), Some(minutes(timeout)));
+    }
+    let _ = app.update(Message::SettingsBrowserMemorySaver(false));
+    assert_eq!(app.browser_memory_saver(), None);
+    let _ = app.update(Message::SettingsBrowserMemoryMode(
+        BrowserMemoryMode::Moderate,
+    ));
+    let _ = app.update(Message::SettingsBrowserMemorySaver(true));
+    assert_eq!(app.browser_memory_saver(), Some(minutes(3)));
+    let _ = app.update(Message::SettingsBrowserEnabled(false));
+    assert_eq!(app.browser_memory_saver(), None);
+    let _ = app.update(Message::SettingsBrowserEnabled(true));
+    assert_eq!(app.browser_memory_saver(), Some(minutes(3)));
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[test]
+fn browser_panel_transitions_respect_modal_input() {
+    let mut app = App::with_profile(Engine::Demo(crate::runtime::worker::Demo::Complete), None);
+    assert_eq!(app.browser_panel, BrowserPanelMode::Hidden);
+    for (message, expected) in [
+        (Message::ExpandBrowser, BrowserPanelMode::Hidden),
+        (Message::ToggleBrowser, BrowserPanelMode::Split),
+        (Message::ExpandBrowser, BrowserPanelMode::Expanded),
+        (Message::ExpandBrowser, BrowserPanelMode::Split),
+        (Message::HideBrowser, BrowserPanelMode::Hidden),
+        (Message::HideBrowser, BrowserPanelMode::Hidden),
+        (Message::ToggleBrowser, BrowserPanelMode::Split),
+        (Message::ExpandBrowser, BrowserPanelMode::Expanded),
+        (Message::ToggleBrowser, BrowserPanelMode::Hidden),
+        (Message::ToggleBrowser, BrowserPanelMode::Split),
+        (Message::ToggleBrowser, BrowserPanelMode::Hidden),
+    ] {
+        let _ = app.update(message);
+        assert_eq!(app.browser_panel, expected);
+    }
+    app.draft = Some(Draft::default());
+    let _ = app.update(Message::ToggleBrowser);
+    assert_eq!(app.browser_panel, BrowserPanelMode::Hidden);
+    app.browser_panel = BrowserPanelMode::Split;
+    for message in [
+        Message::ToggleBrowser,
+        Message::HideBrowser,
+        Message::ExpandBrowser,
+    ] {
+        let _ = app.update(message);
+        assert_eq!(app.browser_panel, BrowserPanelMode::Split);
+    }
+    app.draft = None;
+    let _ = app.update(Message::ExpandBrowser);
+    assert_eq!(app.browser_panel, BrowserPanelMode::Expanded);
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[test]
+fn browser_security_rejects_unencrypted_catalog_and_allows_explicit_temporary_session() {
+    use crate::ui::dialogs::settings::BrowserSecurityAction as Action;
+    let root = std::env::temp_dir().join(format!(
+        "radiance-legacy-catalog-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let legacy = root.join("browser-profiles.json");
+    let bytes = b"synthetic legacy catalog";
+    use std::io::Write;
+    radiance_platform::fs::create_new_private(&legacy)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile));
+    assert!(app.browser_profiles.is_none());
+    let _ = app.update(Message::ToggleBrowser);
+    assert_eq!(app.browser_panel, BrowserPanelMode::Hidden);
+    assert_eq!(app.settings.as_ref().unwrap().page, SettingsPage::Browser);
+    let retry = app
+        .update_browser_security(Action::Retry)
+        .expect("explicit retry");
+    assert!(app.browser_access.busy());
+    assert!(app.update_browser_security(Action::Temporary).is_none());
+    let _ = app.update(retry.execute());
+    assert!(!app.browser_access.busy());
+    assert!(
+        app.settings
+            .as_ref()
+            .unwrap()
+            .browser_profiles
+            .security
+            .failed
+    );
+    assert!(!root.join("browser-profiles.sealed").exists());
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+    let _ = app.update_browser_security(Action::Temporary);
+    assert_eq!(app.browser_panel, BrowserPanelMode::Split);
+    assert!(app.browser_profiles.is_none());
+    assert!(app.settings.is_none());
+    assert!(!root.join("browser-profiles.sealed").exists());
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[test]
+#[ignore = "requires isolated Secret Service fixture"]
+fn encrypted_catalog_retry_restores_profiles_without_a_migration_flow() {
+    keyring::assert_isolated();
+    use crate::ui::dialogs::settings::BrowserSecurityAction as Action;
+    use radiance_browser::{ProfileCatalog, ProfileDraft, ProfileStore};
+    let root = std::env::temp_dir().join(format!(
+        "radiance-encrypted-retry-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let store = ProfileStore::new(&root);
+    let mut catalog = ProfileCatalog::default();
+    let id = catalog
+        .upsert(
+            None,
+            ProfileDraft {
+                name: "Synthetic secure profile".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.replace(&ProfileCatalog::default(), &catalog).unwrap();
+    let sealed = root.join("browser-profiles.sealed");
+    let ciphertext = std::fs::read(&sealed).unwrap();
+    let mut damaged = ciphertext.clone();
+    damaged[8] ^= 1;
+    std::fs::write(&sealed, damaged).unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile));
+    assert!(app.browser_profiles.is_none());
+    let _ = app.update(Message::ToggleBrowser);
+    assert_eq!(app.browser_panel, BrowserPanelMode::Hidden);
+    std::fs::write(&sealed, &ciphertext).unwrap();
+    let retry = app.update_browser_security(Action::Retry).expect("retry");
+    let _ = app.update(retry.execute());
+    assert!(!app.browser_access.busy());
+    assert_eq!(
+        app.browser_profiles.as_ref().unwrap().get(id),
+        catalog.get(id)
+    );
+    let editor = &app.settings.as_ref().unwrap().browser_profiles;
+    assert!(!editor.security.busy && !editor.security.failed);
+    assert_eq!(editor.catalog.as_ref(), Some(&catalog));
+    assert_eq!(std::fs::read(&sealed).unwrap(), ciphertext);
+    std::fs::remove_dir_all(root).unwrap();
+}

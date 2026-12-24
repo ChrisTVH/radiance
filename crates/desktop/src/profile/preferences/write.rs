@@ -15,8 +15,8 @@ use std::{
 };
 
 use super::{
-    DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST, FILE_NAME, Preferences,
-    model::DEFAULT_MAX_ACTIVE_QUEUED,
+    BrowserMemoryMode, DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST, FILE_NAME,
+    Preferences, model::DEFAULT_MAX_ACTIVE_QUEUED,
 };
 
 static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -36,7 +36,13 @@ impl Preferences {
         let mut temp = native_fs::create_new_private(&path)?;
         let result = (|| {
             // Keep the older record layouts when the new setting is at its default.
-            let version = if matches!(
+            let version = if !self.browser_memory_saver
+                || self.browser_memory_mode != BrowserMemoryMode::Balanced
+            {
+                19
+            } else if !self.browser_enabled {
+                18
+            } else if matches!(
                 self.proxy,
                 ProxySettings::Manual(_) | ProxySettings::Advanced(_) | ProxySettings::Pac(_)
             ) {
@@ -56,9 +62,21 @@ impl Preferences {
                     (true, _) => 12,
                 }
             };
+            writeln!(temp, "{version}")?;
+            if version >= 18 {
+                writeln!(temp, "{}", u8::from(self.browser_enabled))?;
+            }
+            if version >= 19 {
+                writeln!(
+                    temp,
+                    "{}\n{}",
+                    u8::from(self.browser_memory_saver),
+                    self.browser_memory_mode.id(),
+                )?;
+            }
             writeln!(
                 temp,
-                "{version}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 match self.theme {
                     Appearance::Dark => "dark",
                     Appearance::Light => "light",

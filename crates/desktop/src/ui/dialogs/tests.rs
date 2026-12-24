@@ -117,6 +117,7 @@ fn batch_editor_preserves_the_confirmation_footer_in_a_compact_dialog() {
         *radiance_desktop::theme::Appearance::Dark.colors(),
         true,
         size.height,
+        false,
     );
     let mut tree = Tree::new(element.as_widget());
     let geometry = element.as_widget_mut().layout(
@@ -167,6 +168,7 @@ fn batch_editor_preserves_the_confirmation_footer_in_a_compact_dialog() {
         *radiance_desktop::theme::Appearance::Dark.colors(),
         false,
         desktop.height,
+        false,
     );
     let mut tree = Tree::new(element.as_widget());
     let geometry = element.as_widget_mut().layout(
@@ -240,6 +242,97 @@ fn copy_link_button_label_fits_in_one_line_with_the_software_renderer() {
                 "button label wrapped at {width}px: {label}: {:?}",
                 content.size()
             );
+        }
+    }
+}
+
+#[test]
+fn browser_download_status_does_not_change_the_modal_or_destination_position() {
+    use iced::{
+        Font, Pixels, Rectangle, Renderer, Size,
+        advanced::{
+            Layout, layout,
+            renderer::Headless,
+            widget::{Id, Operation, Tree, operation::TextInput},
+        },
+        futures::FutureExt,
+    };
+    #[derive(Default)]
+    struct Destination(Option<Rectangle>);
+    impl Operation for Destination {
+        fn traverse(&mut self, walk: &mut dyn FnMut(&mut dyn Operation)) {
+            walk(self);
+        }
+        fn text_input(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn TextInput) {
+            if id == Some(&Id::new(super::DESTINATION_FIELD)) {
+                self.0 = Some(bounds);
+            }
+        }
+    }
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .unwrap();
+    let prefs = Preferences::default();
+    for size in [Size::new(1110., 720.), Size::new(480., 650.)] {
+        let mut draft = Draft::default();
+        draft.url = "https://example.test/file".into();
+        draft.destination = "/fixture/amethyst.png".into();
+        draft.browser_filename = Some("amethyst.png".into());
+        draft.schedule_available = true;
+        let mut previous = None;
+        let mut previous_field = None;
+        for (checking, issue) in [
+            (false, None),
+            (true, None),
+            (
+                false,
+                Some((radiance_core::download::Failure::DestinationExists, None)),
+            ),
+            (
+                false,
+                Some((
+                    radiance_core::download::Failure::SourceUnavailable,
+                    Some(crate::runtime::Diagnostic::HttpStatus(429)),
+                )),
+            ),
+        ] {
+            draft.initial_issue = issue;
+            let mut element = add_form(
+                &draft,
+                &prefs,
+                None,
+                Language::Spanish,
+                *radiance_desktop::theme::Appearance::Dark.colors(),
+                size.width < 500.,
+                size.height,
+                checking,
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, size),
+            );
+            let layout = Layout::new(&node);
+            let panel = layout.children().next().unwrap().bounds();
+            if let Some(previous) = previous {
+                assert_eq!(panel, previous, "modal geometry changed");
+            }
+            previous = Some(panel);
+            let mut dest = Destination::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, layout, &renderer, &mut dest);
+            if checking {
+                assert!(dest.0.is_none(), "checking form must not receive input");
+            } else {
+                let dest = dest.0.expect("destination field");
+                if let Some(previous) = previous_field {
+                    assert_eq!(dest, previous, "destination moved");
+                }
+                previous_field = Some(dest);
+            }
         }
     }
 }

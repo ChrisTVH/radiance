@@ -5,8 +5,8 @@ pub(crate) mod preferences;
 pub(crate) mod proxy;
 pub(crate) mod quota;
 pub(crate) mod scheduled;
-pub(crate) mod site_rules;
-pub(crate) mod site_secrets;
+mod site;
+pub(crate) use site::{rules as site_rules, secrets as site_secrets};
 pub(crate) mod sources;
 
 use radiance_platform::fs as native_fs;

@@ -47,6 +47,12 @@ pub enum Message {
     SitePasswordErased(bool),
     SiteForgetFinished(String, bool),
     ShowAdd,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    ToggleBrowser,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    HideBrowser,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    ExpandBrowser,
     ToggleSchedule,
     ToggleBatch,
     BatchChanged(String),
@@ -97,6 +103,10 @@ pub enum Message {
     DeleteConfirmed,
     ReplacementChanged(String),
     OfferReplacement,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    BrowseReplacement,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    CancelBrowserReplacement,
     SubmitReplacement,
     Resume,
     Retry(DownloadId, AttemptId),
@@ -109,6 +119,7 @@ pub enum Message {
     HistoryScrolled(f32),
     CompletedFilesChecked(Option<super::completed_files::CheckResults>),
     Preferences,
+    PreferencesPage(SettingsPage),
     SettingsPage(SettingsPage),
     SettingsLanguage(Option<Language>),
     BrowserProfileDeleted(
@@ -116,6 +127,16 @@ pub enum Message {
         Box<Result<radiance_browser::ProfileCatalog, Option<radiance_browser::ProfileCatalog>>>,
     ),
     SettingsBrowserProfile(crate::ui::dialogs::settings::ProfileAction),
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    SettingsBrowserSecurity(crate::ui::dialogs::settings::BrowserSecurityAction),
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    BrowserSecurityFinished(u64, Box<Result<radiance_browser::ProfileCatalog, ()>>),
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    SettingsBrowserEnabled(bool),
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    SettingsBrowserMemorySaver(bool),
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    SettingsBrowserMemoryMode(crate::profile::preferences::BrowserMemoryMode),
     SettingsClockFormat(super::schedule_time::ClockFormat),
     SettingsAutostart(bool),
     SettingsAppearance(Appearance),
@@ -189,6 +210,12 @@ impl fmt::Debug for Message {
             Self::SitePasswordErased(_) => "SitePasswordErased",
             Self::SiteForgetFinished(..) => "SiteForgetFinished",
             Self::ShowAdd => "ShowAdd",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::ToggleBrowser => "ToggleBrowser",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::HideBrowser => "HideBrowser",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::ExpandBrowser => "ExpandBrowser",
             Self::ToggleSchedule => "ToggleSchedule",
             Self::ToggleBatch => "ToggleBatch",
             Self::BatchChanged(_) => "BatchChanged",
@@ -239,6 +266,10 @@ impl fmt::Debug for Message {
             Self::DeleteConfirmed => "DeleteConfirmed",
             Self::ReplacementChanged(_) => "ReplacementChanged",
             Self::OfferReplacement => "OfferReplacement",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::BrowseReplacement => "BrowseReplacement",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::CancelBrowserReplacement => "CancelBrowserReplacement",
             Self::SubmitReplacement => "SubmitReplacement",
             Self::Resume => "Resume",
             Self::Retry(..) => "Retry",
@@ -251,10 +282,21 @@ impl fmt::Debug for Message {
             Self::HistoryScrolled(_) => "HistoryScrolled",
             Self::CompletedFilesChecked(_) => "CompletedFilesChecked",
             Self::Preferences => "Preferences",
+            Self::PreferencesPage(_) => "PreferencesPage",
             Self::SettingsPage(_) => "SettingsPage",
             Self::SettingsLanguage(_) => "SettingsLanguage",
             Self::BrowserProfileDeleted(..) => "BrowserProfileDeleted",
             Self::SettingsBrowserProfile(_) => "SettingsBrowserProfile",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::SettingsBrowserSecurity(_) => "SettingsBrowserSecurity",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::BrowserSecurityFinished(..) => "BrowserSecurityFinished",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::SettingsBrowserEnabled(_) => "SettingsBrowserEnabled",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::SettingsBrowserMemorySaver(_) => "SettingsBrowserMemorySaver",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::SettingsBrowserMemoryMode(_) => "SettingsBrowserMemoryMode",
             Self::SettingsClockFormat(_) => "SettingsClockFormat",
             Self::SettingsAutostart(_) => "SettingsAutostart",
             Self::SettingsAppearance(_) => "SettingsAppearance",
@@ -383,8 +425,15 @@ impl App {
             | Message::Picker(..)
             | Message::PickerScanned(..)
             | Message::PickerScanLost(..)) => return self.update_draft(message),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            message @ (Message::SettingsBrowserEnabled(_)
+            | Message::SettingsBrowserMemorySaver(_)
+            | Message::SettingsBrowserMemoryMode(_)
+            | Message::SettingsBrowserSecurity(_)
+            | Message::BrowserSecurityFinished(..)) => return self.update_settings(message),
             message @ (Message::SettingsMinimizeToTray(..)
             | Message::Preferences
+            | Message::PreferencesPage(..)
             | Message::SettingsPage(..)
             | Message::SettingsClockFormat(..)
             | Message::SettingsAutostart(..)
@@ -472,8 +521,60 @@ impl App {
                 self.finish_notification_test(serial, sent);
             }
             Message::ThemeFrame(now) => self.appearance.advance(now),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::BrowseReplacement => {
+                let _ = self.begin_browser_replacement();
+            }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::CancelBrowserReplacement => return self.cancel_browser_replacement(),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            message @ (Message::ToggleBrowser | Message::HideBrowser | Message::ExpandBrowser) => {
+                if !self.browser_enabled() {
+                    self.browser_panel = BrowserPanelMode::Hidden;
+                } else if !self.has_modal() {
+                    // A locked or legacy catalog must not silently substitute
+                    // a temporary browser for the user's persistent profile.
+                    if matches!(message, Message::ToggleBrowser)
+                        && self.browser_panel == BrowserPanelMode::Hidden
+                        && self.browser_profiles.is_none()
+                    {
+                        return self
+                            .update_settings(Message::PreferencesPage(SettingsPage::Browser));
+                    }
+                    self.browser_panel = match (message, self.browser_panel) {
+                        (Message::ToggleBrowser, BrowserPanelMode::Hidden)
+                        | (Message::ExpandBrowser, BrowserPanelMode::Expanded) => {
+                            BrowserPanelMode::Split
+                        }
+                        (Message::ExpandBrowser, BrowserPanelMode::Split) => {
+                            BrowserPanelMode::Expanded
+                        }
+                        _ => BrowserPanelMode::Hidden,
+                    };
+                }
+            }
         }
         Task::none()
+    }
+
+    pub(crate) fn modal_shortcut(
+        event: iced::Event,
+        state: iced::event::Status,
+    ) -> Option<Message> {
+        match event {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) if state == iced::event::Status::Ignored => Some(Message::CloseAdd),
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Tab),
+                modifiers,
+                ..
+            }) if state == iced::event::Status::Ignored => {
+                Some(Message::MoveFormFocus(modifiers.shift()))
+            }
+            _ => None,
+        }
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -489,20 +590,7 @@ impl App {
         if !self.has_modal() {
             return Subscription::batch([animation, progress, completed_files, tray, schedule]);
         }
-        let modal = iced::event::listen_with(|event, state, _window| match event {
-            iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                ..
-            }) if state == iced::event::Status::Ignored => Some(Message::CloseAdd),
-            iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Tab),
-                modifiers,
-                ..
-            }) if state == iced::event::Status::Ignored => {
-                Some(Message::MoveFormFocus(modifiers.shift()))
-            }
-            _ => None,
-        });
+        let modal = iced::event::listen_with(|event, state, _| Self::modal_shortcut(event, state));
         let graphics_notice = self
             .settings
             .as_ref()

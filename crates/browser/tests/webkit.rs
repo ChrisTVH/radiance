@@ -138,7 +138,10 @@ fn run_loop(loop_: &glib::MainLoop) {
 fn webkit_blocks_requests_and_preserves_native_download_session() {
     gtk::init().unwrap();
     let fixture = Fixture::new();
-    let rules = BlockingRules::compile(["/blocked.js$script\n##.advertisement"]).unwrap();
+    let rules = BlockingRules::compile([
+        "/blocked.js$script\n##.advertisement\n127.0.0.1##+js(aeld, click, matchedFixture)",
+    ])
+    .unwrap();
     let context = glib::MainContext::default();
     let downloads = Rc::new(RefCell::new(Vec::new()));
     let download_loop = glib::MainLoop::new(None, false);
@@ -181,6 +184,21 @@ fn webkit_blocks_requests_and_preserves_native_download_session() {
         None, None,
     )).unwrap();
     assert_eq!(result.to_str().as_str(), "[true,false,\"none\"]");
+    let registration = context
+        .block_on(browser.widget().evaluate_javascript_future(
+            r#"(() => {
+            const node = document.createElement('div');
+            let calls = 0, probes = 0;
+            Object.defineProperty(node, 'tagName', { get() { probes++; throw Error('fixture'); } });
+            node.addEventListener('click', function matchedFixture() { calls++; });
+            node.dispatchEvent(new Event('click'));
+            return JSON.stringify([calls, probes]);
+        })()"#,
+            None,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(registration.to_str().as_str(), "[1,1]");
     {
         let requests = fixture.requests.lock().unwrap();
         assert!(requests.iter().any(|(path, _)| path == "/allowed.js"));
@@ -226,6 +244,7 @@ fn native_profile_worker() {
     let Ok(root) = std::env::var("RADIANCE_TEST_PROFILE_ROOT") else {
         return;
     };
+    assert_isolated_keyring();
     let origin = std::env::var("RADIANCE_TEST_PROFILE_ORIGIN").unwrap();
     let phase = std::env::var("RADIANCE_TEST_PROFILE_PHASE").unwrap();
     let root = std::path::Path::new(&root);
@@ -335,6 +354,7 @@ fn native_profile_worker() {
 #[test]
 #[ignore = "requires a GTK display and system WebKitGTK"]
 fn webkit_profiles_persist_and_isolate_across_processes() {
+    assert_isolated_keyring();
     let fixture = Fixture::new();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("private");
@@ -382,4 +402,246 @@ fn webkit_profiles_persist_and_isolate_across_processes() {
             "cookie isolation failed: {phase}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires a GTK display and system WebKitGTK"]
+fn shared_protection_keeps_download_sessions_isolated_and_saves_only_to_the_chosen_path() {
+    use radiance_browser::{Browser, SessionProfile, open_prepared_profile};
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("chosen.zip");
+    let rules = BlockingRules::compile(["/blocked.js$script"]).unwrap();
+    let context = glib::MainContext::default();
+    let filter = context
+        .block_on(Browser::prepare_rule_parts(rules.native_parts()))
+        .unwrap();
+    let a = open_prepared_profile(filter.clone(), SessionProfile::Ephemeral, |d, _| d.cancel())
+        .unwrap();
+    let done = glib::MainLoop::new(None, false);
+    let failed = Rc::new(Cell::new(false));
+    let b = open_prepared_profile(filter, SessionProfile::Ephemeral, {
+        let target = target.clone();
+        let done = done.clone();
+        let failed = Rc::clone(&failed);
+        move |download, _| {
+            let done = done.clone();
+            let failed = Rc::clone(&failed);
+            download.connect_failed(move |_, _| failed.set(true));
+            download.connect_finished(move |_| done.quit());
+            assert!(!download.allows_overwrite());
+            download.set_destination(target.to_str().unwrap());
+        }
+    })
+    .unwrap();
+    let first = gtk::Window::new();
+    first.set_child(Some(a.widget()));
+    let second = gtk::Window::new();
+    second.set_child(Some(b.widget()));
+    load_profile_page(&a, &fixture.url("/"));
+    b.navigate(&fixture.url("/download")).unwrap();
+    run_loop(&done);
+    assert!(!failed.get());
+    assert_eq!(std::fs::read(&target).unwrap(), b"synthetic download");
+    let received = fixture.requests.lock().unwrap();
+    assert!(
+        received
+            .iter()
+            .any(|(path, headers)| path == "/download" && !headers.contains("radiance_fixture"))
+    );
+    assert!(!received.iter().any(|(path, _)| path == "/blocked.js"));
+    drop(received);
+    first.destroy();
+    second.destroy();
+}
+
+/// Closing the last tab must not cancel a transfer whose destination is pending.
+/// A context is owned by its active tabs and any native downloads, not a global default.
+#[test]
+#[ignore = "requires a GTK display and system WebKitGTK"]
+fn native_context_is_released_after_last_tab_and_download() {
+    assert_isolated_keyring();
+    use radiance_browser::{Browser, ProfileDraft, ProfileMode, ProfileStore, open_profile};
+    use std::os::unix::fs::PermissionsExt;
+
+    gtk::init().unwrap();
+    assert!(!Browser::has_active_downloads());
+    let fixture = Fixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("chosen.zip");
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = ProfileStore::new(temp.path());
+    let previous = store.load().unwrap();
+    let mut catalog = previous.clone();
+    let id = catalog
+        .upsert(
+            None,
+            ProfileDraft {
+                name: "Synthetic transfer".into(),
+                mode: ProfileMode::Persistent,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.replace(&previous, &catalog).unwrap();
+    let rules = BlockingRules::compile(["/blocked.js$script"]).unwrap();
+    let main = glib::MainContext::default();
+    let pending = Rc::new(RefCell::new(None));
+    let offered = glib::MainLoop::new(None, false);
+    let browser = main
+        .block_on(open_profile(&rules, store.session(Some(id)).unwrap(), {
+            let pending = Rc::clone(&pending);
+            let offered = offered.clone();
+            move |download, _| {
+                pending.replace(Some(download.clone()));
+                offered.quit();
+            }
+        }))
+        .unwrap();
+    let context = browser.widget().context().unwrap();
+    let tab = browser.new_tab();
+    assert_eq!(tab.widget().context().unwrap(), context);
+    drop(tab);
+    let weak_context = context.downgrade();
+    drop(context);
+    let window = gtk::Window::new();
+    window.set_child(Some(browser.widget()));
+    browser.navigate(&fixture.url("/download")).unwrap();
+    run_loop(&offered);
+    let download = pending.take().unwrap();
+    assert!(Browser::has_active_downloads(), "awaiting a destination");
+    window.destroy();
+    drop(window);
+    drop(browser);
+    assert!(weak_context.upgrade().is_some());
+    assert!(Browser::has_active_downloads(), "survives the last tab");
+    assert_eq!(
+        store.session(Some(id)).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the draining host must not release the cookie store during a transfer"
+    );
+
+    let finished = glib::MainLoop::new(None, false);
+    let failed = Rc::new(Cell::new(false));
+    download.connect_failed({
+        let failed = Rc::clone(&failed);
+        move |_, _| failed.set(true)
+    });
+    download.connect_finished({
+        let finished = finished.clone();
+        move |_| finished.quit()
+    });
+    download.set_destination(target.to_str().unwrap());
+    run_loop(&finished);
+    assert!(!failed.get());
+    assert!(
+        !Browser::has_active_downloads(),
+        "safe to retire the native host"
+    );
+    assert_eq!(std::fs::read(target).unwrap(), b"synthetic download");
+    drop(download);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while weak_context.upgrade().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "WebContext retained after closing all tabs and finishing the download"
+        );
+        main.block_on(glib::timeout_future(Duration::from_millis(25)));
+    }
+    assert!(
+        store.session(Some(id)).is_ok(),
+        "the same profile is available after the download"
+    );
+}
+
+#[test]
+#[ignore = "requires a GTK display and system WebKitGTK"]
+fn suspended_tab_releases_view_and_restores_ephemeral_session_and_history() {
+    gtk::init().unwrap();
+    let fixture = Fixture::new();
+    let rules = BlockingRules::compile(["/blocked.js$script"]).unwrap();
+    let main = glib::MainContext::default();
+    let browser = main
+        .block_on(open_ephemeral(&rules, |download, _| download.cancel()))
+        .unwrap();
+    let window = gtk::Window::new();
+    window.set_child(Some(browser.widget()));
+    load_profile_page(&browser, &fixture.url("/profile/set"));
+    load_profile_page(&browser, &fixture.url("/profile/probe"));
+    assert!(browser.widget().can_go_back());
+    let context = browser.widget().context().unwrap();
+    let view = browser.widget().downgrade();
+    let suspended = browser.suspend().expect("idle tab can be suspended");
+    window.destroy();
+    drop(window);
+    drop(browser);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while view.upgrade().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "suspended view retained"
+        );
+        main.block_on(glib::timeout_future(Duration::from_millis(20)));
+    }
+
+    let restored = suspended.restore().unwrap();
+    drop(suspended);
+    assert_eq!(restored.widget().context().unwrap(), context);
+    assert!(restored.widget().can_go_back());
+    let window = gtk::Window::new();
+    window.set_child(Some(restored.widget()));
+    let finished = glib::MainLoop::new(None, false);
+    let signal = restored.widget().connect_load_changed({
+        let finished = finished.clone();
+        move |_, event| {
+            if event == LoadEvent::Finished {
+                finished.quit();
+            }
+        }
+    });
+    restored.load_restored_page();
+    run_loop(&finished);
+    restored.widget().disconnect(signal);
+    assert_eq!(
+        restored.widget().uri().unwrap(),
+        fixture.url("/profile/probe")
+    );
+    let local_storage = main
+        .block_on(restored.widget().evaluate_javascript_future(
+            "localStorage.getItem('isolated-profile')",
+            None,
+            None,
+        ))
+        .unwrap()
+        .to_str();
+    assert_eq!(local_storage.as_str(), "present");
+    assert!(
+        fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, headers)| {
+                path == "/profile/probe" && headers.contains("isolated_profile=present")
+            })
+    );
+    window.destroy();
+}
+fn assert_isolated_keyring() {
+    assert!(
+        std::process::Command::new("/usr/bin/dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                "string:org.radiance.TestKeyring"
+            ])
+            .output()
+            .is_ok_and(|output| output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("boolean true")),
+        "Use tools/utils/test-browser-vault.sh"
+    );
 }

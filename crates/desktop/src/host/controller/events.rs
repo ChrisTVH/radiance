@@ -1,0 +1,57 @@
+//! Browser events are routed without replacing the desktop window.
+use super::*;
+
+impl Desktop {
+    pub(super) fn native(&mut self, event: HostEvent) -> Task<Msg> {
+        match event {
+            HostEvent::Ready if self.phase == Phase::Booting => {
+                if let Some(c) = &mut self.connection {
+                    c.accepted = true;
+                }
+                self.phase = Phase::Native;
+                if !self.send(HostCommand::Present) {
+                    return self.transport_failure();
+                }
+                Task::batch([self.reconcile(), self.flush_replacement_navigation()])
+            }
+            HostEvent::Retired if matches!(self.phase, Phase::Native | Phase::Retiring) => {
+                self.restore(self.phase != Phase::Retiring || self.recovering, true)
+            }
+            HostEvent::Drained => self.disconnected(),
+            HostEvent::ChooseUpload { id, multiple } => self.request_upload(id, multiple),
+            HostEvent::CancelUpload(id) => self.cancel_upload_from_host(id),
+            HostEvent::Failed(_) => {
+                // The helper may include private page or profile data in its reason.
+                eprintln!("Radiance: browser presentation failed");
+                self.transport_failure()
+            }
+            _ if self.phase != Phase::Native => Task::none(),
+            HostEvent::LastTabClosed => self.retire(),
+            HostEvent::Hide => self.message(Message::HideBrowser),
+            HostEvent::ExpandToggle => self.message(Message::ExpandBrowser),
+            HostEvent::ManageProfiles if self.app.browser_enabled() => self.message(
+                Message::PreferencesPage(crate::ui::dialogs::settings::Page::Browser),
+            ),
+            HostEvent::Quit => self.message(Message::Quit),
+            HostEvent::Close => self.message(Message::HideBrowser),
+            HostEvent::BrowserCursor(cursor) => {
+                self.cursor = cursor;
+                Task::none()
+            }
+            HostEvent::BrowserIme(ime) => {
+                self.ime = if self.visible() && self.browser_focused {
+                    ime
+                } else {
+                    None
+                };
+                Task::none()
+            }
+            HostEvent::BrowserClipboard(text)
+                if self.visible() && self.browser_focused && text.len() <= 256 * 1024 =>
+            {
+                iced::clipboard::write(text)
+            }
+            _ => Task::none(),
+        }
+    }
+}

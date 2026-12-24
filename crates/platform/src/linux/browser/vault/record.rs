@@ -1,0 +1,176 @@
+//! Authenticated, versioned records for application-owned browser metadata.
+use super::keys::{self, Key, KeyId};
+use crate::fs as native_fs;
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use std::{
+    fs,
+    io::{self, Read},
+    path::Path,
+};
+use zeroize::Zeroizing;
+
+const MAGIC: &[u8; 8] = b"RADBENC1";
+const ID_END: usize = MAGIC.len() + 16;
+const HEADER: usize = ID_END + 12;
+const TAG: usize = 16;
+pub const OVERHEAD: u64 = (HEADER + TAG) as u64;
+
+fn invalid() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Browser encrypted record is invalid or failed authentication",
+    )
+}
+fn cipher(key: &Key) -> io::Result<LessSafeKey> {
+    UnboundKey::new(&aead::AES_256_GCM, key.as_slice())
+        .map(LessSafeKey::new)
+        .map_err(|_| invalid())
+}
+fn identity(record: &[u8]) -> io::Result<KeyId> {
+    if record.len() < HEADER + TAG || &record[..MAGIC.len()] != MAGIC {
+        return Err(invalid());
+    }
+    record[MAGIC.len()..ID_END]
+        .try_into()
+        .map_err(|_| invalid())
+}
+fn aad(header: &[u8], purpose: &str) -> Vec<u8> {
+    let mut out = header.to_vec();
+    out.extend_from_slice(purpose.as_bytes());
+    out
+}
+fn encrypt(id: KeyId, key: &Key, purpose: &str, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+    let nonce = keys::random::<12>()?;
+    let mut result = Vec::with_capacity(HEADER + plaintext.len() + TAG);
+    result.extend_from_slice(MAGIC);
+    result.extend_from_slice(&id);
+    result.extend_from_slice(&nonce);
+    let mut data = Zeroizing::new(plaintext.to_vec());
+    cipher(key)?
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad(&result, purpose)),
+            &mut *data,
+        )
+        .map_err(|_| invalid())?;
+    result.extend_from_slice(&data);
+    Ok(result)
+}
+fn decrypt(key: &Key, purpose: &str, record: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    identity(record)?;
+    let nonce = record[ID_END..HEADER].try_into().map_err(|_| invalid())?;
+    let mut data = Zeroizing::new(record[HEADER..].to_vec());
+    let len = cipher(key)?
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad(&record[..HEADER], purpose)),
+            &mut data,
+        )
+        .map_err(|_| invalid())?
+        .len();
+    data.truncate(len);
+    Ok(data)
+}
+
+pub fn open_record(purpose: &str, record: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+    let id = identity(record)?;
+    decrypt(&keys::lookup(id)?, purpose, record)
+}
+
+/// Call under the record's existing exclusive lock. Existing ciphertext must
+/// authenticate before the key is reused; a missing key never creates one.
+pub fn seal_record(
+    purpose: &str,
+    previous: Option<&[u8]>,
+    plaintext: &[u8],
+) -> io::Result<Vec<u8>> {
+    let (id, key) = if let Some(previous) = previous {
+        let id = identity(previous)?;
+        let key = keys::lookup(id)?;
+        decrypt(&key, purpose, previous)?;
+        (id, key)
+    } else {
+        keys::create()?
+    };
+    encrypt(id, &key, purpose, plaintext)
+}
+
+/// Bounded private regular-file read used for ciphertext.
+pub fn read_private_record(path: &Path, limit: u64) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(info) => info,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let valid = |info: &fs::Metadata| {
+        info.is_file()
+            && native_fs::is_private(info)
+            && native_fs::link_count(info) == 1
+            && info.len() <= limit
+    };
+    if !valid(&before) {
+        return Err(invalid());
+    }
+    let file = fs::File::open(path)?;
+    let after = file.metadata()?;
+    if !valid(&after) || !native_fs::same_file(&before, &after) {
+        return Err(invalid());
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid());
+    }
+    Ok(Some(bytes))
+}
+
+/// Never read or overwrite a pre-encryption browser file, even if a
+/// protected record also exists. A dangling symlink is likewise rejected.
+pub fn reject_legacy(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Unsupported unencrypted browser data; existing files were left unchanged",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_legacy_paths_without_following_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join("legacy");
+        assert!(reject_legacy(&legacy).is_ok());
+        std::os::unix::fs::symlink(temp.path().join("missing"), &legacy).unwrap();
+        assert_eq!(
+            reject_legacy(&legacy).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(fs::symlink_metadata(&legacy).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn authenticates_metadata_and_rejects_cross_record_substitution() {
+        let id = [1; 16];
+        let key = Key::new([2; 32]);
+        let a = encrypt(id, &key, "pins", b"synthetic secret").unwrap();
+        let b = encrypt(id, &key, "pins", b"synthetic secret").unwrap();
+        assert_ne!(a, b);
+        assert!(!a.windows(16).any(|part| part == b"synthetic secret"));
+        assert_eq!(
+            decrypt(&key, "pins", &a).unwrap().as_slice(),
+            b"synthetic secret"
+        );
+        assert!(decrypt(&key, "catalog", &a).is_err());
+        assert!(decrypt(&Key::new([0; 32]), "pins", &a).is_err());
+        for pos in 0..a.len() {
+            let mut corrupt = a.clone();
+            corrupt[pos] ^= 1;
+            assert!(decrypt(&key, "pins", &corrupt).is_err());
+        }
+    }
+}

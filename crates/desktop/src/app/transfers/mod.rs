@@ -186,6 +186,9 @@ impl App {
         self.original_sources
             .insert(id, draft.url.trim().to_owned());
         let url = draft.url.trim().to_owned();
+        if let Some(context) = &draft.browser_context {
+            self.browser_contexts.insert(id, context.clone());
+        }
         if provisional {
             self.pending_source.insert(
                 id,
@@ -225,6 +228,10 @@ impl App {
             return;
         };
         debug_assert_eq!(admitted, id);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if let Some(origin) = draft.browser_origin {
+            self.browser_origins.insert(id, origin);
+        }
         let folder = self
             .entries
             .iter()
@@ -296,6 +303,12 @@ impl App {
         self.requested_stop.remove(&id);
         self.retries.remove(&id);
         self.sources.remove(&id);
+        self.browser_contexts.remove(&id);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        {
+            self.browser_origins.remove(&id);
+            self.replacement_contexts.remove(&id);
+        }
         self.original_sources.remove(&id);
         self.finish_scheduled(id, false);
         // A network outage before the first byte still warrants its background
@@ -310,10 +323,9 @@ impl App {
         if reopen && !self.other_modal() {
             draft.initial_issue = issue;
             self.draft = Some(draft);
-            return Task::batch([
-                self.refresh_draft_destination_preview(),
-                iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD),
-            ]);
+            // The form stayed mounted while checking. Do not reset focus or
+            // selection when only the status message changes.
+            return self.refresh_draft_destination_preview();
         }
         Task::none()
     }
@@ -439,6 +451,14 @@ impl App {
             return Task::none();
         };
         self.request_stop_id(id, reason)
+    }
+
+    pub(super) fn cancel_pending_source_form(&mut self) -> Option<Task<Message>> {
+        let id = self
+            .showing_progress
+            .filter(|id| self.awaiting_source(*id))?;
+        self.showing_progress = None;
+        Some(self.request_stop_id(id, PauseReason::Cancelled))
     }
 
     fn request_stop_id(&mut self, id: DownloadId, reason: PauseReason) -> Task<Message> {

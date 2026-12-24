@@ -167,7 +167,7 @@ impl App {
             }
         }
         let initial = match purpose {
-            Purpose::Category | Purpose::NotificationSound(_) => None,
+            Purpose::Category | Purpose::NotificationSound(_) | Purpose::Upload { .. } => None,
             Purpose::PartialDirectory => values.partial_directory.as_deref(),
             Purpose::Destination | Purpose::Save { .. } => self
                 .draft
@@ -181,8 +181,20 @@ impl App {
                 })
                 .or_else(|| self.preferences.remembered_folder()),
         };
-        let (picker, task) =
+        let (mut picker, task) =
             Picker::open(purpose, initial.map(Path::to_owned).unwrap_or(home), known);
+        if purpose.shows_types()
+            && let Some(draft) = self.draft.as_ref().filter(|d| d.is_browser_offer())
+            && let Some(name) = draft
+                .destination()
+                .as_ref()
+                .and_then(|d| d.explicit_file())
+                .and_then(Path::file_name)
+                .and_then(std::ffi::OsStr::to_str)
+                .or(draft.browser_filename.as_deref())
+        {
+            picker.filename = name.to_owned();
+        }
         self.picker = Some(picker);
         if purpose.shows_types() {
             Task::batch([
@@ -202,6 +214,9 @@ impl App {
             return Task::none();
         }
         let purpose = picker.purpose;
+        if let Purpose::Upload { id, .. } = purpose {
+            return self.confirm_browser_upload(id);
+        }
         if let Purpose::NotificationSound(kind) = purpose {
             if self
                 .settings
@@ -239,6 +254,7 @@ impl App {
         self.note_folder(folder.clone());
         self.picker = None;
         match purpose {
+            Purpose::Upload { .. } => unreachable!("upload handled before destination resolution"),
             Purpose::NotificationSound(_) => {
                 unreachable!("sound handled before destination resolution")
             }
@@ -332,6 +348,26 @@ pub(super) fn refresh_draft_folder(
     fallback: Option<Category>,
 ) {
     if !draft.destination_user_set {
+        if let Some(name) = draft.browser_filename.as_deref() {
+            let category = draft
+                .category
+                .unwrap_or_else(|| preferences.classify(Path::new(name)));
+            let target = PathBuf::from(preferences.target(Some(category)));
+            let folder = if target.is_absolute() && target.is_dir() {
+                target
+            } else {
+                radiance_platform::dirs::home_dir()
+                    .unwrap_or_else(radiance_platform::dirs::root_dir)
+            };
+            draft.configured_destination = draft.requires_queue_folder();
+            let path = if draft.configured_destination {
+                folder
+            } else {
+                folder.join(name)
+            };
+            draft.destination = path.to_str().unwrap_or_default().to_owned();
+            return;
+        }
         let inferred = draft.category.or_else(|| {
             radiance_http::suggested_filename(draft.preview_url())
                 .ok()

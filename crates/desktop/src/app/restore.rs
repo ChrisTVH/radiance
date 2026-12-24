@@ -215,11 +215,26 @@ impl App {
             show_progress_details: false,
             delete_prompt: None,
             replacement: None,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            replacement_waiting: None,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            replacement_context: None,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            replacement_contexts: HashMap::new(),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_origins: HashMap::new(),
             settings: None,
             picker: None,
+            browser_upload_result: None,
             chosen_folders: Vec::new(),
             preferences,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_panel: BrowserPanelMode::default(),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_host_failed: false,
             browser_deletion: Default::default(),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_access: Default::default(),
             browser_profiles: profile.as_ref().map_or_else(
                 || (engine != Engine::Real).then(radiance_browser::ProfileCatalog::default),
                 |profile| {
@@ -259,6 +274,7 @@ impl App {
             replacement_attempt: HashMap::new(),
             resuming_attempt: HashSet::new(),
             sources: HashMap::new(),
+            browser_contexts: HashMap::new(),
             original_sources: HashMap::new(),
             source_actions: source_actions::State::default(),
             completed_files: HashMap::new(),

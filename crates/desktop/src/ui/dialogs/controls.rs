@@ -106,6 +106,7 @@ pub(crate) fn flat_input<'a>(
                 _ => colors.rule,
             });
             style.placeholder = color(colors.muted);
+            style.icon = color(colors.muted);
             style.value = color(colors.text);
             style
         })

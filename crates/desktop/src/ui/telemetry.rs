@@ -69,6 +69,19 @@ impl Telemetry {
     /// Capacity is announced by the engine, not inferred from whichever
     /// lanes happen to have samples. Keep the last confirmed capacity while
     /// the next attempt negotiates, then accept its capacity even if smaller.
+    pub(crate) fn set_connections(&mut self, active: u8) {
+        if active == 1 && self.connections > 1 {
+            // Failed opening cohort: switch from range telemetry back to
+            // the single admitted stream's durable offset and speed samples.
+            self.lanes.clear();
+            self.previous_lanes.fill(None);
+            self.previous_connections = 0;
+            self.network_received = None;
+            self.samples.clear();
+        }
+        self.connections = active;
+    }
+
     pub(crate) fn display_connections(&self) -> u8 {
         if self.connections != 0 && usize::from(self.connections) <= MAX_CONNECTIONS {
             self.connections
@@ -214,6 +227,28 @@ impl Telemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn falling_back_to_admitted_stream_rebases_parallel_telemetry() {
+        let mut telemetry = Telemetry::default();
+        telemetry.set_connections(4);
+        telemetry.checkpoint = Some(10);
+        telemetry.note_lane(ConnectionProgress {
+            index: 2,
+            start: 10,
+            end: 20,
+            received: 5,
+            phase: ConnectionPhase::Receiving,
+        });
+        telemetry.note_network(Instant::now(), 15, Some(100));
+        assert_eq!(telemetry.display_received(10, true), 15);
+        telemetry.set_connections(1);
+        assert_eq!(telemetry.display_connections(), 1);
+        assert!(telemetry.display_lanes().iter().all(Option::is_none));
+        assert_eq!(telemetry.display_received(10, true), 10);
+        assert_eq!(telemetry.checkpoint, Some(10));
+        assert!(telemetry.network_received.is_none());
+    }
 
     #[test]
     fn reused_lanes_ignore_stale_samples_and_reset_on_a_new_attempt() {

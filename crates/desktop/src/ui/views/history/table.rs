@@ -34,6 +34,8 @@ pub(super) fn search_and_sort<'a>(
 ) -> Element<'a, Message> {
     let search = dialogs::text_context::text_context(
         dialogs::flat_input(catalog.search, &app.query, colors)
+            .id(iced::widget::Id::new(super::super::HISTORY_SEARCH))
+            .icon(dialogs::picker_icons::search_icon())
             .padding(if narrow { [4, 6] } else { [9, 11] })
             .on_input_maybe((!app.has_modal()).then_some(Message::Search)),
         &app.query,

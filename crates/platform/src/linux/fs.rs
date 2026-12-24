@@ -140,9 +140,81 @@ pub fn output_file_name(path: &Path) -> Option<&OsStr> {
     path.file_name()
 }
 
+fn trusted_owner(uid: u32, executable_owner: u32, root_owner: u32) -> bool {
+    uid == 0 || uid == executable_owner || uid == root_owner
+}
+
+fn package_directory(mode: u32, shared_ancestor: bool) -> bool {
+    mode & 0o022 == 0 || (shared_ancestor && mode & 0o1000 != 0)
+}
+
+/// Resolve one named executable from the same trusted installation as this process.
+pub fn trusted_sibling_executable(name: &str) -> io::Result<PathBuf> {
+    if Path::new(name).file_name() != Some(OsStr::new(name)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected an executable filename",
+        ));
+    }
+    let current = std::env::current_exe()?;
+    let directory = current
+        .parent()
+        .ok_or_else(|| io::Error::other("Cannot locate sibling executable"))?;
+    // Child processes handle sensitive application state. A mode-0755 file
+    // belonging to an unrelated account is not a trusted installation. Check
+    // the path as well so it cannot be swapped between validation and exec.
+    let owner = fs::metadata("/proc/self/exe")?.uid();
+    let root_owner = fs::metadata("/")?.uid();
+    for parent in directory.ancestors() {
+        let info = fs::symlink_metadata(parent)?;
+        if !info.is_dir()
+            || !trusted_owner(info.uid(), owner, root_owner)
+            || !package_directory(info.mode(), parent != directory)
+        {
+            return Err(io::Error::other("Untrusted sibling executable directory"));
+        }
+    }
+    let path = directory.join(name);
+    let meta = fs::symlink_metadata(&path)?;
+    if !meta.is_file()
+        || !trusted_owner(meta.uid(), owner, root_owner)
+        || meta.mode() & 0o022 != 0
+        || meta.mode() & 0o111 == 0
+    {
+        return Err(io::Error::other("Untrusted sibling executable"));
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_must_belong_to_the_installation_and_not_be_replaceable() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../other",
+            "/usr/bin/other",
+            "bin/other",
+            "other/",
+        ] {
+            assert_eq!(
+                trusted_sibling_executable(name).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(trusted_owner(1000, 1000, 0));
+        assert!(trusted_owner(0, 1000, 0));
+        assert!(!trusted_owner(1001, 1000, 0));
+        assert!(package_directory(0o755, false));
+        assert!(!package_directory(0o775, false));
+        assert!(!package_directory(0o777, true));
+        assert!(package_directory(0o1777, true));
+        assert!(!package_directory(0o1777, false));
+    }
 
     #[cfg(feature = "desktop")]
     #[test]

@@ -57,6 +57,40 @@ fn proxy_routing_at_startup_distinguishes_missing_and_unreadable_preferences() {
 }
 
 #[test]
+fn the_browser_flag_round_trips_with_non_default_routing() {
+    use crate::profile::proxy::ProxySettings;
+
+    let root =
+        std::env::temp_dir().join(format!("radiance-settings-browser-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let mut settings = Preferences {
+        proxy: ProxySettings::System,
+        ..Preferences::default()
+    };
+    settings.save(&profile).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().starts_with("16\n"));
+    assert!(Preferences::load(&profile).unwrap().browser_enabled);
+    settings.browser_enabled = false;
+    settings.save(&profile).unwrap();
+    assert!(fs::read_to_string(&path).unwrap().starts_with("18\n0\n"));
+    assert!(Preferences::load(&profile).unwrap() == settings);
+    settings.browser_memory_saver = false;
+    settings.browser_memory_mode = super::BrowserMemoryMode::Maximum;
+    settings.save(&profile).unwrap();
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("19\n0\n0\nmaximum\n")
+    );
+    assert!(Preferences::load(&profile).unwrap() == settings);
+    settings.browser_enabled = true;
+    settings.save(&profile).unwrap();
+    assert!(Preferences::load(&profile).unwrap() == settings);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn disabling_remember_forgets_the_previous_folder() {
     let mut preferences = Preferences {
         remember: true,

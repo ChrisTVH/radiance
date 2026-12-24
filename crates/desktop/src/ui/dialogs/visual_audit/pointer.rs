@@ -20,7 +20,7 @@ fn hover_repaints_only_changed_rows_in_the_real_url_dialog() {
     let mut tree = Tree::new(&*widget);
     let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
     let layout = Layout::new(&node);
-    let mut field = FindInput {
+    let mut field = FindBounds {
         id: Id::new(super::super::URL_FIELD),
         bounds: None,
     };

@@ -58,7 +58,25 @@ fn picker_title(purpose: Purpose, language: Language) -> &'static str {
             localized(language, "Choose a WAV sound", "Elegir sonido WAV")
         }
         Purpose::Save { .. } => localized(language, "Save download", "Guardar descarga"),
+        Purpose::Upload { multiple: true, .. } => localized(
+            language,
+            "Choose files to upload",
+            "Elegir archivos para subir",
+        ),
+        Purpose::Upload { .. } => localized(
+            language,
+            "Choose file to upload",
+            "Elegir archivo para subir",
+        ),
         _ => localized(language, "Choose folder", "Seleccionar carpeta"),
+    }
+}
+
+fn upload_count(picker: &Picker, language: Language) -> String {
+    let count = picker.upload_count();
+    match language {
+        Language::English => format!("{count} selected"),
+        Language::Spanish => format!("{count} seleccionados"),
     }
 }
 
@@ -66,6 +84,7 @@ fn confirm_label(purpose: Purpose, language: Language) -> &'static str {
     match purpose {
         Purpose::NotificationSound(_) => localized(language, "Choose WAV", "Elegir WAV"),
         Purpose::Save { .. } => localized(language, "Save here", "Guardar aquí"),
+        Purpose::Upload { .. } => localized(language, "Upload", "Subir"),
         _ => localized(language, "Choose", "Elegir"),
     }
 }
@@ -150,6 +169,10 @@ fn problem_text(problem: Problem, language: Language) -> &'static str {
         Problem::UnsupportedPath => label(
             "This path contains characters Radiance cannot save.",
             "La ruta contiene caracteres que Radiance no puede guardar.",
+        ),
+        Problem::UploadUnavailable => label(
+            "The selected file is no longer available.",
+            "El archivo seleccionado ya no está disponible.",
         ),
         Problem::SoundUnavailable => label(
             "The selected WAV file is no longer available.",

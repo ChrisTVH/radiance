@@ -1,0 +1,400 @@
+//! Ordered GTK events with bounded memory and a single pipe writer.
+use iced::futures::channel::oneshot;
+use radiance_desktop::browser_bridge::HostEvent;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex},
+};
+
+const CAPACITY: usize = 256;
+const BYTE_BUDGET: usize = 4 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(super) struct EventSink(Arc<(Mutex<State>, Condvar)>);
+struct State {
+    events: VecDeque<HostEvent>,
+    bytes: usize,
+    frame: Option<HostEvent>,
+    #[cfg(test)]
+    frame_audit: VecDeque<([u32; 2], bool)>,
+    closed: bool,
+    retiring: bool,
+    retired: bool,
+    drained: bool,
+    failure: Option<oneshot::Sender<()>>,
+}
+fn cost(event: &HostEvent) -> usize {
+    match event {
+        HostEvent::BrowserClipboard(s) | HostEvent::BrowserCursor(s) | HostEvent::Failed(s) => {
+            s.len()
+        }
+        HostEvent::DownloadOffer(offer) => offer.byte_cost(),
+        _ => 0,
+    }
+}
+
+impl EventSink {
+    pub(super) fn new() -> (Self, oneshot::Receiver<()>) {
+        let (failure, rx) = oneshot::channel();
+        (
+            Self(Arc::new((
+                Mutex::new(State {
+                    events: VecDeque::new(),
+                    bytes: 0,
+                    frame: None,
+                    #[cfg(test)]
+                    frame_audit: VecDeque::new(),
+                    closed: false,
+                    retiring: false,
+                    retired: false,
+                    drained: false,
+                    failure: Some(failure),
+                }),
+                Condvar::new(),
+            ))),
+            rx,
+        )
+    }
+
+    pub(super) fn emit(&self, event: HostEvent) {
+        let (lock, ready) = &*self.0;
+        let mut state = lock.lock().expect("browser event queue");
+        if state.closed {
+            return;
+        }
+        // The two lifecycle acknowledgements have dedicated capacity, even
+        // when input backpressure has invalidated the presentation session.
+        match event {
+            HostEvent::Retired if !state.retired => {
+                state.retiring = true;
+                state.frame = None;
+                // Old visual/clipboard updates no longer apply. Preserve the
+                // transaction and the cause of retirement before acknowledging.
+                state.events.retain(|event| {
+                    matches!(
+                        event,
+                        HostEvent::DownloadOffer(..)
+                            | HostEvent::LastTabClosed
+                            | HostEvent::Quit
+                            | HostEvent::Close
+                            | HostEvent::Failed(_)
+                    )
+                });
+                state.bytes = state.events.iter().map(cost).sum();
+                state.retired = true;
+                state.events.push_back(event);
+                ready.notify_one();
+                return;
+            }
+            HostEvent::Drained if state.retired && !state.drained => {
+                state.drained = true;
+                state.events.push_back(event);
+                ready.notify_one();
+                return;
+            }
+            HostEvent::Retired | HostEvent::Drained => return,
+            // A pending WebKit request may finish capture after its last tab closed.
+            // Keep the offer available until Drained or the owner disconnects.
+            HostEvent::DownloadOffer(..)
+                if state.retired && !state.drained && state.failure.is_some() =>
+            {
+                if state.events.len() < CAPACITY
+                    && state.bytes.saturating_add(cost(&event)) <= BYTE_BUDGET
+                {
+                    state.bytes += cost(&event);
+                    state.events.push_back(event);
+                    ready.notify_one();
+                }
+                return;
+            }
+            _ if state.retiring => return,
+            HostEvent::BrowserFrame(ref frame) => {
+                #[cfg(test)]
+                {
+                    let w = frame.width as usize;
+                    let h = frame.height as usize;
+                    let opaque = w > 8
+                        && h > 8
+                        && [(w / 2, 3), (w / 2, h - 4), (3, h / 2), (w - 4, h / 2)]
+                            .into_iter()
+                            .all(|(x, y)| frame.rgba.get((y * w + x) * 4 + 3) == Some(&255));
+                    if state.frame_audit.len() == 512 {
+                        state.frame_audit.pop_front();
+                    }
+                    state
+                        .frame_audit
+                        .push_back(([frame.width, frame.height], opaque));
+                }
+                #[cfg(not(test))]
+                let _ = frame;
+                state.frame = Some(event);
+                ready.notify_one();
+                return;
+            }
+            _ => {}
+        }
+        // Replace adjacent caret samples only. Never discard an IME disable
+        // or a secure-field transition, including changes between two inputs.
+        let replace = match (state.events.back(), &event) {
+            (Some(HostEvent::BrowserCursor(_)), HostEvent::BrowserCursor(_)) => true,
+            (Some(HostEvent::BrowserIme(Some(old))), HostEvent::BrowserIme(Some(new))) => {
+                old.generation == new.generation && old.secure == new.secure
+            }
+            _ => false,
+        };
+        if replace {
+            let sample = state.events.pop_back().expect("replaceable sample");
+            state.bytes -= cost(&sample);
+        }
+        let bytes = state.bytes.saturating_add(cost(&event));
+        if state.events.len() >= CAPACITY || bytes > BYTE_BUDGET {
+            // An unresponsive peer cannot be allowed to stall GTK or silently
+            // miss a button/key release. End this presentation session instead.
+            state.events.clear();
+            state.frame = None;
+            state.bytes = 0;
+            state.retiring = true;
+            if let Some(failure) = state.failure.take() {
+                let _ = failure.send(());
+            }
+            // The writer waits for Retired, which GTK emits *after* hiding.
+            // Do not signal EOF or resume the light window before that.
+            ready.notify_all();
+            return;
+        }
+        state.bytes = bytes;
+        state.events.push_back(event);
+        ready.notify_one();
+    }
+    pub(super) fn fail(&self, reason: &str) {
+        self.emit(HostEvent::Failed(reason.into()));
+        let (lock, _) = &*self.0;
+        let mut state = lock.lock().expect("browser event queue");
+        state.frame = None;
+        state.retiring = true;
+        if let Some(failure) = state.failure.take() {
+            let _ = failure.send(());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn ime_generation(&self) -> Option<u64> {
+        let (lock, _) = &*self.0;
+        lock.lock()
+            .expect("browser events")
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                HostEvent::BrowserIme(spec) => Some(spec.as_ref().map(|s| s.generation)),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    #[cfg(test)]
+    pub(super) fn offered_download(
+        &self,
+    ) -> Option<radiance_desktop::browser_bridge::DownloadOffer> {
+        let (lock, _) = &*self.0;
+        lock.lock()
+            .expect("browser events")
+            .events
+            .iter()
+            .find_map(|e| match e {
+                HostEvent::DownloadOffer(offer) => Some(offer.clone()),
+                _ => None,
+            })
+    }
+    #[cfg(test)]
+    pub(super) fn offered_download_count(&self) -> usize {
+        let (lock, _) = &*self.0;
+        lock.lock()
+            .expect("browser events")
+            .events
+            .iter()
+            .filter(|event| matches!(event, HostEvent::DownloadOffer(_)))
+            .count()
+    }
+    #[cfg(test)]
+    pub(super) fn manage_profiles_requested(&self) -> bool {
+        self.0
+            .0
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| matches!(e, HostEvent::ManageProfiles))
+    }
+
+    #[cfg(test)]
+    pub(super) fn offered_upload(&self) -> Option<(u64, bool)> {
+        self.0
+            .0
+            .lock()
+            .expect("browser events")
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                HostEvent::ChooseUpload { id, multiple } => Some((*id, *multiple)),
+                _ => None,
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn upload_cancelled(&self, id: u64) -> bool {
+        self.0
+            .0
+            .lock()
+            .expect("browser events")
+            .events
+            .iter()
+            .any(|event| matches!(event, HostEvent::CancelUpload(cancelled) if *cancelled == id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn drained(&self) -> bool {
+        self.0.0.lock().expect("browser events").drained
+    }
+    #[cfg(test)]
+    pub(super) fn take_frame_audit(&self) -> Vec<([u32; 2], bool)> {
+        self.0
+            .0
+            .lock()
+            .expect("browser events")
+            .frame_audit
+            .drain(..)
+            .collect()
+    }
+    #[cfg(test)]
+    pub(super) fn take_frame(&self) -> Option<radiance_desktop::browser_bridge::BrowserFrame> {
+        let (lock, _) = &*self.0;
+        match lock.lock().expect("browser events").frame.take() {
+            Some(HostEvent::BrowserFrame(f)) => Some(f),
+            _ => None,
+        }
+    }
+    pub(super) fn next(&self) -> Option<HostEvent> {
+        let (lock, ready) = &*self.0;
+        let state = lock.lock().expect("browser event queue");
+        let mut state = ready
+            .wait_while(state, |s| {
+                s.events.is_empty() && s.frame.is_none() && !s.closed
+            })
+            .expect("browser event queue");
+        let Some(event) = state.events.pop_front() else {
+            return state.frame.take();
+        };
+        state.bytes -= cost(&event);
+        Some(event)
+    }
+    pub(super) fn finish(&self) {
+        let (lock, ready) = &*self.0;
+        lock.lock().expect("browser event queue").closed = true;
+        ready.notify_all();
+    }
+    pub(super) fn abort(&self) {
+        let (lock, ready) = &*self.0;
+        let mut state = lock.lock().expect("browser event queue");
+        state.closed = true;
+        state.frame = None;
+        state.events.clear();
+        state.bytes = 0;
+        if let Some(failure) = state.failure.take() {
+            let _ = failure.send(());
+        }
+        ready.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn coalesces_frames_and_prioritizes_controls_and_retirement() {
+        let (sink, _) = EventSink::new();
+        let frame = |v| {
+            HostEvent::BrowserFrame(radiance_desktop::browser_bridge::BrowserFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![v; 4],
+            })
+        };
+        sink.emit(frame(1));
+        sink.emit(frame(2));
+        sink.emit(HostEvent::ExpandToggle);
+        assert!(matches!(sink.next(), Some(HostEvent::ExpandToggle)));
+        assert!(matches!(sink.next(),Some(HostEvent::BrowserFrame(f)) if f.rgba==vec![2;4]));
+        sink.emit(frame(3));
+        sink.emit(HostEvent::Retired);
+        sink.emit(HostEvent::DownloadOffer(
+            radiance_desktop::browser_bridge::DownloadOffer {
+                url: "https://example.test/file".into(),
+                suggested: "file".into(),
+                origin: None,
+                user_agent: None,
+                referer: None,
+                cookie: None,
+            },
+        ));
+        sink.emit(HostEvent::Drained);
+        sink.finish();
+        assert!(matches!(sink.next(), Some(HostEvent::Retired)));
+        assert!(matches!(sink.next(), Some(HostEvent::DownloadOffer(_))));
+        assert!(matches!(sink.next(), Some(HostEvent::Drained)));
+        assert!(sink.next().is_none());
+    }
+    #[test]
+    fn coalesces_caret_updates_but_preserves_secure_and_disabled_transitions() {
+        let (sink, _) = EventSink::new();
+        let sample = |x, generation, secure| {
+            HostEvent::BrowserIme(Some(radiance_desktop::browser_bridge::ImeSpec {
+                cursor: [x, 3, 1, 16],
+                generation,
+                secure,
+            }))
+        };
+        sink.emit(sample(1, 11, false));
+        sink.emit(sample(2, 11, false));
+        sink.emit(sample(2, 12, false));
+        sink.emit(sample(3, 12, true));
+        sink.emit(HostEvent::BrowserIme(None));
+        sink.emit(sample(4, 13, true));
+        sink.finish();
+        for expected in [
+            Some((2, 11, false)),
+            Some((2, 12, false)),
+            Some((3, 12, true)),
+            None,
+            Some((4, 13, true)),
+        ] {
+            let Some(HostEvent::BrowserIme(spec)) = sink.next() else {
+                panic!("missing IME state")
+            };
+            assert_eq!(
+                spec.map(|s| (s.cursor[0], s.generation, s.secure)),
+                expected
+            );
+        }
+        assert!(sink.next().is_none());
+    }
+    #[test]
+    fn a_stalled_peer_disconnects_instead_of_skipping_critical_events() {
+        let (sink, mut failure) = EventSink::new();
+        for _ in 0..=CAPACITY {
+            sink.emit(HostEvent::ExpandToggle);
+        }
+        assert_eq!(failure.try_recv(), Ok(Some(())));
+        sink.emit(HostEvent::Hide);
+        sink.emit(HostEvent::Retired);
+        assert!(matches!(sink.next(), Some(HostEvent::Retired)));
+        // A native transfer may run for hours before Drained.
+        sink.emit(HostEvent::BrowserCursor("default".into()));
+        sink.emit(HostEvent::Retired);
+        sink.emit(HostEvent::Drained);
+        sink.finish();
+        assert!(matches!(sink.next(), Some(HostEvent::Drained)));
+        assert!(sink.next().is_none());
+    }
+}

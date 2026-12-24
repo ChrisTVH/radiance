@@ -52,9 +52,7 @@ impl App {
                 }
                 return Task::none();
             }
-            self.selected = Some(id);
-            self.selected_by_click = false;
-            self.replacement = Some(ReplacementPrompt {
+            let prompt = ReplacementPrompt {
                 id,
                 name: entry.name.clone(),
                 url: String::new(),
@@ -62,7 +60,16 @@ impl App {
                 connection_problem: entry.transfer.state()
                     == State::Failed(Failure::TransientNetwork),
                 restart_reason: None,
-            });
+                browser_suggested: None,
+            };
+            self.selected = Some(id);
+            self.selected_by_click = false;
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            {
+                self.discard_replacement_context();
+                self.replacement_contexts.remove(&id);
+            }
+            self.replacement = Some(prompt);
             if new_intervention {
                 self.notify_background(NotificationKind::ActionRequired);
             }
@@ -83,6 +90,11 @@ impl App {
             }
             return Task::none();
         }
+        if !self.entries.iter().any(|entry| {
+            entry.transfer.id() == prompt.id && is_manually_resumable(entry.transfer.state())
+        }) {
+            return Task::none();
+        }
         if !self.has_transfer_slot(prompt.url.trim()) {
             return Task::none();
         }
@@ -91,6 +103,8 @@ impl App {
             prompt.url.trim().to_owned(),
             prompt.restart_reason.is_some(),
         );
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        self.use_replacement_context(id);
         self.replacement = None;
         self.selected = Some(id);
         self.selected_by_click = false;
@@ -148,6 +162,7 @@ impl App {
             invalid: false,
             connection_problem: false,
             restart_reason: Some(reason),
+            browser_suggested: None,
         });
         Task::none()
     }
@@ -241,6 +256,9 @@ impl App {
         }
         let journal = self.profile.as_ref().map(|profile| profile.journal(id.0));
         let result = (|| -> std::io::Result<()> {
+            if let Some(profile) = &self.profile {
+                crate::profile::sources::check_removal(profile, id)?;
+            }
             if self.engine == Engine::Real {
                 if entry.path != prompt.path {
                     return Err(std::io::Error::other("download path changed"));
@@ -280,6 +298,12 @@ impl App {
         self.completed_files.remove(&id);
         self.retries.remove(&id);
         self.sources.remove(&id);
+        self.browser_contexts.remove(&id);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        {
+            self.browser_origins.remove(&id);
+            self.replacement_contexts.remove(&id);
+        }
         self.original_sources.remove(&id);
         self.replacement_attempt.remove(&id);
         Task::none()

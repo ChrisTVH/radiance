@@ -233,6 +233,7 @@ pub struct TransferOptions {
     pub proxy: radiance_http::ProxyPolicy,
     /// User-approved HTTPS Basic credentials, scoped by the HTTP client.
     pub credentials: Option<radiance_http::SiteCredentials>,
+    pub browser_context: Option<radiance_http::BrowserRequestContext>,
     pub connection: ConnectionControl,
     /// Storage for newly allocated partial files; current checkpoints never move.
     pub partial_directory: Option<PathBuf>,
@@ -364,11 +365,12 @@ pub fn download_with_options(
         DestinationKind::File(path) => {
             let get = || {
                 resume::checked_response(
-                    radiance_http::get_with_proxy(
+                    radiance_http::get_with_browser_context(
                         url,
                         &options.user_agent,
                         options.credentials.as_ref(),
                         &options.proxy,
+                        options.browser_context.as_ref(),
                     ),
                     stop,
                 )
@@ -398,11 +400,12 @@ pub fn download_with_options(
             unique_name,
         } => {
             let response = match resume::checked_response(
-                radiance_http::get_with_proxy(
+                radiance_http::get_with_browser_context(
                     url,
                     &options.user_agent,
                     options.credentials.as_ref(),
                     &options.proxy,
+                    options.browser_context.as_ref(),
                 ),
                 stop,
             ) {
@@ -491,11 +494,12 @@ pub fn restart_with_options(
     resume::check_stop(stop)?;
     options.connection.check_quota()?;
     let response = resume::checked_response(
-        radiance_http::get_with_proxy(
+        radiance_http::get_with_browser_context(
             url,
             &options.user_agent,
             options.credentials.as_ref(),
             &options.proxy,
+            options.browser_context.as_ref(),
         ),
         stop,
     )?;

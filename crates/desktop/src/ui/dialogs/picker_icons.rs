@@ -37,9 +37,10 @@ pub(crate) enum Glyph {
     Program,
     Video,
     Other,
-    // The integrated browser action will use this glyph when implemented.
-    #[allow(dead_code)]
+    // The native browser action is available only with the Linux browser feature.
+    #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
     Browser,
+    Search,
 }
 
 impl Glyph {
@@ -72,7 +73,17 @@ pub(super) fn disclosure(expanded: bool) -> Text<'static> {
         .align_y(Alignment::Center)
 }
 
-pub(super) fn handle() -> pick_list::Handle<Font> {
+pub(in crate::ui) fn search_icon() -> iced::widget::text_input::Icon<Font> {
+    iced::widget::text_input::Icon {
+        font: FONT,
+        code_point: Glyph::Search.code(),
+        size: Some(Pixels(16.0)),
+        spacing: 5.0,
+        side: iced::widget::text_input::Side::Left,
+    }
+}
+
+pub(in crate::ui) fn handle() -> pick_list::Handle<Font> {
     pick_list::Handle::Static(pick_list::Icon {
         font: FONT,
         code_point: Glyph::Chevron.code(),
@@ -101,7 +112,7 @@ mod tests {
             .unwrap();
         let offset = u32::from_be_bytes(cmap[8..12].try_into().unwrap()) as usize + 12;
         assert_eq!(u16_at(offset), 4); // BMP segment mapping.
-        assert_eq!(u16_at(offset + 14), Glyph::Browser.code() as u16);
+        assert_eq!(u16_at(offset + 14), Glyph::Search.code() as u16);
         assert_eq!(u16_at(offset + 20), Glyph::Back.code() as u16);
         assert_eq!(
             BYTES.as_chunks::<4>().0.iter().fold(0u32, |sum, chunk| {
@@ -162,6 +173,7 @@ mod tests {
             Glyph::Video,
             Glyph::Other,
             Glyph::Browser,
+            Glyph::Search,
         ];
         const SIDE: u32 = 32;
         let viewport = Rectangle::with_size(Size::new(SIDE as f32, SIDE as f32));
