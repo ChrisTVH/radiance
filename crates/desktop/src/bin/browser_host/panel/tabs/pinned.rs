@@ -272,6 +272,9 @@ impl Inner {
         tab.home.set_visible(true);
         tab.search.set_text(&pin.page.url);
         tab.hibernated.set(true);
+        // Explicit hibernation releases the native session when no other
+        // loaded page needs it, even if the profile has a blank tab.
+        self.park_idle_session(&tab.identity, false);
         tab.icon.set_loading(false);
         if let Some(c) = self.current() {
             tab.show_pin(c.text_scale_millis);

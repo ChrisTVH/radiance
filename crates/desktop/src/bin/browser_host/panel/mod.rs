@@ -63,6 +63,7 @@ struct Inner {
     ui: Chrome,
     config: RefCell<Option<PanelConfig>>,
     tabs: RefCell<Vec<Rc<Tab>>>,
+    sessions: tabs::sessions::NamedSessions,
     hover_session: tabs::hover_card::HoverSession,
     active: Cell<Option<u64>>,
     pins_loaded_root: RefCell<Option<PathBuf>>,
@@ -95,6 +96,7 @@ impl BrowserPanel {
             ui: Chrome::new(),
             config: Default::default(),
             tabs: Default::default(),
+            sessions: Default::default(),
             hover_session: Default::default(),
             active: Cell::new(None),
             pins_loaded_root: Default::default(),
@@ -427,6 +429,7 @@ impl Inner {
         if let Some(timer) = self.memory_timer.borrow_mut().take() {
             timer.remove();
         }
+        self.sessions.clear();
         self.ready.replace(None);
         self.ui.set_web_view_visible(false);
         self.ui.hide_status();

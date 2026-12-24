@@ -43,6 +43,7 @@ fn isolated(name: &str) -> bool {
     if matches!(
         name,
         "persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry"
+            | "profile_release::native_persistent_upload_chooser_releases_profile"
             | "pinned::pinned_tabs_hibernate_restore_and_open_blank"
             | "hover_card::tab_hover_card_shows_domain_and_shared_memory_without_restoring_pin"
     ) {
@@ -279,6 +280,26 @@ button{padding:8px 12px;background:#176e8b;color:white;border:0;border-radius:4p
                         let _ = socket.set_write_timeout(Some(Duration::from_secs(1)));
                         let mut request = [0; 4096];
                         if socket.read(&mut request).is_ok_and(|size| size > 0) {
+                            if request.starts_with(b"GET /profile-upload ") {
+                                let body = r#"<!doctype html><html><head><title>Profile upload fixture</title>
+                                <style>html,body{background:#edf3f6}input{display:block;width:300px;height:36px;margin:20px}</style>
+                                </head><body><input id="single" type="file"></body></html>"#;
+                                let _ = write!(
+                                    socket,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                continue;
+                            }
+                            if request.starts_with(b"GET /profile-worker.js ") {
+                                let script = "self.addEventListener('fetch', () => {});";
+                                let _ = write!(
+                                    socket,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{script}",
+                                    script.len()
+                                );
+                                continue;
+                            }
                             if request.starts_with(b"GET /tab-icon-red.png ")
                                 || request.starts_with(b"GET /tab-icon-green.png ")
                             {
@@ -2416,7 +2437,6 @@ fn persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry(
     if isolated("persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry") {
         return;
     }
-    use radiance_browser::{ProfileCatalog, ProfileDraft, ProfileMode, ProfileStore};
     use radiance_desktop::{i18n::Language, theme::Appearance};
     let (sink, _) = EventSink::new();
     let compositor = private_compositor(&sink, [1000, 700]).unwrap();
@@ -2426,67 +2446,7 @@ fn persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry(
         gio::ApplicationFlags::NON_UNIQUE,
     );
     application.register(None::<&gio::Cancellable>).unwrap();
-    let root = glib::mkdtemp(std::env::temp_dir().join("radiance-profile-retry-XXXXXX")).unwrap();
-    let store = ProfileStore::new(&root);
-    let before = store.load().unwrap();
-    let mut profiles = ProfileCatalog::default();
-    let id = profiles
-        .upsert(
-            None,
-            ProfileDraft {
-                name: "Test".into(),
-                mode: ProfileMode::Persistent,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(profiles.set_default(Some(id)));
-    store.replace(&before, &profiles).unwrap();
-    // A fresh local snapshot keeps the test independent of subscription servers.
-    let cache = root.join("browser-filters");
-    std::fs::create_dir(&cache).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let lists: Vec<_> = [
-        "EasyList",
-        "EasyPrivacy",
-        "EasyList Spanish",
-        "uBlock filters",
-        "uBlock filters – Badware risks",
-        "uBlock filters – Privacy",
-        "uBlock filters – Unbreak",
-        "uBlock filters – Quick fixes",
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, title)| {
-        let mut body = if i < 3 {
-            "[Adblock Plus 2.0]
-"
-            .to_owned()
-        } else {
-            String::new()
-        };
-        body += &format!(
-            "! Title: {title}
-"
-        );
-        for n in 0..110 {
-            body += &format!(
-                "||blocked-{i}-{n}.fixture.test^
-"
-            );
-        }
-        serde_json::json!({"body":body, "etag":null,"modified":null,"checked_at":now})
-    })
-    .collect();
-    std::fs::write(
-        cache.join("subscriptions-v1.json"),
-        serde_json::to_vec(&lists).unwrap(),
-    )
-    .unwrap();
+    let (root, store, profiles, id) = profile_release::persistent_fixture();
     let mut config = Config {
         language: Language::Spanish,
         units: Default::default(),
@@ -2637,7 +2597,25 @@ fn persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry(
     wait_for("temporary notice disappears", || !status.is_visible());
     assert_eq!(geometry("radiance-browser-webview"), web_bounds);
     assert_eq!(geometry("radiance-browser-toolbar"), toolbar_bounds);
+    profile_release::exercise_parallel(&host, &sink, &fixture);
     retire_encrypted_host(&host, &root);
+    wait_for("retired host released WebKit children", || {
+        webkit_children().is_empty()
+    });
+    // An independent opener can acquire the original profile without
+    // repairing the mount or weakening its exclusive lock.
+    let reopened = store
+        .session(Some(id))
+        .expect("profile available after retirement");
+    drop(reopened);
+    wait_for(
+        "reopened store closes normally",
+        radiance_platform::browser_storage::vaults_drained,
+    );
+    let remaining = store
+        .delete(&config.profiles, id)
+        .expect("retired profile is deletable");
+    assert!(remaining.get(id).is_none());
 }
 
 #[test]
@@ -4106,3 +4084,6 @@ mod pinned;
 
 #[path = "smoke_hover_card.rs"]
 mod hover_card;
+
+#[path = "smoke_profile_release.rs"]
+mod profile_release;

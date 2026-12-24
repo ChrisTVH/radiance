@@ -70,6 +70,28 @@ pub struct Browser {
     session: Rc<SharedSession>,
 }
 
+/// A profile's native networking and protection without a page or its history.
+#[derive(Clone)]
+pub struct BrowserSession(Rc<SharedSession>);
+
+impl BrowserSession {
+    pub fn new_tab(&self) -> Browser {
+        self.0.new_tab()
+    }
+
+    pub fn has_downloads(&self) -> bool {
+        self.0.has_downloads()
+    }
+
+    pub fn content_manager(&self) -> &UserContentManager {
+        self.0.manager()
+    }
+
+    pub fn activate_filters(&self, prepared: PreparedFilter) {
+        self.0.activate_filters(prepared);
+    }
+}
+
 /// History kept in memory, with the original profile/session but no WebView.
 pub struct SuspendedTab {
     // Only the host is exposed to presentation without restoring a WebView.
@@ -127,6 +149,10 @@ impl Browser {
         on_download: impl Fn(&Download, &str) + 'static,
     ) -> Result<Self, BrowserError> {
         Ok(SharedSession::new(prepared, profile_lease, on_download)?.new_tab())
+    }
+
+    pub fn session(&self) -> BrowserSession {
+        BrowserSession(Rc::clone(&self.session))
     }
 
     /// A new tab in the same isolated profile. Keeping any tab alive also

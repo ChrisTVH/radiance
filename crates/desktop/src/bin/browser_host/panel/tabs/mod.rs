@@ -6,6 +6,7 @@ mod labels;
 mod memory;
 mod navigation;
 mod pinned;
+pub(super) mod sessions;
 #[cfg(test)]
 mod tests;
 use super::{
@@ -31,7 +32,7 @@ use std::{
 };
 
 #[derive(Clone, PartialEq, Eq)]
-struct Identity {
+pub(super) struct Identity {
     root: Option<PathBuf>,
     id: Option<u64>,
     mode: ProfileMode,
@@ -214,6 +215,7 @@ impl Inner {
         language: Language,
         select: bool,
     ) -> Rc<Tab> {
+        self.sessions.reuse_for_blank(&identity);
         let id = self.next.get();
         self.next.set(id.checked_add(1).expect("tab ID overflow"));
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -381,6 +383,7 @@ impl Inner {
         }
     }
     pub(super) fn reconcile_profiles(self: &Rc<Self>, config: &super::PanelConfig) {
+        self.sessions.reconcile(config);
         let tabs = self.tabs.borrow().clone();
         for tab in tabs {
             if tab.identity.root != config.profile_root {
@@ -452,6 +455,7 @@ impl Inner {
             (tab, neighbor)
         };
         self.detach_tab(&tab);
+        self.park_idle_session(&tab.identity, true);
         self.sync_tab_separators();
         if neighbor.is_none() && self.tabs.borrow().is_empty() {
             self.release_resources();

@@ -399,16 +399,23 @@ impl Inner {
                 .root()
                 .and_then(|root| root.focus())
                 .is_some_and(|focus| focus.is_ancestor(&tab.home) || focus == tab.search);
+        // Remove the home layout before allocating the native page. A
+        // newly mapped WebView must not compete with a full-height sibling.
+        tab.home.set_visible(false);
         tab.page.append(view);
+        tab.page.queue_allocate();
         if transfer_focus {
             view.grab_focus();
         }
-        tab.home.set_visible(false);
         self.update_view(tab, true);
         self.sync_memory_timer();
     }
-    fn load_address(&self, browser: &Browser, url: &str) {
-        if browser.navigate(url).is_err() {
+    fn load_address(&self, id: u64, browser: &Browser, url: &str) {
+        let result = browser.navigate(url);
+        if self.active.get() != Some(id) {
+            return;
+        }
+        if result.is_err() {
             self.notice(
                 "Enter an HTTP or HTTPS address.",
                 "Introduce una dirección HTTP o HTTPS.",
@@ -422,37 +429,47 @@ impl Inner {
             return;
         }
         let Some(url) = address(raw) else {
-            self.notice(
-                "Enter a search or an HTTP or HTTPS address.",
-                "Introduce una búsqueda o una dirección HTTP o HTTPS.",
-            );
+            if self.active.get() == Some(id) {
+                self.notice(
+                    "Enter a search or an HTTP or HTTPS address.",
+                    "Introduce una búsqueda o una dirección HTTP o HTTPS.",
+                );
+            }
             return;
         };
         let Some(tab) = self.tab(id) else {
             return;
         };
         tab.popup_opener.take();
-        if let Some(browser) = tab.browser.borrow().clone() {
-            self.load_address(&browser, &url);
-            return;
-        }
         let ticket = tab.ticket.get().wrapping_add(1);
         tab.ticket.set(ticket);
-        self.pending_notice(
-            "Preparing browser protection…",
-            "Preparando la protección del navegador…",
-        );
+        if let Some(browser) = tab.browser.borrow().clone() {
+            self.load_address(id, &browser, &url);
+            return;
+        }
+        if self.active.get() == Some(id) {
+            self.pending_notice(
+                "Preparing browser protection…",
+                "Preparando la protección del navegador…",
+            );
+        }
         let weak = Rc::downgrade(self);
         let generation = self.generation.get();
         self.spawn_work(async move {
             let Some(p) = weak.upgrade() else {
                 return;
             };
-            let _guard = p.gate.lock().await;
             let current = || {
                 p.enabled()
                     && p.generation.get() == generation
                     && p.tab(id).is_some_and(|t| t.ticket.get() == ticket)
+            };
+            // Navigation is independent across tabs; a background failure
+            // must not replace the active tab's status or dismiss its notice.
+            let notice = |en, es| {
+                if p.active.get() == Some(id) && current() {
+                    p.notice(en, es);
+                }
             };
             if !current() {
                 return;
@@ -460,9 +477,13 @@ impl Inner {
             let Some(key) = p.filter_key() else {
                 return;
             };
-            let Ok(filter) = p.protection(&key, generation).await else {
+            let protected = {
+                let _guard = p.gate.lock().await;
+                p.protection(&key, generation).await.is_ok()
+            };
+            if !protected {
                 if current() {
-                    p.notice(
+                    notice(
                         "Protection could not be prepared. Navigation was not started.",
                         "No se pudo preparar la protección. No se inició la navegación.",
                     );
@@ -476,6 +497,16 @@ impl Inner {
                 return;
             };
             let identity = &tab.identity;
+            let lane = p.sessions.lane(identity);
+            // Vault I/O for one named profile must not serialize unrelated
+            // profiles, anonymous browsing or the periodic protection update.
+            let _profile_guard = match &lane {
+                Some(lane) => Some(lane.gate.lock().await),
+                None => None,
+            };
+            if !current() || p.filter_key().as_ref() != Some(&key) {
+                return;
+            }
             let Some(c) = p.current() else {
                 return;
             };
@@ -486,25 +517,13 @@ impl Inner {
                         .is_none_or(|profile| profile.mode() != identity.mode)
                 })
             {
-                p.notice(
+                notice(
                     "The profile changed. Open a new tab.",
                     "El perfil ha cambiado. Abre una pestaña nueva.",
                 );
                 return;
             }
-            let peer = identity.id.and_then(|_| {
-                p.tabs
-                    .borrow()
-                    .iter()
-                    .filter(|t| t.identity == *identity)
-                    .find_map(|t| {
-                        t.browser
-                            .borrow()
-                            .as_ref()
-                            .map(|browser| browser.new_tab())
-                            .or_else(|| t.suspended.borrow().as_ref().map(SuspendedTab::new_tab))
-                    })
-            });
+            let peer = lane.as_ref().and_then(|lane| lane.new_tab());
             let browser = if let Some(peer) = peer {
                 peer
             } else {
@@ -553,7 +572,7 @@ impl Inner {
                     return;
                 }
                 if profile.as_ref().is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock) {
-                    p.notice(
+                    notice(
                         "This profile is still in use. Wait for the previous browser session to close or close the other instance, then try again.",
                         "Este perfil sigue en uso. Espera a que se cierre la sesión anterior del navegador o cierra la otra instancia y vuelve a intentarlo.",
                     );
@@ -563,15 +582,15 @@ impl Inner {
                     Ok(profile) => profile,
                     Err(error) => {
                         match error.kind() {
-                            std::io::ErrorKind::Unsupported => p.notice(
+                            std::io::ErrorKind::Unsupported => notice(
                                 "This profile uses an unsupported storage format. Its files were left unchanged.",
                                 "Este perfil usa un formato de almacenamiento no compatible. Sus archivos no se modificaron.",
                             ),
-                            std::io::ErrorKind::NotFound => p.notice(
+                            std::io::ErrorKind::NotFound => notice(
                                 "The profile or its encryption key is missing. Restore the original key if needed; no replacement was created.",
                                 "No se encontró el perfil o su clave de cifrado. Si es necesario, restaura la clave original; no se creó otra.",
                             ),
-                            _ => p.notice(
+                            _ => notice(
                                 "Could not open encrypted browsing storage. Unlock the system keyring and check vault availability.",
                                 "No se pudo abrir el almacenamiento cifrado. Desbloquea el llavero del sistema y comprueba que la bóveda esté disponible.",
                             ),
@@ -582,12 +601,16 @@ impl Inner {
                 if matches!(profile, SessionProfile::Persistent(_))
                     != (requested.mode == ProfileMode::Persistent)
                 {
-                    p.notice(
+                    notice(
                         "This profile is unavailable. No alternate profile was used.",
                         "Este perfil no está disponible. No se utilizó otro perfil.",
                     );
                     return;
                 }
+                // A periodic filter switch can finish while this vault opens.
+                // Only attach the currently installed group for this identity.
+                let Some(filter) = p.ready.borrow().as_ref().filter(|r| r.key == key)
+                    .map(|r| r.filter.clone()) else { return };
                 let weak = Rc::downgrade(&p);
                 let Ok(browser) = open_prepared_profile(filter, profile, move |download, name| {
                     if let Some(p) = weak.upgrade() {
@@ -596,7 +619,7 @@ impl Inner {
                         download.cancel();
                     }
                 }) else {
-                    p.notice(
+                    notice(
                         "Could not open the browser session.",
                         "No se pudo abrir la sesión del navegador.",
                     );
@@ -604,9 +627,14 @@ impl Inner {
                 };
                 browser
             };
+            if let Some(lane) = lane.as_ref() {
+                lane.remember(&browser);
+            }
             p.attach(&tab, browser);
             let browser = tab.browser.borrow().clone().expect("attached browser");
-            p.load_address(&browser, &url);
+            if current() && p.owns_view(id, browser.widget()) {
+                p.load_address(id, &browser, &url);
+            }
         });
     }
 }

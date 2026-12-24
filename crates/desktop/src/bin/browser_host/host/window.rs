@@ -214,12 +214,21 @@ impl Host {
         }
         self.sync_visibility();
         self.panel.retire();
+        // The command reader's hold can disappear at EOF. Keep dispatching
+        // GTK after destroying the last window until all transfers and vaults
+        // have actually closed, including when the desktop itself exits.
+        let drain_hold = self.application.hold();
+        // Retirement is final. Unroot GTK's presentation, including transient
+        // input/focus state, before waiting for native storage to drain.
+        self.window.set_child(None::<&gtk::Widget>);
+        self.window.destroy();
         self.sink.emit(HostEvent::Retired);
         if self.finish_if_drained() {
             return;
         }
         let host = self.clone();
         glib::timeout_add_local(Duration::from_millis(200), move || {
+            let _hold = &drain_hold;
             if host.finish_if_drained() {
                 glib::ControlFlow::Break
             } else {

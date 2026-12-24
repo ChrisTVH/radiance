@@ -18,6 +18,16 @@ pub(super) struct SharedSession {
     resources: Rc<SessionResources>,
 }
 
+impl Drop for SharedSession {
+    fn drop(&mut self) {
+        // Close the native favicon database before releasing the lease.
+        // Existing icons stay stored; ordinary unmount remains mandatory.
+        if let Some(manager) = self.network.website_data_manager() {
+            manager.set_favicons_enabled(false);
+        }
+    }
+}
+
 impl SharedSession {
     pub(super) fn new(
         prepared: PreparedFilter,

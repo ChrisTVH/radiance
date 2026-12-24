@@ -193,6 +193,7 @@ impl Inner {
 
     fn install(&self, filter: &PreparedFilter) {
         let mut installed = std::collections::HashSet::new();
+        self.sessions.install(filter, &mut installed);
         for tab in self.tabs.borrow().iter() {
             if let Some(browser) = tab.browser.borrow().as_ref()
                 && browser

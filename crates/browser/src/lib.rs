@@ -25,7 +25,7 @@ pub use profiles::{PIN_ICON_BYTES, PIN_ICON_SIZE, PinnedPage, PinnedStore, Pinne
 
 #[cfg(all(feature = "webkit", target_os = "linux"))]
 pub use radiance_platform::browser::{
-    Browser, BrowserError, Download, PreparedFilter, SuspendedTab, gtk, webkit,
+    Browser, BrowserError, BrowserSession, Download, PreparedFilter, SuspendedTab, gtk, webkit,
 };
 #[cfg(all(feature = "webkit", target_os = "linux"))]
 pub use session::{
