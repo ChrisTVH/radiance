@@ -19,15 +19,15 @@ pub fn properties(
     entry: &Entry,
     can_restart: bool,
     has_checkpoint: bool,
-    link: (Option<&'static str>, bool),
+    link: (Option<&str>, bool),
     language: Language,
     units: ByteUnits,
     colors: Colors,
 ) -> Element<'static, Message> {
     let catalog = language.catalog();
-    let values = crate::ui::views::cells(entry, language, units);
+    let values = crate::ui::views::cells(entry, &language, units);
     let mut content = column![
-        text(catalog.properties)
+        text(catalog.properties.clone())
             .font(HEADING)
             .size(28)
             .line_height(Pixels(34.0)),
@@ -36,7 +36,7 @@ pub fn properties(
     .spacing(12);
     for index in [0, 1, 2, 3, 5, 6] {
         content = content.push(property(
-            catalog.columns[index],
+            catalog.columns[index].clone(),
             &values[index],
             colors,
             index == 6,
@@ -44,7 +44,7 @@ pub fn properties(
     }
     if let Some(path) = &entry.path {
         content = content.push(property(
-            catalog.saved_path,
+            catalog.saved_path.clone(),
             &path.to_string_lossy(),
             colors,
             false,
@@ -52,7 +52,7 @@ pub fn properties(
     }
     if let Some(partial) = &entry.retained {
         content = content.push(property(
-            catalog.retained_partial,
+            catalog.retained_partial.clone(),
             &partial.to_string_lossy(),
             colors,
             false,
@@ -62,17 +62,21 @@ pub fn properties(
         match entry.transfer.state() {
             radiance_core::download::State::Failed(
                 radiance_core::download::Failure::SourceUnavailable,
-            ) => Some(catalog.unavailable_hint),
+            ) => Some(catalog.unavailable_hint.clone()),
             radiance_core::download::State::Paused(
                 radiance_core::download::PauseReason::Cancelled,
-            ) if !has_checkpoint => Some(catalog.cancelled_without_checkpoint),
+            ) if !has_checkpoint => Some(catalog.cancelled_without_checkpoint.clone()),
             _ => None,
         };
     if let Some(hint) = hint {
         content = content.push(text(hint).size(14).color(color(colors.muted)));
     }
     if let Some(feedback) = link.0 {
-        content = content.push(text(feedback).size(13).color(color(colors.muted)));
+        content = content.push(
+            text(feedback.to_owned())
+                .size(13)
+                .color(color(colors.muted)),
+        );
     }
     let show_restart = entry.transfer.state()
         == radiance_core::download::State::Failed(radiance_core::download::Failure::SourceChanged);
@@ -95,26 +99,19 @@ pub(super) fn properties_actions(
 ) -> Element<'static, Message> {
     let catalog = language.catalog();
     let mut buttons = row![
-        dialog_button(
-            if language == Language::Spanish {
-                "Ver progreso"
-            } else {
-                "View progress"
-            },
-            colors,
-        )
-        .on_press(Message::ShowProgress),
-        dialog_button(catalog.copy_original_link, colors)
+        dialog_button(catalog.dialog_properties_view_progress.clone(), colors,)
+            .on_press(Message::ShowProgress),
+        dialog_button(catalog.copy_original_link.clone(), colors)
             .on_press_maybe(can_copy.then_some(Message::CopyOriginalLink)),
     ];
     if show_restart {
         buttons = buttons.push(
-            dialog_button(catalog.restart, colors)
+            dialog_button(catalog.restart.clone(), colors)
                 .on_press_maybe(can_restart.then_some(Message::RestartChanged)),
         );
     }
     buttons
-        .push(dialog_button(catalog.dismiss, colors).on_press(Message::CloseAdd))
+        .push(dialog_button(catalog.dismiss.clone(), colors).on_press(Message::CloseAdd))
         .spacing(5)
         .width(Length::Fill)
         .wrap()
@@ -123,7 +120,7 @@ pub(super) fn properties_actions(
 }
 
 fn property(
-    label: &'static str,
+    label: std::borrow::Cow<'static, str>,
     value: &str,
     colors: Colors,
     multiline: bool,

@@ -3,9 +3,13 @@ pub(in crate::ui) fn short_label(value: &str) -> Element<'static, Message> {
     dialogs::marquee::history_cell(dialogs::marquee::history_cell_text(value))
 }
 
-pub fn action(label: &'static str, colors: Colors, primary: bool) -> Button<'static, Message> {
+pub fn action(
+    label: impl Into<radiance_desktop::i18n::LocalizedText>,
+    colors: Colors,
+    primary: bool,
+) -> Button<'static, Message> {
     button(
-        text(label)
+        text(label.into())
             .size(if primary { 21 } else { 15 })
             .line_height(Pixels(if primary { 26.0 } else { 20.0 })),
     )

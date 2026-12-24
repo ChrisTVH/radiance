@@ -17,7 +17,10 @@ use iced::{
     Alignment, Element, Length,
     widget::{button, column, container, row, text, tooltip},
 };
-use radiance_desktop::{i18n::Catalog, theme::Colors};
+use radiance_desktop::{
+    i18n::{Catalog, LocalizedText},
+    theme::Colors,
+};
 use radiance_platform::notifications::Delivery;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -65,7 +68,7 @@ impl SoundEditor {
 
 pub(super) fn notifications(
     editor: &Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
     compact: bool,
 ) -> Element<'static, Message> {
@@ -79,20 +82,20 @@ pub(super) fn notifications(
     let mut footer = row![].spacing(8).align_y(Alignment::Center);
     if editor.notification_sounds_available {
         footer = footer.push(
-            text(catalog.notification_sound_hint)
+            text(catalog.notification_sound_hint.clone())
                 .size(13)
                 .color(color(colors.muted))
                 .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
     footer = footer.push(action_button(
-        catalog.notification_test,
+        catalog.notification_test.clone(),
         Some(Message::TestNotification),
         colors,
     ));
     let mut form = column![
-        heading(catalog.settings_notifications),
-        text(catalog.settings_notifications_hint)
+        heading(catalog.settings_notifications.clone()),
+        text(catalog.settings_notifications_hint.clone())
             .size(14)
             .color(color(colors.muted)),
         events,
@@ -101,27 +104,29 @@ pub(super) fn notifications(
     .spacing(10);
     if editor.sound_editor.expanded.is_none() && editor.notification_sound_busy {
         form = form.push(
-            text(catalog.notification_sound_busy)
+            text(catalog.notification_sound_busy.clone())
                 .size(14)
                 .color(color(colors.muted)),
         );
     }
     if editor.sound_editor.expanded.is_none() && editor.notification_sound_failed {
         form = form.push(
-            text(catalog.notification_sound_failed)
+            text(catalog.notification_sound_failed.clone())
                 .size(14)
                 .color(color(colors.error)),
         );
     }
     let feedback = match editor.notification_test_feedback {
-        Some(PreviewResult::SoundUnavailable) => {
-            Some((catalog.notification_test_sound_unavailable, colors.error))
-        }
-        Some(PreviewResult::Delivery(Delivery::SenderMissing)) => {
-            Some((catalog.notification_test_sender_missing, colors.error))
-        }
+        Some(PreviewResult::SoundUnavailable) => Some((
+            catalog.notification_test_sound_unavailable.clone(),
+            colors.error,
+        )),
+        Some(PreviewResult::Delivery(Delivery::SenderMissing)) => Some((
+            catalog.notification_test_sender_missing.clone(),
+            colors.error,
+        )),
         Some(PreviewResult::Delivery(Delivery::Unconfirmed)) => {
-            Some((catalog.notification_test_unconfirmed, colors.muted))
+            Some((catalog.notification_test_unconfirmed.clone(), colors.muted))
         }
         Some(PreviewResult::Delivery(Delivery::Accepted)) | None => None,
     };
@@ -139,16 +144,16 @@ pub(super) fn notifications(
 fn event(
     editor: &Editor,
     kind: NotificationKind,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
     compact: bool,
 ) -> Element<'static, Message> {
     let name = match kind {
-        NotificationKind::Completed => catalog.notification_completed_setting,
-        NotificationKind::NetworkFailed => catalog.notification_network_failed_setting,
-        NotificationKind::Restarted => catalog.notification_restarted_setting,
-        NotificationKind::ActionRequired => catalog.notification_action_required_setting,
-        NotificationKind::Started => catalog.notification_started_setting,
+        NotificationKind::Completed => catalog.notification_completed_setting.clone(),
+        NotificationKind::NetworkFailed => catalog.notification_network_failed_setting.clone(),
+        NotificationKind::Restarted => catalog.notification_restarted_setting.clone(),
+        NotificationKind::ActionRequired => catalog.notification_action_required_setting.clone(),
+        NotificationKind::Started => catalog.notification_started_setting.clone(),
     };
     let enabled = if kind == NotificationKind::Started {
         editor.values.notification_started
@@ -170,11 +175,11 @@ fn event(
     // Keep long custom names from squeezing out the event label. The editor shows the full name.
     let summary = if selected == Choice::Custom {
         custom.map_or_else(
-            || choice_label(selected, catalog).to_owned(),
+            || choice_label(selected, catalog).into_owned(),
             |name| short_name(name, 24),
         )
     } else {
-        choice_label(selected, catalog).to_owned()
+        choice_label(selected, catalog).into_owned()
     };
     let toggle = tooltip(
         focusable_button(
@@ -182,7 +187,7 @@ fn event(
             Some(toggle),
             colors,
         ),
-        text(catalog.notification_toggle_hint).size(13),
+        text(catalog.notification_toggle_hint.clone()).size(13),
         tooltip::Position::Top,
     )
     .padding(5)
@@ -260,7 +265,7 @@ fn sound_controls(
     kind: NotificationKind,
     selected: Choice,
     custom: Option<&str>,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'static, Message> {
     let open = editor.sound_editor.choices_open;
@@ -286,12 +291,12 @@ fn sound_controls(
         colors,
     );
     let top = row![
-        text(catalog.notification_sound_label)
+        text(catalog.notification_sound_label.clone())
             .size(13)
             .color(color(colors.muted)),
         choice,
         action_button(
-            catalog.notification_sound_test,
+            catalog.notification_sound_test.clone(),
             (available && selected != Choice::Silent)
                 .then_some(Message::TestNotificationSound(kind)),
             colors
@@ -323,14 +328,14 @@ fn sound_controls(
     }
     if editor.notification_sound_busy {
         body = body.push(
-            text(catalog.notification_sound_busy)
+            text(catalog.notification_sound_busy.clone())
                 .size(13)
                 .color(color(colors.muted)),
         );
     }
     if editor.notification_sound_failed {
         body = body.push(
-            text(catalog.notification_sound_failed)
+            text(catalog.notification_sound_failed.clone())
                 .size(13)
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .color(color(colors.error)),
@@ -344,7 +349,7 @@ fn sound_choices(
     selected: Choice,
     has_custom: bool,
     available: bool,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'static, Message> {
     let options = [Choice::Desktop, Choice::Silent]
@@ -373,11 +378,11 @@ fn sound_choices(
         container(
             column![
                 action_button(
-                    catalog.notification_sound_browse,
+                    catalog.notification_sound_browse.clone(),
                     available.then_some(Message::BrowseNotificationSound(kind)),
                     colors,
                 ),
-                text(catalog.notification_sound_file_hint)
+                text(catalog.notification_sound_file_hint.clone())
                     .size(12)
                     .color(color(colors.muted))
                     .wrapping(text::Wrapping::WordOrGlyph),
@@ -395,13 +400,13 @@ fn sound_choices(
     .into()
 }
 
-fn choice_label(choice: Choice, catalog: &Catalog) -> &'static str {
+fn choice_label(choice: Choice, catalog: &Catalog) -> LocalizedText {
     match choice {
-        Choice::Desktop => catalog.notification_sound_desktop,
-        Choice::Silent => catalog.notification_sound_silent,
-        Choice::Bundled(BundledSound::Crystal) => catalog.notification_sound_crystal,
-        Choice::Bundled(BundledSound::Pulse) => catalog.notification_sound_pulse,
-        Choice::Custom => catalog.notification_sound_custom,
+        Choice::Desktop => catalog.notification_sound_desktop.clone(),
+        Choice::Silent => catalog.notification_sound_silent.clone(),
+        Choice::Bundled(BundledSound::Crystal) => catalog.notification_sound_crystal.clone(),
+        Choice::Bundled(BundledSound::Pulse) => catalog.notification_sound_pulse.clone(),
+        Choice::Custom => catalog.notification_sound_custom.clone(),
     }
 }
 
@@ -429,7 +434,7 @@ fn outlined_button(colors: Colors, state: button::Status, open: bool) -> button:
 }
 
 fn action_button(
-    label: &'static str,
+    label: LocalizedText,
     action: Option<Message>,
     colors: Colors,
 ) -> Element<'static, Message> {
@@ -445,6 +450,7 @@ fn action_button(
 
 #[cfg(test)]
 mod tests {
+    static SPANISH: radiance_desktop::i18n::Language = radiance_desktop::i18n::Language::Spanish;
     use super::*;
 
     #[test]
@@ -485,7 +491,7 @@ mod tests {
             futures::FutureExt,
             keyboard,
         };
-        use radiance_desktop::{i18n::Language, theme::Appearance};
+        use radiance_desktop::theme::Appearance;
 
         #[derive(Default)]
         struct FocusHeader(usize);
@@ -526,7 +532,7 @@ mod tests {
                 event(
                     editor,
                     kind,
-                    Language::Spanish.catalog(),
+                    SPANISH.catalog(),
                     *Appearance::Dark.colors(),
                     compact,
                 )

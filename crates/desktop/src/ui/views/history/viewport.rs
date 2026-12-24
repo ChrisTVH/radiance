@@ -56,7 +56,7 @@ pub(super) fn history_viewport<'a>(
     app: &'a App,
     visible: &[usize],
     scheduled: &[&Scheduled],
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
     height: f32,
     narrow: bool,
@@ -116,7 +116,7 @@ pub(super) fn history_viewport<'a>(
         let mut values = cached.labels(app, entry, now);
         let waiting = app.waiting_site_credentials(id);
         if let Some(credentials) = app.site_credential_status(id) {
-            values[3] = Arc::from(credentials.label(app.language));
+            values[3] = Arc::from(credentials.label(&app.language));
             values[4] = Arc::from("—");
         }
         let row = button(table_row(values, narrow, app.preferences.history_layout))
@@ -142,7 +142,7 @@ pub(super) fn history_viewport<'a>(
         rows = rows.push(
             RowKey::Empty,
             column![
-                container(short_label(catalog.no_downloads),)
+                container(short_label(catalog.no_downloads.as_ref()),)
                     .style(move |_| container::Style::default().color(color(colors.muted)))
                     .padding([8, 4])
             ],

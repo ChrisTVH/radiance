@@ -24,13 +24,6 @@ pub const NAME_FIELD: &str = "destination-picker-filename";
 pub const NEW_FOLDER_FIELD: &str = "destination-picker-new-folder";
 pub const SCROLL: &str = "destination-picker-entries";
 
-fn localized(language: Language, en: &'static str, es: &'static str) -> &'static str {
-    match language {
-        Language::English => en,
-        Language::Spanish => es,
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Place(PathBuf);
 
@@ -40,56 +33,58 @@ impl fmt::Display for Place {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct FileType {
     category: Option<Category>,
-    label: &'static str,
+    label: std::borrow::Cow<'static, str>,
 }
 
 impl fmt::Display for FileType {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.label)
+        formatter.write_str(&self.label)
     }
 }
 
-fn picker_title(purpose: Purpose, language: Language) -> &'static str {
+fn picker_title(purpose: Purpose, language: &Language) -> &str {
     match purpose {
         Purpose::NotificationSound(_) => {
-            localized(language, "Choose a WAV sound", "Elegir sonido WAV")
+            language.catalog().dialog_picker_choose_a_wav_sound.as_ref()
         }
-        Purpose::Save { .. } => localized(language, "Save download", "Guardar descarga"),
-        Purpose::Upload { multiple: true, .. } => localized(
-            language,
-            "Choose files to upload",
-            "Elegir archivos para subir",
-        ),
-        Purpose::Upload { .. } => localized(
-            language,
-            "Choose file to upload",
-            "Elegir archivo para subir",
-        ),
-        _ => localized(language, "Choose folder", "Seleccionar carpeta"),
+        Purpose::Save { .. } => language.catalog().dialog_picker_save_download.as_ref(),
+        Purpose::Upload { multiple: true, .. } => language
+            .catalog()
+            .dialog_picker_choose_files_to_upload
+            .as_ref(),
+        Purpose::Upload { .. } => language
+            .catalog()
+            .dialog_picker_choose_file_to_upload
+            .as_ref(),
+        _ => language.catalog().dialog_picker_choose_folder.as_ref(),
     }
 }
 
-fn upload_count(picker: &Picker, language: Language) -> String {
+fn upload_count(picker: &Picker, language: &Language) -> String {
     let count = picker.upload_count();
-    match language {
-        Language::English => format!("{count} selected"),
-        Language::Spanish => format!("{count} seleccionados"),
-    }
+    radiance_desktop::i18n::render(
+        language.catalog().dialog_picker_upload_count.as_ref(),
+        &[("count", &count.to_string())],
+    )
 }
 
-fn confirm_label(purpose: Purpose, language: Language) -> &'static str {
+fn confirm_label(purpose: Purpose, language: &Language) -> &str {
     match purpose {
-        Purpose::NotificationSound(_) => localized(language, "Choose WAV", "Elegir WAV"),
-        Purpose::Save { .. } => localized(language, "Save here", "Guardar aquí"),
-        Purpose::Upload { .. } => localized(language, "Upload", "Subir"),
-        _ => localized(language, "Choose", "Elegir"),
+        Purpose::NotificationSound(_) => language.catalog().dialog_picker_choose_wav.as_ref(),
+        Purpose::Save { .. } => language.catalog().dialog_picker_save_here.as_ref(),
+        Purpose::Upload { .. } => language.catalog().dialog_picker_upload.as_ref(),
+        _ => language.catalog().dialog_picker_choose.as_ref(),
     }
 }
 
-pub fn view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, Message> {
+pub fn view<'a>(
+    picker: &'a Picker,
+    language: &'a Language,
+    colors: Colors,
+) -> Element<'a, Message> {
     responsive(move |size| {
         if size.width < 550.0 || size.height < 350.0 {
             compact::view(picker, language, colors, size)
@@ -119,25 +114,24 @@ fn recent_path(
 
 fn file_type(
     picker: &Picker,
-    language: Language,
+    language: &Language,
     colors: Colors,
 ) -> pick_list::PickList<'static, FileType, Vec<FileType>, FileType, Message> {
-    let label = |en, es| localized(language, en, es);
-    let labels = language.catalog().categories;
+    let labels = &language.catalog().categories;
     let options = [FileType {
         category: None,
-        label: label("All formats", "Todos los formatos"),
+        label: language.catalog().dialog_picker_all_formats.clone(),
     }]
     .into_iter()
     .chain(Category::ALL.into_iter().map(|category| FileType {
         category: Some(category),
-        label: labels[category.index() + 1],
+        label: labels[category.index() + 1].clone(),
     }))
     .collect::<Vec<_>>();
     let selected = options
         .iter()
         .find(|item| item.category == picker.filter)
-        .copied();
+        .cloned();
     pick_list(options, selected, |choice| {
         msg(Action::Filter(choice.category))
     })
@@ -147,45 +141,44 @@ fn file_type(
     .menu_style(move |_| menu_style(colors))
 }
 
-fn problem_text(problem: Problem, language: Language) -> &'static str {
-    let label = |en, es| localized(language, en, es);
+fn problem_text(problem: Problem, language: &Language) -> &str {
     match problem {
-        Problem::Missing => label(
-            "The folder is no longer available.",
-            "La carpeta ya no está disponible.",
-        ),
-        Problem::Permission => label(
-            "You do not have permission to access this location.",
-            "No tienes permiso para acceder a esta ubicación.",
-        ),
-        Problem::Exists => label(
-            "That name already exists. Choose a different name.",
-            "Ese nombre ya existe. Elige otro.",
-        ),
-        Problem::InvalidName => label(
-            "Enter a single name, without slashes.",
-            "Escribe un solo nombre, sin barras.",
-        ),
-        Problem::UnsupportedPath => label(
-            "This path contains characters Radiance cannot save.",
-            "La ruta contiene caracteres que Radiance no puede guardar.",
-        ),
-        Problem::UploadUnavailable => label(
-            "The selected file is no longer available.",
-            "El archivo seleccionado ya no está disponible.",
-        ),
-        Problem::SoundUnavailable => label(
-            "The selected WAV file is no longer available.",
-            "El archivo WAV seleccionado ya no está disponible.",
-        ),
-        Problem::Read => label(
-            "Could not read this folder.",
-            "No se pudo leer esta carpeta.",
-        ),
-        Problem::Create => label(
-            "Could not create the folder.",
-            "No se pudo crear la carpeta.",
-        ),
+        Problem::Missing => language
+            .catalog()
+            .dialog_picker_the_folder_is_no_longer_available
+            .as_ref(),
+        Problem::Permission => language
+            .catalog()
+            .dialog_picker_you_do_not_have_permission_to_access_this_location
+            .as_ref(),
+        Problem::Exists => language
+            .catalog()
+            .dialog_picker_that_name_already_exists_choose_a_different_name
+            .as_ref(),
+        Problem::InvalidName => language
+            .catalog()
+            .dialog_picker_enter_a_single_name_without_slashes
+            .as_ref(),
+        Problem::UnsupportedPath => language
+            .catalog()
+            .dialog_picker_this_path_contains_characters_radiance_cannot_save
+            .as_ref(),
+        Problem::UploadUnavailable => language
+            .catalog()
+            .dialog_picker_the_selected_file_is_no_longer_available
+            .as_ref(),
+        Problem::SoundUnavailable => language
+            .catalog()
+            .dialog_picker_the_selected_wav_file_is_no_longer_available
+            .as_ref(),
+        Problem::Read => language
+            .catalog()
+            .dialog_picker_could_not_read_this_folder
+            .as_ref(),
+        Problem::Create => language
+            .catalog()
+            .dialog_picker_could_not_create_the_folder
+            .as_ref(),
     }
 }
 

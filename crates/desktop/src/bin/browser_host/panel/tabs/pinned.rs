@@ -123,10 +123,7 @@ impl Inner {
     }
 
     fn pin_error(&self) {
-        self.notice(
-            "Pinned tabs could not be saved. No tab was discarded.",
-            "No se pudieron guardar las pestañas fijadas. No se descartó ninguna pestaña.",
-        );
+        self.notice(|catalog| catalog.browser_ui_pin_save_failed.as_ref());
     }
 
     pub(super) fn toggle_pin(self: &Rc<Self>, id: u64) {
@@ -142,10 +139,7 @@ impl Inner {
             tab.hibernated.set(false);
         } else {
             let Some(page) = tab.snapshot_page() else {
-                self.notice(
-                    "Open an HTTP or HTTPS page that can be safely reopened before pinning.",
-                    "Abre una página HTTP o HTTPS que pueda volver a abrirse de forma segura antes de fijarla.",
-                );
+                self.notice(|catalog| catalog.browser_ui_pin_unsafe_page.as_ref());
                 return;
             };
             if !page.matches_profile(&config.profiles) {
@@ -226,17 +220,11 @@ impl Inner {
         // not keep a suspended WebKit history in manually dormant pins.
         if let Some(browser) = tab.browser.borrow().clone() {
             if browser.suspend().is_none() {
-                self.notice(
-                    "Finish loading, recording, audio or downloads before hibernating this tab.",
-                    "Finaliza la carga, grabación, audio o descargas antes de hibernar esta pestaña.",
-                );
+                self.notice(|catalog| catalog.browser_ui_hibernate_busy.as_ref());
                 return;
             }
             let Some(page) = tab.snapshot_page() else {
-                self.notice(
-                    "This page cannot be safely reloaded after hibernation.",
-                    "Esta página no puede recargarse de forma segura después de hibernar.",
-                );
+                self.notice(|catalog| catalog.browser_ui_hibernate_unsafe_page.as_ref());
                 return;
             };
             if !self.update_pin(&tab, page) {
@@ -280,10 +268,7 @@ impl Inner {
             tab.show_pin(c.text_scale_millis);
         }
         self.sync_memory_timer();
-        self.notice(
-            "Tab hibernated. Selecting it will reload the pinned page.",
-            "Pestaña hibernada. Al seleccionarla se recargará la página fijada.",
-        );
+        self.notice(|catalog| catalog.browser_ui_tab_hibernated.as_ref());
     }
 
     /// Called before adding the startup blank tab. Loading records never
@@ -315,7 +300,7 @@ impl Inner {
             let tab = self.make_tab(
                 identity,
                 profile.map(|p| (p.name(), p.color())),
-                config.language,
+                &config.language,
                 false,
             );
             tab.title.set_text(&labels::safe_label(&pin.page.title));

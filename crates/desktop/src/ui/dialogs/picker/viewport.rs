@@ -4,7 +4,7 @@ mod events;
 mod tests;
 
 use super::super::picker_icons::Glyph;
-use super::{SCROLL, border, label, localized, msg, surface};
+use super::{SCROLL, border, label, msg, surface};
 use crate::{
     app::Message,
     color,
@@ -22,7 +22,7 @@ use radiance_desktop::{i18n::Language, theme::Colors};
 
 pub(super) fn entries_panel<'a>(
     picker: &'a Picker,
-    language: Language,
+    language: &'a Language,
     colors: Colors,
 ) -> Element<'a, Message> {
     container(responsive(move |size| {
@@ -96,7 +96,7 @@ enum GridRow {
 
 fn entry_viewport<'a>(
     picker: &'a Picker,
-    language: Language,
+    language: &'a Language,
     colors: Colors,
     size: Size,
 ) -> Element<'a, Message> {
@@ -126,17 +126,16 @@ fn entry_viewport<'a>(
 
 fn entries<'a>(
     picker: &'a Picker,
-    language: Language,
+    language: &'a Language,
     colors: Colors,
     grid: Grid,
     window: std::ops::Range<usize>,
 ) -> Element<'a, Message> {
-    let label = |en, es| localized(language, en, es);
     if picker.busy() || picker.is_empty() {
         let status = if picker.busy() {
-            label("Loading folder…", "Cargando carpeta…")
+            language.catalog().dialog_picker_loading_folder.as_ref()
         } else {
-            label("No visible items.", "No hay elementos visibles.")
+            language.catalog().dialog_picker_no_visible_items.as_ref()
         };
         return container(text(status).size(15).color(color(colors.muted)))
             .padding(12)
@@ -182,13 +181,13 @@ fn entries<'a>(
 fn tile<'a>(
     entry: &'a Entry,
     picker: &'a Picker,
-    language: Language,
+    language: &'a Language,
     colors: Colors,
 ) -> Element<'a, Message> {
     let kind = if entry.directory {
-        localized(language, "Folder", "Carpeta")
+        language.catalog().dialog_picker_folder.as_ref()
     } else {
-        localized(language, "File", "Archivo")
+        language.catalog().dialog_picker_file.as_ref()
     };
     let selected = picker.is_selected(entry);
     let hint = Hint::Entry(entry.path.clone());

@@ -50,7 +50,7 @@ pub fn add<'a>(
             draft,
             preferences,
             fallback,
-            language,
+            language.clone(),
             colors,
             size.width < 500.0,
             size.height,
@@ -73,30 +73,19 @@ pub(super) fn add_form<'a>(
 ) -> Element<'a, Message> {
     let catalog = language.catalog();
     let short = compact && viewport_height < 360.0;
-    let text_for = |en, es| {
-        if language == Language::Spanish {
-            es
-        } else {
-            en
-        }
-    };
     let preview = draft.preview(preferences, fallback);
     let category = preview.category;
     let title = |category: Category| {
         let custom = &preferences.rule(category).name;
         if custom.is_empty() {
-            catalog.categories[category.index() + 1].to_owned()
+            catalog.categories[category.index() + 1].to_string()
         } else {
             custom.clone()
         }
     };
     let choices = std::iter::once(CategoryChoice {
         category: None,
-        label: format!(
-            "{} · {}",
-            text_for("Automatic", "Automática"),
-            title(category)
-        ),
+        label: format!("{} · {}", catalog.dialog_add_automatic, title(category)),
     })
     .chain(Category::ALL.into_iter().map(|category| CategoryChoice {
         category: Some(category),
@@ -142,15 +131,14 @@ pub(super) fn add_form<'a>(
         submit_message.clone()
     };
     let submit_label = if let Some((_, summary)) = &batch {
-        if language == Language::Spanish {
-            format!("Añadir {} a la cola", summary.valid)
-        } else {
-            format!("Add {} to queue", summary.valid)
-        }
+        radiance_desktop::i18n::render(
+            catalog.dialog_add_queue_count.as_ref(),
+            &[("count", &summary.valid.to_string())],
+        )
     } else if draft.schedule.is_some() {
-        text_for("Schedule", "Programar").to_owned()
+        catalog.dialog_add_schedule.to_string()
     } else {
-        text_for("Start download", "Iniciar descarga").to_owned()
+        catalog.dialog_add_start_download.to_string()
     };
     let submit = if short {
         button(text(submit_label).size(14).line_height(Pixels(18.0)))
@@ -165,20 +153,24 @@ pub(super) fn add_form<'a>(
     } else {
         dialog_button(
             if draft.schedule.is_some() {
-                text_for("Schedule", "Programar")
+                catalog.dialog_add_schedule.clone()
             } else {
-                text_for("Start download", "Iniciar descarga")
+                catalog.dialog_add_start_download.clone()
             },
             colors,
         )
     }
     .on_press_maybe(submit_message.clone());
     let cancel = if short {
-        button(text(catalog.close).size(14).line_height(Pixels(18.0)))
-            .padding([5, 8])
-            .style(move |_, status| control_style(colors, status, false))
+        button(
+            text(catalog.close.clone())
+                .size(14)
+                .line_height(Pixels(18.0)),
+        )
+        .padding([5, 8])
+        .style(move |_, status| control_style(colors, status, false))
     } else {
-        dialog_button(catalog.close, colors)
+        dialog_button(catalog.close.clone(), colors)
     }
     .on_press(Message::CloseAdd);
     let hint = if batch.is_some() {
@@ -186,40 +178,31 @@ pub(super) fn add_form<'a>(
             .as_ref()
             .is_some_and(|choice| choice.is_folder())
         {
-            text_for(
-                "All links use this folder.",
-                "Todos los enlaces usan esta carpeta.",
-            )
+            catalog.dialog_add_batch_folder_hint.clone()
         } else {
-            text_for(
-                "Choose a folder, not a file.",
-                "Elige una carpeta, no un archivo.",
-            )
+            catalog.dialog_add_batch_folder_required.clone()
         }
     } else {
         match destination.as_ref() {
-            Some(choice) if choice.is_folder() => catalog.automatic_filename,
-            Some(_) => text_for(
-                "The path includes an explicit file name.",
-                "La ruta incluye un nombre de archivo explícito.",
-            ),
-            None if draft.destination.is_empty() => catalog.browse_download_hint,
-            None => catalog.valid_destination,
+            Some(choice) if choice.is_folder() => catalog.automatic_filename.clone(),
+            Some(_) => catalog.dialog_add_explicit_filename_hint.clone(),
+            None if draft.destination.is_empty() => catalog.browse_download_hint.clone(),
+            None => catalog.valid_destination.clone(),
         }
     };
     let name = destination
         .and_then(|choice| choice.explicit_file())
         .and_then(std::path::Path::file_name)
         .map_or_else(
-            || text_for("Automatic file name", "Nombre de archivo automático").to_owned(),
+            || catalog.dialog_add_automatic_file_name.to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
     let description = editable_text(
-        flat_input(catalog.description, &draft.description, colors)
+        flat_input(catalog.description.as_ref(), &draft.description, colors)
             .on_input(Message::DescriptionChanged)
             .on_submit_maybe(field_submit.clone()),
         &draft.description,
-        language,
+        catalog,
         colors,
     );
     let description = if draft.valid_description() {
@@ -227,24 +210,22 @@ pub(super) fn add_form<'a>(
     } else {
         column![
             description,
-            text(text_for(
-                "Shorten the description to 64 KiB or less to save it in history.",
-                "Acorta la descripción a 64 KiB o menos para guardarla en el historial."
-            ))
-            .size(13)
-            .color(color(colors.error)),
+            text(catalog.dialog_add_description_too_long.clone())
+                .size(13)
+                .color(color(colors.error)),
         ]
         .spacing(3)
         .into()
     };
     let destination_input = marquee::destination_input(
-        catalog.destination,
+        catalog.destination.as_ref(),
         &draft.destination,
         field_submit.clone(),
-        language,
+        &language,
         colors,
     );
-    let browse = dialog_button(catalog.browse_folder, colors).on_press(Message::BrowseDestination);
+    let browse =
+        dialog_button(catalog.browse_folder.clone(), colors).on_press(Message::BrowseDestination);
     let destination_field: Element<'_, Message> = if compact {
         column![destination_input, browse].spacing(5).into()
     } else {
@@ -257,83 +238,52 @@ pub(super) fn add_form<'a>(
         use crate::runtime::Diagnostic;
         use radiance_core::download::Failure;
         match (failure, diagnostic) {
-            (_, Some(Diagnostic::HttpStatus(429))) => text_for(
-                "Provider rate limited requests (HTTP 429). Wait before retrying.",
-                "El proveedor limitó solicitudes (HTTP 429). Espera antes de reintentar.",
-            )
-            .into(),
-            (_, Some(Diagnostic::HttpStatus(code))) => format!(
-                "{} (HTTP {code}).",
-                text_for(
-                    "The link did not provide a download",
-                    "El enlace no ofreció una descarga"
-                )
+            (_, Some(Diagnostic::HttpStatus(429))) => catalog.dialog_add_rate_limited.to_string(),
+            (_, Some(Diagnostic::HttpStatus(code))) => radiance_desktop::i18n::render(
+                catalog.dialog_add_http_status.as_ref(),
+                &[("code", &code.to_string())],
             ),
-            (_, Some(Diagnostic::QuotaReached)) => text_for(
-                "The download quota was reached. Try again when it resets.",
-                "Se alcanzó la cuota de descarga. Vuelve a intentarlo cuando se renueve.",
-            )
-            .into(),
-            (Failure::DestinationExists, _) => text_for(
-                "A file already exists at this destination.",
-                "Ya existe un archivo en este destino.",
-            )
-            .into(),
-            (Failure::Storage, _) => text_for(
-                "Could not start the download. Check the destination.",
-                "No se pudo iniciar la descarga. Comprueba el destino.",
-            )
-            .into(),
-            (Failure::TransientNetwork, _) => text_for(
-                "Could not connect. Check your connection and try again.",
-                "No se pudo conectar. Comprueba tu conexión e inténtalo de nuevo.",
-            )
-            .into(),
-            _ => text_for(
-                "The link did not provide a download. Check it and try again.",
-                "El enlace no ofreció una descarga. Revísalo e inténtalo de nuevo.",
-            )
-            .into(),
+            (_, Some(Diagnostic::QuotaReached)) => catalog.dialog_add_quota_reached.to_string(),
+            (Failure::DestinationExists, _) => catalog.dialog_add_destination_exists.to_string(),
+            (Failure::Storage, _) => catalog.dialog_add_storage_error.to_string(),
+            (Failure::TransientNetwork, _) => catalog.dialog_add_network_error.to_string(),
+            _ => catalog.dialog_add_invalid_download.to_string(),
         }
     });
     let url = editable_text(
-        flat_input(catalog.url, &draft.url, colors)
+        flat_input(catalog.url.as_ref(), &draft.url, colors)
             .id(URL_FIELD)
             .on_input(Message::UrlChanged)
             .on_submit_maybe(field_submit.clone()),
         &draft.url,
-        language,
+        catalog,
         colors,
     );
     let url_field = if let Some((content, summary)) = &batch {
-        let mut counts = if language == Language::Spanish {
-            format!(
-                "Válidos: {} · No válidos: {} · Duplicados: {}",
-                summary.valid, summary.invalid, summary.duplicates
-            )
-        } else {
-            format!(
-                "Valid: {} · Invalid: {} · Duplicates: {}",
-                summary.valid, summary.invalid, summary.duplicates
-            )
-        };
+        let mut counts = radiance_desktop::i18n::render(
+            catalog.dialog_add_batch_counts.as_ref(),
+            &[
+                ("valid", &summary.valid.to_string()),
+                ("invalid", &summary.invalid.to_string()),
+                ("duplicates", &summary.duplicates.to_string()),
+            ],
+        );
         if summary.limited > 0 {
-            counts.push_str(&format!(
-                " · {}: {}",
-                text_for("Over the limit", "Exceden el límite"),
-                summary.limited
+            counts.push_str(&radiance_desktop::i18n::render(
+                catalog.dialog_add_batch_limit.as_ref(),
+                &[("count", &summary.limited.to_string())],
             ));
         }
-        let add = button(text(text_for("Add", "Añadir")).size(14))
+        let add = button(text(catalog.dialog_add_add.clone()).size(14))
             .padding([6, 8])
             .style(move |_, status| control_style(colors, status, false))
             .on_press_maybe((!content.trim().is_empty()).then_some(Message::BatchAddLink));
-        let paste = button(text(text_for("Paste", "Pegar")).size(14))
+        let paste = button(text(catalog.dialog_add_paste.clone()).size(14))
             .padding([6, 8])
             .style(move |_, status| control_style(colors, status, false))
             .on_press(Message::BatchPaste);
         let draft_field = flat_input(
-            text_for("Paste or type links", "Pega o escribe enlaces"),
+            catalog.dialog_add_paste_or_type_links.as_ref(),
             content,
             colors,
         )
@@ -344,7 +294,7 @@ pub(super) fn add_form<'a>(
         .on_submit_maybe((!content.trim().is_empty()).then_some(Message::BatchAddLink));
         let mut fields = column![
             row![
-                super::text_context::batch_link_context(draft_field, content, language, colors),
+                super::text_context::batch_link_context(draft_field, content, catalog, colors),
                 paste,
                 add
             ]
@@ -357,7 +307,7 @@ pub(super) fn add_form<'a>(
             let rows = iced::widget::keyed_column(
                 draft
                     .batch_links()
-                    .map(|(id, url)| (id, batch_link_row(id, url, language, colors))),
+                    .map(|(id, url)| (id, batch_link_row(id, url, &language, colors))),
             )
             .width(Length::Fill)
             .spacing(2);
@@ -373,7 +323,7 @@ pub(super) fn add_form<'a>(
         url
     };
     let status_message = if checking {
-        text_for("Checking the download…", "Comprobando la descarga…").to_owned()
+        catalog.dialog_add_checking_the_download.to_string()
     } else {
         initial_error.clone().unwrap_or_default()
     };
@@ -394,27 +344,27 @@ pub(super) fn add_form<'a>(
     .height(Length::Fixed(if compact { 36. } else { 18. }));
     let form = column![
         text(if batch.is_some() {
-            text_for("Batch downloads", "Descargas por lote")
+            catalog.dialog_add_batch_downloads.clone()
         } else if short && !draft.is_browser_offer() {
-            text_for("Add URL", "Agregar URL")
+            catalog.dialog_add_add_url.clone()
         } else {
-            text_for("Download information", "Información de la descarga")
+            catalog.dialog_add_download_information.clone()
         })
         .font(HEADING)
         .size(if short { 20 } else { 28 })
         .line_height(Pixels(if short { 24.0 } else { 34.0 })),
         hatched_rule(colors),
         draft.batch_available().then(|| checkbox(
-            text_for("Add multiple links", "Agregar varios enlaces"),
+            catalog.dialog_add_add_multiple_links.clone(),
             batch.is_some(),
             Message::ToggleBatch,
             colors,
         )),
         (!draft.is_browser_offer()).then(|| form_field(
             if batch.is_some() {
-                text_for("Links", "Enlaces")
+                catalog.dialog_add_links.clone()
             } else {
-                "URL"
+                catalog.dialog_add_url.clone()
             },
             url_field,
             colors,
@@ -422,16 +372,16 @@ pub(super) fn add_form<'a>(
         )),
         batch.is_none().then_some(status_slot),
         form_field(
-            text_for("Category", "Categoría"),
+            catalog.dialog_add_category.clone(),
             categories.into(),
             colors,
             compact
         ),
         form_field(
             if batch.is_some() {
-                text_for("Folder", "Carpeta")
+                catalog.dialog_add_folder.clone()
             } else {
-                text_for("Save as", "Guardar como")
+                catalog.dialog_add_save_as.clone()
             },
             destination_field,
             colors,
@@ -445,10 +395,9 @@ pub(super) fn add_form<'a>(
                     .line_height(Pixels(18.0))
                     .color(color(colors.muted)),
                 checkbox(
-                    text_for(
-                        "Remember this folder for the category",
-                        "Recordar esta carpeta para la categoría"
-                    ),
+                    catalog
+                        .dialog_add_remember_this_folder_for_the_category
+                        .clone(),
                     draft.remember_category_folder,
                     Message::RememberDraftCategoryFolder,
                     colors,
@@ -458,7 +407,7 @@ pub(super) fn add_form<'a>(
         ]
         .spacing(9),
         form_field(
-            text_for("Description", "Descripción"),
+            catalog.dialog_add_description.clone(),
             description,
             colors,
             compact
@@ -469,12 +418,9 @@ pub(super) fn add_form<'a>(
                 .color(color(colors.action)),
             column![
                 marquee::ellipsized_label(name, 14.0, 20.0, None),
-                text(text_for(
-                    "Size available once the download starts",
-                    "El tamaño se consulta al iniciar la descarga"
-                ))
-                .size(13)
-                .color(color(colors.muted)),
+                text(catalog.dialog_add_size_hint.clone())
+                    .size(13)
+                    .color(color(colors.muted)),
             ]
             .spacing(3)
         ]
@@ -482,7 +428,7 @@ pub(super) fn add_form<'a>(
         .align_y(Alignment::Center)),
         if draft.schedule_available {
             Some(checkbox(
-                text_for("Schedule download", "Programar descarga"),
+                catalog.dialog_add_schedule_download.clone(),
                 draft.schedule.is_some(),
                 Message::ToggleSchedule,
                 colors,
@@ -493,24 +439,17 @@ pub(super) fn add_form<'a>(
         draft
             .schedule
             .as_ref()
-            .map(|form| schedule::selected(form, language, colors)),
-        (draft.is_browser_offer() && draft.schedule.is_some()).then(|| text(text_for(
-            "Radiance loses the session when it exits. The provider may invalidate the link before the scheduled time.",
-            "Radiance pierde la sesión al salir. El proveedor puede invalidar el enlace antes de la hora programada.",
-        ))
+            .map(|form| schedule::selected(form, &language, colors)),
+        (draft.is_browser_offer() && draft.schedule.is_some()).then(|| text(
+            catalog.dialog_add_schedule_session_warning.clone()
+        )
         .size(13)
         .color(color(colors.muted))),
         draft.schedule_issue.map(|issue| {
             use crate::app::ScheduledIssue;
             text(match issue {
-                ScheduledIssue::InvalidTime => text_for(
-                    "Choose a future local time that exists and is not ambiguous.",
-                    "Elige una hora local futura que exista y no sea ambigua.",
-                ),
-                ScheduledIssue::Storage => text_for(
-                    "Radiance could not save the scheduled download. Try again.",
-                    "Radiance no pudo guardar la descarga programada. Inténtalo de nuevo.",
-                ),
+                ScheduledIssue::InvalidTime => catalog.dialog_add_schedule_invalid_time.clone(),
+                ScheduledIssue::Storage => catalog.dialog_add_schedule_storage_error.clone(),
             })
             .size(13)
             .color(color(colors.error))
@@ -580,15 +519,11 @@ pub(super) fn batch_link_label(url: &str) -> String {
 fn batch_link_row(
     id: u64,
     url: &str,
-    language: Language,
+    language: &Language,
     colors: Colors,
 ) -> Element<'static, Message> {
     use iced::widget::{Tooltip, tooltip};
-    let remove = if language == Language::Spanish {
-        "Quitar enlace"
-    } else {
-        "Remove link"
-    };
+    let remove = language.catalog().dialog_add_remove_link.clone();
     let remove = Tooltip::new(
         button(container(text("×").size(16)).center(Length::Fill))
             .width(26)
@@ -615,12 +550,12 @@ fn batch_link_row(
 }
 
 pub(super) fn form_field<'a>(
-    label: &'static str,
+    label: impl Into<std::borrow::Cow<'static, str>>,
     input: Element<'a, Message>,
     colors: Colors,
     compact: bool,
 ) -> Element<'a, Message> {
-    let label = text(label)
+    let label = text(label.into())
         .size(14)
         .line_height(Pixels(20.0))
         .color(color(colors.muted));

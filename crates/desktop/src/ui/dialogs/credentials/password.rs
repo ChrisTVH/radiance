@@ -1,4 +1,4 @@
-use super::{PASSWORD_FIELD, USERNAME_FIELD, tr};
+use super::{PASSWORD_FIELD, USERNAME_FIELD};
 use crate::{
     app::Message,
     color,
@@ -23,7 +23,7 @@ use iced::{
     touch,
     widget::{Tooltip, button, container, stack, text, tooltip},
 };
-use radiance_desktop::{i18n::Language, theme::Colors};
+use radiance_desktop::{i18n::Catalog, theme::Colors};
 
 const ACTION_WIDTH: f32 = 32.0;
 const ACTION_INSET: f32 = 3.0;
@@ -32,10 +32,10 @@ const TEXT_GUTTER: f32 = 7.0;
 pub(super) fn username_field(
     username: &str,
     editable: bool,
-    language: Language,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'static, Message> {
-    let input = flat_input(tr(language, "Username", "Usuario"), username, colors)
+    let input = flat_input(catalog.dialog_auth_username.as_ref(), username, colors)
         .id(USERNAME_FIELD)
         .on_input_maybe(editable.then_some(Message::SiteUsernameChanged))
         .on_submit_maybe(editable.then_some(Message::SiteFocusPassword));
@@ -46,7 +46,7 @@ pub(super) fn username_field(
             notify_site_focus: true,
         }),
         username,
-        language,
+        catalog,
         colors,
         if editable {
             Access::Editable
@@ -61,10 +61,10 @@ pub(super) fn field(
     revealed: bool,
     editable: bool,
     can_submit: bool,
-    language: Language,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'static, Message> {
-    let input = flat_input(tr(language, "Password", "Contraseña"), password, colors)
+    let input = flat_input(catalog.dialog_auth_password.as_ref(), password, colors)
         .id(PASSWORD_FIELD)
         .padding(Padding {
             top: 9.0,
@@ -77,9 +77,9 @@ pub(super) fn field(
         .on_submit_maybe(can_submit.then_some(Message::SubmitSiteCredentials));
     let glyph = visibility_glyph(revealed);
     let hint = if revealed {
-        tr(language, "Hide password", "Ocultar contraseña")
+        catalog.dialog_auth_hide_password.clone()
     } else {
-        tr(language, "Show password", "Mostrar contraseña")
+        catalog.dialog_auth_show_password.clone()
     };
     let action = editable.then_some(Message::ToggleSitePassword);
     let toggle = focusable_button(
@@ -104,7 +104,7 @@ pub(super) fn field(
                 notify_site_focus: true,
             }),
             password,
-            language,
+            catalog,
             colors,
             if editable {
                 Access::Private
@@ -149,7 +149,7 @@ struct CredentialInput<'a> {
 pub(crate) fn private_field<'a>(
     input: iced::widget::TextInput<'a, Message>,
     value: &str,
-    language: Language,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
     text_context(
@@ -159,7 +159,7 @@ pub(crate) fn private_field<'a>(
             notify_site_focus: false,
         }),
         value,
-        language,
+        catalog,
         colors,
         Access::Private,
     )
@@ -351,7 +351,14 @@ mod tests {
         }
         for (width, revealed) in [(155.0, false), (380.0, true)] {
             let colors = *Appearance::Dark.colors();
-            let mut element = field("", revealed, true, false, Language::Spanish, colors);
+            let mut element = field(
+                "",
+                revealed,
+                true,
+                false,
+                radiance_desktop::i18n::Language::Spanish.catalog(),
+                colors,
+            );
             let mut tree = Tree::new(element.as_widget());
             let widget = element.as_widget_mut();
             let viewport = Rectangle::with_size(Size::new(width + 100.0, 130.0));
@@ -430,7 +437,14 @@ mod tests {
         let colors = *Appearance::Dark.colors();
         let password = "long-fixture-password-".repeat(40);
         for (width, revealed) in [(155.0, false), (312.0, true)] {
-            let mut element = field(&password, revealed, true, true, Language::Spanish, colors);
+            let mut element = field(
+                &password,
+                revealed,
+                true,
+                true,
+                radiance_desktop::i18n::Language::Spanish.catalog(),
+                colors,
+            );
             let mut tree = Tree::new(element.as_widget());
             let widget = element.as_widget_mut();
             let size = Size::new(width, 90.0);
@@ -521,8 +535,20 @@ mod tests {
             .expect("CPU renderer");
         let colors = *Appearance::Dark.colors();
         let mut form: Element<'_, Message> = iced::widget::column![
-            username_field("demo", true, Language::Spanish, colors),
-            field("fixture", false, true, true, Language::Spanish, colors),
+            username_field(
+                "demo",
+                true,
+                radiance_desktop::i18n::Language::Spanish.catalog(),
+                colors
+            ),
+            field(
+                "fixture",
+                false,
+                true,
+                true,
+                radiance_desktop::i18n::Language::Spanish.catalog(),
+                colors
+            ),
         ]
         .spacing(9)
         .into();

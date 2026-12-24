@@ -85,6 +85,7 @@ fn pinned_tabs_hibernate_restore_and_open_blank() {
     .unwrap();
     let mut config = Config {
         language: Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),

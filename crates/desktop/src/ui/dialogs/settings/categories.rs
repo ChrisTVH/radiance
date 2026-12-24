@@ -24,59 +24,59 @@ static BUILT_IN_LABELS: LazyLock<[String; Category::ALL.len()]> =
 
 pub(super) fn categories<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
     let mut categories = row![].spacing(3);
     for category in Category::ALL {
         categories = categories.push(item(
-            catalog.categories[category.index() + 1],
+            catalog.categories[category.index() + 1].clone(),
             category == editor.active,
             Message::EditCategory(category),
             colors,
         ));
     }
     let rule = editor.values.rule(editor.active);
-    let language = super::super::menu_language(catalog);
     column![
-        heading(catalog.category_settings),
+        heading(catalog.category_settings.clone()),
         categories.wrap(),
         hatched_rule(colors),
-        label(catalog.category_name),
+        label(catalog.category_name.clone()),
         super::super::editable_text(
-            flat_input(catalog.category_name, &rule.name, colors).on_input(Message::CategoryName),
+            flat_input(catalog.category_name.as_ref(), &rule.name, colors)
+                .on_input(Message::CategoryName),
             &rule.name,
-            language,
+            catalog,
             colors
         ),
-        label(catalog.built_in_extensions),
+        label(catalog.built_in_extensions.clone()),
         text(BUILT_IN_LABELS[editor.active.index()].as_str())
             .size(13)
             .line_height(Pixels(19.0))
             .color(color(colors.muted)),
-        label(catalog.category_extensions),
+        label(catalog.category_extensions.clone()),
         super::super::editable_text(
-            flat_input(catalog.extensions_hint, &rule.extensions, colors)
+            flat_input(catalog.extensions_hint.as_ref(), &rule.extensions, colors)
                 .on_input(Message::CategoryExtensions),
             &rule.extensions,
-            language,
+            catalog,
             colors
         ),
-        label(catalog.category_folder),
+        label(catalog.category_folder.clone()),
         row![
             super::super::editable_text(
-                flat_input(catalog.category_folder, &rule.folder, colors)
+                flat_input(catalog.category_folder.as_ref(), &rule.folder, colors)
                     .on_input(Message::CategoryFolder),
                 &rule.folder,
-                language,
+                catalog,
                 colors
             ),
-            dialog_button(catalog.browse_folder, colors).on_press(Message::BrowseCategory),
+            dialog_button(catalog.browse_folder.clone(), colors).on_press(Message::BrowseCategory),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
         checkbox(
-            catalog.category_default,
+            catalog.category_default.clone(),
             editor.values.default == editor.active,
             Message::CategoryDefault,
             colors

@@ -123,7 +123,7 @@ fn check_pending_filename(proxied: bool, authenticated: bool) {
     // Feed the worker's result through the actual app message handler.
     let _ = app.update(Message::ScheduleNameChecked(id, Some("guide.pdf".into())));
     assert_eq!(
-        crate::ui::dialogs::schedule::queue_name(app.scheduled_rows()[0], Language::Spanish),
+        crate::ui::dialogs::schedule::queue_name(app.scheduled_rows()[0], &Language::Spanish),
         "guide.pdf",
     );
     assert_eq!(app.schedule_queue[0].when, now + 120);

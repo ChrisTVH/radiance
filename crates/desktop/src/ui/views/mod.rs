@@ -39,10 +39,9 @@ use iced::{
     },
 };
 use layout::download_view;
-use radiance_desktop::{
-    i18n::{Catalog, Language},
-    theme::Colors,
-};
+#[cfg(test)]
+use radiance_desktop::i18n::Language;
+use radiance_desktop::{i18n::Catalog, theme::Colors};
 use sidebar::sidebar;
 pub(crate) use toolbar::toolbar_labels;
 use toolbar::{browser_button_visible, download_toolbar, narrow_toolbar};
@@ -90,7 +89,7 @@ pub(crate) fn compose<'a, M: 'a>(
                 prompt.path.as_deref(),
                 prompt.error,
                 prompt.busy,
-                app.language,
+                app.language.clone(),
                 colors,
             )
             .map(map),
@@ -99,7 +98,7 @@ pub(crate) fn compose<'a, M: 'a>(
         dialogs.push(opaque(
             dialogs::management::replacement(
                 prompt,
-                app.language,
+                app.language.clone(),
                 colors,
                 app.preferences.browser_enabled,
             )
@@ -107,7 +106,7 @@ pub(crate) fn compose<'a, M: 'a>(
         ));
     } else if let Some(picker) = &app.picker {
         dialogs.push(opaque(
-            dialogs::picker::view(picker, app.language, colors).map(map),
+            dialogs::picker::view(picker, &app.language, colors).map(map),
         ));
     } else if let Some((draft, checking)) = app.dialog_draft() {
         let add = opaque(
@@ -115,7 +114,7 @@ pub(crate) fn compose<'a, M: 'a>(
                 draft,
                 &app.preferences,
                 app.category,
-                app.language,
+                app.language.clone(),
                 colors,
                 checking,
             )
@@ -124,7 +123,7 @@ pub(crate) fn compose<'a, M: 'a>(
         dialogs.push(dialogs::background(add, app.schedule_editor.is_some()));
         if let Some(form) = &app.schedule_editor {
             dialogs.push(opaque(
-                dialogs::schedule::editor(form, app.schedule_editor_invalid, app.language, colors)
+                dialogs::schedule::editor(form, app.schedule_editor_invalid, &app.language, colors)
                     .map(map),
             ));
         }
@@ -141,14 +140,15 @@ pub(crate) fn compose<'a, M: 'a>(
                     )
                 },
                 app.schedule_write_error,
-                app.language,
+                &app.language,
                 colors,
             )
             .map(map),
         ));
     } else if let Some(entry) = app.progress_entry() {
         dialogs.push(opaque(
-            dialogs::progress::view(progress_snapshot(app, entry), app.language, colors).map(map),
+            dialogs::progress::view(progress_snapshot(app, entry), app.language.clone(), colors)
+                .map(map),
         ));
     } else if app.showing_properties
         && let Some(entry) = app.selected_entry()
@@ -159,7 +159,7 @@ pub(crate) fn compose<'a, M: 'a>(
                 !app.active(),
                 app.has_checkpoint(entry.transfer.id()),
                 (app.original_link_feedback(), !app.source_action_pending()),
-                app.language,
+                app.language.clone(),
                 app.preferences.units,
                 colors,
             )
@@ -174,7 +174,7 @@ pub(crate) fn compose<'a, M: 'a>(
     let mut stack = stack![content];
     if let Some(prompt) = &app.site_prompt {
         stack = stack.push(opaque(
-            dialogs::credentials::prompt(prompt, app.language, colors).map(map),
+            dialogs::credentials::prompt(prompt, app.language.clone(), colors).map(map),
         ));
     }
     stack

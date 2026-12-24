@@ -1,7 +1,7 @@
 //! The new-tab button is the only entry point for choosing a tab profile.
 use super::{
     Inner, PanelEvent,
-    chrome::{hint, scaled, tr},
+    chrome::{hint, scaled},
 };
 use radiance_browser::gtk::{self, gdk, glib, prelude::*};
 use std::rc::Rc;
@@ -66,11 +66,11 @@ impl Inner {
         // so a second "temporary container" action would be identical.
         let items = std::iter::once((
             None,
-            tr(
-                config.language,
-                "No profile · temporary",
-                "Sin perfil · temporal",
-            ),
+            config
+                .language
+                .catalog()
+                .browser_ui_temporary_profile
+                .as_ref(),
             Some(config.colors.action),
         ))
         .chain(
@@ -113,7 +113,11 @@ impl Inner {
         content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
         let manage = profile_row(
-            tr(config.language, "Manage profiles", "Gestionar perfiles"),
+            config
+                .language
+                .catalog()
+                .browser_ui_manage_profiles
+                .as_ref(),
             None,
             false,
             config.text_scale_millis,

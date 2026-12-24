@@ -2,8 +2,9 @@
 
 #[cfg(all(feature = "browser", target_os = "linux"))]
 pub mod browser_bridge;
-pub mod i18n;
-pub mod theme;
+pub use radiance_presentation::{i18n, theme};
+
+const _: () = assert!(radiance_browser::ProfileColor::ALL.len() == i18n::PROFILE_COLOR_COUNT);
 pub mod transfer;
 pub mod upload;
 

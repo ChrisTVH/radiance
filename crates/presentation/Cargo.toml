@@ -1,0 +1,19 @@
+[package]
+name = "radiance-presentation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+chrono = { version = "=0.4.46", default-features = false, features = ["std"] }
+serde = { version = "=1.0.230", features = ["derive"], optional = true }
+toml = { version = "=0.8.23", default-features = false, features = ["parse"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+radiance-platform = { path = "../platform", features = ["locale"] }
+
+[build-dependencies]
+toml = { version = "=0.8.23", default-features = false, features = ["parse"] }

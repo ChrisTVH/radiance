@@ -12,7 +12,7 @@ impl App {
         {
             return crate::ui::picker::display(name);
         }
-        crate::ui::dialogs::schedule::queue_name(job, self.language)
+        crate::ui::dialogs::schedule::queue_name(job, &self.language)
     }
 
     pub(crate) fn scheduled_category(&self, job: &Scheduled) -> Category {

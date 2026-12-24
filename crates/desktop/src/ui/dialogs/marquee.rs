@@ -20,10 +20,10 @@ const END_PAUSE: f32 = 2.0;
 type Paragraph = <Renderer as text::Renderer>::Paragraph;
 
 pub(super) fn destination_input<'a>(
-    placeholder: &'static str,
+    placeholder: &str,
     value: &str,
     submit: Option<Message>,
-    language: Language,
+    language: &Language,
     colors: Colors,
 ) -> Element<'a, Message> {
     super::editable_text(
@@ -38,7 +38,7 @@ pub(super) fn destination_input<'a>(
             colors,
         }),
         value,
-        language,
+        language.catalog(),
         colors,
     )
 }

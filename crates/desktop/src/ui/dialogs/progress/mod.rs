@@ -56,13 +56,6 @@ pub(crate) struct Snapshot<'a> {
     pub can_redownload: bool,
 }
 
-fn localized(language: Language, english: &'static str, spanish: &'static str) -> &'static str {
-    match language {
-        Language::English => english,
-        Language::Spanish => spanish,
-    }
-}
-
 pub(crate) fn view<'a>(
     snapshot: Snapshot<'a>,
     language: Language,
@@ -72,7 +65,7 @@ pub(crate) fn view<'a>(
         // Iced supplies logical dimensions at the active text scale.
         progress_dialog(
             snapshot.clone(),
-            language,
+            language.clone(),
             colors,
             size.width < 560.0 || size.height < 400.0,
         )
@@ -86,7 +79,7 @@ fn progress_dialog<'a>(
     colors: Colors,
     compact: bool,
 ) -> Element<'a, Message> {
-    let label = |en, es| localized(language, en, es);
+    let catalog = language.catalog();
     let amounts = Amounts::from(&snapshot);
     let bytes = |n: Option<u64>| {
         n.map_or_else(
@@ -103,7 +96,7 @@ fn progress_dialog<'a>(
         |duration| language.format_duration(duration),
     );
     let percent = amounts.percent().map_or_else(
-        || label("Unknown size", "Tamaño desconocido").to_owned(),
+        || catalog.dialog_progress_unknown_size.to_string(),
         |value| format!("{value}%"),
     );
     let status_color = match snapshot.mode {
@@ -126,7 +119,7 @@ fn progress_dialog<'a>(
             .into()
     };
     let mut form = column![
-        text(label("Download progress", "Progreso de descarga"))
+        text(catalog.dialog_progress_download_progress.clone())
             .font(HEADING)
             .size(28)
             .line_height(Pixels(34.0)),
@@ -149,21 +142,25 @@ fn progress_dialog<'a>(
         Element::new(Track { amounts, colors }),
         row![
             stat(
-                label("File size", "Tamaño total"),
+                catalog.dialog_progress_file_size.clone(),
                 bytes(snapshot.total),
                 colors
             ),
             stat(
-                label("Downloaded", "Transferido"),
+                catalog.dialog_progress_downloaded.clone(),
                 bytes(Some(snapshot.received)),
                 colors
             ),
         ]
         .spacing(12),
         row![
-            stat(label("Transfer speed", "Velocidad"), speed, colors),
             stat(
-                label("Time remaining", "Tiempo restante"),
+                catalog.dialog_progress_transfer_speed.clone(),
+                speed,
+                colors
+            ),
+            stat(
+                catalog.dialog_progress_time_remaining.clone(),
                 remaining,
                 colors
             ),
@@ -194,14 +191,14 @@ fn progress_dialog<'a>(
     }));
     if snapshot.show_details {
         let downloaded = if snapshot.mode == Mode::Completed {
-            label("Saved", "Guardado")
+            catalog.dialog_progress_saved.clone()
         } else {
-            label("Transferred", "Transferido")
+            catalog.dialog_progress_transferred.clone()
         };
         let legend = row![
             key(
                 if amounts.has_checkpoint() {
-                    label("Saved for resuming", "Guardado para reanudar")
+                    catalog.dialog_progress_saved_for_resuming.clone()
                 } else {
                     downloaded
                 },
@@ -209,41 +206,39 @@ fn progress_dialog<'a>(
                 colors
             ),
             key(
-                label("Not yet saved", "Sin guardar"),
+                catalog.dialog_progress_not_yet_saved.clone(),
                 colors.warning,
                 colors
             ),
             key(
-                label("Left to download", "Por descargar"),
+                catalog.dialog_progress_left_to_download.clone(),
                 colors.rule,
                 colors
             ),
         ]
         .spacing(9);
         let details = match (snapshot.mode, snapshot.checkpoint) {
-            (Mode::Completed, _) => {
-                label("The file has been saved.", "El archivo se ha guardado.").to_owned()
-            }
-            (_, Some(checkpoint)) => format!(
-                "{}: {}",
-                label("Saved for resuming", "Guardado para reanudar"),
-                language.format_byte_size(checkpoint.min(snapshot.received), snapshot.units),
+            (Mode::Completed, _) => catalog.dialog_progress_file_saved.to_string(),
+            (_, Some(checkpoint)) => radiance_desktop::i18n::render(
+                catalog.dialog_progress_checkpoint_amount.as_ref(),
+                &[(
+                    "bytes",
+                    &language.format_byte_size(checkpoint.min(snapshot.received), snapshot.units),
+                )],
             ),
-            (_, None) => label(
-                "No verified resume checkpoint.",
-                "No hay un punto de reanudación verificado.",
-            )
-            .to_owned(),
+            (_, None) => catalog
+                .dialog_progress_no_verified_resume_checkpoint
+                .to_string(),
         };
         let mut detail_content = column![
-            text(label("Transfer details", "Detalles de transferencia"))
+            text(catalog.dialog_progress_transfer_details.clone())
                 .font(HEADING)
                 .size(18),
             row![
-                text(label("Transfer", "Transferencia"))
+                text(catalog.dialog_progress_transfer.clone())
                     .size(12)
                     .color(color(colors.muted)),
-                text(connection_count(language, snapshot.connections)).size(15),
+                text(connection_count(&language, snapshot.connections)).size(15),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -255,10 +250,10 @@ fn progress_dialog<'a>(
         if amounts.has_checkpoint() {
             let cadence = language.format_byte_size(CHECKPOINT_BYTES, snapshot.units);
             detail_content = detail_content.push(
-                text(match language {
-                    Language::English => format!("Updates every {cadence} and when paused."),
-                    Language::Spanish => format!("Se actualiza cada {cadence} y al pausar."),
-                })
+                text(radiance_desktop::i18n::render(
+                    catalog.dialog_progress_checkpoint_cadence.as_ref(),
+                    &[("cadence", &cadence)],
+                ))
                 .size(12)
                 .color(color(colors.muted)),
             );
@@ -270,7 +265,7 @@ fn progress_dialog<'a>(
                 lanes,
                 count,
                 snapshot.mode,
-                language,
+                &language,
                 snapshot.units,
                 colors,
                 compact,
@@ -281,9 +276,9 @@ fn progress_dialog<'a>(
     let mut actions = row![
         progress_button(
             if snapshot.show_details {
-                label("Hide details", "Ocultar detalles")
+                catalog.dialog_progress_hide_details.clone()
             } else {
-                label("Show details", "Mostrar detalles")
+                catalog.dialog_progress_show_details.clone()
             },
             colors,
             148.0,
@@ -296,9 +291,9 @@ fn progress_dialog<'a>(
     let action_width = 118.0;
     if snapshot.can_pause || snapshot.can_resume {
         let (title, message) = if snapshot.can_pause {
-            (label("Pause", "Pausar"), Message::Pause)
+            (catalog.pause.clone(), Message::Pause)
         } else {
-            (label("Resume", "Reanudar"), Message::Resume)
+            (catalog.resume.clone(), Message::Resume)
         };
         actions =
             actions.push(progress_button(title, colors, action_width, compact).on_press(message));
@@ -306,7 +301,7 @@ fn progress_dialog<'a>(
     if snapshot.show_redownload {
         actions = actions.push(
             progress_button(
-                language.catalog().redownload_missing,
+                language.catalog().redownload_missing.clone(),
                 colors,
                 165.0,
                 compact,
@@ -321,7 +316,7 @@ fn progress_dialog<'a>(
     if snapshot.can_change_link {
         actions = actions.push(
             progress_button(
-                label("Change link", "Cambiar enlace"),
+                catalog.dialog_progress_change_link.clone(),
                 colors,
                 action_width,
                 compact,
@@ -331,12 +326,17 @@ fn progress_dialog<'a>(
     }
     if snapshot.can_cancel {
         actions = actions.push(
-            progress_button(label("Delete", "Eliminar"), colors, action_width, compact)
-                .on_press(Message::ShowDelete),
+            progress_button(
+                catalog.dialog_manage_delete.clone(),
+                colors,
+                action_width,
+                compact,
+            )
+            .on_press(Message::ShowDelete),
         );
     }
     actions = actions.push(
-        progress_button(label("Close", "Cerrar"), colors, action_width, compact)
+        progress_button(catalog.dismiss.clone(), colors, action_width, compact)
             .on_press(Message::CloseAdd),
     );
     let footer = actions.width(Length::Fill).wrap().align_x(Alignment::End);
@@ -344,7 +344,7 @@ fn progress_dialog<'a>(
 }
 
 fn progress_button(
-    title: &'static str,
+    title: std::borrow::Cow<'static, str>,
     colors: Colors,
     width: f32,
     compact: bool,
@@ -404,7 +404,11 @@ fn progress_modal<'a>(
         .into()
 }
 
-fn stat(label: &'static str, value: String, colors: Colors) -> Element<'static, Message> {
+fn stat(
+    label: std::borrow::Cow<'static, str>,
+    value: String,
+    colors: Colors,
+) -> Element<'static, Message> {
     column![
         text(label).size(12).color(color(colors.muted)),
         text(value)
@@ -417,7 +421,11 @@ fn stat(label: &'static str, value: String, colors: Colors) -> Element<'static, 
     .into()
 }
 
-fn key(label: &'static str, swatch: [u8; 3], colors: Colors) -> Element<'static, Message> {
+fn key(
+    label: std::borrow::Cow<'static, str>,
+    swatch: [u8; 3],
+    colors: Colors,
+) -> Element<'static, Message> {
     row![
         container(Space::new().width(12).height(8))
             .style(move |_| container::Style::default().background(color(swatch))),

@@ -1,5 +1,6 @@
 //! Validate addresses and attach native WebViews to the owning tab.
 use super::*;
+use radiance_desktop::i18n::Catalog;
 // An explicit web address stays an address, including its original signed
 // path and query. Only unambiguous text input is sent to Startpage.
 pub(super) fn address(input: &str) -> Option<String> {
@@ -75,7 +76,7 @@ impl Inner {
             let title = labels::document_title(
                 b.widget().title().as_deref(),
                 b.widget().uri().as_deref(),
-                tr(config.language, "New tab", "Nueva pestaña"),
+                config.language.catalog().browser_ui_new_tab.as_ref(),
             );
             if tab.title.text().as_str() != title {
                 tab.title.set_text(&title);
@@ -123,7 +124,7 @@ impl Inner {
         let tab = self.make_tab(
             opener.identity.clone(),
             profile.map(|profile| (profile.name(), profile.color())),
-            config.language,
+            &config.language,
             select,
         );
         tab.popup_opener
@@ -416,10 +417,7 @@ impl Inner {
             return;
         }
         if result.is_err() {
-            self.notice(
-                "Enter an HTTP or HTTPS address.",
-                "Introduce una dirección HTTP o HTTPS.",
-            );
+            self.notice(|catalog| catalog.browser_ui_invalid_address.as_ref());
         } else {
             self.ui.hide_status();
         }
@@ -430,10 +428,7 @@ impl Inner {
         }
         let Some(url) = address(raw) else {
             if self.active.get() == Some(id) {
-                self.notice(
-                    "Enter a search or an HTTP or HTTPS address.",
-                    "Introduce una búsqueda o una dirección HTTP o HTTPS.",
-                );
+                self.notice(|catalog| catalog.browser_ui_invalid_query.as_ref());
             }
             return;
         };
@@ -448,10 +443,7 @@ impl Inner {
             return;
         }
         if self.active.get() == Some(id) {
-            self.pending_notice(
-                "Preparing browser protection…",
-                "Preparando la protección del navegador…",
-            );
+            self.pending_notice(|catalog| catalog.browser_ui_preparing_protection.as_ref());
         }
         let weak = Rc::downgrade(self);
         let generation = self.generation.get();
@@ -466,9 +458,9 @@ impl Inner {
             };
             // Navigation is independent across tabs; a background failure
             // must not replace the active tab's status or dismiss its notice.
-            let notice = |en, es| {
+            let notice = |text: fn(&Catalog) -> &str| {
                 if p.active.get() == Some(id) && current() {
-                    p.notice(en, es);
+                    p.notice(text);
                 }
             };
             if !current() {
@@ -483,10 +475,7 @@ impl Inner {
             };
             if !protected {
                 if current() {
-                    notice(
-                        "Protection could not be prepared. Navigation was not started.",
-                        "No se pudo preparar la protección. No se inició la navegación.",
-                    );
+                    notice(|catalog| catalog.browser_ui_navigation_protection_failed.as_ref());
                 }
                 return;
             };
@@ -517,10 +506,7 @@ impl Inner {
                         .is_none_or(|profile| profile.mode() != identity.mode)
                 })
             {
-                notice(
-                    "The profile changed. Open a new tab.",
-                    "El perfil ha cambiado. Abre una pestaña nueva.",
-                );
+                notice(|catalog| catalog.browser_ui_profile_changed.as_ref());
                 return;
             }
             let peer = lane.as_ref().and_then(|lane| lane.new_tab());
@@ -541,27 +527,30 @@ impl Inner {
                                 return;
                             }
                             let root = root.clone();
-                            let opening = radiance_platform::browser_storage::begin_vault_operation();
+                            let opening =
+                                radiance_platform::browser_storage::begin_vault_operation();
                             let result = gio::spawn_blocking(move || {
                                 let _opening = opening;
                                 ProfileStore::new(&root).session(Some(profile_id))
                             })
                             .await
-                            .unwrap_or_else(|_| Err(std::io::Error::other("profile worker stopped")));
+                            .unwrap_or_else(|_| {
+                                Err(std::io::Error::other("profile worker stopped"))
+                            });
                             if !current() || p.filter_key().as_ref() != Some(&key) {
                                 return;
                             }
-                            if !result.as_ref().is_err_and(|err| {
-                                err.kind() == std::io::ErrorKind::WouldBlock
-                            }) || Instant::now() >= deadline
+                            if !result
+                                .as_ref()
+                                .is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
+                                || Instant::now() >= deadline
                             {
                                 break result;
                             }
                             if p.active.get() == Some(id) {
-                                p.pending_notice(
-                                    "Waiting for the browser profile to become available…",
-                                    "Esperando a que se libere el perfil del navegador…",
-                                );
+                                p.pending_notice(|catalog| {
+                                    catalog.browser_ui_profile_waiting.as_ref()
+                                });
                             }
                             gtk::glib::timeout_future(Duration::from_millis(100)).await;
                         }
@@ -571,29 +560,26 @@ impl Inner {
                 if !current() || p.filter_key().as_ref() != Some(&key) {
                     return;
                 }
-                if profile.as_ref().is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock) {
-                    notice(
-                        "This profile is still in use. Wait for the previous browser session to close or close the other instance, then try again.",
-                        "Este perfil sigue en uso. Espera a que se cierre la sesión anterior del navegador o cierra la otra instancia y vuelve a intentarlo.",
-                    );
+                if profile
+                    .as_ref()
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
+                {
+                    notice(|catalog| catalog.browser_ui_profile_in_use.as_ref());
                     return;
                 }
                 let profile = match profile {
                     Ok(profile) => profile,
                     Err(error) => {
                         match error.kind() {
-                            std::io::ErrorKind::Unsupported => notice(
-                                "This profile uses an unsupported storage format. Its files were left unchanged.",
-                                "Este perfil usa un formato de almacenamiento no compatible. Sus archivos no se modificaron.",
-                            ),
-                            std::io::ErrorKind::NotFound => notice(
-                                "The profile or its encryption key is missing. Restore the original key if needed; no replacement was created.",
-                                "No se encontró el perfil o su clave de cifrado. Si es necesario, restaura la clave original; no se creó otra.",
-                            ),
-                            _ => notice(
-                                "Could not open encrypted browsing storage. Unlock the system keyring and check vault availability.",
-                                "No se pudo abrir el almacenamiento cifrado. Desbloquea el llavero del sistema y comprueba que la bóveda esté disponible.",
-                            ),
+                            std::io::ErrorKind::Unsupported => notice(|catalog| {
+                                catalog.browser_ui_profile_unsupported_storage.as_ref()
+                            }),
+                            std::io::ErrorKind::NotFound => {
+                                notice(|catalog| catalog.browser_ui_profile_missing_key.as_ref())
+                            }
+                            _ => notice(|catalog| {
+                                catalog.browser_ui_profile_encrypted_storage_failed.as_ref()
+                            }),
                         }
                         return;
                     }
@@ -601,16 +587,20 @@ impl Inner {
                 if matches!(profile, SessionProfile::Persistent(_))
                     != (requested.mode == ProfileMode::Persistent)
                 {
-                    notice(
-                        "This profile is unavailable. No alternate profile was used.",
-                        "Este perfil no está disponible. No se utilizó otro perfil.",
-                    );
+                    notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
                     return;
                 }
                 // A periodic filter switch can finish while this vault opens.
                 // Only attach the currently installed group for this identity.
-                let Some(filter) = p.ready.borrow().as_ref().filter(|r| r.key == key)
-                    .map(|r| r.filter.clone()) else { return };
+                let Some(filter) = p
+                    .ready
+                    .borrow()
+                    .as_ref()
+                    .filter(|r| r.key == key)
+                    .map(|r| r.filter.clone())
+                else {
+                    return;
+                };
                 let weak = Rc::downgrade(&p);
                 let Ok(browser) = open_prepared_profile(filter, profile, move |download, name| {
                     if let Some(p) = weak.upgrade() {
@@ -619,10 +609,7 @@ impl Inner {
                         download.cancel();
                     }
                 }) else {
-                    notice(
-                        "Could not open the browser session.",
-                        "No se pudo abrir la sesión del navegador.",
-                    );
+                    notice(|catalog| catalog.browser_ui_session_open_failed.as_ref());
                     return;
                 };
                 browser

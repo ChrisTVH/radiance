@@ -1,3 +1,4 @@
+static SPANISH: radiance_desktop::i18n::Language = radiance_desktop::i18n::Language::Spanish;
 use super::{
     labels::{CachedRow, compact_eta, scheduled_labels},
     table::{has_hidden_sort_column, table_columns, table_header, table_row},
@@ -101,7 +102,7 @@ fn header_and_body_share_column_geometry_without_wasting_label_space() {
                 // Reserve space for either sort arrow. Check the actual shaped
                 // heading rather than assuming equal widths are readable.
                 for (index, cell) in table_columns(narrow, preferences).zip(&header) {
-                    let mut label = catalog.columns[index].to_owned();
+                    let mut label = catalog.columns[index].to_string();
                     if index == 5 {
                         label.push_str(" (UTC)");
                     }
@@ -154,12 +155,7 @@ fn intermediate_headers_keep_sort_direction_and_accept_clicks() {
     // outer padding (52), rail and divider (66), and table padding (38).
     for width in [484.0, 584.0, 744.0] {
         let viewport = Rectangle::with_size(Size::new(width, 250.0));
-        let mut header = table_header(
-            &app,
-            Language::Spanish.catalog(),
-            app.appearance.palette(),
-            false,
-        );
+        let mut header = table_header(&app, SPANISH.catalog(), app.appearance.palette(), false);
         let widget = header.as_widget_mut();
         let mut tree = Tree::new(&*widget);
         let node = widget.layout(

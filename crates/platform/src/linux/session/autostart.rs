@@ -2,7 +2,6 @@
 use crate::fs::{self as native_fs, FileIdentity};
 use std::{
     env,
-    ffi::OsString,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -36,24 +35,13 @@ pub fn refresh_registration() -> io::Result<()> {
 }
 
 fn autostart_dir() -> io::Result<PathBuf> {
-    config_home(env::var_os("XDG_CONFIG_HOME"), || env::var_os("HOME"))
+    crate::dirs::config_dir()
         .map(|base| base.join("autostart"))
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "no absolute XDG configuration directory",
             )
-        })
-}
-
-fn config_home(xdg: Option<OsString>, home: impl FnOnce() -> Option<OsString>) -> Option<PathBuf> {
-    xdg.map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            home()
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".config"))
         })
 }
 
@@ -329,14 +317,17 @@ mod tests {
     #[test]
     fn uses_absolute_xdg_or_absolute_home_only() {
         assert_eq!(
-            config_home(Some("/custom/config".into()), || unreachable!()),
+            crate::linux::dirs::config_dir_from(Some("/custom/config".into()), || unreachable!()),
             Some("/custom/config".into())
         );
         assert_eq!(
-            config_home(Some("relative".into()), || Some("/user".into())),
+            crate::linux::dirs::config_dir_from(Some("relative".into()), || Some("/user".into())),
             Some("/user/.config".into())
         );
-        assert_eq!(config_home(None, || Some("relative".into())), None);
+        assert_eq!(
+            crate::linux::dirs::config_dir_from(None, || Some("relative".into())),
+            None
+        );
     }
 
     #[test]

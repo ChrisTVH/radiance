@@ -28,18 +28,18 @@ pub(super) fn has_hidden_sort_column(layout: crate::profile::preferences::Histor
 
 pub(super) fn search_and_sort<'a>(
     app: &'a App,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
     narrow: bool,
 ) -> Element<'a, Message> {
     let search = dialogs::text_context::text_context(
-        dialogs::flat_input(catalog.search, &app.query, colors)
+        dialogs::flat_input(catalog.search.as_ref(), &app.query, colors)
             .id(iced::widget::Id::new(super::super::HISTORY_SEARCH))
             .icon(dialogs::picker_icons::search_icon())
             .padding(if narrow { [4, 6] } else { [9, 11] })
             .on_input_maybe((!app.has_modal()).then_some(Message::Search)),
         &app.query,
-        app.language,
+        catalog,
         colors,
         if app.has_modal() {
             dialogs::text_context::Access::ReadOnly
@@ -92,16 +92,19 @@ pub(super) fn table_columns(
 
 pub(super) fn table_header(
     app: &App,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
     narrow: bool,
 ) -> Element<'static, Message> {
     let mut row = Row::new().spacing(COLUMN_SPACING).width(Length::Fill);
     for index in table_columns(narrow, app.preferences.history_layout) {
-        let label = catalog.columns[index];
+        let label = catalog.columns[index].as_ref();
         let key = SortColumn::BY_HEADER[index];
         let label = if key == Some(SortColumn::LastAttempt) {
-            format!("{label} (UTC)")
+            radiance_desktop::i18n::render(
+                catalog.ui_views_utc_heading.as_ref(),
+                &[("label", label)],
+            )
         } else {
             label.to_owned()
         };

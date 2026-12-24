@@ -1,7 +1,7 @@
 use super::super::picker_icons::Glyph;
 use super::{
-    NAME_FIELD, NEW_FOLDER_FIELD, confirm_label, file_type, localized, msg, picker_title,
-    problem_text, recent_path, surface, viewport::entries_panel,
+    NAME_FIELD, NEW_FOLDER_FIELD, confirm_label, file_type, msg, picker_title, problem_text,
+    recent_path, surface, viewport::entries_panel,
 };
 use crate::{
     app::Message,
@@ -15,13 +15,12 @@ use iced::{
 };
 use radiance_desktop::{i18n::Language, theme::Colors};
 
-pub(super) fn view(
-    picker: &Picker,
-    language: Language,
+pub(super) fn view<'a>(
+    picker: &'a Picker,
+    language: &'a Language,
     colors: Colors,
     size: Size,
-) -> Element<'_, Message> {
-    let label = |en, es| localized(language, en, es);
+) -> Element<'a, Message> {
     let mut contents = iced::widget::column![
         toolbar(picker, language, colors),
         location(picker, language, colors)
@@ -39,7 +38,7 @@ pub(super) fn view(
             row![
                 super::super::text_context::text_context(
                     super::super::flat_input(
-                        label("Folder name", "Nombre de carpeta"),
+                        language.catalog().dialog_picker_folder_name.as_ref(),
                         name,
                         colors
                     )
@@ -50,7 +49,7 @@ pub(super) fn view(
                     )
                     .on_submit_maybe((!picker.busy()).then_some(msg(Action::Create))),
                     name,
-                    language,
+                    language.catalog(),
                     colors,
                     if picker.busy() {
                         super::super::text_context::Access::ReadOnly
@@ -58,10 +57,10 @@ pub(super) fn view(
                         super::super::text_context::Access::Editable
                     },
                 ),
-                compact_button(label("Create", "Crear"), colors)
+                compact_button(language.catalog().dialog_picker_create.as_ref(), colors)
                     .width(65)
                     .on_press_maybe((!picker.busy()).then_some(msg(Action::Create))),
-                compact_button(label("Cancel", "Cancelar"), colors)
+                compact_button(language.catalog().close.as_ref(), colors)
                     .width(75)
                     .on_press_maybe((!picker.busy()).then_some(msg(Action::CancelFolder))),
             ]
@@ -73,7 +72,7 @@ pub(super) fn view(
             row![
                 super::super::editable_text(
                     super::super::flat_input(
-                        label("Automatic name", "Nombre automático"),
+                        language.catalog().dialog_picker_automatic_name.as_ref(),
                         &picker.filename,
                         colors,
                     )
@@ -82,7 +81,7 @@ pub(super) fn view(
                     .on_input(|value| msg(Action::Name(value)))
                     .on_submit_maybe(picker.ready().then_some(msg(Action::Confirm))),
                     &picker.filename,
-                    language,
+                    language.catalog(),
                     colors,
                 ),
                 container(
@@ -138,8 +137,7 @@ pub(super) fn view(
         .into()
 }
 
-fn toolbar(picker: &Picker, language: Language, colors: Colors) -> Element<'static, Message> {
-    let label = |en, es| localized(language, en, es);
+fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Element<'a, Message> {
     let glyph = if picker.hidden {
         Glyph::Checked
     } else {
@@ -148,63 +146,63 @@ fn toolbar(picker: &Picker, language: Language, colors: Colors) -> Element<'stat
     row![
         icon(
             Glyph::Back,
-            label("Back", "Retroceder"),
+            language.catalog().dialog_picker_back.as_ref(),
             picker.can_back().then_some(Action::Back),
             false,
             colors
         ),
         icon(
             Glyph::Forward,
-            label("Forward", "Avanzar"),
+            language.catalog().dialog_picker_forward.as_ref(),
             picker.can_forward().then_some(Action::Forward),
             false,
             colors
         ),
         icon(
             Glyph::Up,
-            label("Parent folder", "Carpeta superior"),
+            language.catalog().dialog_picker_parent_folder.as_ref(),
             (!picker.busy() && picker.current.parent().is_some()).then_some(Action::Up),
             false,
             colors
         ),
         icon(
             Glyph::NewFolder,
-            label("New folder", "Nueva carpeta"),
+            language.catalog().dialog_picker_new_folder.as_ref(),
             picker.can_create_folder().then_some(Action::NewFolder),
             false,
             colors
         ),
         icon(
             Glyph::List,
-            label("List", "Vista de lista"),
+            language.catalog().dialog_picker_list.as_ref(),
             Some(Action::View(Layout::List)),
             picker.layout == Layout::List,
             colors
         ),
         icon(
             Glyph::Small,
-            label("Small icons", "Iconos pequeños"),
+            language.catalog().dialog_picker_small_icons.as_ref(),
             Some(Action::View(Layout::Small)),
             picker.layout == Layout::Small,
             colors
         ),
         icon(
             Glyph::Large,
-            label("Large icons", "Iconos grandes"),
+            language.catalog().dialog_picker_large_icons.as_ref(),
             Some(Action::View(Layout::Large)),
             picker.layout == Layout::Large,
             colors
         ),
         icon(
             Glyph::Refresh,
-            label("Refresh", "Actualizar"),
+            language.catalog().dialog_picker_refresh.as_ref(),
             (!picker.busy()).then_some(Action::Refresh),
             false,
             colors
         ),
         icon(
             glyph,
-            label("Show hidden", "Mostrar ocultos"),
+            language.catalog().dialog_picker_show_hidden.as_ref(),
             Some(Action::Hidden),
             false,
             colors
@@ -215,8 +213,7 @@ fn toolbar(picker: &Picker, language: Language, colors: Colors) -> Element<'stat
     .into()
 }
 
-fn location(picker: &Picker, language: Language, colors: Colors) -> Element<'static, Message> {
-    let label = |en, es| localized(language, en, es);
+fn location<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Element<'a, Message> {
     let path = container(recent_path(picker, colors).padding([4, 7]))
         .clip(true)
         .width(Length::Fill);
@@ -231,29 +228,28 @@ fn location(picker: &Picker, language: Language, colors: Colors) -> Element<'sta
         location = location
             .push(page(
                 Glyph::Back,
-                label("Previous page", "Página anterior"),
+                language.catalog().dialog_picker_previous_page.as_ref(),
                 (picker.page > 0).then_some(Action::Page(false)),
             ))
             .push(text(format!("{} / {pages}", picker.page + 1)).size(13))
             .push(page(
                 Glyph::Forward,
-                label("Next page", "Página siguiente"),
+                language.catalog().dialog_picker_next_page.as_ref(),
                 (picker.page + 1 < pages).then_some(Action::Page(true)),
             ));
     }
     location.into()
 }
 
-fn actions(picker: &Picker, language: Language, colors: Colors) -> Element<'static, Message> {
-    let label = |en, es| localized(language, en, es);
+fn actions<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Element<'a, Message> {
     let open = picker
         .selection()
         .filter(|entry| entry.directory && picker.ready())
         .map(|entry| msg(Action::Enter(entry.path.clone())));
     let confirm = confirm_label(picker.purpose, language);
     row![
-        compact_button(label("Open", "Abrir"), colors).on_press_maybe(open),
-        compact_button(label("Cancel", "Cancelar"), colors).on_press(Message::CloseAdd),
+        compact_button(language.catalog().dialog_picker_open.as_ref(), colors).on_press_maybe(open),
+        compact_button(language.catalog().close.as_ref(), colors).on_press(Message::CloseAdd),
         compact_button(confirm, colors)
             .on_press_maybe(picker.can_confirm().then_some(msg(Action::Confirm))),
     ]
@@ -262,7 +258,7 @@ fn actions(picker: &Picker, language: Language, colors: Colors) -> Element<'stat
     .into()
 }
 
-fn compact_button(label: &'static str, colors: Colors) -> Button<'static, Message> {
+fn compact_button<'a>(label: &'a str, colors: Colors) -> Button<'a, Message> {
     button(
         container(text(label).size(14).wrapping(text::Wrapping::None))
             .center(Length::Fill)
@@ -276,7 +272,7 @@ fn compact_button(label: &'static str, colors: Colors) -> Button<'static, Messag
 
 fn icon(
     glyph: Glyph,
-    label: &'static str,
+    label: &str,
     action: Option<Action>,
     active: bool,
     colors: Colors,
@@ -288,7 +284,7 @@ fn icon(
             .padding(0)
             .on_press_maybe(action.map(msg))
             .style(move |_, status| control_style(colors, status, active)),
-        text(label).size(13),
+        text(label.to_owned()).size(13),
         tooltip::Position::Bottom,
     )
     .style(move |_| surface(colors))
@@ -314,7 +310,7 @@ mod tests {
 
     fn laid_out<'a>(
         picker: &'a Picker,
-        language: Language,
+        language: &'a Language,
         renderer: &Renderer,
     ) -> (Element<'a, Message>, Tree, layout::Node) {
         let mut view =
@@ -364,7 +360,7 @@ mod tests {
                     fixture.layout = Layout::List;
                     fixture.new_folder = editing_folder.then(|| String::from("Example folder"));
                     fixture.problem = Some(Problem::Permission);
-                    let (_, _, node) = laid_out(&fixture, language, &renderer);
+                    let (_, _, node) = laid_out(&fixture, &language, &renderer);
                     let rows = rows(&node);
                     assert!(rows.windows(2).all(|pair| {
                         let first = pair[0].bounds();
@@ -414,7 +410,8 @@ mod tests {
         let selected = fixture.page_entries().next().unwrap().path.clone();
         let _ = fixture.apply(Action::Select(selected.clone()));
         let renderer = renderer();
-        let (mut view, mut tree, node) = laid_out(&fixture, Language::Spanish, &renderer);
+        let language = Language::Spanish;
+        let (mut view, mut tree, node) = laid_out(&fixture, &language, &renderer);
         let rows = rows(&node);
         let bounds = Rectangle::with_size(SIZE);
         let mut click = |target: Point| {

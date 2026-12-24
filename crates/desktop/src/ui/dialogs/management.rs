@@ -26,9 +26,9 @@ pub fn delete<'a>(
     language: Language,
     colors: Colors,
 ) -> Element<'a, Message> {
-    let tr = |en, es| translated(language, en, es);
+    let catalog = language.catalog();
     let mut form = column![
-        text(tr("Delete download?", "¿Eliminar la descarga?"))
+        text(catalog.dialog_manage_delete_download.clone())
             .font(HEADING)
             .size(28)
             .line_height(Pixels(34.0)),
@@ -38,10 +38,9 @@ pub fn delete<'a>(
     .spacing(10);
     if let Some(path) = path {
         form = form.push(ellipsized_label(
-            format!(
-                "{} {}",
-                tr("Destination:", "Destino:"),
-                display_text(&path.to_string_lossy())
+            radiance_desktop::i18n::render(
+                catalog.dialog_manage_destination_label.as_ref(),
+                &[("path", &display_text(&path.to_string_lossy()))],
             ),
             13.0,
             18.0,
@@ -49,32 +48,26 @@ pub fn delete<'a>(
         ));
     }
     form = form.push(
-        text(tr(
-            "This permanently deletes the matching file and partial data, if present, and removes the download from history.",
-            "Esto elimina de forma permanente el archivo y los datos parciales que correspondan, si existen, y quita la descarga del historial.",
-        ))
-        .size(14)
-        .line_height(Pixels(20.0)),
+        text(catalog.dialog_manage_delete_warning.clone())
+            .size(14)
+            .line_height(Pixels(20.0)),
     );
     if error {
         form = form.push(
-            text(tr(
-                "Radiance could not finish deleting the download.",
-                "Radiance no pudo completar la eliminación de la descarga.",
-            ))
-            .size(14)
-            .color(color(colors.error)),
+            text(catalog.dialog_manage_delete_failed.clone())
+                .size(14)
+                .color(color(colors.error)),
         );
     }
     modal(
         form.push(dialog_actions([
-            dialog_button(language.catalog().close, colors)
+            dialog_button(language.catalog().close.clone(), colors)
                 .on_press_maybe((!busy).then_some(Message::CloseAdd)),
             dialog_button(
                 if busy {
-                    tr("Deleting…", "Eliminando…")
+                    catalog.dialog_manage_deleting.clone()
                 } else {
-                    tr("Delete", "Eliminar")
+                    catalog.dialog_manage_delete.clone()
                 },
                 colors,
             )
@@ -94,7 +87,7 @@ pub fn replacement<'a>(
     responsive(move |size| {
         replacement_view(
             prompt,
-            language,
+            &language,
             colors,
             browser_enabled,
             size.height < 430.0,
@@ -105,55 +98,53 @@ pub fn replacement<'a>(
 
 fn replacement_view<'a>(
     prompt: &'a ReplacementPrompt,
-    language: Language,
+    language: &Language,
     colors: Colors,
     browser_enabled: bool,
     short_window: bool,
 ) -> Element<'a, Message> {
-    let tr = |en, es| translated(language, en, es);
+    let catalog = language.catalog();
     let submit = (!prompt.url.trim().is_empty()).then_some(Message::SubmitReplacement);
     let restart = prompt.restart_reason;
     let captured = prompt.browser_suggested.is_some() && restart.is_none();
     let mut form = column![
         text(if restart.is_some() {
-            tr("Restart from zero?", "¿Reiniciar desde cero?")
+            catalog.dialog_manage_restart_title.clone()
         } else if captured {
-            tr("New link captured", "Nuevo enlace capturado")
+            catalog.dialog_manage_new_link_captured.clone()
         } else {
-            tr("Update download link", "Actualizar enlace de descarga")
+            catalog.dialog_manage_update_download_link.clone()
         })
-            .font(HEADING)
-            .size(if short_window { 22 } else { 28 })
-            .line_height(Pixels(if short_window { 28.0 } else { 34.0 })),
+        .font(HEADING)
+        .size(if short_window { 22 } else { 28 })
+        .line_height(Pixels(if short_window { 28.0 } else { 34.0 })),
         hatched_rule(colors),
         ellipsized_label(display_text(&prompt.name), 16.0, 20.0, None),
         text(match restart {
-            Some(RestartReason::MissingVersionValidator) => tr(
-                "Radiance has no usable version identifier (strong ETag) for this link. It cannot verify that the remaining bytes belong to the same version of the file.",
-                "Radiance no tiene un identificador de versión utilizable (ETag fuerte) para este enlace. No puede verificar que los bytes restantes pertenezcan a la misma versión del archivo.",
-            ),
-            Some(RestartReason::UnverifiedPartial) => tr(
-                "Radiance could not verify that the saved bytes match the file at this link.",
-                "Radiance no pudo verificar que el avance guardado corresponda al archivo de este enlace.",
-            ),
-            None if captured => tr(
-                "The filename matches. Radiance will verify the saved data before resuming.",
-                "El nombre coincide. Radiance verificará el avance guardado antes de reanudar.",
-            ),
-            None => tr(
-                "Paste a new HTTP or HTTPS link. Radiance will check whether it can reuse the saved data.",
-                "Pega un enlace HTTP o HTTPS nuevo. Radiance comprobará si puede reutilizar los datos guardados.",
-            ),
+            Some(RestartReason::MissingVersionValidator) =>
+                catalog.dialog_manage_missing_version_validator.clone(),
+            Some(RestartReason::UnverifiedPartial) =>
+                catalog.dialog_manage_unverified_partial.clone(),
+            None if captured => catalog.dialog_manage_captured_link_hint.clone(),
+            None => catalog.dialog_manage_replacement_hint.clone(),
         })
         .size(14)
         .line_height(Pixels(20.0)),
         super::editable_text(
-            flat_input(tr("New download link", "Nuevo enlace de descarga"), &prompt.url, colors)
-                .id(REPLACEMENT_FIELD)
-                .on_input(Message::ReplacementChanged)
-                .on_submit_maybe(if restart.is_some() { None } else { submit.clone() }),
+            flat_input(
+                catalog.dialog_manage_new_download_link.as_ref(),
+                &prompt.url,
+                colors
+            )
+            .id(REPLACEMENT_FIELD)
+            .on_input(Message::ReplacementChanged)
+            .on_submit_maybe(if restart.is_some() {
+                None
+            } else {
+                submit.clone()
+            }),
             &prompt.url,
-            language,
+            catalog,
             colors,
         ),
     ]
@@ -166,41 +157,32 @@ fn replacement_view<'a>(
     }
     if prompt.connection_problem && !captured {
         form = form.push(
-            text(tr(
-                "The transfer could not complete. If the connection is back, close this dialog and choose Resume to retry the current link.",
-                "No se pudo completar la transferencia. Si la conexión volvió, cierra este cuadro y pulsa Reanudar para intentar con el enlace actual.",
-            )).size(13).line_height(Pixels(18.0)).color(color(colors.muted)),
+            text(catalog.dialog_manage_connection_problem_hint.clone())
+                .size(13)
+                .line_height(Pixels(18.0))
+                .color(color(colors.muted)),
         );
     }
     if prompt.invalid {
         form = form.push(
-            text(tr(
-                "Enter a valid HTTP or HTTPS download link.",
-                "Escribe un enlace de descarga HTTP o HTTPS válido.",
-            ))
-            .size(14)
-            .color(color(colors.error)),
+            text(catalog.dialog_manage_invalid_link.clone())
+                .size(14)
+                .color(color(colors.error)),
         );
     }
     if restart.is_some() {
         form = form.push(
-            text(tr(
-                "You can keep the saved data or edit the link to try another source. Restarting discards the saved data.",
-                "Puedes conservar el avance o editar el enlace para probar otra fuente. Si reinicias, se descartará el avance.",
-            ))
-            .size(13)
-            .line_height(Pixels(18.0))
-            .color(color(colors.muted)),
+            text(catalog.dialog_manage_restart_warning.clone())
+                .size(13)
+                .line_height(Pixels(18.0))
+                .color(color(colors.muted)),
         );
     }
     #[cfg(all(feature = "browser", target_os = "linux"))]
     if browser_enabled && restart.is_none() && prompt.browser_suggested.is_none() {
         form = form.push(
             fitted_dialog_button(
-                tr(
-                    "Find new link in browser",
-                    "Buscar nuevo enlace en el navegador",
-                ),
+                catalog.dialog_manage_find_new_link_in_browser.clone(),
                 colors,
             )
             .on_press(Message::BrowseReplacement),
@@ -210,18 +192,18 @@ fn replacement_view<'a>(
     let actions = dialog_actions([
         fitted_dialog_button(
             if restart.is_some() {
-                tr("Keep progress", "Conservar avance")
+                catalog.dialog_manage_keep_progress.clone()
             } else {
-                language.catalog().close
+                language.catalog().close.clone()
             },
             colors,
         )
         .on_press(Message::CloseAdd),
         fitted_dialog_button(
             if restart.is_some() {
-                tr("Restart from zero", "Reiniciar desde cero")
+                catalog.dialog_manage_restart_action.clone()
             } else {
-                tr("Continue", "Continuar")
+                catalog.dialog_manage_continue.clone()
             },
             colors,
         )
@@ -231,13 +213,6 @@ fn replacement_view<'a>(
         modal_with_footer(form.into(), actions, colors, 570)
     } else {
         modal(form.push(actions).into(), colors)
-    }
-}
-
-fn translated(language: Language, en: &'static str, es: &'static str) -> &'static str {
-    match language {
-        Language::English => en,
-        Language::Spanish => es,
     }
 }
 

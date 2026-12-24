@@ -137,11 +137,18 @@ impl App {
                     self.engine == Engine::Real && self.profile.is_some();
                 editor.notification_sound_busy = self.sound_import.is_pending();
                 editor.page = page;
+                editor.set_presentation_resources(
+                    self.presentation.languages.clone(),
+                    self.presentation.themes.clone(),
+                );
                 self.settings = Some(editor);
                 if page == SettingsPage::Browser {
                     return crate::ui::dialogs::settings::reveal_form(
                         crate::ui::dialogs::settings::PROFILE_SECTION,
                     );
+                }
+                if matches!(page, SettingsPage::General | SettingsPage::Theme) {
+                    return self.refresh_presentation();
                 }
             }
             Message::SettingsPage(page) => {
@@ -152,10 +159,15 @@ impl App {
                     if page == SettingsPage::General {
                         editor.autostart = startup_status(self.engine);
                     }
-                    return iced::widget::operation::snap_to(
+                    let scroll = iced::widget::operation::snap_to(
                         crate::ui::dialogs::settings::OPTIONS_SCROLL,
                         iced::widget::scrollable::RelativeOffset::START,
                     );
+                    return if matches!(page, SettingsPage::General | SettingsPage::Theme) {
+                        Task::batch([scroll, self.refresh_presentation()])
+                    } else {
+                        scroll
+                    };
                 }
             }
             Message::SettingsAutostart(enabled) => {
@@ -181,7 +193,7 @@ impl App {
                 }
             }
             Message::SettingsLanguage(value) => {
-                self.edit_preferences(|prefs, _| prefs.language = value);
+                self.edit_preferences(|prefs, _| prefs.language = value.clone());
             }
             Message::SettingsTextSize(value) => {
                 if self
@@ -198,8 +210,8 @@ impl App {
             Message::SettingsToolbarAction(index, shown) => {
                 self.edit_preferences(|prefs, _| prefs.history_layout.set_action(index, shown));
             }
-            Message::SettingsAppearance(value) => {
-                self.edit_preferences(|prefs, _| prefs.theme = value);
+            Message::SettingsTheme(value) => {
+                self.edit_preferences(|prefs, _| prefs.theme = value.clone());
             }
             Message::SettingsConcurrency(limit, value) => {
                 if (1..=crate::profile::preferences::MAX_ACTIVE_DOWNLOADS).contains(&value)

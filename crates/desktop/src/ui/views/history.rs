@@ -32,7 +32,7 @@ pub(crate) const HISTORY_SCROLL: &str = "downloads-history";
 
 pub(super) fn view<'a>(
     app: &'a App,
-    catalog: &'static Catalog,
+    catalog: &'a Catalog,
     colors: Colors,
     narrow: bool,
 ) -> Element<'a, Message> {
@@ -53,7 +53,7 @@ pub(super) fn view<'a>(
     let title: Element<'_, Message> = if narrow {
         Space::new().height(0).into()
     } else {
-        text(catalog.history)
+        text(catalog.history.clone())
             .font(HEADING)
             .size(30)
             .line_height(Pixels(38.0))
@@ -94,7 +94,7 @@ pub(super) fn history_cells(
     units: ByteUnits,
     remaining: Option<std::time::Duration>,
 ) -> [String; 7] {
-    let mut values = cells(entry, language, units);
+    let mut values = cells(entry, &language, units);
     if let Some(remaining) = remaining {
         values[4] = language.format_history_duration(remaining);
     }

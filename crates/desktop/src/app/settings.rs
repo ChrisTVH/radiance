@@ -38,10 +38,13 @@ impl App {
         }
 
         if self.preferences.language != updated.language {
-            self.language = updated.language.unwrap_or_else(Language::system);
+            self.language = self.presentation.language(updated.language.as_ref());
         }
         if self.preferences.theme != updated.theme {
-            self.appearance.set(updated.theme, Instant::now());
+            self.appearance.set_resource(
+                self.presentation.theme(updated.theme.as_ref()),
+                Instant::now(),
+            );
         }
         if self.preferences.default != updated.default
             || self

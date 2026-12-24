@@ -12,6 +12,7 @@ mod history_projection;
 mod message;
 mod notification_sounds;
 mod notifications;
+mod presentation;
 pub(crate) mod proxy;
 mod restore;
 pub(crate) use scheduled::time as schedule_time;
@@ -23,6 +24,8 @@ pub(crate) use site_auth::{SiteCredentialError, SiteCredentialPrompt, SiteCreden
 mod source_actions;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use radiance_desktop::theme::Appearance;
 mod transfers;
 mod tray;
 
@@ -46,10 +49,10 @@ use radiance_core::download::{
 };
 use radiance_desktop::{
     ConnectionControl, ConnectionLimit, ConnectionLimits, Destination,
-    i18n::{ByteUnits, Language},
+    i18n::{ByteUnits, Language, LanguageId},
     resolve_destination,
     resume::Profile,
-    theme::Appearance,
+    theme::ThemeId,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -253,6 +256,9 @@ pub struct App {
     pub(crate) graphics: crate::graphics::Backend,
     pub language: Language,
     pub appearance: AppearanceState,
+    presentation: presentation::PresentationResources,
+    presentation_generation: u64,
+    presentation_refresh: presentation::RefreshState,
     pub filter: StatusFilter,
     pub category: Option<Category>,
     pub draft: Option<Draft>,

@@ -36,10 +36,7 @@ pub(super) fn choose(panel: &Rc<Inner>, download: &Download, suggested: &str) {
     if panel.owner_gone.get() || (!panel.enabled() && !draining) || panel.capture.borrow().is_some()
     {
         download.cancel();
-        panel.notice(
-            "Download cancelled: another request is being captured or the panel is hidden.",
-            "Descarga cancelada: se está capturando otra solicitud o el panel está oculto.",
-        );
+        panel.notice(|catalog| catalog.browser_ui_download_capture_cancelled.as_ref());
         return;
     }
     let Some(request) = download.request() else {
@@ -152,10 +149,7 @@ pub(super) fn choose(panel: &Rc<Inner>, download: &Download, suggested: &str) {
 
 fn reject(panel: &Inner, download: &Download) {
     download.cancel();
-    panel.notice(
-        "This download cannot be transferred to Radiance.",
-        "Esta descarga no se puede transferir a Radiance.",
-    );
+    panel.notice(|catalog| catalog.browser_ui_download_transfer_rejected.as_ref());
 }
 
 fn finish(panel: &Inner, id: u64, offer: radiance_desktop::browser_bridge::DownloadOffer) {

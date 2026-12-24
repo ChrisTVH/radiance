@@ -25,7 +25,26 @@ pub enum Event {
 }
 
 pub type Icons = &'static [(i32, &'static [u8])];
-type Update = (Icons, &'static str, bool, u16);
+
+/// Maximum UTF-8 byte length accepted for tooltip and menu labels.
+pub const MAX_TEXT_BYTES: usize = 256;
+
+/// The consumer supplies resolved presentation labels; the tray has no locale policy.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MenuLabels {
+    pub open: String,
+    pub quit: String,
+}
+
+impl MenuLabels {
+    fn valid(&self) -> bool {
+        [&self.open, &self.quit].into_iter().all(|label| {
+            !label.is_empty() && label.len() <= MAX_TEXT_BYTES && !label.contains('\0')
+        })
+    }
+}
+
+type Update = (Icons, String, MenuLabels, u16);
 
 pub struct Tray {
     available: Arc<AtomicBool>,
@@ -66,16 +85,17 @@ impl Tray {
         self.available.load(Ordering::Acquire)
     }
 
-    pub fn set_icon(&self, icons: Icons, tooltip: &'static str, spanish: bool, count: u16) {
+    pub fn set_icon(&self, icons: Icons, tooltip: String, menu: MenuLabels, count: u16) {
         if (1..=4).contains(&icons.len())
-            && tooltip.len() <= 256
+            && tooltip.len() <= MAX_TEXT_BYTES
             && !tooltip.contains('\0')
+            && menu.valid()
             && icons.iter().all(|&(size, rgba)| {
                 (1..=64).contains(&size) && rgba.len() == (size * size * 4) as usize
             })
             && let Some(updates) = &self.updates
         {
-            let _ = updates.send(Some((icons, tooltip, spanish, count)));
+            let _ = updates.send(Some((icons, tooltip, menu, count)));
         }
     }
 }
@@ -91,8 +111,8 @@ impl Drop for Tray {
 
 struct Display {
     pixmaps: item::Pixmaps,
-    tooltip: &'static str,
-    spanish: bool,
+    tooltip: String,
+    menu: MenuLabels,
     revision: u32,
     count: Option<u16>,
 }
@@ -101,8 +121,8 @@ impl Default for Display {
     fn default() -> Self {
         Self {
             pixmaps: Vec::new(),
-            tooltip: "",
-            spanish: false,
+            tooltip: String::new(),
+            menu: MenuLabels::default(),
             revision: 1,
             count: None,
         }

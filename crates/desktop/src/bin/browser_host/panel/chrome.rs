@@ -56,12 +56,6 @@ fn notice_width(status: &gtk::Label, available: i32, scale: u16) -> i32 {
     (best.1 + chrome).clamp(1, cap)
 }
 
-pub(super) fn tr(language: Language, en: &'static str, es: &'static str) -> &'static str {
-    match language {
-        Language::English => en,
-        Language::Spanish => es,
-    }
-}
 pub(super) fn icon(name: &str) -> gtk::Button {
     let button = gtk::Button::from_icon_name(name);
     button.set_has_frame(false);
@@ -488,32 +482,24 @@ impl Chrome {
         self.css.load_from_data(&css);
         self.address.set_muted(c.muted);
     }
-    pub fn labels(&self, lang: Language, expanded: bool) {
-        for (b, en, es) in [
-            (
-                &self.add,
-                "New tab (right-click to choose a profile)",
-                "Nueva pestaña (clic derecho para elegir perfil)",
-            ),
-            (&self.hide, "Hide browser", "Ocultar navegador"),
-            (&self.back, "Back", "Atrás"),
-            (&self.forward, "Forward", "Adelante"),
-            (&self.reload, "Reload", "Recargar"),
+    pub fn labels(&self, lang: &Language, expanded: bool) {
+        let catalog = lang.catalog();
+        for (button, label) in [
+            (&self.add, catalog.browser_ui_new_tab_hint.as_ref()),
+            (&self.hide, catalog.browser_ui_hide_browser.as_ref()),
+            (&self.back, catalog.browser_ui_navigate_back.as_ref()),
+            (&self.forward, catalog.browser_ui_navigate_forward.as_ref()),
+            (&self.reload, catalog.browser_ui_reload.as_ref()),
             (
                 &self.resize,
                 if expanded {
-                    "Exit full view"
+                    catalog.browser_ui_exit_full_view.as_ref()
                 } else {
-                    "Open full view"
-                },
-                if expanded {
-                    "Salir de vista completa"
-                } else {
-                    "Abrir vista completa"
+                    catalog.browser_ui_open_full_view.as_ref()
                 },
             ),
         ] {
-            hint(b, tr(lang, en, es));
+            hint(button, label);
         }
         if expanded {
             Icon::Restore
@@ -521,14 +507,12 @@ impl Chrome {
             Icon::Expand
         }
         .draw_in(&self.resize_icon);
-        self.address.entry.set_placeholder_text(Some(tr(
-            lang,
-            "Search or enter a URL",
-            "Busca o introduce una URL",
-        )));
+        self.address
+            .entry
+            .set_placeholder_text(Some(catalog.browser_ui_address_prompt.as_ref()));
         hint(
             &self.address.entry,
-            tr(lang, "Search or enter a URL", "Busca o introduce una URL"),
+            catalog.browser_ui_address_prompt.as_ref(),
         );
     }
 }

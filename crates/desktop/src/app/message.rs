@@ -121,7 +121,10 @@ pub enum Message {
     Preferences,
     PreferencesPage(SettingsPage),
     SettingsPage(SettingsPage),
-    SettingsLanguage(Option<Language>),
+    SettingsLanguage(Option<LanguageId>),
+    SettingsTheme(Option<ThemeId>),
+    RefreshPresentation,
+    PresentationLoaded(u64, super::presentation::PresentationResources),
     BrowserProfileDeleted(
         u64,
         Box<Result<radiance_browser::ProfileCatalog, Option<radiance_browser::ProfileCatalog>>>,
@@ -139,7 +142,6 @@ pub enum Message {
     SettingsBrowserMemoryMode(crate::profile::preferences::BrowserMemoryMode),
     SettingsClockFormat(super::schedule_time::ClockFormat),
     SettingsAutostart(bool),
-    SettingsAppearance(Appearance),
     SettingsConnections(ConnectionLimit),
     SettingsProxy(ProxyAction),
     SettingsConcurrency(Concurrency, u8),
@@ -285,6 +287,9 @@ impl fmt::Debug for Message {
             Self::PreferencesPage(_) => "PreferencesPage",
             Self::SettingsPage(_) => "SettingsPage",
             Self::SettingsLanguage(_) => "SettingsLanguage",
+            Self::SettingsTheme(_) => "SettingsTheme",
+            Self::RefreshPresentation => "RefreshPresentation",
+            Self::PresentationLoaded(..) => "PresentationLoaded",
             Self::BrowserProfileDeleted(..) => "BrowserProfileDeleted",
             Self::SettingsBrowserProfile(_) => "SettingsBrowserProfile",
             #[cfg(all(feature = "browser", target_os = "linux"))]
@@ -299,7 +304,6 @@ impl fmt::Debug for Message {
             Self::SettingsBrowserMemoryMode(_) => "SettingsBrowserMemoryMode",
             Self::SettingsClockFormat(_) => "SettingsClockFormat",
             Self::SettingsAutostart(_) => "SettingsAutostart",
-            Self::SettingsAppearance(_) => "SettingsAppearance",
             Self::SettingsConnections(_) => "SettingsConnections",
             Self::SettingsProxy(_) => "SettingsProxy",
             Self::SettingsConcurrency(..) => "SettingsConcurrency",
@@ -360,6 +364,10 @@ impl App {
 
     fn dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::RefreshPresentation => return self.refresh_presentation(),
+            Message::PresentationLoaded(generation, resources) => {
+                return self.apply_presentation(generation, resources);
+            }
             Message::CloseAdd
                 if self
                     .settings
@@ -438,12 +446,12 @@ impl App {
             | Message::SettingsClockFormat(..)
             | Message::SettingsAutostart(..)
             | Message::SettingsLanguage(..)
+            | Message::SettingsTheme(..)
             | Message::BrowserProfileDeleted(..)
             | Message::SettingsBrowserProfile(..)
             | Message::SettingsTextSize(..)
             | Message::SettingsHistoryColumn(..)
             | Message::SettingsToolbarAction(..)
-            | Message::SettingsAppearance(..)
             | Message::SettingsConcurrency(..)
             | Message::SettingsConnections(..)
             | Message::SettingsProxy(..)

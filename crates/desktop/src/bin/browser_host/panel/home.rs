@@ -1,6 +1,6 @@
 //! Native new-tab presentation. Nothing in this view creates a WebView.
 use super::{
-    chrome::{hatched_rule, scaled, tr},
+    chrome::{hatched_rule, scaled},
     home_footer_layout::FooterLayout,
     home_layout::HomeLayout,
     icons::Icon,
@@ -169,25 +169,21 @@ impl Home {
         }
     }
 
-    pub(super) fn labels(&self, language: Language, ready: bool) {
+    pub(super) fn labels(&self, language: &Language, ready: bool) {
         self.heading
-            .set_text(tr(language, "Navigation", "Navegación"));
-        self.description.set_text(tr(
-            language,
-            "Search or enter a URL",
-            "Busca o introduce una URL",
-        ));
-        let integrated = tr(language, "Integrated navigation", "Navegación integrada");
+            .set_text(language.catalog().browser_ui_navigation.as_ref());
+        self.description
+            .set_text(language.catalog().browser_ui_address_prompt.as_ref());
+        let integrated = language.catalog().browser_ui_integrated_navigation.as_ref();
         self.integrated.set_text(integrated);
         self.integrated.set_tooltip_text(Some(integrated));
         let protection = if ready {
-            tr(language, "Protection active", "Protección activa")
+            language.catalog().browser_ui_protection_active.as_ref()
         } else {
-            tr(
-                language,
-                "Protection when browsing",
-                "Protección al navegar",
-            )
+            language
+                .catalog()
+                .browser_ui_protection_on_navigation
+                .as_ref()
         };
         self.protection.set_text(protection);
         self.protection.set_tooltip_text(Some(protection));

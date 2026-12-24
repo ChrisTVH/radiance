@@ -57,7 +57,7 @@ async fn serve(
             _ = connection.closed() => return false,
             changed = updates.changed() => {
                 if changed.is_err() { break; }
-                let update = *updates.borrow_and_update();
+                let update = updates.borrow_and_update().clone();
                 if let Some(update) = update {
                     let first = state.display.lock().unwrap().pixmaps.is_empty();
                     let _ = time::timeout(CALL_TIMEOUT, publish(connection, state, update)).await;
@@ -138,32 +138,32 @@ async fn check_watcher(
 async fn publish(
     connection: &Connection,
     state: &State,
-    (icons, tooltip, spanish, count): Update,
+    (icons, tooltip, labels, count): Update,
 ) -> zbus::Result<()> {
     let pixmaps = item::argb(icons);
-    let (icon_changed, tooltip_changed, language_changed, count_changed, revision) = {
+    let (icon_changed, tooltip_changed, menu_changed, count_changed, revision) = {
         let mut display = state.display.lock().unwrap();
         let icon_changed = display.pixmaps != pixmaps;
         let tooltip_changed = display.tooltip != tooltip;
-        let language_changed = display.spanish != spanish;
+        let menu_changed = display.menu != labels;
         let count_changed = display.count != Some(count);
-        if language_changed {
+        if menu_changed {
             display.revision = display.revision.wrapping_add(1);
         }
         display.pixmaps = pixmaps;
         display.tooltip = tooltip;
-        display.spanish = spanish;
+        display.menu = labels;
         display.count = Some(count);
         (
             icon_changed,
             tooltip_changed,
-            language_changed,
+            menu_changed,
             count_changed,
             display.revision,
         )
     };
     item::emit_changes(connection, icon_changed, tooltip_changed).await?;
-    if language_changed {
+    if menu_changed {
         menu::emit_layout_update(connection, revision).await?;
     }
     if count_changed {

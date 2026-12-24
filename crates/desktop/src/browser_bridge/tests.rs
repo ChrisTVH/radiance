@@ -118,3 +118,62 @@ fn rejects_invalid_frame_dimensions_and_incomplete_pixel_body_from_the_wire() {
         std::io::ErrorKind::UnexpectedEof
     );
 }
+
+#[test]
+fn custom_catalog_snapshot_and_filter_region_travel_independently() {
+    use crate::{
+        i18n::{Language, LanguageId, LocaleResource},
+        theme::Appearance,
+    };
+
+    let language = Language::custom(
+        LocaleResource::parse_custom(
+            LanguageId::parse("custom-browser-test").unwrap(),
+            r#"browser_ui_new_tab = "Localized tab""#,
+        )
+        .unwrap(),
+    );
+    let config = Config {
+        language,
+        filter_region: FilterRegion::Spanish,
+        units: Default::default(),
+        colors: *Appearance::Dark.colors(),
+        profile_root: None,
+        profiles: Default::default(),
+        enabled: true,
+        memory_saver_secs: None,
+        expanded: false,
+        blocked: false,
+        visible: true,
+        text_scale: 1.,
+        size: [800, 600],
+    };
+    let mut buf = Vec::new();
+    write_command(&mut buf, &HostCommand::Configure(Box::new(config.clone()))).unwrap();
+    let HostCommand::Configure(decoded) = read_command(&buf[..]).unwrap() else {
+        panic!("configuration did not round trip");
+    };
+    assert_eq!(*decoded, config);
+    assert_eq!(
+        decoded.language.catalog().browser_ui_new_tab,
+        "Localized tab"
+    );
+    assert_eq!(decoded.filter_region, FilterRegion::Spanish);
+
+    let mut legacy = serde_json::to_value(&config).unwrap();
+    legacy.as_object_mut().unwrap().remove("filter_region");
+    let decoded: Config = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.filter_region, FilterRegion::English);
+    assert_eq!(decoded.language, config.language);
+
+    let snapshot = serde_json::to_value(config.language.catalog()).unwrap();
+    let mut incomplete = snapshot.clone();
+    incomplete
+        .as_object_mut()
+        .unwrap()
+        .remove("browser_ui_new_tab");
+    assert!(serde_json::from_value::<crate::i18n::Catalog>(incomplete).is_err());
+    let mut invalid = snapshot;
+    invalid["browser_ui_new_tab"] = serde_json::json!(["not a label"]);
+    assert!(serde_json::from_value::<crate::i18n::Catalog>(invalid).is_err());
+}

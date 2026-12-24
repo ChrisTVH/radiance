@@ -815,7 +815,10 @@ fn live_panel_adopts_another_instances_filter_snapshot() {
         return;
     }
     use radiance_browser::{FilterCatalog, FilterLanguage};
-    use radiance_desktop::{i18n::Language, theme::Appearance};
+    use radiance_desktop::{
+        i18n::{Language, LanguageId, LocaleResource},
+        theme::Appearance,
+    };
     let (sink, _) = EventSink::new();
     let compositor = private_compositor(&sink, [1110, 720]).unwrap();
     gtk::init().unwrap();
@@ -872,8 +875,9 @@ fn live_panel_adopts_another_instances_filter_snapshot() {
     assert!(initial.has_snapshot());
     let first_key = initial.content_key();
     let fixture = Fixture::new();
-    let config = Config {
+    let mut config = Config {
         language: Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(radiance_platform::process::ipc::path_bytes(&root)),
@@ -886,7 +890,7 @@ fn live_panel_adopts_another_instances_filter_snapshot() {
         text_scale: 1.,
         size: [1110, 720],
     };
-    let host = Host::new(&application, sink, config, compositor);
+    let host = Host::new(&application, sink, config.clone(), compositor);
     host.command(HostCommand::Present);
     wait_for("native protection preloaded on blank tab", || {
         host.panel.installed_content_for_test() == Some(first_key)
@@ -905,6 +909,43 @@ fn live_panel_adopts_another_instances_filter_snapshot() {
             })
     });
     let web = active_web(&host).unwrap();
+    // Changing the custom catalog, even under the same stable resource ID,
+    // must relabel the chrome without reloading the page or cancelling filters.
+    assert_eq!(
+        javascript(&web, "window.localeMarker = 'preserved'"),
+        "preserved"
+    );
+    let filter_token = host.panel.filter_cancel_for_test();
+    for title in ["Custom browser locale", "Revised browser locale"] {
+        config.language = Language::custom(
+            LocaleResource::parse_custom(
+                LanguageId::parse("custom-browser-smoke").unwrap(),
+                &format!("browser_ui_new_tab_hint = {title:?}"),
+            )
+            .unwrap(),
+        );
+        host.command(HostCommand::Configure(Box::new(config.clone())));
+        wait_for("updated browser label without loading", || {
+            button(&host, "radiance-browser-add-tab")
+                .tooltip_text()
+                .as_deref()
+                == Some(title)
+        });
+        assert_eq!(active_web(&host).as_ref(), Some(&web));
+        assert_eq!(javascript(&web, "window.localeMarker"), "preserved");
+        assert_eq!(host.panel.installed_content_for_test(), Some(first_key));
+        assert!(Arc::ptr_eq(
+            &filter_token,
+            &host.panel.filter_cancel_for_test()
+        ));
+        assert!(!filter_token.load(Ordering::Relaxed));
+    }
+    config.language = Language::Spanish;
+    host.command(HostCommand::Configure(Box::new(config)));
+    assert!(Arc::ptr_eq(
+        &filter_token,
+        &host.panel.filter_cancel_for_test()
+    ));
     let fetch_probe = |version: u8, expected: &str| {
         let script = format!(
             "window.coherence = 'pending'; fetch('/filter-coherence-token?v={version}').then(r=>window.coherence=r.ok?'allowed':'error',()=>window.coherence='blocked'); 'started'"
@@ -1138,6 +1179,7 @@ fn tab_underline_layout_keeps_selection_and_geometry() {
     profiles.set_default(Some(ids[0]));
     let mut config = Config {
         language: Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -1302,6 +1344,7 @@ fn tab_context_menu_preserves_active_tab() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let config = Config {
         language: Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -1419,6 +1462,7 @@ fn new_tab_welcome_and_footer_fit_native_panes() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
         language: Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -1554,6 +1598,7 @@ fn new_tab_context_selects_profiles_and_manage_settings() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
         language: Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -1813,6 +1858,7 @@ fn address_preview_preserves_full_uri_and_native_editing() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
         language: Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -2048,6 +2094,7 @@ fn offscreen_panel_frames_input_and_native_sessions() {
         .expect("register isolated application");
     let mut cfg = Config {
         language: radiance_desktop::i18n::Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: None,
@@ -2449,6 +2496,7 @@ fn persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry(
     let (root, store, profiles, id) = profile_release::persistent_fixture();
     let mut config = Config {
         language: Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),
@@ -2635,6 +2683,7 @@ fn tab_icons_and_loading_keep_native_geometry() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
         language: radiance_desktop::i18n::Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -2796,6 +2845,7 @@ fn tab_titles_follow_radiance_palette_when_unfocused() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
         language: radiance_desktop::i18n::Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Light.colors(),
         profile_root: None,
@@ -2890,6 +2940,7 @@ fn native_emoji_picker_uses_radiance_palette_and_inserts_text() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
         language: radiance_desktop::i18n::Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -3012,6 +3063,7 @@ fn full_view_scrollbars_keep_positive_geometry() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
         language: radiance_desktop::i18n::Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -3105,6 +3157,7 @@ fn focus_and_frame_lifecycle_during_appearance_changes() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
         language: radiance_desktop::i18n::Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *Appearance::Light.colors(),
         profile_root: None,
@@ -3225,6 +3278,7 @@ fn saturated_host_acknowledges_retirement_while_a_native_download_is_pending() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let config = Config {
         language: radiance_desktop::i18n::Language::English,
+        filter_region: bridge::FilterRegion::English,
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: None,
@@ -3356,6 +3410,7 @@ fn external_download_handoff() {
         sink.clone(),
         Config {
             language: radiance_desktop::i18n::Language::Spanish,
+            filter_region: bridge::FilterRegion::Spanish,
             units: Default::default(),
             colors: *radiance_desktop::theme::Appearance::Dark.colors(),
             profile_root: None,
@@ -3641,6 +3696,7 @@ fn native_upload_chooser_returns_only_confirmed_files() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
         language: radiance_desktop::i18n::Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: None,

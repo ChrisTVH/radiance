@@ -1,3 +1,4 @@
+static SPANISH: radiance_desktop::i18n::Language = radiance_desktop::i18n::Language::Spanish;
 use super::{
     ConnectionField, Editor, Page,
     layout::{navigation_button, view},
@@ -277,7 +278,7 @@ fn settings_screen_renders_the_selected_sidebar_at_normal_and_compact_widths() {
         for page in Page::ALL {
             let mut editor = Editor::new(
                 Preferences {
-                    theme: appearance,
+                    theme: Some(radiance_desktop::theme::ThemeResource::builtin(appearance).id),
                     ..Preferences::default()
                 },
                 Backend::OpenGl,
@@ -285,7 +286,7 @@ fn settings_screen_renders_the_selected_sidebar_at_normal_and_compact_widths() {
             );
             editor.graphics_notice = (page == Page::Graphics).then(Instant::now);
             editor.page = page;
-            let mut element = view(&editor, Language::Spanish.catalog(), colors, (&[], false));
+            let mut element = view(&editor, SPANISH.catalog(), colors, (&[], false));
             let widget = element.as_widget_mut();
             let mut tree = Tree::new(&*widget);
             let node = widget.layout(
@@ -387,7 +388,7 @@ fn proxy_address_is_aligned_and_clear_of_the_settings_scrollbar() {
     for size in [Size::new(1110.0, 720.0), Size::new(555.0, 360.0)] {
         let mut element = view(
             &editor,
-            Language::Spanish.catalog(),
+            SPANISH.catalog(),
             *Appearance::Dark.colors(),
             (&[], false),
         );
@@ -451,7 +452,7 @@ fn proxy_scroll_preserves_cancel_and_reveals_apply_after_credentials() {
         .flatten()
         .expect("headless renderer");
     let colors = *Appearance::Dark.colors();
-    let catalog = Language::Spanish.catalog();
+    let catalog = SPANISH.catalog();
     for size in [Size::new(1110.0, 720.0), Size::new(555.0, 360.0)] {
         let limits = layout::Limits::new(Size::ZERO, size);
         let mut editor = Editor::new(Preferences::default(), Backend::OpenGl, Category::Document);

@@ -6,85 +6,54 @@ use crate::{
 use radiance_core::download::{Failure, State};
 use radiance_desktop::i18n::{Catalog, Language};
 
-pub(in crate::ui) fn status_label(state: State, catalog: &'static Catalog) -> &'static str {
+pub(in crate::ui) fn status_label(state: State, catalog: &Catalog) -> &str {
     match state {
-        State::Downloading => catalog.downloading,
-        State::Completed => catalog.completed,
-        State::Failed(Failure::DestinationExists) => catalog.exists,
-        State::Failed(Failure::SourceUnavailable) => catalog.source_unavailable,
-        State::Failed(Failure::SourceChanged) => catalog.source_changed,
-        State::Failed(Failure::InvalidResponse) => catalog.invalid_response,
-        State::Failed(Failure::TransientNetwork) => catalog.network_interrupted,
-        State::Failed(_) => catalog.failed,
-        State::Pending => catalog.pending,
+        State::Downloading => catalog.downloading.as_ref(),
+        State::Completed => catalog.completed.as_ref(),
+        State::Failed(Failure::DestinationExists) => catalog.exists.as_ref(),
+        State::Failed(Failure::SourceUnavailable) => catalog.source_unavailable.as_ref(),
+        State::Failed(Failure::SourceChanged) => catalog.source_changed.as_ref(),
+        State::Failed(Failure::InvalidResponse) => catalog.invalid_response.as_ref(),
+        State::Failed(Failure::TransientNetwork) => catalog.network_interrupted.as_ref(),
+        State::Failed(_) => catalog.failed.as_ref(),
+        State::Pending => catalog.pending.as_ref(),
         State::Paused(radiance_core::download::PauseReason::Cancelled) => {
-            catalog.cancelled_download
+            catalog.cancelled_download.as_ref()
         }
-        State::Paused(_) => catalog.paused,
-        State::WaitingToRetry => catalog.waiting_to_retry,
+        State::Paused(_) => catalog.paused.as_ref(),
+        State::WaitingToRetry => catalog.waiting_to_retry.as_ref(),
     }
 }
 
-fn diagnostic_text(diagnostic: Diagnostic, language: Language) -> String {
-    let label = |en, es| {
-        if language == Language::Spanish {
-            es
-        } else {
-            en
-        }
-    };
+fn diagnostic_text(diagnostic: Diagnostic, language: &Language) -> String {
+    let catalog = language.catalog();
     match diagnostic {
-        Diagnostic::HttpStatus(407) => label("The proxy requires authentication", "El proxy requiere autenticación").into(),
-        Diagnostic::HttpStatus(code) => format!("HTTP {code}"),
-        Diagnostic::Timeout => label(
-            "The request timed out",
-            "La solicitud agotó el tiempo de espera",
-        )
-        .into(),
-        Diagnostic::ConnectionInterrupted => {
-            label("Connection interrupted", "Conexión interrumpida").into()
+        Diagnostic::HttpStatus(407) => catalog.ui_transfer_proxy_authentication.to_string(),
+        Diagnostic::HttpStatus(code) => radiance_desktop::i18n::render(
+            catalog.ui_transfer_http_status.as_ref(),
+            &[("code", code.to_string().as_str())],
+        ),
+        Diagnostic::Timeout => catalog.ui_transfer_timeout.to_string(),
+        Diagnostic::ConnectionInterrupted => catalog.ui_transfer_connection_interrupted.to_string(),
+        Diagnostic::RequestFailed => catalog.ui_transfer_request_failed.to_string(),
+        Diagnostic::MissingProxyCredentials => {
+            catalog.ui_transfer_missing_proxy_credentials.to_string()
         }
-        Diagnostic::RequestFailed => label(
-            "The request could not be completed",
-            "No se pudo completar la solicitud",
-        )
-        .into(),
-        Diagnostic::MissingProxyCredentials => label(
-            "Enter the proxy credentials for this session in Settings → Connection.",
-            "Introduce las credenciales del proxy para esta sesión en Ajustes → Conexión.",
-        )
-        .into(),
-        Diagnostic::ProxyConfiguration => label(
-            "The proxy settings are unavailable or unsupported. Check Settings → Connection.",
-            "La configuración del proxy no está disponible o no es compatible. Revisa Ajustes → Conexión.",
-        )
-        .into(),
-        Diagnostic::SourceChanged => label(
-            "The source returned different content",
-            "La fuente devolvió contenido diferente",
-        )
-        .into(),
-        Diagnostic::InvalidResponse => label(
-            "The server response was invalid",
-            "La respuesta del servidor no era válida",
-        )
-        .into(),
+        Diagnostic::ProxyConfiguration => catalog.ui_transfer_proxy_configuration.to_string(),
+        Diagnostic::SourceChanged => catalog.ui_transfer_source_changed.to_string(),
+        Diagnostic::InvalidResponse => catalog.ui_transfer_invalid_response.to_string(),
         value @ (Diagnostic::QuotaWarning | Diagnostic::QuotaReached) => {
             quota_label(value, language).unwrap_or_default().into()
         }
-        Diagnostic::Storage => label(
-            "Could not write the download",
-            "No se pudo escribir la descarga",
-        )
-        .into(),
+        Diagnostic::Storage => catalog.ui_transfer_storage_failed.to_string(),
     }
 }
 
-pub(in crate::ui) fn quota_label(value: Diagnostic, language: Language) -> Option<&'static str> {
+pub(in crate::ui) fn quota_label(value: Diagnostic, language: &Language) -> Option<&str> {
     let catalog = language.catalog();
     match value {
-        Diagnostic::QuotaWarning => Some(catalog.connection_quota_near),
-        Diagnostic::QuotaReached => Some(catalog.connection_quota_reached),
+        Diagnostic::QuotaWarning => Some(catalog.connection_quota_near.as_ref()),
+        Diagnostic::QuotaReached => Some(catalog.connection_quota_reached.as_ref()),
         _ => None,
     }
 }
@@ -116,26 +85,15 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
     } else {
         transfer_estimates(app, entry, std::time::Instant::now())
     };
+    let catalog = app.language.catalog();
     let status = if app.cancel_in_progress(id) {
-        if app.language == Language::Spanish {
-            "Deteniendo para eliminar…"
-        } else {
-            "Stopping to delete…"
-        }
+        catalog.ui_transfer_stopping_to_delete.as_ref()
     } else if let Some(credentials) = credentials {
-        credentials.label(app.language)
+        credentials.label(&app.language)
     } else if checking {
-        if app.language == Language::Spanish {
-            "Comprobando la fuente…"
-        } else {
-            "Checking the source…"
-        }
+        catalog.ui_transfer_checking_source.as_ref()
     } else if state == State::Downloading && entry.telemetry.connections == 0 {
-        if app.language == Language::Spanish {
-            "Conectando…"
-        } else {
-            "Connecting…"
-        }
+        catalog.ui_transfer_connecting.as_ref()
     } else {
         status_label(state, app.language.catalog())
     };
@@ -147,7 +105,7 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
     let transfer_diagnostic = entry.telemetry.diagnostic.filter(|diagnostic| {
         *diagnostic != Diagnostic::QuotaWarning || app.quota_warning_applies()
     });
-    let quota_notice = transfer_diagnostic.and_then(|value| quota_label(value, app.language));
+    let quota_notice = transfer_diagnostic.and_then(|value| quota_label(value, &app.language));
     Snapshot {
         name: &entry.name,
         status,
@@ -165,27 +123,25 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
             Some(feedback)
         } else {
             let diagnostic = transfer_diagnostic
-                .map(|value| diagnostic_text(value, app.language))
+                .map(|value| diagnostic_text(value, &app.language))
                 .or_else(|| {
                     (matches!(state, State::Paused(_) | State::Failed(_))
                         && entry.retained.is_some()
                         && entry.telemetry.retained_without_validator
                         && !app.has_checkpoint(id))
-                    .then(|| {
-                        if app.language == Language::Spanish {
-                            "No hay un ETag fuerte utilizable para reanudar este enlace.".into()
-                        } else {
-                            "No usable strong ETag is available to resume this link.".into()
-                        }
-                    })
+                    .then(|| catalog.ui_transfer_missing_strong_etag.to_string())
                 });
             if entry.telemetry.restarted {
-                let label = if app.language == Language::Spanish {
-                    "Reiniciada desde cero"
-                } else {
-                    "Restarted from zero"
-                };
-                Some(diagnostic.map_or_else(|| label.into(), |value| format!("{label} · {value}")))
+                let label = catalog.ui_transfer_restarted.as_ref();
+                Some(diagnostic.map_or_else(
+                    || label.into(),
+                    |value| {
+                        radiance_desktop::i18n::render(
+                            catalog.ui_transfer_diagnostic_detail.as_ref(),
+                            &[("label", label), ("value", value.as_str())],
+                        )
+                    },
+                ))
             } else {
                 diagnostic
             }
@@ -208,14 +164,17 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
 fn transfer_feedback(app: &App, entry: &Entry, checking: bool) -> Option<String> {
     use crate::app::MAX_AUTO_RETRIES;
 
-    let spanish = app.language == Language::Spanish;
+    let catalog = app.language.catalog();
     if entry.transfer.state() == State::WaitingToRetry {
         let (attempt, seconds) = app.retry_feedback(entry.transfer.id())?;
-        return Some(if spanish {
-            format!("Reintento {attempt} de {MAX_AUTO_RETRIES} en {seconds} s.")
-        } else {
-            format!("Retry {attempt} of {MAX_AUTO_RETRIES} in {seconds} s.")
-        });
+        return Some(radiance_desktop::i18n::render(
+            catalog.ui_transfer_retry_feedback.as_ref(),
+            &[
+                ("attempt", attempt.to_string().as_str()),
+                ("max_retries", MAX_AUTO_RETRIES.to_string().as_str()),
+                ("seconds", seconds.to_string().as_str()),
+            ],
+        ));
     }
     if entry.transfer.state() != State::Downloading
         || app.cancel_in_progress(entry.transfer.id())
@@ -226,17 +185,18 @@ fn transfer_feedback(app: &App, entry: &Entry, checking: bool) -> Option<String>
     let elapsed = entry.telemetry.started?.elapsed().as_secs();
     if let Some((matched, total)) = entry.telemetry.verification.filter(|(_, total)| *total > 0) {
         let percent = (u128::from(matched.min(total)) * 100) / u128::from(total);
-        return Some(if spanish {
-            format!("Datos guardados verificados: {percent} % · {elapsed} s")
-        } else {
-            format!("Saved data verified: {percent}% · {elapsed} s")
-        });
+        return Some(radiance_desktop::i18n::render(
+            catalog.ui_transfer_verification_feedback.as_ref(),
+            &[
+                ("percent", percent.to_string().as_str()),
+                ("elapsed", elapsed.to_string().as_str()),
+            ],
+        ));
     }
-    Some(if spanish {
-        format!("Esperando respuesta del servidor · {elapsed} s")
-    } else {
-        format!("Waiting for the server · {elapsed} s")
-    })
+    Some(radiance_desktop::i18n::render(
+        catalog.ui_transfer_waiting_for_server.as_ref(),
+        &[("elapsed", elapsed.to_string().as_str())],
+    ))
 }
 
 pub(in crate::ui) fn transfer_estimates(
@@ -254,4 +214,27 @@ pub(in crate::ui) fn transfer_estimates(
     let progress = entry.transfer.progress();
     let received = entry.telemetry.display_received(progress.received(), true);
     entry.telemetry.estimates(now, received, progress.total())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_use_requested_catalog_and_preserve_http_status() {
+        assert_eq!(
+            diagnostic_text(Diagnostic::Timeout, &Language::English),
+            "The request timed out",
+        );
+        assert_eq!(
+            diagnostic_text(Diagnostic::Timeout, &Language::Spanish),
+            "La solicitud agotó el tiempo de espera",
+        );
+        for language in [Language::English, Language::Spanish] {
+            assert_eq!(
+                diagnostic_text(Diagnostic::HttpStatus(404), &language),
+                "HTTP 404",
+            );
+        }
+    }
 }

@@ -7,8 +7,8 @@ use crate::{
 };
 use radiance_desktop::{
     ConnectionLimit,
-    i18n::{ByteUnits, Language},
-    theme::Appearance,
+    i18n::{ByteUnits, LanguageId},
+    theme::ThemeId,
 };
 use std::path::{Path, PathBuf};
 
@@ -78,8 +78,8 @@ pub struct Preferences {
     pub browser_memory_saver: bool,
     pub browser_memory_mode: BrowserMemoryMode,
     pub last_folder: String,
-    pub theme: Appearance,
-    pub language: Option<Language>,
+    pub theme: Option<ThemeId>,
+    pub language: Option<LanguageId>,
     pub max_connections: ConnectionLimit,
     pub max_active_downloads: u8,
     pub max_active_per_host: u8,
@@ -152,7 +152,7 @@ impl Default for Preferences {
             browser_memory_saver: true,
             browser_memory_mode: BrowserMemoryMode::Balanced,
             last_folder: String::new(),
-            theme: Appearance::default(),
+            theme: None,
             language: None,
             max_connections: ConnectionLimit::default(),
             max_active_downloads: DEFAULT_MAX_ACTIVE_DOWNLOADS,

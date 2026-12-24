@@ -18,7 +18,10 @@ use iced::{
     widget::{Space, column, container, pick_list, row, text},
 };
 use radiance_browser::{ProfileCatalog, ProfileColor, ProfileDraft, ProfileMode};
-use radiance_desktop::{i18n::Catalog, theme::Colors};
+use radiance_desktop::{
+    i18n::{Catalog, LocalizedText},
+    theme::Colors,
+};
 use std::fmt;
 
 #[cfg(all(feature = "browser", target_os = "linux"))]
@@ -79,21 +82,21 @@ impl fmt::Display for DefaultChoice {
 
 pub(super) fn browser<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
     #[cfg(all(feature = "browser", target_os = "linux"))]
     {
         let enabled = editor.values.browser_enabled;
         let toggle = super::super::checkbox(
-            catalog.browser_enabled,
+            catalog.browser_enabled.clone(),
             enabled,
             Message::SettingsBrowserEnabled(!enabled),
             colors,
         );
         let mut options = column![
             toggle,
-            text(catalog.browser_host_hint)
+            text(catalog.browser_host_hint.clone())
                 .size(13)
                 .line_height(iced::Pixels(19.0))
                 .color(color(colors.muted)),
@@ -107,7 +110,7 @@ pub(super) fn browser<'a>(
                 .push(container(browser_profiles(editor, catalog, colors)).id(PROFILE_SECTION));
         } else {
             options = options.push(
-                text(catalog.browser_disabled_hint)
+                text(catalog.browser_disabled_hint.clone())
                     .size(13)
                     .line_height(iced::Pixels(19.0))
                     .color(color(colors.muted)),
@@ -122,22 +125,18 @@ pub(super) fn browser<'a>(
 }
 
 #[cfg(all(feature = "browser", target_os = "linux"))]
-fn memory_saver(
-    editor: &Editor,
-    catalog: &'static Catalog,
-    colors: Colors,
-) -> Element<'static, Message> {
+fn memory_saver(editor: &Editor, catalog: &Catalog, colors: Colors) -> Element<'static, Message> {
     use crate::profile::preferences::BrowserMemoryMode;
 
     let enabled = editor.values.browser_memory_saver;
     let mut controls = column![
         super::super::checkbox(
-            catalog.browser_memory_saver,
+            catalog.browser_memory_saver.clone(),
             enabled,
             Message::SettingsBrowserMemorySaver(!enabled),
             colors,
         ),
-        text(catalog.browser_memory_saver_hint)
+        text(catalog.browser_memory_saver_hint.clone())
             .size(13)
             .line_height(iced::Pixels(19.0))
             .color(color(colors.muted)),
@@ -146,9 +145,18 @@ fn memory_saver(
     if enabled {
         let mut modes = row![].spacing(5);
         for (mode, name) in [
-            (BrowserMemoryMode::Moderate, catalog.browser_memory_moderate),
-            (BrowserMemoryMode::Balanced, catalog.browser_memory_balanced),
-            (BrowserMemoryMode::Maximum, catalog.browser_memory_maximum),
+            (
+                BrowserMemoryMode::Moderate,
+                catalog.browser_memory_moderate.clone(),
+            ),
+            (
+                BrowserMemoryMode::Balanced,
+                catalog.browser_memory_balanced.clone(),
+            ),
+            (
+                BrowserMemoryMode::Maximum,
+                catalog.browser_memory_maximum.clone(),
+            ),
         ] {
             modes = modes.push(item(
                 name,
@@ -164,7 +172,7 @@ fn memory_saver(
 
 fn browser_profiles<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
     let state = &editor.browser_profiles;
@@ -177,8 +185,8 @@ fn browser_profiles<'a>(
     };
     if state.busy {
         return column![
-            heading(catalog.browser_profiles),
-            message(catalog.browser_profile_deleting)
+            heading(catalog.browser_profiles.clone()),
+            message(catalog.browser_profile_deleting.clone())
         ]
         .spacing(8)
         .into();
@@ -186,9 +194,9 @@ fn browser_profiles<'a>(
     let feedback = || {
         state.feedback.map(|status| {
             text(match status {
-                ProfileFeedback::WriteFailed => catalog.browser_profile_error,
-                ProfileFeedback::Changed => catalog.browser_profile_changed,
-                ProfileFeedback::RemovedDraft => catalog.browser_profile_removed_draft,
+                ProfileFeedback::WriteFailed => catalog.browser_profile_error.clone(),
+                ProfileFeedback::Changed => catalog.browser_profile_changed.clone(),
+                ProfileFeedback::RemovedDraft => catalog.browser_profile_removed_draft.clone(),
             })
             .size(13)
             .color(color(colors.error))
@@ -197,8 +205,8 @@ fn browser_profiles<'a>(
     let Some(profiles) = state.catalog.as_ref() else {
         #[cfg(all(feature = "browser", target_os = "linux"))]
         return column![
-            heading(catalog.browser_profiles),
-            message(catalog.browser_profiles_unavailable),
+            heading(catalog.browser_profiles.clone()),
+            message(catalog.browser_profiles_unavailable.clone()),
             hatched_rule(colors),
             security::view(&state.security, catalog, colors)
         ]
@@ -206,8 +214,8 @@ fn browser_profiles<'a>(
         .into();
         #[cfg(not(all(feature = "browser", target_os = "linux")))]
         return column![
-            heading(catalog.browser_profiles),
-            message(catalog.browser_profiles_unavailable)
+            heading(catalog.browser_profiles.clone()),
+            message(catalog.browser_profiles_unavailable.clone())
         ]
         .spacing(8)
         .into();
@@ -215,7 +223,7 @@ fn browser_profiles<'a>(
 
     let mut choices = vec![DefaultChoice {
         id: None,
-        label: catalog.browser_no_profile.to_owned(),
+        label: catalog.browser_no_profile.to_string(),
     }];
     choices.extend(profiles.profiles().iter().map(|profile| DefaultChoice {
         id: Some(profile.id()),
@@ -236,10 +244,10 @@ fn browser_profiles<'a>(
     .style(move |_, status| panel_pick_list(colors, status))
     .menu_style(move |_| panel_pick_menu(colors));
     let mut content = column![
-        heading(catalog.browser_profiles),
-        message(catalog.browser_profiles_hint),
+        heading(catalog.browser_profiles.clone()),
+        message(catalog.browser_profiles_hint.clone()),
         hatched_rule(colors),
-        label(catalog.browser_default_profile),
+        label(catalog.browser_default_profile.clone()),
         container(default_selection)
             .width(Length::Fill)
             .id(PROFILE_DEFAULT_SELECTOR),
@@ -263,26 +271,26 @@ fn browser_profiles<'a>(
         .spacing(8)
         .align_y(Alignment::Center);
         let mode = match profile.mode() {
-            ProfileMode::Ephemeral => catalog.browser_ephemeral,
-            ProfileMode::Persistent => catalog.browser_persistent,
+            ProfileMode::Ephemeral => catalog.browser_ephemeral.clone(),
+            ProfileMode::Persistent => catalog.browser_persistent.clone(),
         };
         let summary = column![title, message(mode)].spacing(3).width(Length::Fill);
         let mut profile_row = column![].spacing(5).width(Length::Fill);
         if state.pending_delete == Some(id) {
             profile_row = profile_row
                 .push(summary)
-                .push(message(catalog.browser_delete_hint))
+                .push(message(catalog.browser_delete_hint.clone()))
                 .extend(feedback().map(Into::into))
                 .push(
                     row![
                         item(
-                            catalog.close,
+                            catalog.close.clone(),
                             false,
                             action(ProfileAction::CancelDelete),
                             colors
                         ),
                         item(
-                            catalog.browser_delete_profile,
+                            catalog.browser_delete_profile.clone(),
                             false,
                             action(ProfileAction::ConfirmDelete(id)),
                             colors
@@ -296,13 +304,13 @@ fn browser_profiles<'a>(
                 row![
                     summary,
                     item(
-                        catalog.browser_edit_profile,
+                        catalog.browser_edit_profile.clone(),
                         false,
                         action(ProfileAction::Edit(id)),
                         colors
                     ),
                     item(
-                        catalog.browser_delete_profile,
+                        catalog.browser_delete_profile.clone(),
                         false,
                         action(ProfileAction::Delete(id)),
                         colors
@@ -324,17 +332,17 @@ fn browser_profiles<'a>(
 
     if let Some((id, draft)) = &state.draft {
         let name = super::super::editable_text(
-            flat_input(catalog.browser_profile_name, &draft.name, colors)
+            flat_input(catalog.browser_profile_name.as_ref(), &draft.name, colors)
                 .on_input(|name| Message::SettingsBrowserProfile(ProfileAction::Name(name))),
             &draft.name,
-            super::super::menu_language(catalog),
+            catalog,
             colors,
         );
         let modes = row(ProfileMode::ALL.into_iter().map(|mode| {
             item(
                 match mode {
-                    ProfileMode::Ephemeral => catalog.browser_ephemeral,
-                    ProfileMode::Persistent => catalog.browser_persistent,
+                    ProfileMode::Ephemeral => catalog.browser_ephemeral.clone(),
+                    ProfileMode::Persistent => catalog.browser_persistent.clone(),
                 },
                 draft.mode == mode,
                 action(ProfileAction::Mode(mode)),
@@ -346,7 +354,7 @@ fn browser_profiles<'a>(
         .wrap();
         let color_options = row(ProfileColor::ALL
             .into_iter()
-            .zip(catalog.browser_profile_colors)
+            .zip(catalog.browser_profile_colors.clone())
             .map(|(value, name)| {
                 let selected = draft.color == value;
                 let button = iced::widget::button(profile_color_label(value, name))
@@ -357,7 +365,7 @@ fn browser_profiles<'a>(
             }))
         .spacing(4)
         .wrap();
-        let save = dialog_button(catalog.browser_save_profile, colors).on_press_maybe(
+        let save = dialog_button(catalog.browser_save_profile.clone(), colors).on_press_maybe(
             profiles
                 .valid_draft(*id, draft)
                 .then_some(action(ProfileAction::Save)),
@@ -370,30 +378,31 @@ fn browser_profiles<'a>(
         }
         let mut form = form
             .push(
-                text(catalog.browser_profile_name)
+                text(catalog.browser_profile_name.clone())
                     .size(14)
                     .line_height(iced::Pixels(20.0)),
             )
             .push(name)
             .push(
-                text(catalog.browser_profile_mode)
+                text(catalog.browser_profile_mode.clone())
                     .size(14)
                     .line_height(iced::Pixels(20.0)),
             )
             .push(modes)
             .push(message(match draft.mode {
-                ProfileMode::Ephemeral => catalog.browser_ephemeral_hint,
-                ProfileMode::Persistent => catalog.browser_persistent_hint,
+                ProfileMode::Ephemeral => catalog.browser_ephemeral_hint.clone(),
+                ProfileMode::Persistent => catalog.browser_persistent_hint.clone(),
             }))
             .push(
-                text(catalog.browser_profile_color)
+                text(catalog.browser_profile_color.clone())
                     .size(14)
                     .line_height(iced::Pixels(20.0)),
             )
             .push(color_options)
             .push(
                 row![
-                    dialog_button(catalog.close, colors).on_press(action(ProfileAction::Cancel)),
+                    dialog_button(catalog.close.clone(), colors)
+                        .on_press(action(ProfileAction::Cancel)),
                     save
                 ]
                 .spacing(5)
@@ -402,16 +411,17 @@ fn browser_profiles<'a>(
         form = form.extend(feedback().map(Into::into));
         if !draft.name.trim().is_empty() && !profiles.valid_draft(*id, draft) {
             form = form.push(
-                text(catalog.browser_invalid_profile)
+                text(catalog.browser_invalid_profile.clone())
                     .size(13)
                     .color(color(colors.error)),
             );
         }
         content = content.push(container(form).id(PROFILE_EDITOR));
     } else {
-        let add: Element<'static, Message> = dialog_button(catalog.browser_add_profile, colors)
-            .on_press(action(ProfileAction::New))
-            .into();
+        let add: Element<'static, Message> =
+            dialog_button(catalog.browser_add_profile.clone(), colors)
+                .on_press(action(ProfileAction::New))
+                .into();
         content = content.push(add);
     }
     content.into()
@@ -433,10 +443,13 @@ fn profile_swatch(value: ProfileColor, diameter: u16) -> Element<'static, Messag
         .into()
 }
 
-fn profile_color_label(value: ProfileColor, name: &str) -> Element<'_, Message> {
+fn profile_color_label(
+    value: ProfileColor,
+    name: impl Into<LocalizedText>,
+) -> Element<'static, Message> {
     row![
         profile_swatch(value, 6),
-        text(name).size(13).line_height(iced::Pixels(17.0)),
+        text(name.into()).size(13).line_height(iced::Pixels(17.0)),
     ]
     .spacing(4)
     .align_y(Alignment::Center)
@@ -484,7 +497,7 @@ mod tests {
         for language in [Language::Spanish, Language::English] {
             for (value, name) in ProfileColor::ALL
                 .into_iter()
-                .zip(language.catalog().browser_profile_colors)
+                .zip(language.catalog().browser_profile_colors.clone())
             {
                 let mut label = profile_color_label(value, name);
                 let mut tree = Tree::new(label.as_widget());

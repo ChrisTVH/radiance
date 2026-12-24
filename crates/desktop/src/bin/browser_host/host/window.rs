@@ -26,7 +26,7 @@ impl Host {
     ) -> Rc<Self> {
         let window = gtk::ApplicationWindow::builder()
             .application(application)
-            .title("Radiance browser pane")
+            .title(config.language.catalog().browser_ui_window_title.as_ref())
             .decorated(false)
             .default_width(config.size[0].clamp(1, 8192) as i32)
             .default_height(config.size[1].clamp(1, 8192) as i32)
@@ -86,6 +86,10 @@ impl Host {
         self.sink.emit(HostEvent::Ready);
     }
     fn configure(&self, c: Config) {
+        let title = c.language.catalog().browser_ui_window_title.as_ref();
+        if self.window.title().as_deref() != Some(title) {
+            self.window.set_title(Some(title));
+        }
         self.text_scale.set(if c.text_scale.is_finite() {
             c.text_scale.clamp(0.5, 4.)
         } else {
@@ -100,6 +104,7 @@ impl Host {
         self.enabled_visible.set(visible);
         self.panel.sync(PanelConfig {
             language: c.language,
+            filter_region: c.filter_region,
             units: c.units,
             text_scale_millis: (self.text_scale.get() * 1000.).round() as u16,
             colors: c.colors,

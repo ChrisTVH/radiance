@@ -25,15 +25,28 @@ use radiance_desktop::{i18n::Catalog, theme::Colors};
 
 pub(crate) fn view<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &'a Catalog,
     colors: Colors,
     site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
 ) -> Element<'a, Message> {
     responsive(move |size| {
         let settings = if size.width < 620.0 || size.height < 400.0 {
-            compact(editor, catalog, colors, site_rules)
+            compact(
+                editor,
+                catalog,
+                colors,
+                site_rules,
+                (size.width - 36.0).max(0.0),
+            )
         } else {
-            wide(editor, catalog, colors, site_rules, size.height < 500.0)
+            wide(
+                editor,
+                catalog,
+                colors,
+                site_rules,
+                size.height < 500.0,
+                ((size.width - 130.0).max(0.0) * 2.0 / 3.0 - 24.0).max(0.0),
+            )
         };
         let authentication = editor.proxy_draft.authentication.as_ref();
         // Keep the settings as the same first child while the modal opens and
@@ -51,10 +64,11 @@ pub(crate) fn view<'a>(
 
 fn wide<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &'a Catalog,
     colors: Colors,
     site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
     tight: bool,
+    width: f32,
 ) -> Element<'a, Message> {
     let mut navigation = column![hatched_rule(colors)].spacing(if tight { 1 } else { 2 });
     for page in Page::ALL {
@@ -64,7 +78,7 @@ fn wide<'a>(
             colors,
         ));
     }
-    let options = options_panel(editor, catalog, colors, false, site_rules);
+    let options = options_panel(editor, catalog, colors, false, site_rules, width);
     let body = row![
         scrollable(navigation)
             .width(Length::FillPortion(1))
@@ -79,7 +93,7 @@ fn wide<'a>(
     .height(Length::Fill);
     let panel = container(
         column![
-            text(catalog.settings)
+            text(catalog.settings.clone())
                 .font(HEADING)
                 .size(if tight { 30 } else { 38 })
                 .line_height(Pixels(if tight { 38.0 } else { 47.0 })),
@@ -112,9 +126,10 @@ fn wide<'a>(
 
 fn compact<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &'a Catalog,
     colors: Colors,
     site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
+    width: f32,
 ) -> Element<'a, Message> {
     let current = Page::ALL
         .iter()
@@ -144,7 +159,7 @@ fn compact<'a>(
     }
     content = content.push(
         options_scroll(
-            options_panel(editor, catalog, colors, true, site_rules),
+            options_panel(editor, catalog, colors, true, site_rules, width),
             editor.page,
         )
         .width(Length::Fill)
@@ -182,13 +197,14 @@ fn options_scroll(
 
 fn options_panel<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
     compact: bool,
     site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
+    width: f32,
 ) -> iced::widget::Column<'a, Message> {
     let selected = match editor.page {
-        Page::General => general(editor, catalog, colors),
+        Page::General => general(editor, catalog, colors, width),
         Page::Downloads => downloads(editor, catalog, colors),
         Page::Connection => connection(editor, catalog, colors),
         Page::Credentials => {
@@ -196,7 +212,7 @@ fn options_panel<'a>(
         }
         Page::Browser => browser(editor, catalog, colors),
         Page::Notifications => notifications(editor, catalog, colors, compact),
-        Page::Theme => theme(editor, catalog, colors),
+        Page::Theme => theme(editor, catalog, colors, width),
         Page::Graphics => graphics(editor, catalog, colors, compact),
         Page::Categories => categories(editor, catalog, colors),
     };
@@ -205,9 +221,9 @@ fn options_panel<'a>(
         .spacing(10)
         .padding([0, 4]);
     let hint = if editor.write_error {
-        Some(catalog.settings_write_error)
+        Some(catalog.settings_write_error.clone())
     } else if !editor.categories_valid {
-        Some(catalog.invalid_category)
+        Some(catalog.invalid_category.clone())
     } else {
         None
     };
@@ -220,7 +236,7 @@ fn options_panel<'a>(
 pub(super) fn navigation_button(
     page: Page,
     selected: bool,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
     tight: bool,
 ) -> Button<'static, Message> {

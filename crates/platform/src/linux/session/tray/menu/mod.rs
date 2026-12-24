@@ -1,7 +1,7 @@
 //! DBusMenu and its bounded dispatch adapter.
 mod bounded_menu;
 
-use super::State;
+use super::{MenuLabels, State};
 use std::{collections::HashMap, sync::Arc};
 use zbus::{OwnedVariant, Str, Structure, Variant, fdo, interface, object_server::Interface};
 
@@ -44,18 +44,14 @@ fn text_value(s: &str) -> OwnedVariant {
     Str::from(s).to_owned().into()
 }
 
-fn menu_item(id: i32, spanish: bool, keys: &[String]) -> Properties {
+fn menu_item(id: i32, labels: &MenuLabels, keys: &[String]) -> Properties {
     let mut result = Properties::new();
     if id == 0 {
         result.insert("children-display".into(), text_value("submenu"));
     } else {
-        let label = match (spanish, id) {
-            (true, 1) => "Abrir Radiance",
-            (true, _) => "Salir de Radiance",
-            (false, 1) => "Open Radiance",
-            (false, _) => "Quit Radiance",
-        };
-        result.insert("label".into(), text_value(label));
+        let label = if id == 1 { &labels.open } else { &labels.quit };
+        // DBusMenu reserves a single underscore for keyboard mnemonics.
+        result.insert("label".into(), text_value(&label.replace('_', "__")));
         result.insert("enabled".into(), true.into());
         result.insert("visible".into(), true.into());
     }
@@ -80,14 +76,14 @@ impl Menu {
         let display = self.0.display.lock().unwrap();
         let children = if id == 0 && depth != 0 {
             (1..=2)
-                .map(|i| layout_variant((i, menu_item(i, display.spanish, &keys), Vec::new())))
+                .map(|i| layout_variant((i, menu_item(i, &display.menu, &keys), Vec::new())))
                 .collect::<fdo::Result<_>>()?
         } else {
             Vec::new()
         };
         Ok((
             display.revision,
-            (id, menu_item(id, display.spanish, &keys), children),
+            (id, menu_item(id, &display.menu, &keys), children),
         ))
     }
 
@@ -96,20 +92,20 @@ impl Menu {
         ids: Vec<i32>,
         keys: Vec<String>,
     ) -> fdo::Result<Vec<(i32, Properties)>> {
-        let spanish = self.0.display.lock().unwrap().spanish;
+        let display = self.0.display.lock().unwrap();
         let mut seen = [false; 3];
         let selected = if ids.is_empty() { vec![0, 1, 2] } else { ids };
         Ok(selected
             .into_iter()
             .filter(|id| known(*id) && !std::mem::replace(&mut seen[*id as usize], true))
-            .map(|id| (id, menu_item(id, spanish, &keys)))
+            .map(|id| (id, menu_item(id, &display.menu, &keys)))
             .collect())
     }
 
     fn get_property(&self, id: i32, key: &str) -> fdo::Result<OwnedVariant> {
         require_item(id)?;
-        let spanish = self.0.display.lock().unwrap().spanish;
-        menu_item(id, spanish, &[])
+        let display = self.0.display.lock().unwrap();
+        menu_item(id, &display.menu, &[])
             .remove(key)
             .ok_or_else(|| fdo::Error::UnknownProperty("Unknown menu property".into()))
     }

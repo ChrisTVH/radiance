@@ -202,7 +202,7 @@ impl Widget<Message, Theme, Renderer> for TextContext<'_> {
                 input_viewport: *viewport,
                 paste: self.paste,
                 has_text: self.has_text,
-                language: self.language,
+                labels: &self.labels,
                 colors: self.colors,
             })));
         }

@@ -10,9 +10,9 @@ use crate::{
 };
 use radiance_desktop::{
     ConnectionLimit,
-    i18n::{ByteUnits, Language},
+    i18n::{ByteUnits, LanguageId},
     resume::Profile,
-    theme::Appearance,
+    theme::ThemeId,
 };
 use std::{io, path::PathBuf};
 
@@ -59,36 +59,34 @@ impl Preferences {
         let record = v.next()?;
         // Browser preferences precede the version 17 fields in both layouts.
         let browser_enabled = match record {
-            "18" | "19" => parse_flag(v.next()?)?,
+            "18" | "19" | "20" => parse_flag(v.next()?)?,
             _ => true,
         };
-        let (browser_memory_saver, browser_memory_mode) = if record == "19" {
+        let (browser_memory_saver, browser_memory_mode) = if matches!(record, "19" | "20") {
             (parse_flag(v.next()?)?, BrowserMemoryMode::parse(v.next()?)?)
         } else {
             (true, BrowserMemoryMode::Balanced)
         };
         let version = match record {
-            "18" | "19" => "17",
+            "18" | "19" | "20" => "17",
             legacy => legacy,
         };
         let (theme, language, max_connections, units) = match version {
-            "1" => (
-                Appearance::default(),
-                None,
-                ConnectionLimit::default(),
-                ByteUnits::default(),
-            ),
+            "1" => (None, None, ConnectionLimit::default(), ByteUnits::default()),
             "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10" | "11" | "12" | "13" | "14"
             | "15" | "16" | "17" => {
                 let theme = match v.next()? {
-                    "dark" => Appearance::Dark,
-                    "light" => Appearance::Light,
+                    "dark" => Some(ThemeId::dark()),
+                    "light" => Some(ThemeId::light()),
+                    "system" if record == "20" => None,
+                    id if record == "20" => Some(ThemeId::parse(id).ok()?),
                     _ => return None,
                 };
                 let language = match v.next()? {
                     "system" => None,
-                    "es" => Some(Language::Spanish),
-                    "en" => Some(Language::English),
+                    "es" => Some(LanguageId::spanish()),
+                    "en" => Some(LanguageId::english()),
+                    id if record == "20" => Some(LanguageId::parse(id).ok()?),
                     _ => return None,
                 };
                 let max_connections = ConnectionLimit::new(v.next()?.parse().ok()?)?;

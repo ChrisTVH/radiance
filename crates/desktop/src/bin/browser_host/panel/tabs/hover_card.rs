@@ -1,12 +1,12 @@
 //! Tab-aligned, non-modal hover cards. Hover never restores a dormant browsing view.
 
-use super::{Inner, Tab, tr};
+use super::{Inner, Tab};
 use radiance_browser::{
     gtk::{self, gdk, gio, glib, prelude::*},
     webkit::prelude::*,
 };
 use radiance_desktop::{
-    i18n::{ByteUnits, Language},
+    i18n::{ByteUnits, Language, render},
     theme::Colors,
 };
 use radiance_platform::browser::{BrowserMemory, browser_memory};
@@ -20,33 +20,32 @@ use super::labels::{domain, safe_label};
 
 const MEMORY_CACHE: Duration = Duration::from_secs(3);
 
-fn memory_text(lang: Language, units: ByteUnits, sample: Option<BrowserMemory>) -> String {
+fn memory_text(lang: &Language, units: ByteUnits, sample: Option<BrowserMemory>) -> String {
     let (kib, metric) = match sample {
         Some(BrowserMemory::PssKiB(kib)) => (kib, "PSS"),
         Some(BrowserMemory::RssKiB(kib)) => (kib, "RSS"),
         None => {
-            return tr(
-                lang,
-                "Browser memory: unavailable",
-                "Memoria del navegador: no disponible",
-            )
-            .to_owned();
+            return lang
+                .catalog()
+                .browser_ui_memory_unavailable
+                .as_ref()
+                .to_owned();
         }
     };
     let size = lang.format_byte_size(kib.saturating_mul(1024), units);
-    format!(
-        "{}: {size} ({metric})",
-        tr(lang, "Total browser memory", "Memoria total del navegador")
+    render(
+        lang.catalog().browser_ui_memory_total.as_ref(),
+        &[("size", size.as_str()), ("metric", metric)],
     )
 }
 
-fn unloaded_text(tab: &Tab, lang: Language) -> &'static str {
+fn unloaded_text<'a>(tab: &Tab, lang: &'a Language) -> &'a str {
     if tab.hibernated.get() {
-        tr(lang, "Hibernated · no WebView", "Hibernada · sin WebView")
+        lang.catalog().browser_ui_memory_hibernated.as_ref()
     } else if tab.suspended.borrow().is_some() {
-        tr(lang, "Suspended · no WebView", "Suspendida · sin WebView")
+        lang.catalog().browser_ui_memory_suspended.as_ref()
     } else {
-        tr(lang, "No WebView loaded", "Sin WebView cargado")
+        lang.catalog().browser_ui_memory_unloaded.as_ref()
     }
 }
 
@@ -171,7 +170,7 @@ impl HoverCard {
         let Some(config) = panel.current() else {
             return false;
         };
-        let lang = config.language;
+        let lang = &config.language;
         self.scale(
             panel.ui.root.width(),
             panel.ui.root.height(),
@@ -199,7 +198,7 @@ impl HoverCard {
         drop(browser);
         let title = safe_label(tab.title.text().as_str());
         self.title.set_text(if title.is_empty() {
-            tr(lang, "New tab", "Nueva pestaña")
+            lang.catalog().browser_ui_new_tab.as_ref()
         } else {
             &title
         });
@@ -211,10 +210,10 @@ impl HoverCard {
             .id
             .and_then(|id| config.profiles.get(id))
             .map(|profile| {
-                format!(
-                    "{}: {}",
-                    tr(lang, "Profile", "Perfil"),
-                    safe_label(profile.name())
+                let name = safe_label(profile.name());
+                render(
+                    lang.catalog().browser_ui_profile_label.as_ref(),
+                    &[("name", name.as_str())],
                 )
             });
         self.profile
@@ -232,11 +231,8 @@ impl HoverCard {
                 .set_text(&memory_text(lang, config.units, sample));
             return true;
         }
-        self.memory.set_text(tr(
-            lang,
-            "Measuring browser memory…",
-            "Midiendo memoria del navegador…",
-        ));
+        self.memory
+            .set_text(lang.catalog().browser_ui_memory_measuring.as_ref());
         if self.pending.replace(true) {
             return true;
         }
@@ -254,9 +250,9 @@ impl HoverCard {
                     && let Some(config) = panel.current()
                 {
                     let text = if tab.browser.borrow().is_some() {
-                        memory_text(config.language, config.units, sample)
+                        memory_text(&config.language, config.units, sample)
                     } else {
-                        unloaded_text(&tab, config.language).to_owned()
+                        unloaded_text(&tab, &config.language).to_owned()
                     };
                     card.memory.set_text(&text);
                 }
@@ -328,6 +324,14 @@ impl HoverSession {
                 },
             );
         }
+    }
+
+    pub(in crate::panel) fn dismiss_visible(&self) {
+        let state = self.visible.borrow_mut().take();
+        if let Some(state) = state.and_then(|state| state.upgrade()) {
+            state.hide();
+        }
+        self.reset_grace();
     }
 
     fn reset_grace(&self) {
@@ -673,7 +677,7 @@ mod tests {
     fn memory_counters_are_labeled_browser_wide_and_not_per_tab() {
         assert_eq!(
             memory_text(
-                Language::English,
+                &Language::English,
                 ByteUnits::Iec,
                 Some(BrowserMemory::PssKiB(1025))
             ),
@@ -681,14 +685,14 @@ mod tests {
         );
         assert_eq!(
             memory_text(
-                Language::Spanish,
+                &Language::Spanish,
                 ByteUnits::Si,
                 Some(BrowserMemory::RssKiB(2048))
             ),
             "Memoria total del navegador: 2,1 MB (RSS)"
         );
         assert_eq!(
-            memory_text(Language::Spanish, ByteUnits::Iec, None),
+            memory_text(&Language::Spanish, ByteUnits::Iec, None),
             "Memoria del navegador: no disponible"
         );
     }

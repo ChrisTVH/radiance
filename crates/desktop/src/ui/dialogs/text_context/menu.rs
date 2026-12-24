@@ -1,10 +1,73 @@
 //! Position, draw and apply context-menu commands.
 use super::shortcuts::{PasteClipboard, shortcut_events};
 use super::*;
-use iced::advanced::{Renderer as _, text::Renderer as _};
+use iced::advanced::{
+    Renderer as _,
+    text::{Paragraph as _, Renderer as _},
+};
 pub(super) const MENU_WIDTH: f32 = 213.0;
 pub(super) const ROW_HEIGHT: f32 = 30.0;
 pub(super) const PAD: f32 = 4.0;
+const INSET: f32 = 8.0;
+const GAP: f32 = 12.0;
+
+fn text_style(bounds: Size) -> text::Text<(), Font> {
+    text::Text {
+        content: (),
+        bounds,
+        size: Pixels(13.0),
+        line_height: text::LineHeight::default(),
+        font: Font::DEFAULT,
+        align_x: alignment::Horizontal::Left.into(),
+        align_y: alignment::Vertical::Center,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+    }
+}
+
+fn natural_width(content: &str) -> f32 {
+    type Paragraph = <Renderer as text::Renderer>::Paragraph;
+    Paragraph::with_text(text_style(Size::new(f32::INFINITY, f32::INFINITY)).with_content(content))
+        .min_width()
+        .ceil()
+}
+
+fn shortcut(action: Action) -> String {
+    let (key, modifier) = action.shortcut();
+    format!("{modifier}{key}")
+}
+
+pub(super) fn menu_width(labels: &[LocalizedText; 4], available: f32) -> f32 {
+    Action::ALL
+        .into_iter()
+        .fold(MENU_WIDTH, |width, action| {
+            width.max(
+                2.0 * (PAD + INSET)
+                    + natural_width(&labels[action as usize])
+                    + GAP
+                    + natural_width(&shortcut(action)),
+            )
+        })
+        .min(available)
+}
+
+// Keep both clips inside the row even when the window is too narrow for the label.
+pub(super) fn text_columns(row: Rectangle, shortcut_width: f32) -> (Rectangle, Rectangle) {
+    let inset = INSET.min(row.width / 2.0);
+    let inner = (row.width - 2.0 * inset).max(0.0);
+    let right = shortcut_width.min(inner);
+    let label = Rectangle {
+        x: row.x + inset,
+        width: (inner - right - GAP).max(0.0),
+        ..row
+    };
+    let shortcut = Rectangle {
+        x: row.x + inset + inner - right,
+        width: right,
+        ..row
+    };
+    (label, shortcut)
+}
 
 pub(super) struct Menu<'a, 'widget> {
     pub(super) anchor: Point,
@@ -15,7 +78,7 @@ pub(super) struct Menu<'a, 'widget> {
     pub(super) input_viewport: Rectangle,
     pub(super) paste: PasteMode,
     pub(super) has_text: bool,
-    pub(super) language: Language,
+    pub(super) labels: &'a [LocalizedText; 4],
     pub(super) colors: Colors,
 }
 
@@ -123,7 +186,7 @@ impl Menu<'_, '_> {
 impl overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_> {
     fn layout(&mut self, _: &Renderer, available: Size) -> layout::Node {
         let size = Size::new(
-            MENU_WIDTH.min(available.width),
+            menu_width(self.labels, available.width),
             (2.0 * PAD + ROW_HEIGHT * Action::ALL.len() as f32).min(available.height),
         );
         let x = self
@@ -189,20 +252,22 @@ impl overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_> {
             } else {
                 self.colors.muted
             });
-            let (label, key, modifier) = action.labels(self.language);
+            let label = &self.labels[action as usize];
+            let shortcut = shortcut(action);
+            let (left, right) = text_columns(row, natural_width(&shortcut));
             draw_text(
                 renderer,
-                label.into(),
-                Point::new(row.x + 8.0, row.y + height / 2.0),
-                row,
+                label.to_string(),
+                Point::new(left.x, row.y + height / 2.0),
+                left,
                 ink,
                 alignment::Horizontal::Left,
             );
             draw_text(
                 renderer,
-                format!("{modifier}{key}"),
-                Point::new(row.x + (row.width - 8.0).max(0.0), row.y + height / 2.0),
-                row,
+                shortcut,
+                Point::new(right.x + right.width, row.y + height / 2.0),
+                right,
                 ink,
                 alignment::Horizontal::Right,
             );
@@ -292,20 +357,7 @@ fn draw_text(
     ink: Color,
     align_x: alignment::Horizontal,
 ) {
-    renderer.fill_text(
-        text::Text {
-            content,
-            bounds: bounds.size(),
-            size: Pixels(13.0),
-            line_height: text::LineHeight::default(),
-            font: Font::DEFAULT,
-            align_x: align_x.into(),
-            align_y: alignment::Vertical::Center,
-            shaping: text::Shaping::Advanced,
-            wrapping: text::Wrapping::None,
-        },
-        position,
-        ink,
-        bounds,
-    );
+    let mut style = text_style(bounds.size()).with_content(content);
+    style.align_x = align_x.into();
+    renderer.fill_text(style, position, ink, bounds);
 }

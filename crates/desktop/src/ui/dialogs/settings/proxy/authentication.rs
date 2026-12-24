@@ -34,13 +34,13 @@ impl AuthDraft {
 pub(in crate::ui::dialogs::settings) fn dialog<'a>(
     slot: ProxySlot,
     draft: &'a AuthDraft,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
     let caption = match slot {
-        ProxySlot::Shared => catalog.proxy_credentials,
-        ProxySlot::Http => catalog.proxy_http_route,
-        ProxySlot::Https => catalog.proxy_https_route,
+        ProxySlot::Shared => catalog.proxy_credentials.clone(),
+        ProxySlot::Http => catalog.proxy_http_route.clone(),
+        ProxySlot::Https => catalog.proxy_https_route.clone(),
     };
     let done = draft
         .valid()
@@ -56,47 +56,46 @@ pub(in crate::ui::dialogs::settings) fn dialog<'a>(
             colors,
         )
     };
-    let language = super::super::super::menu_language(catalog);
     let body = column![
         text(caption).font(HEADING).size(25),
         hatched_rule(colors),
-        text(catalog.proxy_username).size(14),
+        text(catalog.proxy_username.clone()).size(14),
         private_field(
-            flat_input(catalog.proxy_username, &draft.username, colors)
+            flat_input(catalog.proxy_username.as_ref(), &draft.username, colors)
                 .id(USERNAME_FIELD)
                 .on_input(|value| Message::SettingsProxy(ProxyAction::Username(value))),
             &draft.username,
-            language,
+            catalog,
             colors,
         ),
-        text(catalog.proxy_password).size(14),
+        text(catalog.proxy_password.clone()).size(14),
         private_field(
-            flat_input(catalog.proxy_password, &draft.password, colors)
+            flat_input(catalog.proxy_password.as_ref(), &draft.password, colors)
                 .secure(true)
                 .on_submit_maybe(done.clone())
                 .on_input(|value| Message::SettingsProxy(ProxyAction::Password(value))),
             &draft.password,
-            language,
+            catalog,
             colors,
         ),
-        text(catalog.proxy_session_only)
+        text(catalog.proxy_session_only.clone())
             .size(13)
             .color(color(colors.muted)),
-        text(catalog.proxy_auth_warning)
+        text(catalog.proxy_auth_warning.clone())
             .size(13)
             .color(color(colors.muted)),
     ]
     .spacing(7);
     let footer = row![
         action(
-            catalog.proxy_cancel,
+            catalog.proxy_cancel.clone(),
             Some(Message::SettingsProxy(ProxyAction::CredentialsCancel))
         ),
         action(
-            catalog.proxy_auth_disable,
+            catalog.proxy_auth_disable.clone(),
             Some(Message::SettingsProxy(ProxyAction::CredentialsDisable))
         ),
-        action(catalog.proxy_auth_done, done),
+        action(catalog.proxy_auth_done.clone(), done),
     ]
     .spacing(8)
     .width(Length::Fill)
@@ -121,6 +120,7 @@ pub(in crate::ui::dialogs::settings) fn dialog<'a>(
 
 #[cfg(test)]
 mod tests {
+    static SPANISH: radiance_desktop::i18n::Language = radiance_desktop::i18n::Language::Spanish;
     use super::*;
     use iced::{
         Font, Rectangle, Renderer, Size, Vector,
@@ -131,7 +131,7 @@ mod tests {
         },
         futures::FutureExt,
     };
-    use radiance_desktop::{i18n::Language, theme::Appearance};
+    use radiance_desktop::theme::Appearance;
 
     #[derive(Default)]
     struct ScrollBounds(Option<(Rectangle, Rectangle)>);
@@ -167,7 +167,7 @@ mod tests {
             let mut dialog = dialog(
                 ProxySlot::Http,
                 &draft,
-                Language::Spanish.catalog(),
+                SPANISH.catalog(),
                 *Appearance::Dark.colors(),
             );
             let mut tree = Tree::new(dialog.as_widget());

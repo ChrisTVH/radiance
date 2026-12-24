@@ -1,12 +1,12 @@
 use super::{
     Editor,
-    controls::{choice, focusable_button, heading, step_button},
+    controls::{choice, focusable_button, heading, item, resource_choices, step_button},
 };
 use crate::{
     app::Message,
     color,
     graphics::{Backend, TextSize},
-    ui::{components::hatched_rule, dialogs::checkbox, views::control_style},
+    ui::{components::hatched_rule, views::control_style},
 };
 use iced::{
     Alignment, Element, Length, Pixels,
@@ -14,28 +14,54 @@ use iced::{
 };
 use radiance_desktop::{
     i18n::Catalog,
-    theme::{Appearance, Colors},
+    theme::{Colors, ThemeId},
 };
 
 pub(super) fn theme<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
+    width: f32,
 ) -> Element<'a, Message> {
-    let theme = editor.values.theme;
+    let mut themes = editor
+        .available_themes
+        .iter()
+        .map(|theme| {
+            let name = if theme.id == ThemeId::dark() {
+                catalog.use_dark.clone()
+            } else if theme.id == ThemeId::light() {
+                catalog.use_light.clone()
+            } else {
+                theme.name.clone().into()
+            };
+            (theme, name)
+        })
+        .collect::<Vec<_>>();
+    themes.sort_by(|(a, an), (b, bn)| {
+        an.to_lowercase()
+            .cmp(&bn.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut options = vec![(
+        catalog.ui_settings_system_theme.clone(),
+        editor.values.theme.is_none(),
+        Message::SettingsTheme(None),
+    )];
+    options.extend(themes.into_iter().map(|(theme, name)| {
+        (
+            name,
+            editor.values.theme.as_ref() == Some(&theme.id),
+            Message::SettingsTheme(Some(theme.id.clone())),
+        )
+    }));
     column![
-        heading(catalog.theme),
-        checkbox(
-            catalog.use_light,
-            theme == Appearance::Light,
-            Message::SettingsAppearance(Appearance::Light),
-            colors,
-        ),
-        checkbox(
-            catalog.use_dark,
-            theme == Appearance::Dark,
-            Message::SettingsAppearance(Appearance::Dark),
-            colors,
+        heading(catalog.theme.clone()),
+        resource_choices(options, width, colors),
+        item(
+            catalog.ui_settings_refresh_presentation.clone(),
+            false,
+            Message::RefreshPresentation,
+            colors
         ),
     ]
     .spacing(5)
@@ -44,7 +70,7 @@ pub(super) fn theme<'a>(
 
 pub(super) fn graphics<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
     compact: bool,
 ) -> Element<'a, Message> {
@@ -64,26 +90,28 @@ pub(super) fn graphics<'a>(
             .push(hatched_rule(colors));
     }
     form = form
-        .push(heading(catalog.settings_graphics))
+        .push(heading(catalog.settings_graphics.clone()))
         .push(container(options).max_width(295))
         .push(
-            text(format!(
-                "{}: {}",
-                catalog.graphics_in_use,
-                editor.graphics.label(catalog)
+            text(radiance_desktop::i18n::render(
+                catalog.ui_settings_graphics_in_use.as_ref(),
+                &[
+                    ("label", catalog.graphics_in_use.as_ref()),
+                    ("backend", editor.graphics.label(catalog).as_ref()),
+                ],
             ))
             .size(14)
             .wrapping(text::Wrapping::WordOrGlyph),
         )
         .push(
-            text(catalog.graphics_fallback_hint)
+            text(catalog.graphics_fallback_hint.clone())
                 .size(14)
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .color(color(colors.muted)),
         );
     if editor.graphics_notice.is_some() {
         form = form.push(
-            text(catalog.graphics_restart_hint)
+            text(catalog.graphics_restart_hint.clone())
                 .size(14)
                 .color(color(colors.warning)),
         );
@@ -93,7 +121,7 @@ pub(super) fn graphics<'a>(
 
 pub(super) fn text_size_controls(
     editor: &Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
     compact: bool,
 ) -> Element<'static, Message> {
@@ -144,10 +172,10 @@ pub(super) fn text_size_controls(
         choices.wrap().into()
     };
     column![
-        heading(catalog.text_size)
+        heading(catalog.text_size.clone())
             .size(if compact { 19 } else { 24 })
             .line_height(Pixels(if compact { 23.0 } else { 31.0 })),
-        text(catalog.text_size_hint)
+        text(catalog.text_size_hint.clone())
             .size(13)
             .line_height(Pixels(16.0))
             .wrapping(text::Wrapping::WordOrGlyph)

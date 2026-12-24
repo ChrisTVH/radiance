@@ -1,5 +1,5 @@
 use super::{
-    Event, Icons, Tray,
+    Event, Icons, MenuLabels, Tray,
     connection::WATCHER,
     item::{INTERFACE as ITEM_IFACE, PATH as ITEM, Pixmaps, argb},
     menu::{INTERFACE as MENU_IFACE, Layout, PATH as MENU, Properties},
@@ -101,7 +101,15 @@ async fn tray_round_trips_over_dbus() {
         let _ = event_tx.send(event);
     });
     assert!(!tray.is_available());
-    tray.set_icon(TEST_ICONS, "En curso", true, 4);
+    tray.set_icon(
+        TEST_ICONS,
+        "En curso".to_owned(),
+        MenuLabels {
+            open: "Abrir Radiance".to_owned(),
+            quit: "Salir de Radiance".to_owned(),
+        },
+        4,
+    );
     let peer = next(&mut registered_rx).await;
     assert_eq!(next(&mut event_rx).await, Event::Available(true));
     assert!(tray.is_available());
@@ -121,7 +129,7 @@ async fn tray_round_trips_over_dbus() {
         .unwrap();
     let path: zbus::OwnedObjectPath = item.get_property("Menu").await.unwrap();
     assert_eq!(path.as_str(), MENU);
-    let (_revision, (root, _, children)): (u32, Layout) = menu
+    let (initial_revision, (root, _, children)): (u32, Layout) = menu
         .call("GetLayout", &(0i32, -1i32, Vec::<String>::new()))
         .await
         .unwrap();
@@ -129,21 +137,41 @@ async fn tray_round_trips_over_dbus() {
     assert_eq!(children.len(), 2);
     let open: OwnedVariant = menu.call("GetProperty", &(1i32, "label")).await.unwrap();
     assert_eq!(String::try_from(open).unwrap(), "Abrir Radiance");
+    let quit: OwnedVariant = menu.call("GetProperty", &(2i32, "label")).await.unwrap();
+    assert_eq!(String::try_from(quit).unwrap(), "Salir de Radiance");
 
     const UPDATED_ICONS: Icons = &[(1, &[0x21, 0x43, 0x65, 0x87])];
     let mut new_tip = item.receive_signal("NewToolTip").await.unwrap();
-    tray.set_icon(UPDATED_ICONS, "Completed", false, 4);
+    let mut layout_updated = menu.receive_signal("LayoutUpdated").await.unwrap();
+    tray.set_icon(
+        UPDATED_ICONS,
+        "Terminé <&>".to_owned(),
+        MenuLabels {
+            open: "Ouvrir_Radiance".to_owned(),
+            quit: "Quitter Radiance".to_owned(),
+        },
+        4,
+    );
     time::timeout(Duration::from_secs(6), next_signal(&mut new_tip))
         .await
         .unwrap()
         .unwrap();
     let (_, _, _, tip): (String, Pixmaps, String, String) =
         item.get_property("ToolTip").await.unwrap();
-    assert_eq!(tip, "Completed");
+    assert_eq!(tip, "Terminé &lt;&amp;&gt;");
     let pixels: Pixmaps = item.get_property("IconPixmap").await.unwrap();
     assert_eq!(pixels, argb(UPDATED_ICONS));
     let open: OwnedVariant = menu.call("GetProperty", &(1i32, "label")).await.unwrap();
-    assert_eq!(String::try_from(open).unwrap(), "Open Radiance");
+    assert_eq!(String::try_from(open).unwrap(), "Ouvrir__Radiance");
+    let quit: OwnedVariant = menu.call("GetProperty", &(2i32, "label")).await.unwrap();
+    assert_eq!(String::try_from(quit).unwrap(), "Quitter Radiance");
+    let layout_signal = time::timeout(Duration::from_secs(6), next_signal(&mut layout_updated))
+        .await
+        .unwrap()
+        .unwrap();
+    let (revision, parent): (u32, i32) = layout_signal.body().deserialize().unwrap();
+    assert_eq!(revision, initial_revision.wrapping_add(1));
+    assert_eq!(parent, 0);
 
     item.call::<_, _, ()>("Activate", &(0i32, 0i32))
         .await

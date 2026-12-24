@@ -170,8 +170,8 @@ pub(crate) enum PreviewResult {
 
 pub(crate) fn preview(
     kind: Option<NotificationKind>,
-    title: &'static str,
-    body: &'static str,
+    title: &str,
+    body: &str,
     settings: &NotificationSounds,
     profile: Option<&Profile>,
 ) -> PreviewResult {
@@ -185,8 +185,8 @@ pub(crate) fn preview(
 #[cfg(not(test))]
 pub(crate) fn send(
     kind: Option<NotificationKind>,
-    title: &'static str,
-    body: &'static str,
+    title: &str,
+    body: &str,
     settings: &NotificationSounds,
     profile: Option<&Profile>,
 ) -> Delivery {
@@ -196,8 +196,8 @@ pub(crate) fn send(
 
 fn deliver(
     kind: Option<NotificationKind>,
-    title: &'static str,
-    body: &'static str,
+    title: &str,
+    body: &str,
     sound: &ResolvedSound,
 ) -> Delivery {
     radiance_platform::notifications::send_report(

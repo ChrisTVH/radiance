@@ -47,7 +47,7 @@ impl Fixture {
         let mut input = context(
             field,
             value,
-            Language::Spanish,
+            radiance_desktop::i18n::Language::Spanish.catalog(),
             *Appearance::Dark.colors(),
             access,
             paste,
@@ -522,5 +522,43 @@ fn escape_and_outside_click_close_without_editing() {
         assert!(messages.is_empty());
         drop(overlay);
         assert!(fixture.tree.state.downcast_ref::<State>().anchor.is_none());
+    }
+}
+
+#[test]
+fn context_actions_follow_the_passed_catalog() {
+    use radiance_desktop::i18n::Language;
+
+    for (language, expected) in [
+        (Language::English, ["Cut", "Copy", "Paste", "Select all"]),
+        (
+            Language::Spanish,
+            ["Cortar", "Copiar", "Pegar", "Seleccionar todo"],
+        ),
+    ] {
+        let labels = Action::ALL.map(|action| action.label(language.catalog()));
+        assert_eq!(labels, expected);
+    }
+}
+
+#[test]
+fn localized_commands_expand_the_menu_without_overlapping_shortcuts_on_small_windows() {
+    let _fixture = Fixture::new(Access::Editable);
+    let mut labels =
+        Action::ALL.map(|action| action.label(radiance_desktop::i18n::Language::English.catalog()));
+    assert_eq!(menu::menu_width(&labels, 800.0), MENU_WIDTH);
+    labels[Action::SelectAll as usize] =
+        "Select all of the existing text in the currently focused input field".into();
+    assert!(menu::menu_width(&labels, 800.0) > MENU_WIDTH);
+    for width in [3.0, 35.0, 170.0] {
+        assert_eq!(menu::menu_width(&labels, width), width);
+        let row = Rectangle {
+            width,
+            height: ROW_HEIGHT,
+            ..Rectangle::default()
+        };
+        let (label, shortcut) = menu::text_columns(row, 42.0);
+        assert!(label.x + label.width <= shortcut.x);
+        assert!(shortcut.x + shortcut.width <= row.width);
     }
 }

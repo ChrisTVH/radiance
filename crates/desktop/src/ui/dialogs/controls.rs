@@ -20,7 +20,7 @@ const CHECKBOX_SIZE: f32 = 12.0;
 const CHECKBOX_MARK: f32 = 6.0;
 
 pub(super) fn checkbox(
-    label: &'static str,
+    label: impl Into<std::borrow::Cow<'static, str>>,
     checked: bool,
     action: Message,
     colors: Colors,
@@ -41,7 +41,7 @@ pub(super) fn checkbox(
             ..container::Style::default()
         });
     button(
-        row![mark, text(label).size(14).line_height(Pixels(20.0))]
+        row![mark, text(label.into()).size(14).line_height(Pixels(20.0))]
             .spacing(9)
             .align_y(Alignment::Center),
     )
@@ -61,8 +61,11 @@ pub(super) fn dialog_actions<'a>(
         .into()
 }
 
-pub(super) fn dialog_button(label: &'static str, colors: Colors) -> Button<'static, Message> {
-    button(container(text(label).size(15).line_height(Pixels(20.0))).center(Length::Fill))
+pub(super) fn dialog_button(
+    label: impl Into<std::borrow::Cow<'static, str>>,
+    colors: Colors,
+) -> Button<'static, Message> {
+    button(container(text(label.into()).size(15).line_height(Pixels(20.0))).center(Length::Fill))
         .width(ACTION_WIDTH)
         .height(ACTION_HEIGHT)
         .padding(0)
@@ -71,12 +74,12 @@ pub(super) fn dialog_button(label: &'static str, colors: Colors) -> Button<'stat
 
 /// A dialog action sized to its translation instead of the standard width.
 pub(super) fn fitted_dialog_button(
-    label: &'static str,
+    label: impl Into<std::borrow::Cow<'static, str>>,
     colors: Colors,
 ) -> Button<'static, Message> {
     button(
         container(
-            text(label)
+            text(label.into())
                 .size(15)
                 .line_height(Pixels(20.0))
                 .wrapping(text::Wrapping::None),

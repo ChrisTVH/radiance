@@ -18,8 +18,8 @@ use std::sync::{
 struct Dispatch {
     generation: u64,
     kind: NotificationKind,
-    title: &'static str,
-    body: &'static str,
+    title: String,
+    body: String,
     #[cfg(not(test))]
     sounds: NotificationSounds,
     #[cfg(not(test))]
@@ -140,8 +140,8 @@ impl App {
                     dispatch_current(recv, &generation, |notice| {
                         notifications::send(
                             Some(notice.kind),
-                            notice.title,
-                            notice.body,
+                            &notice.title,
+                            &notice.body,
                             &notice.sounds,
                             notice.profile.as_ref(),
                         );
@@ -153,12 +153,12 @@ impl App {
             }
         }
         if let Some(worker) = &state.worker {
-            let (title, body) = message(kind, self.language);
+            let (title, body) = message(kind, &self.language);
             let _ = worker.try_send(Dispatch {
                 generation: state.generation.load(Ordering::Relaxed),
                 kind,
-                title,
-                body,
+                title: title.to_owned(),
+                body: body.to_owned(),
                 sounds: self.notification_sounds.clone(),
                 profile: self.profile.clone(),
             });
@@ -189,7 +189,8 @@ impl App {
         self.notifications.test_serial = self.notifications.test_serial.wrapping_add(1);
         let serial = self.notifications.test_serial;
         self.notifications.test_pending = Some(serial);
-        let (title, body) = test_message(self.language);
+        let (title, body) = test_message(&self.language);
+        let (title, body) = (title.to_owned(), body.to_owned());
         let sounds = self.notification_sounds.clone();
         let profile = self.profile.clone();
         let (sender, receiver) = iced::futures::channel::oneshot::channel();
@@ -198,8 +199,8 @@ impl App {
             .spawn(move || {
                 let _ = sender.send(notifications::preview(
                     kind,
-                    title,
-                    body,
+                    &title,
+                    &body,
                     &sounds,
                     profile.as_ref(),
                 ));
@@ -228,62 +229,39 @@ impl App {
 }
 
 #[cfg_attr(test, allow(dead_code))]
-pub(super) fn message(kind: NotificationKind, language: Language) -> (&'static str, &'static str) {
+pub(super) fn message(kind: NotificationKind, language: &Language) -> (&str, &str) {
     use NotificationKind::*;
-    match (language, kind) {
-        (_, Started) => {
-            let catalog = language.catalog();
-            (
-                catalog.notification_started_title,
-                catalog.notification_started_body,
-            )
-        }
-        (Language::Spanish, Completed) => (
-            "Descarga completa",
-            "El archivo está listo en la ubicación que elegiste.",
+    let catalog = language.catalog();
+    match kind {
+        Started => (
+            catalog.notification_started_title.as_ref(),
+            catalog.notification_started_body.as_ref(),
         ),
-        (Language::Spanish, NetworkFailed) => (
-            "Descarga fallida",
-            "No se pudo recuperar la conexión. Puedes reintentar en Radiance.",
+        Completed => (
+            catalog.desktop_notice_completed_title.as_ref(),
+            catalog.desktop_notice_completed_body.as_ref(),
         ),
-        (Language::Spanish, Restarted) => (
-            "Descarga reiniciada",
-            "No se pudo reanudar. La descarga ha empezado desde cero.",
+        NetworkFailed => (
+            catalog.desktop_notice_network_failed_title.as_ref(),
+            catalog.desktop_notice_network_failed_body.as_ref(),
         ),
-        (Language::Spanish, ActionRequired) => (
-            "Requiere intervención",
-            "Abre Radiance para agregar un enlace nuevo.",
+        Restarted => (
+            catalog.desktop_notice_restarted_title.as_ref(),
+            catalog.desktop_notice_restarted_body.as_ref(),
         ),
-        (Language::English, Completed) => (
-            "Download complete",
-            "Your file is ready in the location you selected.",
-        ),
-        (Language::English, NetworkFailed) => (
-            "Download failed",
-            "The connection could not be restored. You can retry in Radiance.",
-        ),
-        (Language::English, Restarted) => (
-            "Download restarted",
-            "The download could not be resumed and has restarted from the beginning.",
-        ),
-        (Language::English, ActionRequired) => (
-            "Action required",
-            "Open Radiance to enter a new download link.",
+        ActionRequired => (
+            catalog.desktop_notice_action_required_title.as_ref(),
+            catalog.desktop_notice_action_required_body.as_ref(),
         ),
     }
 }
 
-fn test_message(language: Language) -> (&'static str, &'static str) {
-    match language {
-        Language::Spanish => (
-            "Notificación de prueba",
-            "Así se verán los avisos de Radiance.",
-        ),
-        Language::English => (
-            "Test notification",
-            "This is how Radiance notifications will appear.",
-        ),
-    }
+fn test_message(language: &Language) -> (&str, &str) {
+    let catalog = language.catalog();
+    (
+        catalog.desktop_notice_test_title.as_ref(),
+        catalog.desktop_notice_test_body.as_ref(),
+    )
 }
 
 #[cfg(test)]
@@ -291,13 +269,39 @@ mod dispatch_tests {
     use super::*;
 
     #[test]
+    fn notification_dispatch_owns_the_selected_translation() {
+        use radiance_desktop::i18n::{LanguageId, LocaleResource};
+
+        let language = Language::custom(
+            LocaleResource::parse_custom(
+                LanguageId::parse("fixture").unwrap(),
+                r#"desktop_notice_completed_title = "Terminé"
+desktop_notice_completed_body = "Votre fichier est prêt."
+desktop_notice_test_title = "Avis test""#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(test_message(&language).0, "Avis test");
+        let (title, body) = message(NotificationKind::Completed, &language);
+        let dispatch = Dispatch {
+            generation: 0,
+            kind: NotificationKind::Completed,
+            title: title.to_owned(),
+            body: body.to_owned(),
+        };
+        drop(language);
+        assert_eq!(dispatch.title, "Terminé");
+        assert_eq!(dispatch.body, "Votre fichier est prêt.");
+    }
+
+    #[test]
     fn background_dispatch_is_bounded_and_discards_old_focus_generations() {
         let (send, recv) = mpsc::sync_channel(BACKGROUND_QUEUE);
         let notice = |generation| Dispatch {
             generation,
             kind: NotificationKind::Completed,
-            title: "test title",
-            body: "test body",
+            title: "test title".into(),
+            body: "test body".into(),
         };
         for _ in 1..BACKGROUND_QUEUE {
             assert!(send.try_send(notice(1)).is_ok());
@@ -314,7 +318,11 @@ mod dispatch_tests {
         });
         assert_eq!(
             seen,
-            vec![(NotificationKind::Completed, "test title", "test body")]
+            vec![(
+                NotificationKind::Completed,
+                "test title".to_owned(),
+                "test body".to_owned()
+            )]
         );
     }
 }

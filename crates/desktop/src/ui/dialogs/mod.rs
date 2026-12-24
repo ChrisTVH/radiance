@@ -36,23 +36,14 @@ pub use properties::properties;
 pub(crate) fn editable_text<'a>(
     input: impl Into<iced::Element<'a, crate::app::Message>>,
     value: &str,
-    language: radiance_desktop::i18n::Language,
+    catalog: &radiance_desktop::i18n::Catalog,
     colors: radiance_desktop::theme::Colors,
 ) -> iced::Element<'a, crate::app::Message> {
     text_context::text_context(
         input,
         value,
-        language,
+        catalog,
         colors,
         text_context::Access::Editable,
     )
-}
-
-fn menu_language(catalog: &radiance_desktop::i18n::Catalog) -> radiance_desktop::i18n::Language {
-    use radiance_desktop::i18n::Language;
-    if std::ptr::eq(catalog, Language::Spanish.catalog()) {
-        Language::Spanish
-    } else {
-        Language::English
-    }
 }

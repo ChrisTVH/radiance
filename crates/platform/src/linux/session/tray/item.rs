@@ -77,12 +77,12 @@ impl StatusItem {
     }
 
     #[zbus(property(emits_changed_signal = "invalidates"), name = "ToolTip")]
-    fn tooltip(&self) -> (&str, Pixmaps, &str, &str) {
+    fn tooltip(&self) -> (&str, Pixmaps, &str, String) {
         (
             "",
             Vec::new(),
             "Radiance",
-            self.0.display.lock().unwrap().tooltip,
+            super::super::markup::text(&self.0.display.lock().unwrap().tooltip),
         )
     }
 

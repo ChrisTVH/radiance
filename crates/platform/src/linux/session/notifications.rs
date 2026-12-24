@@ -130,7 +130,7 @@ fn send_with(
     }
     sound.add_hint(&mut command);
     let mut child = match command
-        .args(["--", title, body])
+        .args(["--", title, &super::markup::text(body)])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -184,13 +184,13 @@ mod tests {
             esac &&
             [ "$4" = '--' ] &&
             [ "$5" = '--title' ] &&
-            [ "$6" = 'Done; $literal' ]"#;
+            [ "$6" = 'Done; $literal &lt;b&gt;A &amp; B&lt;/b&gt;' ]"#;
         assert_eq!(
             send_with(
                 fake_sender(script),
                 Some(&Icon::from_rgba(1, &[0, 1, 2, 255]).unwrap()),
                 "--title",
-                "Done; $literal",
+                "Done; $literal <b>A & B</b>",
                 Sound::Desktop,
                 SEND_TIMEOUT,
             ),

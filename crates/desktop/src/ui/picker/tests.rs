@@ -133,8 +133,8 @@ fn large_directory_pages_update_after_filter_changes_without_losing_selection() 
 fn stale_hover_exit_cannot_clear_the_current_hint() {
     let root = fixture();
     let (mut picker, _) = Picker::open(Purpose::Destination, root.clone(), vec![]);
-    let first = Hint::Tool("Back");
-    let next = Hint::Tool("Forward");
+    let first = Hint::Tool("Back".into());
+    let next = Hint::Tool("Forward".into());
     let _ = picker.apply(Action::Hover(first.clone(), true));
     let _ = picker.apply(Action::Hover(next.clone(), true));
     let _ = picker.apply(Action::Hover(first, false));

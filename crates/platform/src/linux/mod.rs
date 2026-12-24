@@ -5,7 +5,7 @@ pub mod fs;
 
 #[cfg(feature = "desktop")]
 pub mod dirs;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "locale")]
 pub mod locale;
 #[cfg(feature = "desktop")]
 pub mod process;

@@ -10,6 +10,8 @@ use crate::runtime::{
     tray_icons,
 };
 use iced::{Point, Size, window};
+use radiance_desktop::i18n::Language;
+use radiance_platform::tray::{MAX_TEXT_BYTES, MenuLabels};
 use std::time::Instant;
 
 // The login task can run before the panel. Allow multiple watcher probes,
@@ -96,7 +98,8 @@ impl App {
         } else {
             Task::none()
         };
-        (self, Task::batch([window, tray]))
+        let presentation = self.refresh_presentation();
+        (self, Task::batch([window, tray, presentation]))
     }
 
     pub(super) fn tray_subscription(&self) -> Subscription<Message> {
@@ -173,16 +176,52 @@ impl App {
             let enabled = NotificationKind::ALL.map(|kind| self.notification_enabled(kind));
             let pending = self.tray.pending.urgent(enabled);
             let title = pending.map_or("Radiance", |kind| {
-                super::notifications::message(kind, self.language).0
+                super::notifications::message(kind, &self.language).0
             });
+            let catalog = self.language.catalog();
             backend.set_icon(
                 tray_icons::icons(pending, self.tray.activity.frame),
-                title,
-                self.language == radiance_desktop::i18n::Language::Spanish,
+                bounded_tray_text(title, "Radiance"),
+                MenuLabels {
+                    open: bounded_tray_text(
+                        catalog.desktop_tray_open.as_ref(),
+                        Language::English.catalog().desktop_tray_open.as_ref(),
+                    ),
+                    quit: bounded_tray_text(
+                        catalog.desktop_tray_quit.as_ref(),
+                        Language::English.catalog().desktop_tray_quit.as_ref(),
+                    ),
+                },
                 self.tray.pending.count(enabled),
             );
         }
     }
+}
+
+/// Native tray registration must remain available even when an editable
+/// translation exceeds the D-Bus adapter's label budget.
+fn bounded_tray_text(text: &str, fallback: &str) -> String {
+    let text = if text.trim().is_empty() || text.contains('\0') {
+        fallback
+    } else {
+        text
+    };
+    let mut end = text.len().min(MAX_TEXT_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn tray_text_keeps_utf8_and_fallback_labels() {
+    let long = "字".repeat(MAX_TEXT_BYTES);
+    let bounded = bounded_tray_text(&long, "Fallback");
+    assert!(bounded.len() <= MAX_TEXT_BYTES);
+    assert!(long.starts_with(&bounded));
+    assert_eq!(bounded_tray_text("  ", "Fallback"), "Fallback");
+    assert_eq!(bounded_tray_text("bad\0text", "Fallback"), "Fallback");
 }
 
 #[derive(Default)]

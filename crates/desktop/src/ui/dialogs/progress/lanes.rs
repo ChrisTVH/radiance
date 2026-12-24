@@ -1,4 +1,4 @@
-use super::{Mode, localized, track::LaneTrack};
+use super::{Mode, track::LaneTrack};
 use crate::{
     app::Message,
     color,
@@ -17,14 +17,13 @@ use radiance_desktop::{
     theme::Colors,
 };
 
-pub(super) fn connection_count(language: Language, count: u8) -> String {
+pub(super) fn connection_count(language: &Language, count: u8) -> String {
     match count {
         0 => "—".to_owned(),
-        1 => localized(language, "Single stream", "Flujo único").to_owned(),
-        count => format!(
-            "{} {}",
-            language.format_number(u64::from(count)),
-            localized(language, "parallel connections", "conexiones en paralelo")
+        1 => language.catalog().dialog_progress_single_stream.to_string(),
+        count => radiance_desktop::i18n::render(
+            language.catalog().dialog_progress_connection_count.as_ref(),
+            &[("count", &language.format_number(u64::from(count)))],
         ),
     }
 }
@@ -47,14 +46,14 @@ pub(super) fn lanes_view(
     lanes: [Option<LaneSample>; MAX_CONNECTIONS],
     count: usize,
     mode: Mode,
-    language: Language,
+    language: &Language,
     units: ByteUnits,
     colors: Colors,
     compact: bool,
 ) -> Element<'static, Message> {
-    let label = |en, es| localized(language, en, es);
+    let catalog = language.catalog();
     let mut content = column![
-        text(label("Progress per connection", "Progreso por conexión"))
+        text(catalog.dialog_progress_progress_per_connection.clone())
             .font(HEADING)
             .size(17),
         Element::new(LaneTrack {
@@ -67,10 +66,10 @@ pub(super) fn lanes_view(
     if !compact {
         content = content.push(lane_row(
             [
-                label("Connection", "Conexión").to_owned(),
-                label("Byte range", "Rango de bytes").to_owned(),
-                label("Received", "Recibido").to_owned(),
-                label("Status", "Estado").to_owned(),
+                catalog.dialog_progress_connection.to_string(),
+                catalog.dialog_progress_byte_range.to_string(),
+                catalog.dialog_progress_received.to_string(),
+                catalog.dialog_progress_status.to_string(),
             ],
             None,
             colors,
@@ -87,7 +86,10 @@ pub(super) fn lanes_view(
             Some(sample) => {
                 let lane = sample.progress;
                 let (phase, ink) = if sample.previous_attempt {
-                    (label("Last sample", "Último registro"), color(colors.muted))
+                    (
+                        catalog.dialog_progress_last_sample.clone(),
+                        color(colors.muted),
+                    )
                 } else {
                     lane_phase(lane.phase, mode, language, colors)
                 };
@@ -101,7 +103,7 @@ pub(super) fn lanes_view(
             None => (
                 "—".to_owned(),
                 "—".to_owned(),
-                label("No sample", "Sin registro"),
+                catalog.dialog_progress_no_sample.clone(),
                 color(colors.muted),
             ),
         };
@@ -114,12 +116,15 @@ pub(super) fn lanes_view(
                         text(phase).size(13).color(status_color),
                     ]
                     .spacing(6),
-                    text(format!("{}: {received}", label("Received", "Recibido")))
-                        .size(13)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                    text(format!(
-                        "{}: {range}",
-                        label("Byte range", "Rango de bytes")
+                    text(radiance_desktop::i18n::render(
+                        catalog.dialog_progress_received_label.as_ref(),
+                        &[("received", &received)]
+                    ))
+                    .size(13)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                    text(radiance_desktop::i18n::render(
+                        catalog.dialog_progress_range_label.as_ref(),
+                        &[("range", &range)]
                     ))
                     .size(12)
                     .color(color(colors.muted))
@@ -129,7 +134,7 @@ pub(super) fn lanes_view(
             )
         } else {
             rows.push(lane_row(
-                [index, range, received, phase.to_owned()],
+                [index, range, received, phase.to_string()],
                 Some(status_color),
                 colors,
             ))
@@ -180,7 +185,7 @@ fn lane_row(
     .into()
 }
 
-fn lane_range(lane: &ConnectionProgress, language: Language) -> String {
+fn lane_range(lane: &ConnectionProgress, language: &Language) -> String {
     if lane.end <= lane.start {
         return "—".to_owned();
     }
@@ -195,18 +200,25 @@ fn lane_range(lane: &ConnectionProgress, language: Language) -> String {
 fn lane_phase(
     phase: ConnectionPhase,
     mode: Mode,
-    language: Language,
+    language: &Language,
     colors: Colors,
-) -> (&'static str, Color) {
-    let label = |en, es| localized(language, en, es);
+) -> (std::borrow::Cow<'static, str>, Color) {
+    let catalog = language.catalog();
     match phase {
-        ConnectionPhase::Receiving if mode == Mode::Receiving => {
-            (label("Receiving", "Recibiendo"), color(colors.action))
-        }
-        ConnectionPhase::Receiving => (label("Inactive", "Sin actividad"), color(colors.muted)),
-        ConnectionPhase::Buffered => (label("Not yet saved", "Sin guardar"), color(colors.warning)),
-        ConnectionPhase::Saved => (label("Saved", "Guardado"), color(colors.action)),
-        ConnectionPhase::Failed => (label("Failed", "Falló"), color(colors.error)),
+        ConnectionPhase::Receiving if mode == Mode::Receiving => (
+            catalog.dialog_progress_receiving.clone(),
+            color(colors.action),
+        ),
+        ConnectionPhase::Receiving => (
+            catalog.dialog_progress_inactive.clone(),
+            color(colors.muted),
+        ),
+        ConnectionPhase::Buffered => (
+            catalog.dialog_progress_not_yet_saved.clone(),
+            color(colors.warning),
+        ),
+        ConnectionPhase::Saved => (catalog.dialog_progress_saved.clone(), color(colors.action)),
+        ConnectionPhase::Failed => (catalog.dialog_progress_failed.clone(), color(colors.error)),
     }
 }
 
@@ -216,14 +228,14 @@ mod tests {
 
     #[test]
     fn localizes_only_the_reported_number_of_connections() {
-        assert_eq!(connection_count(Language::Spanish, 0), "—");
-        assert_eq!(connection_count(Language::Spanish, 1), "Flujo único");
+        assert_eq!(connection_count(&Language::Spanish, 0), "—");
+        assert_eq!(connection_count(&Language::Spanish, 1), "Flujo único");
         assert_eq!(
-            connection_count(Language::Spanish, 4),
+            connection_count(&Language::Spanish, 4),
             "4 conexiones en paralelo"
         );
         assert_eq!(
-            connection_count(Language::English, 2),
+            connection_count(&Language::English, 2),
             "2 parallel connections"
         );
     }
@@ -258,20 +270,20 @@ mod tests {
             received: 4,
             phase: ConnectionPhase::Receiving,
         };
-        assert_eq!(lane_range(&lane, Language::Spanish), "1.003–2.000");
+        assert_eq!(lane_range(&lane, &Language::Spanish), "1.003–2.000");
         let malformed = ConnectionProgress {
             end: lane.start,
             ..lane
         };
-        assert_eq!(lane_range(&malformed, Language::Spanish), "—");
+        assert_eq!(lane_range(&malformed, &Language::Spanish), "—");
         for mode in [Mode::Waiting, Mode::Stopped, Mode::Completed] {
             assert_eq!(
-                lane_phase(lane.phase, mode, Language::Spanish, colors).0,
+                lane_phase(lane.phase, mode, &Language::Spanish, colors).0,
                 "Sin actividad",
             );
         }
         assert_eq!(
-            lane_phase(lane.phase, Mode::Receiving, Language::Spanish, colors).0,
+            lane_phase(lane.phase, Mode::Receiving, &Language::Spanish, colors).0,
             "Recibiendo"
         );
     }

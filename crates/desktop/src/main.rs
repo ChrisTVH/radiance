@@ -4,6 +4,7 @@ mod app;
 mod graphics;
 #[cfg(all(feature = "browser", target_os = "linux"))]
 mod host;
+mod presentation_examples;
 mod profile;
 mod runtime;
 #[cfg(test)]
@@ -13,7 +14,10 @@ mod ui;
 
 use graphics::{Backend, WORKER_ARG};
 use iced::Color;
-use radiance_desktop::theme::Rgb;
+use radiance_desktop::{
+    i18n::{Language, render},
+    theme::Rgb,
+};
 use std::process::ExitCode;
 
 const AUTOSTART_ARG: &str = "--autostart";
@@ -45,13 +49,42 @@ fn main() -> ExitCode {
         println!("Radiance {}", radiance_http::BUILD_VERSION);
         return ExitCode::SUCCESS;
     }
+    let language = Language::system();
+    let catalog = language.catalog();
+    if !worker
+        && mode
+            .as_deref()
+            .is_some_and(|arg| arg == "--export-presentation-examples")
+        && args.peek().is_none()
+    {
+        return match presentation_examples::export() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    render(
+                        catalog.desktop_cli_export_failed.as_ref(),
+                        &[("error", error.to_string().as_str())]
+                    )
+                );
+                ExitCode::FAILURE
+            }
+        };
+    }
     let login_start = mode.as_deref().is_some_and(|arg| arg == AUTOSTART_ARG);
     let engine_mode = if login_start { None } else { mode.as_deref() };
     let Some(engine) =
         runtime::worker::Engine::parse(engine_mode).filter(|_| args.next().is_none())
     else {
         eprintln!(
-            "Usage: radiance [--version | --autostart | --demo | --demo=unknown | --demo=error]"
+            "{}",
+            render(
+                catalog.desktop_cli_usage.as_ref(),
+                &[(
+                    "command",
+                    "radiance [--version | --export-presentation-examples | --autostart | --demo | --demo=unknown | --demo=error]"
+                )]
+            )
         );
         return ExitCode::from(2);
     };
@@ -66,14 +99,25 @@ fn main() -> ExitCode {
             Err(iced::Error::GraphicsCreationFailed(error)) if backend.fallback().is_some() => {
                 let next = backend.fallback().expect("a fallback is available");
                 eprintln!(
-                    "Radiance: {} graphics unavailable ({error}); trying {}.",
-                    backend.id(),
-                    next.id()
+                    "{}",
+                    render(
+                        catalog.desktop_cli_graphics_unavailable.as_ref(),
+                        &[
+                            ("backend", backend.id()),
+                            ("error", error.to_string().as_str()),
+                            ("next", next.id())
+                        ]
+                    )
                 );
                 eprintln!(
-                    "Radiance: could not start {}: {}",
-                    next.id(),
-                    next.launch(mode.as_deref())
+                    "{}",
+                    render(
+                        catalog.desktop_cli_start_failed.as_ref(),
+                        &[
+                            ("backend", next.id()),
+                            ("error", next.launch(mode.as_deref()).to_string().as_str())
+                        ]
+                    )
                 );
                 ExitCode::FAILURE
             }
@@ -90,9 +134,17 @@ fn main() -> ExitCode {
             .and_then(profile::preferences::Preferences::load)
             .map_or_else(Backend::default, |preferences| preferences.graphics);
         eprintln!(
-            "Radiance: could not start {}: {}",
-            preferred.id(),
-            preferred.launch(mode.as_deref())
+            "{}",
+            render(
+                catalog.desktop_cli_start_failed.as_ref(),
+                &[
+                    ("backend", preferred.id()),
+                    (
+                        "error",
+                        preferred.launch(mode.as_deref()).to_string().as_str()
+                    )
+                ]
+            )
         );
         ExitCode::FAILURE
     }

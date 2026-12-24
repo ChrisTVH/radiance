@@ -7,6 +7,6 @@ mod types;
 
 pub use codec::{read_command, read_event, read_hello, write_command, write_event, write_hello};
 pub use types::{
-    BrowserFrame, BrowserInput, BrowserOrigin, Config, DownloadOffer, HostCommand, HostEvent,
-    ImeInput, ImeSpec, UploadFiles,
+    BrowserFrame, BrowserInput, BrowserOrigin, Config, DownloadOffer, FilterRegion, HostCommand,
+    HostEvent, ImeInput, ImeSpec, UploadFiles,
 };

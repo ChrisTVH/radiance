@@ -19,7 +19,7 @@ pub(super) fn category_choices(
             let label = category
                 .map(|category| &app.preferences.rule(category).name)
                 .filter(|name| !name.is_empty())
-                .map_or_else(|| catalog.categories[i].to_owned(), Clone::clone);
+                .map_or_else(|| catalog.categories[i].to_string(), Clone::clone);
             CompactChoice(category, label)
         })
         .collect()
@@ -27,24 +27,19 @@ pub(super) fn category_choices(
 
 pub(super) fn compact_filters(
     app: &App,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'static, Message> {
-    let spanish = app.language == Language::Spanish;
     let statuses = StatusFilter::ALL
         .into_iter()
-        .zip(if spanish {
-            ["Todas", "Pendientes", "Finalizadas"]
-        } else {
-            ["All status", "Unfinished", "Finished"]
-        })
+        .zip(catalog.ui_views_compact_statuses.clone())
         .map(|(filter, label)| CompactChoice(filter, label))
         .collect::<Vec<_>>();
     let categories = category_choices(app, catalog);
     let status = statuses
         .iter()
-        .copied()
-        .find(|choice| choice.0 == app.filter);
+        .find(|choice| choice.0 == app.filter)
+        .cloned();
     let category = categories
         .iter()
         .find(|choice| choice.0 == app.category)
@@ -76,7 +71,7 @@ pub(super) fn compact_filters(
 }
 
 pub(super) fn history_sort_controls(app: &App, colors: Colors) -> [Element<'static, Message>; 2] {
-    let spanish = app.language == Language::Spanish;
+    let catalog = app.language.catalog();
     let orders = [
         SortColumn::Name,
         SortColumn::Type,
@@ -86,14 +81,10 @@ pub(super) fn history_sort_controls(app: &App, colors: Colors) -> [Element<'stat
         SortColumn::Description,
     ]
     .into_iter()
-    .zip(if spanish {
-        ["Nombre", "Tipo", "Tamaño", "Estado", "Fecha", "Notas"]
-    } else {
-        ["Name", "Type", "Size", "Status", "Date", "Notes"]
-    })
+    .zip(catalog.ui_views_sort_columns.clone())
     .map(|(order, label)| CompactChoice(order, label))
     .collect::<Vec<_>>();
-    let order = orders.iter().copied().find(|choice| choice.0 == app.sort);
+    let order = orders.iter().find(|choice| choice.0 == app.sort).cloned();
     [
         pick_list(orders, order, |choice| Message::Sort(choice.0))
             .style(move |_, status| panel_pick_list(colors, status))

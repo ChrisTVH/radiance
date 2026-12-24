@@ -35,13 +35,13 @@ impl App {
         self.source_actions.pending.is_some()
     }
 
-    pub(crate) fn original_link_feedback(&self) -> Option<&'static str> {
+    pub(crate) fn original_link_feedback(&self) -> Option<&str> {
         let catalog = self.language.catalog();
         self.source_actions.copied.map(|copied| {
             if copied {
-                catalog.original_link_copied
+                catalog.original_link_copied.as_ref()
             } else {
-                catalog.original_link_missing
+                catalog.original_link_missing.as_ref()
             }
         })
     }
@@ -485,7 +485,7 @@ mod tests {
         assert_eq!(app.finish_source_action(1, result).units(), 1);
         assert_eq!(
             app.original_link_feedback(),
-            Some(app.language.catalog().original_link_copied)
+            Some(app.language.catalog().original_link_copied.as_ref())
         );
     }
 }

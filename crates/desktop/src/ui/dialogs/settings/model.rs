@@ -10,7 +10,10 @@ use crate::{
     },
     runtime::notifications::PreviewResult,
 };
-use radiance_desktop::i18n::{Catalog, Language};
+use radiance_desktop::{
+    i18n::{Catalog, Language, LocalizedText},
+    theme::{Appearance, ThemeResource},
+};
 
 #[derive(Clone, Copy)]
 pub enum Concurrency {
@@ -22,6 +25,8 @@ pub enum Concurrency {
 #[derive(Clone)]
 pub struct Editor {
     pub values: Preferences,
+    pub available_languages: Vec<Language>,
+    pub available_themes: Vec<ThemeResource>,
     pub graphics: Backend,
     pub graphics_notice: Option<Instant>,
     pub(crate) notification_test_feedback: Option<PreviewResult>,
@@ -53,6 +58,11 @@ impl Editor {
         let proxy_draft = ProxyDraft::new(&values.proxy);
         Self {
             values,
+            available_languages: vec![Language::English, Language::Spanish],
+            available_themes: vec![
+                ThemeResource::builtin(Appearance::Dark),
+                ThemeResource::builtin(Appearance::Light),
+            ],
             graphics,
             graphics_notice: None,
             notification_test_feedback: None,
@@ -71,6 +81,15 @@ impl Editor {
             connection_draft,
             proxy_draft,
         }
+    }
+
+    pub(crate) fn set_presentation_resources(
+        &mut self,
+        languages: Vec<Language>,
+        themes: Vec<ThemeResource>,
+    ) {
+        self.available_languages = languages;
+        self.available_themes = themes;
     }
 
     pub(crate) fn edit_connection_number(
@@ -235,20 +254,17 @@ impl Page {
         Self::Categories,
     ];
 
-    pub(super) fn label(self, catalog: &'static Catalog) -> &'static str {
+    pub(super) fn label(self, catalog: &Catalog) -> LocalizedText {
         match self {
-            Self::General => catalog.settings_general,
-            Self::Downloads => catalog.settings_downloads,
-            Self::Connection => catalog.settings_connection,
-            Self::Credentials if std::ptr::eq(catalog, Language::Spanish.catalog()) => {
-                "Credenciales"
-            }
-            Self::Credentials => "Credentials",
-            Self::Browser => catalog.settings_browser,
-            Self::Notifications => catalog.settings_notifications,
-            Self::Theme => catalog.theme,
-            Self::Graphics => catalog.settings_graphics,
-            Self::Categories => catalog.category_settings,
+            Self::General => catalog.settings_general.clone(),
+            Self::Downloads => catalog.settings_downloads.clone(),
+            Self::Connection => catalog.settings_connection.clone(),
+            Self::Credentials => catalog.ui_settings_credentials.clone(),
+            Self::Browser => catalog.settings_browser.clone(),
+            Self::Notifications => catalog.settings_notifications.clone(),
+            Self::Theme => catalog.theme.clone(),
+            Self::Graphics => catalog.settings_graphics.clone(),
+            Self::Categories => catalog.category_settings.clone(),
         }
     }
 }

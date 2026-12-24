@@ -2,7 +2,7 @@ use super::*;
 use iced::widget::column;
 pub(super) fn download_view<'a>(
     app: &'a App,
-    catalog: &'static Catalog,
+    catalog: &'a Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
     responsive(move |size| {
@@ -19,7 +19,7 @@ pub(super) fn download_view<'a>(
 
 pub(super) fn download_layout<'a>(
     app: &'a App,
-    catalog: &'static Catalog,
+    catalog: &'a Catalog,
     colors: Colors,
     narrow: bool,
     short: bool,
@@ -41,65 +41,48 @@ pub(super) fn download_layout<'a>(
 
     let quota_notice = app
         .connection_notice()
-        .and_then(|value| quota_label(value, app.language));
+        .and_then(|value| quota_label(value, &app.language));
     #[cfg(all(feature = "browser", target_os = "linux"))]
     let browser_notice = app
         .browser_host_failed
-        .then_some(catalog.browser_host_failed);
+        .then_some(catalog.browser_host_failed.as_ref());
     #[cfg(not(all(feature = "browser", target_os = "linux")))]
     let browser_notice: Option<&str> = None;
     // Quota warnings must take precedence over a graphical-host failure.
     let status = quota_notice.or(browser_notice).unwrap_or_else(|| {
         if app.engine != crate::runtime::worker::Engine::Real {
-            catalog.demo_session
+            catalog.demo_session.as_ref()
         } else if app.history_is_local() {
-            catalog.local_history
+            catalog.local_history.as_ref()
         } else {
-            catalog.session
+            catalog.session.as_ref()
         }
     });
     let scheduled: Element<'static, Message> = if app.schedule_queue.is_empty() {
         Space::new().width(0).into()
     } else {
-        action(
-            if app.language == Language::Spanish {
-                "Cola"
-            } else {
-                "Queue"
-            },
-            colors,
-            false,
-        )
-        .padding(if narrow { [2, 4] } else { [6, 10] })
-        .on_press_maybe((!app.has_modal()).then_some(Message::ShowScheduled))
-        .into()
+        action(catalog.ui_views_schedule_queue.clone(), colors, false)
+            .padding(if narrow { [2, 4] } else { [6, 10] })
+            .on_press_maybe((!app.has_modal()).then_some(Message::ShowScheduled))
+            .into()
     };
     #[cfg(all(feature = "browser", target_os = "linux"))]
     let waiting = app.replacement_waiting.is_some();
     #[cfg(all(feature = "browser", target_os = "linux"))]
     let waiting_status = app.replacement_waiting.as_ref().map(|prompt| {
-        if app.language == Language::Spanish {
-            format!("Esperando nuevo enlace: {}", prompt.name)
-        } else {
-            format!("Waiting for new link: {}", prompt.name)
-        }
+        radiance_desktop::i18n::render(
+            catalog.ui_views_waiting_new_link.as_ref(),
+            &[("name", prompt.name.as_str())],
+        )
     });
     #[cfg(all(feature = "browser", target_os = "linux"))]
     let status = waiting_status.as_deref().unwrap_or(status);
     #[cfg(all(feature = "browser", target_os = "linux"))]
     let cancel: Element<'_, Message> = if waiting {
-        action(
-            if app.language == Language::Spanish {
-                "Cancelar"
-            } else {
-                "Cancel"
-            },
-            colors,
-            false,
-        )
-        .padding(if narrow { [2, 4] } else { [6, 10] })
-        .on_press_maybe((!app.has_modal()).then_some(Message::CancelBrowserReplacement))
-        .into()
+        action(catalog.close.clone(), colors, false)
+            .padding(if narrow { [2, 4] } else { [6, 10] })
+            .on_press_maybe((!app.has_modal()).then_some(Message::CancelBrowserReplacement))
+            .into()
     } else {
         Space::new().width(0).into()
     };
@@ -120,7 +103,7 @@ pub(super) fn download_layout<'a>(
             }),
         cancel,
         scheduled,
-        action(catalog.settings, colors, false)
+        action(catalog.settings.clone(), colors, false)
             .padding(if narrow { [2, 6] } else { [6, 10] })
             .on_press_maybe((!app.has_modal()).then_some(Message::Preferences)),
     ]

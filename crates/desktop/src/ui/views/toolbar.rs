@@ -1,15 +1,11 @@
 use super::*;
 use iced::widget::column;
-pub(crate) fn toolbar_labels(catalog: &Catalog) -> [&'static str; 4] {
+pub(crate) fn toolbar_labels(catalog: &Catalog) -> [radiance_desktop::i18n::LocalizedText; 4] {
     [
-        catalog.pause,
-        catalog.resume,
-        if std::ptr::eq(catalog, Language::Spanish.catalog()) {
-            "Eliminar"
-        } else {
-            "Delete"
-        },
-        catalog.properties,
+        catalog.pause.clone(),
+        catalog.resume.clone(),
+        catalog.ui_views_delete_download.clone(),
+        catalog.properties.clone(),
     ]
 }
 
@@ -39,7 +35,7 @@ fn toolbar_actions(
             let button = if narrow {
                 // Preserve room for history at compact widths even when
                 // the system font makes a translated action label wider.
-                button(short_label(label))
+                button(short_label(label.as_ref()))
                     .width(Length::FillPortion(1))
                     .height(24)
                     .padding([2, 5])
@@ -56,7 +52,7 @@ fn toolbar_actions(
         buttons.push(
             pick_list(
                 hidden,
-                None::<CompactChoice<usize, &'static str>>,
+                None::<CompactChoice<usize, radiance_desktop::i18n::LocalizedText>>,
                 |choice| match choice.0 {
                     0 => Message::Pause,
                     1 => Message::Resume,
@@ -64,11 +60,7 @@ fn toolbar_actions(
                     _ => Message::ShowProperties,
                 },
             )
-            .placeholder(if app.language == Language::Spanish {
-                "Más"
-            } else {
-                "More"
-            })
+            .placeholder(catalog.ui_views_more.to_string())
             .text_size(15)
             .style(move |_, status| panel_pick_list(colors, status))
             .menu_style(move |_| panel_pick_menu(colors))
@@ -87,7 +79,7 @@ fn toolbar_actions(
 
 pub(super) fn download_toolbar<'a>(
     app: &'a App,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
     compact: bool,
 ) -> Element<'a, Message> {
@@ -113,7 +105,7 @@ pub(super) fn download_toolbar<'a>(
     let mut actions = toolbar_actions(app, catalog, colors, false);
     actions.push(icon_control(
         Glyph::LinkAdd,
-        catalog.add_url.to_owned(),
+        catalog.add_url.to_string(),
         (!app.has_modal()).then_some(Message::ShowAdd),
         false,
         colors,
@@ -138,7 +130,7 @@ pub(super) fn download_toolbar<'a>(
 
 pub(super) fn narrow_toolbar(
     app: &App,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'static, Message> {
     let heading = row![
@@ -152,7 +144,7 @@ pub(super) fn narrow_toolbar(
             .style(move |_| container::Style::default().color(color(colors.muted))),
         icon_control(
             Glyph::LinkAdd,
-            catalog.add_url.to_owned(),
+            catalog.add_url.to_string(),
             (!app.has_modal()).then_some(Message::ShowAdd),
             false,
             colors,
@@ -194,7 +186,7 @@ fn browser_control(
 ) -> Element<'static, Message> {
     icon_control(
         Glyph::Browser,
-        catalog.integrated_browser.to_owned(),
+        catalog.integrated_browser.to_string(),
         (!app.has_modal()).then_some(Message::ToggleBrowser),
         false,
         colors,

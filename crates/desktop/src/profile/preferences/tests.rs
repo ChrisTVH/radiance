@@ -5,9 +5,9 @@ use crate::{
 };
 use radiance_desktop::{
     ConnectionLimit,
-    i18n::{ByteUnits, Language},
+    i18n::{ByteUnits, LanguageId},
     resume::Profile,
-    theme::Appearance,
+    theme::ThemeId,
 };
 use std::{
     fs, io,
@@ -35,7 +35,7 @@ fn proxy_routing_at_startup_distinguishes_missing_and_unreadable_preferences() {
     assert!(restored() == ProxySettings::Direct);
     Preferences {
         proxy: ProxySettings::System,
-        ..Preferences::default()
+        ..legacy_defaults()
     }
     .save(&profile)
     .unwrap();
@@ -66,7 +66,7 @@ fn the_browser_flag_round_trips_with_non_default_routing() {
     let path = profile.directory().join("categories");
     let mut settings = Preferences {
         proxy: ProxySettings::System,
-        ..Preferences::default()
+        ..legacy_defaults()
     };
     settings.save(&profile).unwrap();
     assert!(fs::read_to_string(&path).unwrap().starts_with("16\n"));
@@ -95,7 +95,7 @@ fn disabling_remember_forgets_the_previous_folder() {
     let mut preferences = Preferences {
         remember: true,
         last_folder: "/tmp".into(),
-        ..Preferences::default()
+        ..legacy_defaults()
     };
     preferences.set_remember(false);
     assert!(preferences.last_folder.is_empty());
@@ -117,7 +117,7 @@ fn a_v1_record_keeps_categories_and_uses_safe_defaults_for_new_settings() {
     }
     fs::write(profile.directory().join("categories"), raw).unwrap();
     let prefs = Preferences::load(&profile).unwrap();
-    assert_eq!(prefs.theme, Appearance::Dark);
+    assert_eq!(prefs.theme, None);
     assert_eq!(prefs.language, None);
     assert_eq!(prefs.max_connections.get(), 4);
     assert_eq!(prefs.units, ByteUnits::Iec);
@@ -144,8 +144,8 @@ fn a_v2_record_defaults_to_iec_without_losing_other_preferences() {
     raw.push_str(&"\n\n\n".repeat(Category::ALL.len()));
     fs::write(profile.directory().join("categories"), raw).unwrap();
     let prefs = Preferences::load(&profile).unwrap();
-    assert_eq!(prefs.theme, Appearance::Light);
-    assert_eq!(prefs.language, Some(Language::Spanish));
+    assert_eq!(prefs.theme, Some(ThemeId::light()));
+    assert_eq!(prefs.language, Some(LanguageId::spanish()));
     assert_eq!(prefs.max_connections.get(), 16);
     assert_eq!(prefs.units, ByteUnits::Iec);
     assert_eq!(prefs.graphics, Backend::Vulkan);
@@ -168,7 +168,7 @@ fn v3_and_unknown_graphics_preserve_preferences() {
         let prefs = Preferences::load(&profile).unwrap();
         assert_eq!(prefs.graphics, Backend::Vulkan);
         assert!(prefs.user_agent.is_empty());
-        assert_eq!(prefs.language, Some(Language::Spanish));
+        assert_eq!(prefs.language, Some(LanguageId::spanish()));
         assert_eq!(prefs.units, ByteUnits::Si);
         assert_eq!(prefs.max_connections.get(), 8);
         assert_eq!(prefs.last_folder, "/var/tmp");
@@ -251,7 +251,7 @@ fn v8_keeps_notifications_without_enabling_tray_on_upgrade() {
     let prefs = Preferences {
         notifications: [false, true, false, true],
         minimize_to_tray: true,
-        ..Preferences::default()
+        ..legacy_defaults()
     };
     prefs.save(&profile).unwrap();
     let path = profile.directory().join("categories");
@@ -308,7 +308,7 @@ fn history_visibility_and_download_file_preferences_roundtrip() {
     let mut prefs = Preferences {
         partial_directory: Some(PathBuf::from("/tmp/radiance-parciales")),
         preserve_remote_modified: true,
-        ..Preferences::default()
+        ..legacy_defaults()
     };
     prefs.history_layout.set_column(0, false);
     prefs.history_layout.set_column(3, false);
@@ -338,7 +338,7 @@ fn damaged_v11_field_does_not_disable_limits_or_reset_other_settings() {
         speed_limit_enabled: true,
         quota_enabled: true,
         quota_mb: 321,
-        ..Preferences::default()
+        ..legacy_defaults()
     };
     prefs.save(&profile).unwrap();
     let raw = fs::read_to_string(&path).unwrap();
@@ -381,7 +381,7 @@ fn clock_format_roundtrips_and_unknown_override_keeps_other_settings() {
         quota_enabled: true,
         quota_mb: 543,
         preserve_remote_modified: true,
-        ..Preferences::default()
+        ..legacy_defaults()
     };
     system.save(&profile).unwrap();
     let legacy = fs::read_to_string(&path).unwrap();
@@ -416,7 +416,7 @@ fn concurrency_migrates_and_bad_fields_fall_back_independently() {
     let legacy = Preferences {
         notification_started: false,
         speed_limit_enabled: true,
-        ..Preferences::default()
+        ..legacy_defaults()
     };
     legacy.save(&profile).unwrap();
     assert!(fs::read_to_string(&path).unwrap().starts_with("13\n"));
@@ -475,7 +475,7 @@ fn started_notification_migrates_independently_of_existing_flags_and_clock() {
             clock_format,
             notifications: [false, true, false, true],
             quota_enabled: true,
-            ..Preferences::default()
+            ..legacy_defaults()
         };
         enabled.save(&profile).unwrap();
         let before = fs::read_to_string(&path).unwrap();
@@ -512,7 +512,7 @@ fn text_size_roundtrips_and_v9_keeps_the_system_default() {
         let prefs = Preferences {
             text_size: size,
             minimize_to_tray: true,
-            ..Preferences::default()
+            ..legacy_defaults()
         };
         prefs.save(&profile).unwrap();
         let restored = Preferences::load(&profile).unwrap();
@@ -544,13 +544,13 @@ fn custom_extensions_and_folders_survive_reload() {
     let profile = Profile::open(&root).unwrap();
     let mut prefs = Preferences {
         default: Category::Music,
-        theme: Appearance::Light,
-        language: Some(Language::Spanish),
+        theme: Some(ThemeId::light()),
+        language: Some(LanguageId::spanish()),
         max_connections: ConnectionLimit::new(24).unwrap(),
         units: ByteUnits::Si,
         graphics: Backend::OpenGl,
         user_agent: "RadianceFixture/2.0 (Custom)".into(),
-        ..Preferences::default()
+        ..legacy_defaults()
     };
     prefs.rule_mut(Category::Document).extensions = "conf, .note, .backup.zz".into();
     prefs.rule_mut(Category::Archive).extensions = "zz".into();
@@ -558,8 +558,8 @@ fn custom_extensions_and_folders_survive_reload() {
     prefs.rule_mut(Category::Document).folder = root.to_string_lossy().into_owned();
     prefs.save(&profile).unwrap();
     let recovered = Preferences::load(&profile).unwrap();
-    assert_eq!(recovered.theme, Appearance::Light);
-    assert_eq!(recovered.language, Some(Language::Spanish));
+    assert_eq!(recovered.theme, Some(ThemeId::light()));
+    assert_eq!(recovered.language, Some(LanguageId::spanish()));
     assert_eq!(recovered.max_connections.get(), 24);
     assert_eq!(recovered.units, ByteUnits::Si);
     assert_eq!(recovered.graphics, Backend::OpenGl);
@@ -596,7 +596,7 @@ fn multiline_extensions_cannot_replace_the_saved_preferences() {
         std::process::id()
     ));
     let profile = Profile::open(&root).unwrap();
-    let mut saved = Preferences::default();
+    let mut saved = legacy_defaults();
     saved.rule_mut(Category::Document).extensions = ".note,\t.txt".into();
     saved.save(&profile).unwrap();
     assert!(Preferences::load(&profile).unwrap() == saved);
@@ -622,7 +622,7 @@ fn legacy_proxy_migrates_and_each_mode_round_trips() {
     let mut prefs = Preferences {
         quota_enabled: true,
         max_active_queued: 2,
-        ..Preferences::default()
+        ..legacy_defaults()
     };
     prefs.save(&profile).unwrap();
     let legacy = fs::read_to_string(&path).unwrap();
@@ -687,4 +687,37 @@ fn legacy_proxy_migrates_and_each_mode_round_trips() {
         assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dynamic_presentation_preferences_round_trip_and_default_to_system() {
+    let root = std::env::temp_dir().join(format!(
+        "radiance-presentation-prefs-{}",
+        std::process::id()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let mut settings = Preferences::default();
+    assert_eq!(settings.theme, None);
+    assert_eq!(settings.language, None);
+    settings.save(&profile).unwrap();
+    assert!(
+        fs::read_to_string(profile.directory().join("categories"))
+            .unwrap()
+            .starts_with("20\n")
+    );
+    assert!(Preferences::load(&profile).unwrap() == settings);
+    settings.theme = Some(ThemeId::parse("ocean").unwrap());
+    settings.language = Some(LanguageId::parse("fr-ca").unwrap());
+    settings.save(&profile).unwrap();
+    assert!(Preferences::load(&profile).unwrap() == settings);
+    fs::remove_dir_all(root).unwrap();
+}
+
+// Older-format fixtures explicitly choose the built-in dark theme. New
+// profiles default to the system theme and use record 20.
+fn legacy_defaults() -> Preferences {
+    Preferences {
+        theme: Some(ThemeId::dark()),
+        ..Preferences::default()
+    }
 }

@@ -12,10 +12,12 @@ fn settings_apply_and_persist_without_leaving_the_dialog() {
     let _ = app.update(Message::Search("keep this filter".into()));
     let _ = app.update(Message::Preferences);
     let _ = app.update(Message::SettingsPage(SettingsPage::Theme));
-    let _ = app.update(Message::SettingsAppearance(chosen_theme));
+    let _ = app.update(Message::SettingsTheme(Some(
+        radiance_desktop::theme::ThemeResource::builtin(chosen_theme).id,
+    )));
     assert_eq!(app.appearance.target(), chosen_theme);
     let _ = app.update(Message::SettingsPage(SettingsPage::General));
-    let _ = app.update(Message::SettingsLanguage(Some(chosen_language)));
+    let _ = app.update(Message::SettingsLanguage(Some(chosen_language.id())));
     assert_eq!(app.language, chosen_language);
     let _ = app.update(Message::SettingsPage(SettingsPage::Downloads));
     let _ = app.update(Message::SettingsConnections(chosen_limit));
@@ -53,8 +55,14 @@ fn settings_apply_and_persist_without_leaving_the_dialog() {
     let _ = app.update(Message::CategoryExtensions("note".into()));
     assert_eq!(app.preferences.rule(Category::Document).extensions, "note");
     let saved = Preferences::load(&profile).unwrap();
-    assert_eq!(saved.theme, chosen_theme);
-    assert_eq!(saved.language, Some(chosen_language));
+    assert_eq!(
+        saved.theme,
+        Some(match chosen_theme {
+            Appearance::Dark => radiance_desktop::theme::ThemeId::dark(),
+            Appearance::Light => radiance_desktop::theme::ThemeId::light(),
+        })
+    );
+    assert_eq!(saved.language, Some(chosen_language.id()));
     assert_eq!(saved.max_connections, chosen_limit);
     assert_eq!(saved.units, ByteUnits::Si);
     assert_eq!(saved.graphics, crate::graphics::Backend::OpenGl);

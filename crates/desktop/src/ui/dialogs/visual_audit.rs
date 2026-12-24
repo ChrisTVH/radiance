@@ -77,7 +77,7 @@ struct Fixture {
 impl Fixture {
     fn app(&self) -> App {
         let mut app = App::with_profile(Engine::Real, None);
-        app.language = self.language;
+        app.language = self.language.clone();
         app.appearance = AppearanceState::new(self.appearance);
         app
     }

@@ -21,20 +21,20 @@ use radiance_desktop::{
 
 pub(super) fn downloads<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
     let mut form = column![
-        heading(catalog.units),
+        heading(catalog.units.clone()),
         row![
             item(
-                catalog.units_iec,
+                catalog.units_iec.clone(),
                 editor.values.units == ByteUnits::Iec,
                 Message::SettingsUnits(ByteUnits::Iec),
                 colors,
             ),
             item(
-                catalog.units_si,
+                catalog.units_si.clone(),
                 editor.values.units == ByteUnits::Si,
                 Message::SettingsUnits(ByteUnits::Si),
                 colors,
@@ -44,20 +44,20 @@ pub(super) fn downloads<'a>(
         .wrap(),
         hatched_rule(colors),
         checkbox(
-            catalog.remember_folder,
+            catalog.remember_folder.clone(),
             editor.values.remember,
             Message::RememberFolder,
             colors
         ),
         hatched_rule(colors),
         checkbox(
-            catalog.clipboard_autofill,
+            catalog.clipboard_autofill.clone(),
             editor.values.clipboard_autofill,
             Message::SettingsClipboardAutofill(!editor.values.clipboard_autofill),
             colors
         ),
         hatched_rule(colors),
-        heading(catalog.download_user_agent),
+        heading(catalog.download_user_agent.clone()),
         super::super::editable_text(
             flat_input(
                 radiance_http::DEFAULT_USER_AGENT,
@@ -67,23 +67,23 @@ pub(super) fn downloads<'a>(
             .width(Length::Fill)
             .on_input(Message::SettingsUserAgent),
             &editor.values.user_agent,
-            super::super::menu_language(catalog),
+            catalog,
             colors,
         ),
-        text(catalog.download_user_agent_hint)
+        text(catalog.download_user_agent_hint.clone())
             .size(13)
             .color(color(colors.muted)),
     ]
     .spacing(8);
     if !editor.user_agent_valid {
         form = form.push(
-            text(catalog.download_user_agent_invalid)
+            text(catalog.download_user_agent_invalid.clone())
                 .size(14)
                 .color(color(colors.error)),
         );
     }
     form = form.push(hatched_rule(colors)).push(checkbox(
-        catalog.preserve_remote_modified,
+        catalog.preserve_remote_modified.clone(),
         editor.values.preserve_remote_modified,
         Message::SettingsPreserveRemoteModified(!editor.values.preserve_remote_modified),
         colors,
@@ -91,10 +91,10 @@ pub(super) fn downloads<'a>(
     let directory = editor.values.partial_directory.as_deref();
     form = form
         .push(hatched_rule(colors))
-        .push(heading(catalog.partial_directory))
+        .push(heading(catalog.partial_directory.clone()))
         .push(super::super::marquee::ellipsized_label(
             directory.map_or_else(
-                || catalog.partial_directory_default.to_owned(),
+                || catalog.partial_directory_default.to_string(),
                 |path| path.to_string_lossy().into_owned(),
             ),
             14.0,
@@ -103,16 +103,16 @@ pub(super) fn downloads<'a>(
         ))
         .push(
             row![
-                dialog_button(catalog.browse_folder, colors)
+                dialog_button(catalog.browse_folder.clone(), colors)
                     .on_press(Message::BrowsePartialDirectory),
-                dialog_button(catalog.partial_directory_reset, colors)
+                dialog_button(catalog.partial_directory_reset.clone(), colors)
                     .on_press_maybe(directory.map(|_| Message::SettingsResetPartialDirectory)),
             ]
             .spacing(8)
             .wrap(),
         )
         .push(
-            text(catalog.partial_directory_hint)
+            text(catalog.partial_directory_hint.clone())
                 .size(13)
                 .color(color(colors.muted)),
         );

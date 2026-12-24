@@ -11,7 +11,10 @@ use iced::{
     alignment, keyboard,
     widget::text_input::{self, Value, cursor},
 };
-use radiance_desktop::{i18n::Language, theme::Colors};
+use radiance_desktop::{
+    i18n::{Catalog, LocalizedText},
+    theme::Colors,
+};
 mod menu;
 mod shortcuts;
 #[cfg(test)]
@@ -62,30 +65,23 @@ impl PasteMode {
 pub(crate) fn text_context<'a>(
     input: impl Into<Element<'a, Message>>,
     value: &str,
-    language: Language,
+    catalog: &Catalog,
     colors: Colors,
     access: Access,
 ) -> Element<'a, Message> {
-    context(
-        input,
-        value,
-        language,
-        colors,
-        access,
-        PasteMode::SingleLine,
-    )
+    context(input, value, catalog, colors, access, PasteMode::SingleLine)
 }
 
 pub(super) fn batch_link_context<'a>(
     input: text_input::TextInput<'a, Message>,
     value: &str,
-    language: Language,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
     context(
         input,
         value,
-        language,
+        catalog,
         colors,
         Access::Editable,
         PasteMode::BatchLinks,
@@ -95,14 +91,14 @@ pub(super) fn batch_link_context<'a>(
 fn context<'a>(
     input: impl Into<Element<'a, Message>>,
     value: &str,
-    language: Language,
+    catalog: &Catalog,
     colors: Colors,
     access: Access,
     paste: PasteMode,
 ) -> Element<'a, Message> {
     Element::new(TextContext {
         input: input.into(),
-        language,
+        labels: Action::ALL.map(|action| action.label(catalog)),
         colors,
         access,
         paste,
@@ -112,7 +108,7 @@ fn context<'a>(
 
 struct TextContext<'a> {
     input: Element<'a, Message>,
-    language: Language,
+    labels: [LocalizedText; 4],
     colors: Colors,
     access: Access,
     paste: PasteMode,
@@ -186,19 +182,23 @@ enum Action {
 impl Action {
     const ALL: [Self; 4] = [Self::Cut, Self::Copy, Self::Paste, Self::SelectAll];
 
-    fn labels(self, language: Language) -> (&'static str, &'static str, &'static str) {
-        let (english, spanish, key) = match self {
-            Self::Cut => ("Cut", "Cortar", "X"),
-            Self::Copy => ("Copy", "Copiar", "C"),
-            Self::Paste => ("Paste", "Pegar", "V"),
-            Self::SelectAll => ("Select all", "Seleccionar todo", "A"),
+    fn label(self, catalog: &Catalog) -> LocalizedText {
+        match self {
+            Self::Cut => catalog.ui_text_cut.clone(),
+            Self::Copy => catalog.ui_text_copy.clone(),
+            Self::Paste => catalog.ui_text_paste.clone(),
+            Self::SelectAll => catalog.ui_text_select_all.clone(),
+        }
+    }
+
+    fn shortcut(self) -> (&'static str, &'static str) {
+        let key = match self {
+            Self::Cut => "X",
+            Self::Copy => "C",
+            Self::Paste => "V",
+            Self::SelectAll => "A",
         };
         (
-            if language == Language::Spanish {
-                spanish
-            } else {
-                english
-            },
             key,
             if cfg!(target_os = "macos") {
                 "⌘"

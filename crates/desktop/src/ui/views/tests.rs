@@ -1,3 +1,4 @@
+static SPANISH: radiance_desktop::i18n::Language = radiance_desktop::i18n::Language::Spanish;
 use super::filters::category_choices;
 use super::history::{history_cells, history_row_style};
 use super::*;
@@ -17,7 +18,7 @@ fn compact_and_sidebar_filters_keep_custom_names_and_category_ids() {
     for language in [Language::Spanish, Language::English] {
         let catalog = language.catalog();
         let choices = category_choices(&app, catalog);
-        assert_eq!(choices[0].1, catalog.categories[0]);
+        assert_eq!(choices[0].1, catalog.categories[0].clone());
         assert!(
             choices
                 .iter()
@@ -51,7 +52,7 @@ fn compact_pick_lists_draw_radiance_colors_and_select_the_right_values() {
         text_color: Color::WHITE,
     };
     for language in [Language::Spanish, Language::English] {
-        app.language = language;
+        app.language = language.clone();
         for appearance in [Appearance::Dark, Appearance::Light] {
             let colors = *appearance.colors();
             let theme = if appearance == Appearance::Dark {
@@ -181,7 +182,7 @@ fn compact_icon_rail_keeps_all_filters_clickable_and_exposes_hover_labels() {
         .flatten()
         .expect("headless renderer");
     let viewport = Rectangle::with_size(Size::new(1110.0, 520.0));
-    let mut element = sidebar(&app, Language::Spanish.catalog(), app.appearance.palette());
+    let mut element = sidebar(&app, SPANISH.catalog(), app.appearance.palette());
     let mut tree = Tree::new(element.as_widget());
     let widget = element.as_widget_mut();
     let node = widget.layout(
@@ -273,7 +274,7 @@ fn a_short_icon_rail_can_scroll_to_its_last_filter() {
         .expect("software renderer");
     let size = Size::new(740.0, 170.0);
     let viewport = Rectangle::with_size(size);
-    let mut rail = sidebar(&app, Language::Spanish.catalog(), app.appearance.palette());
+    let mut rail = sidebar(&app, SPANISH.catalog(), app.appearance.palette());
     let widget = rail.as_widget_mut();
     let mut tree = Tree::new(&*widget);
     let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
@@ -347,7 +348,7 @@ fn compact_download_toolbar_keeps_all_actions_at_their_clickable_width() {
         .now_or_never()
         .flatten()
         .expect("headless renderer");
-    let catalog = Language::Spanish.catalog();
+    let catalog = SPANISH.catalog();
     for width in [380.0, 588.0] {
         let mut toolbar = download_toolbar(&app, catalog, app.appearance.palette(), true);
         let mut tree = Tree::new(toolbar.as_widget());
@@ -405,9 +406,9 @@ fn browser_toolbar_button_is_reachable_and_has_localized_tooltip() {
         (Language::Spanish, "Navegador integrado"),
         (Language::English, "Integrated browser"),
     ] {
-        app.language = language;
+        app.language = language.clone();
         let catalog = language.catalog();
-        assert_eq!(catalog.integrated_browser, expected);
+        assert_eq!(catalog.integrated_browser.clone(), expected);
         let colors = app.appearance.palette();
         for (width, compact, narrow) in [
             (940.0, false, false),
@@ -579,7 +580,7 @@ fn enlarged_text_keeps_history_and_primary_controls_reachable() {
         .flatten()
         .expect("headless renderer");
     for language in [Language::Spanish, Language::English] {
-        app.language = language;
+        app.language = language.clone();
         for size in [Size::new(330.0, 220.0), Size::new(555.0, 360.0)] {
             let mut element = download_view(&app, language.catalog(), app.appearance.palette());
             let mut tree = Tree::new(element.as_widget());
@@ -844,13 +845,18 @@ fn live_history_shares_the_modal_estimate_and_keeps_the_date_on_one_line() {
     let entry = &app.entries[0];
     let remaining = transfer_estimates(&app, entry, start).1;
     assert_eq!(remaining, Some(Duration::from_secs(129)));
-    let formatted = history_cells(entry, app.language, app.preferences.units, remaining);
+    let formatted = history_cells(
+        entry,
+        app.language.clone(),
+        app.preferences.units,
+        remaining,
+    );
     assert_eq!(formatted[4], "2 min 9 s");
     assert_eq!(formatted[5], "01/01/70 00:00");
     assert_eq!(progress_snapshot(&app, entry).remaining, remaining);
     let stale = transfer_estimates(&app, entry, start + Duration::from_secs(3)).1;
     assert_eq!(
-        history_cells(entry, app.language, app.preferences.units, stale)[4],
+        history_cells(entry, app.language.clone(), app.preferences.units, stale)[4],
         "—"
     );
 }
@@ -1081,10 +1087,10 @@ fn switching_language_localizes_history_without_changing_user_text() {
         category_override: None,
     });
 
-    let english = cells(&app.entries[0], app.language, app.preferences.units);
+    let english = cells(&app.entries[0], &app.language, app.preferences.units);
     let _ = app.update(Message::Preferences);
-    let _ = app.update(Message::SettingsLanguage(Some(Language::Spanish)));
-    let spanish = cells(&app.entries[0], app.language, app.preferences.units);
+    let _ = app.update(Message::SettingsLanguage(Some(Language::Spanish.id())));
+    let spanish = cells(&app.entries[0], &app.language, app.preferences.units);
     assert_eq!(english[0], spanish[0]);
     assert_eq!(english[6], spanish[6]);
     assert_eq!(
@@ -1109,14 +1115,14 @@ fn switching_language_localizes_history_without_changing_user_text() {
             "Don't translate: revisión ñ"
         ]
     );
-    let _ = app.update(Message::SettingsLanguage(Some(Language::English)));
+    let _ = app.update(Message::SettingsLanguage(Some(Language::English.id())));
     assert_eq!(
-        cells(&app.entries[0], app.language, app.preferences.units),
+        cells(&app.entries[0], &app.language, app.preferences.units),
         english
     );
     let _ = app.update(Message::Preferences);
     let _ = app.update(Message::SettingsUnits(ByteUnits::Si));
-    let decimal = cells(&app.entries[0], app.language, app.preferences.units);
+    let decimal = cells(&app.entries[0], &app.language, app.preferences.units);
     assert_eq!(decimal[2], "1.5 kB");
     assert_eq!(
         progress_snapshot(&app, &app.entries[0]).units,

@@ -14,12 +14,16 @@ mod rules;
 mod scrollbar_style;
 mod tabs;
 
-use chrome::{Chrome, tr};
+use chrome::Chrome;
 use radiance_browser::{
     ProfileCatalog,
     gtk::{self, prelude::*},
 };
-use radiance_desktop::{i18n::Language, theme::Colors};
+use radiance_desktop::{
+    browser_bridge::FilterRegion,
+    i18n::{Catalog, Language},
+    theme::Colors,
+};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -34,6 +38,7 @@ use tabs::Tab;
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct PanelConfig {
     pub language: Language,
+    pub filter_region: FilterRegion,
     pub units: radiance_desktop::i18n::ByteUnits,
     /// Additional UI scale in thousandths. Never used as a website zoom.
     pub text_scale_millis: u16,
@@ -203,6 +208,11 @@ impl BrowserPanel {
     }
 
     #[cfg(test)]
+    pub(crate) fn filter_cancel_for_test(&self) -> Arc<AtomicBool> {
+        self.0.filter_cancel.borrow().clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn history_search_width(&self) -> i32 {
         self.0.search_width.get()
     }
@@ -242,15 +252,19 @@ impl BrowserPanel {
         }
         let previous = panel.config.replace(Some(config.clone()));
         let previous_generation = panel.generation.get();
+        // A snapshot may change while its resource ID remains the same.
+        let language_changed = previous
+            .as_ref()
+            .is_none_or(|old| old.language != config.language);
         if previous.as_ref().is_some_and(|old| {
-            old.language != config.language
+            old.filter_region != config.filter_region
                 || old.profile_root != config.profile_root
                 || (old.enabled && !config.enabled)
                 || (old.visible && !config.visible)
         }) {
             panel.cancel_filter_work();
         }
-        if !config.enabled || !config.visible || config.blocked {
+        if !config.enabled || !config.visible || config.blocked || language_changed {
             panel.ui.hide_status();
         }
         if !config.enabled || !config.visible {
@@ -294,13 +308,22 @@ impl BrowserPanel {
                 tab.set_search_color(config.colors.muted);
             }
         }
-        if previous
-            .as_ref()
-            .is_none_or(|c| c.expanded != config.expanded || c.language != config.language)
-        {
-            panel.ui.labels(config.language, config.expanded);
+        if language_changed {
+            // These popovers capture localized labels when opened. Dismiss
+            // rather than leaving a mixed-language card or stale menu.
+            panel.hover_session.dismiss_visible();
             for tab in panel.tabs.borrow().iter() {
-                tab.labels(config.language, panel.ready.borrow().is_some());
+                tab.dismiss_menu();
+            }
+        }
+        if language_changed
+            || previous
+                .as_ref()
+                .is_none_or(|c| c.expanded != config.expanded)
+        {
+            panel.ui.labels(&config.language, config.expanded);
+            for tab in panel.tabs.borrow().iter() {
+                tab.labels(&config.language, panel.ready.borrow().is_some());
             }
         }
         if scale_changed
@@ -340,7 +363,7 @@ impl BrowserPanel {
             !old.enabled
                 || !old.visible
                 || old.blocked
-                || old.language != config.language
+                || old.filter_region != config.filter_region
                 || old.profile_root != config.profile_root
         }) || previous_generation != panel.generation.get()
         {
@@ -377,9 +400,8 @@ impl Inner {
             // A navigation initiated before preloading finishes uses the same
             // gate and reuses the prepared filter instead of recompiling it.
             let _guard = panel.gate.lock().await;
-            let current = || {
-                panel.work_is_current(generation, &key) && !cancel.load(Ordering::Relaxed)
-            };
+            let current =
+                || panel.work_is_current(generation, &key) && !cancel.load(Ordering::Relaxed);
             if !current()
                 || panel
                     .ready
@@ -391,15 +413,9 @@ impl Inner {
             }
             if panel.protection(&key, generation).await.is_err() && current() {
                 if panel.ready.borrow().is_some() {
-                    panel.notice(
-                        "Could not update protection; previous filters remain active.",
-                        "No se pudo actualizar la protección; los filtros anteriores siguen activos.",
-                    );
+                    panel.notice(|catalog| catalog.browser_ui_protection_update_failed.as_ref());
                 } else {
-                    panel.notice(
-                        "Could not prepare browser protection. Try navigating to retry.",
-                        "No se pudo preparar la protección del navegador. Navega para reintentar.",
-                    );
+                    panel.notice(|catalog| catalog.browser_ui_protection_prepare_failed.as_ref());
                 }
             }
         });
@@ -447,15 +463,15 @@ impl Inner {
                 .as_ref()
                 .is_some_and(|c| c.enabled && c.visible && !c.blocked)
     }
-    fn pending_notice(&self, en: &'static str, es: &'static str) {
+    fn pending_notice(&self, text: fn(&Catalog) -> &str) {
         if let Some(c) = self.config.borrow().as_ref() {
-            self.ui.show_status(tr(c.language, en, es), false);
+            self.ui.show_status(text(c.language.catalog()), false);
         }
     }
 
-    fn notice(&self, en: &'static str, es: &'static str) {
+    fn notice(&self, text: fn(&Catalog) -> &str) {
         if let Some(c) = self.config.borrow().as_ref() {
-            self.ui.show_status(tr(c.language, en, es), true);
+            self.ui.show_status(text(c.language.catalog()), true);
         }
     }
 }

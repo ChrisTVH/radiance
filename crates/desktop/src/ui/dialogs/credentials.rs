@@ -15,7 +15,10 @@ use iced::{
     Element, Length, Pixels,
     widget::{column, container, responsive, scrollable, text},
 };
-use radiance_desktop::{i18n::Language, theme::Colors};
+use radiance_desktop::{
+    i18n::{Catalog, Language},
+    theme::Colors,
+};
 
 pub(crate) const USERNAME_FIELD: &str = "site-credential-user";
 pub(crate) const PASSWORD_FIELD: &str = "site-credential-password";
@@ -47,13 +50,6 @@ pub(crate) fn clear_other_field(password: bool) -> impl iced::advanced::widget::
     }))
 }
 
-fn tr(language: Language, english: &'static str, spanish: &'static str) -> &'static str {
-    match language {
-        Language::Spanish => spanish,
-        Language::English => english,
-    }
-}
-
 fn safe_label(value: &str) -> String {
     crate::ui::picker::display(std::ffi::OsStr::new(value))
 }
@@ -62,17 +58,16 @@ fn scope<'a>(
     origin: &str,
     realm: &str,
     directory: &str,
-    language: Language,
+    catalog: &Catalog,
     colors: Colors,
 ) -> iced::widget::Column<'a, Message> {
     let mut detail =
         column![text(safe_label(origin)).size(17).color(color(colors.text))].spacing(4);
     if !realm.is_empty() {
         detail = detail.push(
-            text(format!(
-                "{}: {}",
-                tr(language, "Realm", "Ámbito"),
-                safe_label(realm)
+            text(radiance_desktop::i18n::render(
+                catalog.dialog_auth_realm_label.as_ref(),
+                &[("realm", &safe_label(realm))],
             ))
             .size(13)
             .color(color(colors.muted)),
@@ -80,10 +75,9 @@ fn scope<'a>(
     }
     if directory != "/" {
         detail = detail.push(
-            text(format!(
-                "{}: {}",
-                tr(language, "Directory", "Directorio"),
-                safe_label(directory)
+            text(radiance_desktop::i18n::render(
+                catalog.dialog_auth_directory_label.as_ref(),
+                &[("directory", &safe_label(directory))],
             ))
             .size(13)
             .color(color(colors.muted)),
@@ -98,31 +92,28 @@ pub(crate) fn prompt<'a>(
     colors: Colors,
 ) -> Element<'a, Message> {
     responsive(move |viewport| {
-        let caption = |en, es| tr(language, en, es);
+        let catalog = language.catalog();
         let editable = !prompt.busy();
         let can_submit = editable && !prompt.username.is_empty();
         let mut body = column![
-            text(caption(
-                "Sign in to download",
-                "Iniciar sesión para descargar"
-            ))
-            .font(HEADING)
-            .size(25),
+            text(catalog.dialog_auth_sign_in_to_download.clone())
+                .font(HEADING)
+                .size(25),
             hatched_rule(colors),
             scope(
                 prompt.origin(),
                 prompt.realm(),
                 prompt.directory(),
-                language,
+                catalog,
                 colors
             ),
-            password::username_field(&prompt.username, editable, language, colors),
+            password::username_field(&prompt.username, editable, catalog, colors),
             password::field(
                 &prompt.password,
                 prompt.reveal_password,
                 editable,
                 can_submit,
-                language,
+                catalog,
                 colors
             ),
         ]
@@ -132,10 +123,7 @@ pub(crate) fn prompt<'a>(
         let remember_action = editable.then_some(remember.clone());
         body = body.push(super::settings::focusable_button(
             checkbox(
-                caption(
-                    "Remember during this session",
-                    "Recordar durante esta sesión",
-                ),
+                catalog.dialog_auth_remember_during_this_session.clone(),
                 prompt.remember_session,
                 remember,
                 colors,
@@ -149,10 +137,9 @@ pub(crate) fn prompt<'a>(
             let remember_action = editable.then_some(remember.clone());
             body = body.push(super::settings::focusable_button(
                 checkbox(
-                    caption(
-                        "Save password in the system keyring",
-                        "Guardar contraseña en el llavero del sistema",
-                    ),
+                    catalog
+                        .dialog_auth_save_password_in_the_system_keyring
+                        .clone(),
                     prompt.remember,
                     remember,
                     colors,
@@ -164,48 +151,32 @@ pub(crate) fn prompt<'a>(
         }
         if prompt.has_saved {
             body = body.push(
-                dialog_button(
-                    caption("Use saved password", "Usar contraseña guardada"),
-                    colors,
-                )
-                .width(Length::Fill)
-                .on_press_maybe(editable.then_some(Message::UseSavedSiteCredentials)),
+                dialog_button(catalog.dialog_auth_use_saved_password.clone(), colors)
+                    .width(Length::Fill)
+                    .on_press_maybe(editable.then_some(Message::UseSavedSiteCredentials)),
             );
         }
         let info = if prompt.busy() {
             Some((
-                caption("Checking credentials…", "Comprobando credenciales…"),
+                catalog.dialog_auth_checking_credentials.clone(),
                 colors.muted,
             ))
         } else if let Some(error) = &prompt.error {
             let message = match error {
-                SiteCredentialError::Invalid => caption(
-                    "Check the username and password.",
-                    "Revisa el usuario y la contraseña.",
-                ),
-                SiteCredentialError::Rejected => caption(
-                    "The server rejected these credentials.",
-                    "El servidor rechazó estas credenciales.",
-                ),
-                SiteCredentialError::Unavailable => caption(
-                    "The system keyring is unavailable.",
-                    "No se pudo acceder al llavero del sistema.",
-                ),
-                SiteCredentialError::Capacity => caption(
-                    "No download slots available. Try again later.",
-                    "Descarga no disponible. Inténtalo más tarde.",
-                ),
-                SiteCredentialError::VerificationFailed => caption(
-                    "Could not confirm access. Try again.",
-                    "No se pudo confirmar el acceso. Inténtalo de nuevo.",
-                ),
+                SiteCredentialError::Invalid => catalog.dialog_auth_invalid_credentials.clone(),
+                SiteCredentialError::Rejected => catalog.dialog_auth_credentials_rejected.clone(),
+                SiteCredentialError::Unavailable => catalog.dialog_auth_keyring_unavailable.clone(),
+                SiteCredentialError::Capacity => catalog.dialog_auth_capacity_error.clone(),
+                SiteCredentialError::VerificationFailed => {
+                    catalog.dialog_auth_verification_failed.clone()
+                }
             };
             Some((message, colors.error))
         } else if !prompt.remember {
             let hint = if prompt.remember_session {
-                caption("Not saved to disk.", "No se guarda en disco.")
+                catalog.dialog_auth_not_saved_to_disk.clone()
             } else {
-                caption("For this download only.", "Solo para esta descarga.")
+                catalog.dialog_auth_for_this_download_only.clone()
             };
             Some((hint, colors.muted))
         } else {
@@ -214,7 +185,7 @@ pub(crate) fn prompt<'a>(
         // Keep the information line and option rows at a constant height.
         // Otherwise a fast rejection can look like dismissing and reopening
         // the panel as it recenters between these three states.
-        let (message, shade) = info.unwrap_or(("", colors.muted));
+        let (message, shade) = info.unwrap_or(("".into(), colors.muted));
         body = body.push(
             container(
                 text(message)
@@ -239,9 +210,8 @@ pub(crate) fn prompt<'a>(
         )
         .max_height((viewport.height - 76.0 - footer_height - 8.0).max(0.0));
         let footer = dialog_actions([
-            dialog_button(caption("Close", "Cerrar"), colors)
-                .on_press(Message::CloseSiteCredentials),
-            dialog_button(caption("Sign in", "Iniciar sesión"), colors)
+            dialog_button(catalog.dismiss.clone(), colors).on_press(Message::CloseSiteCredentials),
+            dialog_button(catalog.dialog_auth_sign_in.clone(), colors)
                 .on_press_maybe(can_submit.then_some(Message::SubmitSiteCredentials)),
         ]);
         modal_panel(
@@ -256,50 +226,40 @@ pub(crate) fn prompt<'a>(
 pub(super) fn settings<'a>(
     rules: &'a [SiteRule],
     error: bool,
-    catalog: &'static radiance_desktop::i18n::Catalog,
+    catalog: &radiance_desktop::i18n::Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
-    let language = if std::ptr::eq(catalog, Language::Spanish.catalog()) {
-        Language::Spanish
-    } else {
-        Language::English
-    };
-    let caption = |en, es| tr(language, en, es);
     let mut content = column![
-        text(caption("Saved credentials", "Credenciales guardadas")).font(HEADING).size(25),
-        text(caption(
-            "Passwords are saved only if you choose to use the system keyring when an HTTPS site asks you to sign in.",
-            "Las contraseñas solo se guardan si eliges usar el llavero cuando un sitio HTTPS te pide iniciar sesión.",
-        )).size(14).line_height(Pixels(20.0)),
-    ].spacing(10);
+        text(catalog.dialog_auth_saved_credentials.clone())
+            .font(HEADING)
+            .size(25),
+        text(catalog.dialog_auth_saved_credentials_hint.clone())
+            .size(14)
+            .line_height(Pixels(20.0)),
+    ]
+    .spacing(10);
     if error {
         content = content.push(
-            text(caption(
-                "The credential list could not be updated.",
-                "No se pudo actualizar la lista de credenciales.",
-            ))
-            .size(14)
-            .color(color(colors.error)),
+            text(catalog.dialog_auth_credentials_update_failed.clone())
+                .size(14)
+                .color(color(colors.error)),
         );
     }
     if rules.is_empty() {
         content = content.push(
-            text(caption(
-                "No saved site credentials.",
-                "No hay credenciales de sitios guardadas.",
-            ))
-            .size(14)
-            .color(color(colors.muted)),
+            text(catalog.dialog_auth_no_saved_site_credentials.clone())
+                .size(14)
+                .color(color(colors.muted)),
         );
     }
     for rule in rules {
         content = content.push(hatched_rule(colors)).push(
             column![
-                scope(&rule.origin, &rule.realm, &rule.directory, language, colors),
-                text(caption("System keyring", "Llavero del sistema"))
+                scope(&rule.origin, &rule.realm, &rule.directory, catalog, colors),
+                text(catalog.dialog_auth_system_keyring.clone())
                     .size(13)
                     .color(color(colors.muted)),
-                dialog_button(caption("Forget", "Olvidar"), colors)
+                dialog_button(catalog.dialog_auth_forget.clone(), colors)
                     .on_press(Message::ForgetSiteCredentials(rule.id.clone())),
             ]
             .spacing(5),

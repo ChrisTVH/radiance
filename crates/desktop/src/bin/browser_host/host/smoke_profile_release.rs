@@ -233,6 +233,7 @@ fn native_persistent_upload_chooser_releases_profile() {
     let (root, store, profiles, id) = persistent_fixture();
     let mut config = Config {
         language: radiance_desktop::i18n::Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),
@@ -339,6 +340,7 @@ fn native_reopened_viewport_diagnostic() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let config = Config {
         language: radiance_desktop::i18n::Language::Spanish,
+        filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: None,

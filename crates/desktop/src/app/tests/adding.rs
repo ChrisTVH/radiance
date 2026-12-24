@@ -158,7 +158,7 @@ fn clipboard_setting_applies_immediately_and_is_persisted() {
 #[test]
 fn add_dialog_blocks_background_actions_and_cancel_discards_the_form() {
     let mut app = App::with_profile(Engine::Real, None);
-    let language = app.language;
+    let language = app.language.clone();
     let appearance = app.appearance.palette();
     let appearance_target = app.appearance.target();
     let _ = app.update(Message::ShowAdd);
@@ -167,8 +167,10 @@ fn add_dialog_blocks_background_actions_and_cancel_discards_the_form() {
     let _ = app.update(Message::Filter(StatusFilter::Finished));
     let _ = app.update(Message::Category(Some(Category::Archive)));
     let _ = app.update(Message::Preferences);
-    let _ = app.update(Message::SettingsLanguage(Some(language.switch())));
-    let _ = app.update(Message::SettingsAppearance(appearance_target.toggle()));
+    let _ = app.update(Message::SettingsLanguage(Some(language.switch().id())));
+    let _ = app.update(Message::SettingsTheme(Some(
+        radiance_desktop::theme::ThemeResource::builtin(appearance_target.toggle()).id,
+    )));
     assert_eq!(app.draft.as_ref().unwrap().url, "https://example.test/file");
     assert_eq!(app.filter, StatusFilter::All);
     assert_eq!(app.category, None);

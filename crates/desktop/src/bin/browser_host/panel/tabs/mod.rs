@@ -11,7 +11,7 @@ pub(super) mod sessions;
 mod tests;
 use super::{
     Inner,
-    chrome::{hint, icon, profile_accent_class, tr},
+    chrome::{hint, icon, profile_accent_class},
     downloads,
     home::Home,
     home_layout::HomeLayout,
@@ -89,15 +89,25 @@ impl Tab {
         self.icon.scale(scale, self.is_pinned());
     }
 
-    pub fn labels(&self, lang: Language, ready: bool) {
+    pub fn labels(&self, lang: &Language, ready: bool) {
         self.home_view.labels(lang, ready);
-        let new = tr(lang, "New tab", "Nueva pestaña");
-        hint(&self.close, tr(lang, "Close tab", "Cerrar pestaña"));
-        let prompt = tr(lang, "Search or enter a URL", "Busca o introduce una URL");
+        let new = lang.catalog().browser_ui_new_tab.as_ref();
+        hint(&self.close, lang.catalog().browser_ui_close_tab.as_ref());
+        let prompt = lang.catalog().browser_ui_address_prompt.as_ref();
         self.search.set_placeholder_text(Some(prompt));
         hint(&self.search, prompt);
-        if self.browser.borrow().is_none() && self.suspended.borrow().is_none() && !self.is_pinned()
-        {
+        if let Some(browser) = self.browser.borrow().as_ref() {
+            // Recompute only the display title; neither navigation nor the
+            // underlying WebView is altered when a locale is reloaded.
+            let title = labels::document_title(
+                browser.widget().title().as_deref(),
+                browser.widget().uri().as_deref(),
+                new,
+            );
+            if self.title.text().as_str() != title {
+                self.title.set_text(&title);
+            }
+        } else if self.suspended.borrow().is_none() && !self.is_pinned() {
             self.title.set_text(new);
         }
     }
@@ -148,10 +158,7 @@ impl Inner {
                 .get(id)
                 .is_none_or(|profile| profile.mode() != origin.profile_mode)
         }) {
-            self.notice(
-                "The original profile is unavailable. Cancel capture and enter a new link manually.",
-                "El perfil original no está disponible. Cancela la captura e introduce el enlace manualmente.",
-            );
+            self.notice(|catalog| catalog.browser_ui_original_profile_unavailable.as_ref());
             return;
         }
         // Reuse a live matching tab, preserving even an ephemeral session.
@@ -204,7 +211,7 @@ impl Inner {
         Some(self.make_tab(
             identity,
             profile.map(|p| (p.name(), p.color())),
-            config.language,
+            &config.language,
             true,
         ))
     }
@@ -212,7 +219,7 @@ impl Inner {
         self: &Rc<Self>,
         identity: Identity,
         profile: Option<(&str, ProfileColor)>,
-        language: Language,
+        language: &Language,
         select: bool,
     ) -> Rc<Tab> {
         self.sessions.reuse_for_blank(&identity);
@@ -370,10 +377,7 @@ impl Inner {
                     browser.load_restored_page();
                 }
             } else {
-                self.notice(
-                    "This tab could not be restored. Select it again to retry.",
-                    "No se pudo restaurar esta pestaña. Selecciónala de nuevo para reintentar.",
-                );
+                self.notice(|catalog| catalog.browser_ui_restore_tab_failed.as_ref());
             }
             return;
         }

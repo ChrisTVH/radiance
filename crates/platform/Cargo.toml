@@ -6,7 +6,8 @@ license.workspace = true
 
 [features]
 offscreen = ["dep:wayland-client", "dep:smithay", "dep:tempfile", "dep:rustix", "rustix/event", "rustix/net", "rustix/process"]
-desktop = ["dep:rustix", "dep:tokio", "dep:zbus"]
+locale = []
+desktop = ["locale", "dep:rustix", "dep:tokio", "dep:zbus"]
 browser-storage = ["dep:tokio", "dep:zbus", "dep:ring", "dep:zeroize", "dep:tempfile"]
 browser = ["browser-storage", "dep:webkit6", "dep:gtk4", "dep:url"]
 

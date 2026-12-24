@@ -39,12 +39,11 @@ pub(crate) enum SiteCredentialStatus {
 }
 
 impl SiteCredentialStatus {
-    pub(crate) fn label(self, language: Language) -> &'static str {
-        match (self, language) {
-            (Self::Required, Language::Spanish) => "Requiere credenciales",
-            (Self::Required, Language::English) => "Credentials required",
-            (Self::Checking, Language::Spanish) => "Comprobando credenciales…",
-            (Self::Checking, Language::English) => "Checking credentials…",
+    pub(crate) fn label(self, language: &Language) -> &str {
+        let catalog = language.catalog();
+        match self {
+            Self::Required => catalog.desktop_auth_required.as_ref(),
+            Self::Checking => catalog.desktop_auth_checking.as_ref(),
         }
     }
 }

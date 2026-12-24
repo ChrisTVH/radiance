@@ -188,11 +188,17 @@ impl App {
             }
         }
         let site_auth = Self::load_site_auth(profile.as_ref());
+        let presentation = super::presentation::PresentationResources::builtin();
         Self {
             engine,
             graphics: crate::graphics::Backend::Software,
-            language: preferences.language.unwrap_or_else(Language::system),
-            appearance: AppearanceState::new(preferences.theme),
+            language: presentation.language(preferences.language.as_ref()),
+            appearance: AppearanceState::from_resource(
+                presentation.theme(preferences.theme.as_ref()),
+            ),
+            presentation,
+            presentation_generation: 0,
+            presentation_refresh: Default::default(),
             filter: StatusFilter::All,
             category: None,
             draft: None,

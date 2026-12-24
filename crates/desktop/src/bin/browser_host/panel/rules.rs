@@ -1,12 +1,13 @@
 //! Build public filter lists off the GTK thread and activate only verified updates.
 use super::Inner;
 use radiance_browser::{
-    BlockingRules, FilterCatalog, FilterContentKey, FilterCoverage, PopupRules, PreparedFilter,
+    BlockingRules, FilterCatalog, FilterContentKey, FilterCoverage, FilterLanguage, PopupRules,
+    PreparedFilter,
     gtk::{gio, glib},
     prepare_protection_cached,
     webkit::prelude::*,
 };
-use radiance_desktop::i18n::Language;
+use radiance_desktop::browser_bridge::FilterRegion;
 use std::{
     path::PathBuf,
     rc::Rc,
@@ -15,8 +16,15 @@ use std::{
 };
 
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Key(pub Language, pub Option<PathBuf>);
+pub(super) struct Key(pub FilterRegion, pub Option<PathBuf>);
 impl Key {
+    fn filter_language(&self) -> FilterLanguage {
+        match self.0 {
+            FilterRegion::English => FilterLanguage::English,
+            FilterRegion::Spanish => FilterLanguage::Spanish,
+        }
+    }
+
     fn directory(&self) -> Option<PathBuf> {
         self.1.as_ref().map(|p| p.join("browser-filters"))
     }
@@ -38,7 +46,7 @@ impl Inner {
         self.config
             .borrow()
             .as_ref()
-            .map(|c| Key(c.language, c.profile_root.clone()))
+            .map(|c| Key(c.filter_region, c.profile_root.clone()))
     }
 
     pub(super) fn work_is_current(&self, generation: u64, key: &Key) -> bool {
@@ -79,7 +87,7 @@ impl Inner {
             self.refresh_subscriptions();
             return Ok(filter);
         }
-        let language = key.0.into();
+        let language = key.filter_language();
         let directory = key.directory();
         let has_cache = directory.is_some();
         let native_directory = directory.clone();
@@ -176,7 +184,7 @@ impl Inner {
         }));
         if let Some(config) = self.current() {
             for tab in self.tabs.borrow().iter() {
-                tab.labels(config.language, true);
+                tab.labels(&config.language, true);
             }
         }
         self.start_refresh_timer();
@@ -251,7 +259,7 @@ impl Inner {
             let Some(directory) = key.directory() else {
                 return;
             };
-            let language = key.0.into();
+            let language = key.filter_language();
             let native_directory = directory.clone();
             let worker_cancel = cancel.clone();
             let Ok(Some((mut catalog, update, content, coverage, disk_rules))) =

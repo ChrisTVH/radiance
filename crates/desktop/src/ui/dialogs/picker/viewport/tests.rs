@@ -35,7 +35,8 @@ fn scroll_rail_and_entries_do_not_cover_the_picker_frame() {
         let colors = *appearance.colors();
         let mut picker = Picker::with_test_entries(168);
         picker.layout = layout;
-        let mut panel = entries_panel(&picker, Language::Spanish, colors);
+        let language = Language::Spanish;
+        let mut panel = entries_panel(&picker, &language, colors);
         let mut tree = Tree::new(panel.as_widget());
         let widget = panel.as_widget_mut();
         let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
@@ -130,7 +131,8 @@ fn small_wheel_motion_draws_without_rebuilding_picker_entries() {
     let bounds = Rectangle::with_size(size);
     let picker = Picker::with_test_entries(168);
     let colors = *radiance_desktop::theme::Appearance::Dark.colors();
-    let mut element = entry_viewport(&picker, Language::Spanish, colors, size);
+    let language = Language::Spanish;
+    let mut element = entry_viewport(&picker, &language, colors, size);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,

@@ -49,7 +49,7 @@ pub(crate) struct FrameView<'a> {
     pub allocation: Option<&'a Allocation>,
     pub interactive: bool,
     pub revealed_at: Option<Instant>,
-    pub loading_label: &'static str,
+    pub loading_label: &'a str,
     pub transition: Option<TransitionView<'a>>,
 }
 

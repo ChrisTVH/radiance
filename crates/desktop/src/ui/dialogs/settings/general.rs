@@ -1,6 +1,6 @@
 use super::{
     Autostart, Editor,
-    controls::{choice, heading, item},
+    controls::{heading, item, resource_choices},
 };
 use crate::{
     app::{Message, schedule_time::ClockFormat},
@@ -9,42 +9,36 @@ use crate::{
 };
 use iced::{
     Element,
-    widget::{column, container, row, text},
+    widget::{column, row, text},
 };
-use radiance_desktop::{
-    i18n::{Catalog, Language},
-    theme::Colors,
-};
+use radiance_desktop::{i18n::Catalog, theme::Colors};
 
 pub(super) fn general<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
+    width: f32,
 ) -> Element<'a, Message> {
-    let language = editor.values.language;
-    let options = column![
-        choice(
-            catalog.system_language,
-            language.is_none(),
-            Message::SettingsLanguage(None),
-            colors,
-        ),
-        choice(
-            "English",
-            language == Some(Language::English),
-            Message::SettingsLanguage(Some(Language::English)),
-            colors,
-        ),
-        choice(
-            "Español",
-            language == Some(Language::Spanish),
-            Message::SettingsLanguage(Some(Language::Spanish)),
-            colors,
-        ),
-    ]
-    .spacing(3);
-    let spanish = std::ptr::eq(catalog, Language::Spanish.catalog());
-    let title = |en, es| if spanish { es } else { en };
+    let mut languages = editor.available_languages.iter().collect::<Vec<_>>();
+    languages.sort_by(|a, b| {
+        a.display_name()
+            .to_lowercase()
+            .cmp(&b.display_name().to_lowercase())
+            .then_with(|| a.id().cmp(&b.id()))
+    });
+    let mut options = vec![(
+        catalog.system_language.clone(),
+        editor.values.language.is_none(),
+        Message::SettingsLanguage(None),
+    )];
+    options.extend(languages.into_iter().map(|language| {
+        let id = language.id();
+        (
+            language.display_name().to_owned().into(),
+            editor.values.language.as_ref() == Some(&id),
+            Message::SettingsLanguage(Some(id)),
+        )
+    }));
     let layout = editor.values.history_layout;
     let columns = catalog
         .columns
@@ -53,7 +47,7 @@ pub(super) fn general<'a>(
         .skip(1)
         .map(|(index, label)| {
             checkbox(
-                label,
+                label.clone(),
                 layout.column(index),
                 Message::SettingsHistoryColumn(index, !layout.column(index)),
                 colors,
@@ -77,31 +71,37 @@ pub(super) fn general<'a>(
     if let Some(checked) = editor.autostart.checked() {
         startup = startup
             .push(checkbox(
-                catalog.autostart_enabled,
+                catalog.autostart_enabled.clone(),
                 checked,
                 Message::SettingsAutostart(!checked),
                 colors,
             ))
-            .push(startup_message(catalog.autostart_hint));
+            .push(startup_message(catalog.autostart_hint.clone()));
     } else {
-        startup = startup.push(startup_message(catalog.autostart_unavailable));
+        startup = startup.push(startup_message(catalog.autostart_unavailable.clone()));
     }
     if matches!(editor.autostart, Autostart::ChangeFailed(_)) {
-        startup = startup.push(startup_message(catalog.autostart_change_failed));
+        startup = startup.push(startup_message(catalog.autostart_change_failed.clone()));
     }
     column![
-        heading(catalog.autostart_settings),
+        heading(catalog.autostart_settings.clone()),
         startup,
         hatched_rule(colors),
-        heading(catalog.language),
-        container(options).max_width(295),
+        heading(catalog.language.clone()),
+        resource_choices(options, width, colors),
+        item(
+            catalog.ui_settings_refresh_presentation.clone(),
+            false,
+            Message::RefreshPresentation,
+            colors
+        ),
         hatched_rule(colors),
-        heading(title("Clock format", "Formato del reloj")),
+        heading(catalog.ui_settings_clock_format.clone()),
         row(ClockFormat::ALL.into_iter().map(|format| {
             let label = match format {
-                ClockFormat::System => title("System", "Del sistema"),
-                ClockFormat::H12 => title("12 hours", "12 horas"),
-                ClockFormat::H24 => title("24 hours", "24 horas"),
+                ClockFormat::System => catalog.system_language.clone(),
+                ClockFormat::H12 => catalog.ui_settings_clock_12h.clone(),
+                ClockFormat::H24 => catalog.ui_settings_clock_24h.clone(),
             };
             item(
                 label,
@@ -113,29 +113,26 @@ pub(super) fn general<'a>(
         }))
         .spacing(5)
         .wrap(),
-        text(title(
-            "Used for scheduled downloads. Does not change the scheduled time.",
-            "Se usa en descargas programadas. No cambia la hora ya programada.",
-        ))
-        .size(13)
-        .color(color(colors.muted)),
+        text(catalog.ui_settings_clock_hint.clone())
+            .size(13)
+            .color(color(colors.muted)),
         hatched_rule(colors),
-        heading(catalog.tray_settings),
+        heading(catalog.tray_settings.clone()),
         checkbox(
-            catalog.tray_minimize_enabled,
+            catalog.tray_minimize_enabled.clone(),
             editor.values.minimize_to_tray,
             Message::SettingsMinimizeToTray(!editor.values.minimize_to_tray),
             colors,
         ),
-        text(catalog.tray_fallback)
+        text(catalog.tray_fallback.clone())
             .size(13)
             .color(color(colors.muted)),
     ]
     .push(hatched_rule(colors))
-    .push(heading(title("History columns", "Columnas del historial")))
+    .push(heading(catalog.ui_settings_history_columns.clone()))
     .extend(columns)
     .push(hatched_rule(colors))
-    .push(heading(title("Toolbar buttons", "Botones de la barra")))
+    .push(heading(catalog.ui_settings_toolbar_buttons.clone()))
     .extend(actions)
     .spacing(5)
     .into()

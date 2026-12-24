@@ -117,13 +117,13 @@ impl App {
         Some(*availability)
     }
 
-    pub(crate) fn completed_file_warning(&self, entry: &Entry) -> Option<&'static str> {
+    pub(crate) fn completed_file_warning(&self, entry: &Entry) -> Option<&str> {
         let catalog = self.language.catalog();
         match self.completed_file_availability(entry)? {
             Availability::Present => None,
-            Availability::Missing => Some(catalog.completed_file_missing),
-            Availability::NotRegular => Some(catalog.completed_file_not_regular),
-            Availability::Unavailable => Some(catalog.completed_file_unavailable),
+            Availability::Missing => Some(catalog.completed_file_missing.as_ref()),
+            Availability::NotRegular => Some(catalog.completed_file_not_regular.as_ref()),
+            Availability::Unavailable => Some(catalog.completed_file_unavailable.as_ref()),
         }
     }
 }

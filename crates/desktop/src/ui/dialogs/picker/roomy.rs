@@ -1,7 +1,7 @@
 use super::super::{dialog_button, flat_input, picker_icons::Glyph, picker_modal};
 use super::{
-    NAME_FIELD, NEW_FOLDER_FIELD, confirm_label, file_type, localized, msg, picker_title,
-    problem_text, recent_path, viewport::entries_panel,
+    NAME_FIELD, NEW_FOLDER_FIELD, confirm_label, file_type, msg, picker_title, problem_text,
+    recent_path, viewport::entries_panel,
 };
 use crate::{
     app::Message,
@@ -16,35 +16,38 @@ use iced::{
 };
 use radiance_desktop::{i18n::Language, theme::Colors};
 
-pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Element<'_, Message> {
-    let label = |en, es| localized(language, en, es);
+pub(super) fn view<'a>(
+    picker: &'a Picker,
+    language: &'a Language,
+    colors: Colors,
+) -> Element<'a, Message> {
     let saving = picker.purpose.shows_types();
     let title = picker_title(picker.purpose, language);
     let toolbar = row![
         tool(
             Glyph::Back,
-            label("Back", "Retroceder"),
+            language.catalog().dialog_picker_back.as_ref(),
             picker.can_back().then_some(Action::Back),
             false,
             colors
         ),
         tool(
             Glyph::Forward,
-            label("Forward", "Avanzar"),
+            language.catalog().dialog_picker_forward.as_ref(),
             picker.can_forward().then_some(Action::Forward),
             false,
             colors
         ),
         tool(
             Glyph::Up,
-            label("Parent folder", "Carpeta superior"),
+            language.catalog().dialog_picker_parent_folder.as_ref(),
             (!picker.busy() && picker.current.parent().is_some()).then_some(Action::Up),
             false,
             colors
         ),
         tool(
             Glyph::NewFolder,
-            label("New folder", "Nueva carpeta"),
+            language.catalog().dialog_picker_new_folder.as_ref(),
             picker.can_create_folder().then_some(Action::NewFolder),
             false,
             colors
@@ -52,21 +55,21 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
         Space::new().width(4),
         tool(
             Glyph::List,
-            label("List", "Vista de lista"),
+            language.catalog().dialog_picker_list.as_ref(),
             Some(Action::View(Layout::List)),
             picker.layout == Layout::List,
             colors
         ),
         tool(
             Glyph::Small,
-            label("Small icons", "Iconos pequeños"),
+            language.catalog().dialog_picker_small_icons.as_ref(),
             Some(Action::View(Layout::Small)),
             picker.layout == Layout::Small,
             colors
         ),
         tool(
             Glyph::Large,
-            label("Large icons", "Iconos grandes"),
+            language.catalog().dialog_picker_large_icons.as_ref(),
             Some(Action::View(Layout::Large)),
             picker.layout == Layout::Large,
             colors
@@ -82,13 +85,13 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
         container(path).width(435),
         tool(
             Glyph::Refresh,
-            label("Refresh", "Actualizar"),
+            language.catalog().dialog_picker_refresh.as_ref(),
             (!picker.busy()).then_some(Action::Refresh),
             false,
             colors
         ),
         hidden_toggle(
-            label("Show hidden", "Mostrar ocultos"),
+            language.catalog().dialog_picker_show_hidden.as_ref(),
             picker.hidden,
             colors
         ),
@@ -109,15 +112,19 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
         contents = contents.push(
             row![
                 super::super::text_context::text_context(
-                    flat_input(label("Folder name", "Nombre de la carpeta"), value, colors)
-                        .id(NEW_FOLDER_FIELD)
-                        .width(290)
-                        .on_input_maybe(
-                            (!picker.busy()).then_some(|value| msg(Action::FolderName(value)))
-                        )
-                        .on_submit_maybe((!picker.busy()).then_some(msg(Action::Create))),
+                    flat_input(
+                        language.catalog().dialog_picker_folder_name_roomy.as_ref(),
+                        value,
+                        colors
+                    )
+                    .id(NEW_FOLDER_FIELD)
+                    .width(290)
+                    .on_input_maybe(
+                        (!picker.busy()).then_some(|value| msg(Action::FolderName(value)))
+                    )
+                    .on_submit_maybe((!picker.busy()).then_some(msg(Action::Create))),
                     value,
-                    language,
+                    language.catalog(),
                     colors,
                     if picker.busy() {
                         super::super::text_context::Access::ReadOnly
@@ -125,9 +132,9 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
                         super::super::text_context::Access::Editable
                     },
                 ),
-                dialog_button(label("Create", "Crear"), colors)
+                dialog_button(language.catalog().dialog_picker_create.clone(), colors)
                     .on_press_maybe((!picker.busy()).then_some(msg(Action::Create))),
-                dialog_button(label("Cancel", "Cancelar"), colors)
+                dialog_button(language.catalog().close.clone(), colors)
                     .on_press_maybe((!picker.busy()).then_some(msg(Action::CancelFolder))),
             ]
             .spacing(6)
@@ -139,7 +146,7 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
     contents = contents.push(entries_panel(picker, language, colors));
     // Keep hover descriptions in the panel, outside the clipped and scrolling entries.
     let hint = match &picker.hint {
-        Some(Hint::Tool(label)) => (*label).to_owned(),
+        Some(Hint::Tool(label)) => label.clone(),
         Some(Hint::Entry(path)) => display(path.file_name().unwrap_or_default()),
         None if picker.purpose.uploads() => format!(
             "{} · {}",
@@ -148,24 +155,24 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
                 picker.purpose,
                 crate::ui::picker::Purpose::Upload { multiple: true, .. }
             ) {
-                label(
-                    "Click a file to select or deselect it.",
-                    "Haz clic en un archivo para seleccionarlo o desmarcarlo.",
-                )
+                language
+                    .catalog()
+                    .dialog_picker_click_a_file_to_select_or_deselect_it
+                    .as_ref()
             } else {
-                label("Select a file.", "Selecciona un archivo.")
+                language.catalog().dialog_picker_select_a_file.as_ref()
             }
         ),
-        None if picker.purpose.chooses_sound() => label(
-            "Select a WAV file to use for this event.",
-            "Selecciona un archivo WAV para este evento.",
-        )
-        .to_owned(),
-        None => label(
-            "Double-click a folder to open it.",
-            "Haz doble clic para abrir una carpeta.",
-        )
-        .to_owned(),
+        None if picker.purpose.chooses_sound() => language
+            .catalog()
+            .dialog_picker_select_a_wav_file_to_use_for_this_event
+            .as_ref()
+            .to_owned(),
+        None => language
+            .catalog()
+            .dialog_picker_double_click_a_folder_to_open_it
+            .as_ref()
+            .to_owned(),
     };
     contents = contents.push(
         container(
@@ -185,7 +192,7 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
             row![
                 tool(
                     Glyph::Back,
-                    label("Previous page", "Página anterior"),
+                    language.catalog().dialog_picker_previous_page.as_ref(),
                     (picker.page > 0).then_some(Action::Page(false)),
                     false,
                     colors
@@ -195,7 +202,7 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
                     .color(color(colors.muted)),
                 tool(
                     Glyph::Forward,
-                    label("Next page", "Página siguiente"),
+                    language.catalog().dialog_picker_next_page.as_ref(),
                     (picker.page + 1 < pages).then_some(Action::Page(true)),
                     false,
                     colors
@@ -208,13 +215,13 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
     if saving {
         contents = contents.push(
             row![
-                text(label("File name", "Nombre de archivo"))
+                text(language.catalog().dialog_picker_file_name.as_ref())
                     .size(14)
                     .wrapping(text::Wrapping::None)
                     .width(142),
                 super::super::editable_text(
                     flat_input(
-                        label("Automatic name", "Nombre automático"),
+                        language.catalog().dialog_picker_automatic_name.as_ref(),
                         &picker.filename,
                         colors
                     )
@@ -222,7 +229,7 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
                     .on_input(|value| msg(Action::Name(value)))
                     .on_submit_maybe(picker.ready().then_some(msg(Action::Confirm))),
                     &picker.filename,
-                    language,
+                    language.catalog(),
                     colors,
                 ),
             ]
@@ -242,19 +249,18 @@ pub(super) fn view(picker: &Picker, language: Language, colors: Colors) -> Eleme
     picker_modal(contents.into(), colors)
 }
 
-fn footer(
+fn footer<'a>(
     picker: &Picker,
-    language: Language,
+    language: &'a Language,
     colors: Colors,
     compact: bool,
-) -> Element<'static, Message> {
-    let label = |en, es| localized(language, en, es);
+) -> Element<'a, Message> {
     let saving = picker.purpose.shows_types();
     let mut footer: Row<'_, Message> = row![].spacing(7).align_y(Alignment::Center);
     if saving {
         footer = footer.push(
             row![
-                text(label("File type", "Tipo de archivo")).size(14),
+                text(language.catalog().dialog_picker_file_type.as_ref()).size(14),
                 file_type(picker, language, colors),
             ]
             .spacing(8)
@@ -265,15 +271,16 @@ fn footer(
     let controls = row![]
         .spacing(7)
         .push(
-            dialog_button(label("Open folder", "Abrir carpeta"), colors).on_press_maybe(
-                selection
-                    .filter(|_| picker.ready())
-                    .map(|entry| msg(Action::Enter(entry.path.clone()))),
-            ),
+            dialog_button(language.catalog().dialog_picker_open_folder.clone(), colors)
+                .on_press_maybe(
+                    selection
+                        .filter(|_| picker.ready())
+                        .map(|entry| msg(Action::Enter(entry.path.clone()))),
+                ),
         )
-        .push(dialog_button(label("Cancel", "Cancelar"), colors).on_press(Message::CloseAdd))
+        .push(dialog_button(language.catalog().close.clone(), colors).on_press(Message::CloseAdd))
         .push(
-            dialog_button(confirm_label(picker.purpose, language), colors)
+            dialog_button(confirm_label(picker.purpose, language).to_owned(), colors)
                 .on_press_maybe(picker.can_confirm().then_some(msg(Action::Confirm))),
         );
     if compact && saving {
@@ -292,7 +299,7 @@ fn footer(
 
 fn tool(
     glyph: Glyph,
-    label: &'static str,
+    label: &str,
     action: Option<Action>,
     active: bool,
     colors: Colors,
@@ -305,12 +312,12 @@ fn tool(
             .on_press_maybe(action.map(msg))
             .style(move |_, status| control_style(colors, status, active)),
     )
-    .on_enter(msg(Action::Hover(Hint::Tool(label), true)))
-    .on_exit(msg(Action::Hover(Hint::Tool(label), false)))
+    .on_enter(msg(Action::Hover(Hint::Tool(label.to_owned()), true)))
+    .on_exit(msg(Action::Hover(Hint::Tool(label.to_owned()), false)))
     .into()
 }
 
-fn hidden_toggle(label: &'static str, checked: bool, colors: Colors) -> Element<'static, Message> {
+fn hidden_toggle<'a>(label: &'a str, checked: bool, colors: Colors) -> Element<'a, Message> {
     let glyph = if checked {
         Glyph::Checked
     } else {
@@ -349,7 +356,8 @@ mod tests {
         let colors = *radiance_desktop::theme::Appearance::Dark.colors();
         let mut picker = Picker::with_test_entries(10);
         picker.purpose = Purpose::Save { start_after: false };
-        let mut footer = footer(&picker, Language::Spanish, colors, true);
+        let language = Language::Spanish;
+        let mut footer = footer(&picker, &language, colors, true);
         let mut tree = Tree::new(footer.as_widget());
         let geometry = footer.as_widget_mut().layout(
             &mut tree,

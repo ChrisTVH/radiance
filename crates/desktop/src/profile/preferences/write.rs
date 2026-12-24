@@ -1,11 +1,7 @@
 //! Serialize preferences and publish the record durably in the private profile.
 
 use crate::{app::schedule_time::ClockFormat, profile::proxy::ProxySettings};
-use radiance_desktop::{
-    i18n::{ByteUnits, Language},
-    resume::Profile,
-    theme::Appearance,
-};
+use radiance_desktop::{i18n::ByteUnits, resume::Profile};
 use radiance_platform::fs as native_fs;
 use std::{
     fs,
@@ -36,7 +32,11 @@ impl Preferences {
         let mut temp = native_fs::create_new_private(&path)?;
         let result = (|| {
             // Keep the older record layouts when the new setting is at its default.
-            let version = if !self.browser_memory_saver
+            let version = if self.theme.as_ref().is_none_or(|id| !id.is_builtin())
+                || self.language.as_ref().is_some_and(|id| !id.is_builtin())
+            {
+                20
+            } else if !self.browser_memory_saver
                 || self.browser_memory_mode != BrowserMemoryMode::Balanced
             {
                 19
@@ -77,15 +77,8 @@ impl Preferences {
             writeln!(
                 temp,
                 "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-                match self.theme {
-                    Appearance::Dark => "dark",
-                    Appearance::Light => "light",
-                },
-                match self.language {
-                    None => "system",
-                    Some(Language::Spanish) => "es",
-                    Some(Language::English) => "en",
-                },
+                self.theme.as_ref().map_or("system", |id| id.as_str()),
+                self.language.as_ref().map_or("system", |id| id.as_str()),
                 self.max_connections,
                 match self.units {
                     ByteUnits::Iec => "iec",

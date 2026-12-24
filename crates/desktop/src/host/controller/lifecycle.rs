@@ -3,12 +3,14 @@ use super::*;
 use std::time::Duration;
 
 impl Desktop {
-    pub(super) fn browser_status(&self) -> &'static str {
+    pub(super) fn browser_status(&self) -> &str {
         let catalog = self.app.language.catalog();
         match self.phase {
-            Phase::Retiring | Phase::Draining | Phase::Reaping => catalog.browser_waiting_for_exit,
-            Phase::ExitUnconfirmed => catalog.browser_exit_unconfirmed,
-            _ => catalog.browser_loading,
+            Phase::Retiring | Phase::Draining | Phase::Reaping => {
+                catalog.browser_waiting_for_exit.as_ref()
+            }
+            Phase::ExitUnconfirmed => catalog.browser_exit_unconfirmed.as_ref(),
+            _ => catalog.browser_loading.as_ref(),
         }
     }
     /// Display the last composed browser frame under floating dialogs, while
@@ -74,7 +76,14 @@ impl Desktop {
     }
     pub(super) fn config(&self) -> Config {
         Config {
-            language: self.app.language,
+            language: self.app.language.clone(),
+            filter_region: if radiance_desktop::i18n::Language::system()
+                == radiance_desktop::i18n::Language::Spanish
+            {
+                radiance_desktop::browser_bridge::FilterRegion::Spanish
+            } else {
+                radiance_desktop::browser_bridge::FilterRegion::English
+            },
             units: self.app.preferences.units,
             colors: self.app.appearance.palette(),
             profile_root: self

@@ -11,10 +11,13 @@ pub use linux::fs;
 #[cfg(feature = "browser")]
 pub use linux::browser::webview as browser;
 
+#[cfg(feature = "locale")]
+pub use linux::locale;
+
 #[cfg(feature = "desktop")]
 pub use linux::{
-    dirs, locale, process, proxy,
-    session::{autostart, notifications, site_secrets, tray},
+    dirs, process, proxy,
+    session::{appearance, autostart, notifications, site_secrets, tray},
 };
 
 #[cfg(feature = "offscreen")]

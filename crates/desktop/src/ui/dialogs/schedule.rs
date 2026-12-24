@@ -13,64 +13,23 @@ use iced::{
 };
 use radiance_desktop::{i18n::Language, theme::Colors};
 
-fn tr(language: Language, en: &'static str, es: &'static str) -> &'static str {
-    if language == Language::Spanish {
-        es
-    } else {
-        en
-    }
-}
-
-fn recurrence_label(recurrence: Recurrence, language: Language) -> &'static str {
+fn recurrence_label(recurrence: Recurrence, language: &Language) -> &str {
     match recurrence {
-        Recurrence::Once => tr(language, "Once", "Una vez"),
-        Recurrence::Daily => tr(language, "Daily", "Cada día"),
-        Recurrence::Weekly => tr(language, "Weekly", "Cada semana"),
+        Recurrence::Once => language.catalog().dialog_schedule_once.as_ref(),
+        Recurrence::Daily => language.catalog().dialog_schedule_daily.as_ref(),
+        Recurrence::Weekly => language.catalog().dialog_schedule_weekly.as_ref(),
     }
 }
 
 pub(crate) const HOURS_FIELD: &str = "schedule-hour";
 
-fn month_name(form: &ScheduleForm, language: Language) -> &'static str {
-    const MONTHS_EN: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    const MONTHS_ES: [&str; 12] = [
-        "Enero",
-        "Febrero",
-        "Marzo",
-        "Abril",
-        "Mayo",
-        "Junio",
-        "Julio",
-        "Agosto",
-        "Septiembre",
-        "Octubre",
-        "Noviembre",
-        "Diciembre",
-    ];
-    let months = if language == Language::Spanish {
-        MONTHS_ES
-    } else {
-        MONTHS_EN
-    };
-    months[(form.month() - 1) as usize]
+fn month_name<'a>(form: &ScheduleForm, language: &'a Language) -> &'a str {
+    language.catalog().dialog_schedule_months[(form.month() - 1) as usize].as_ref()
 }
 
 pub(super) fn controls<'a>(
     form: &'a ScheduleForm,
-    language: Language,
+    language: &'a Language,
     colors: Colors,
 ) -> Element<'a, Message> {
     let month = month_name(form, language);
@@ -93,14 +52,11 @@ pub(super) fn controls<'a>(
     ]
     .spacing(2);
     let mut headers = row![].spacing(2).width(Length::Fill);
-    let weekdays = if language == Language::Spanish {
-        ["Lu", "Ma", "Mi", "Ju", "Vi", "Sá", "Do"]
-    } else {
-        ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
-    };
+    let weekdays = &language.catalog().dialog_schedule_weekdays;
     for weekday in weekdays {
         headers = headers.push(
-            container(text(weekday).size(12).color(color(colors.muted))).center_x(Length::Fill),
+            container(text(weekday.as_ref()).size(12).color(color(colors.muted)))
+                .center_x(Length::Fill),
         );
     }
     calendar = calendar.push(headers);
@@ -133,7 +89,10 @@ pub(super) fn controls<'a>(
         .spacing(4)
         .align_y(Alignment::Center);
     if form.is_12_hour() {
-        for (label, pm) in [("AM", false), ("PM", true)] {
+        for (label, pm) in [
+            (language.catalog().dialog_schedule_am.as_ref(), false),
+            (language.catalog().dialog_schedule_pm.as_ref(), true),
+        ] {
             let selected = form.is_pm() == pm;
             clock = clock.push(
                 button(text(label).size(13))
@@ -165,11 +124,7 @@ pub(super) fn controls<'a>(
             .width(Length::Fill)
             .align_x(Alignment::Center)
             .color(color(colors.muted)),
-        text(tr(
-            language,
-            "If Radiance is closed at that time, the download will start after you reopen it.",
-            "Si Radiance está cerrado a esa hora, la descarga empezará al volver a abrirlo.",
-        ))
+        text(language.catalog().dialog_schedule_if_radiance_is_closed_at_that_time_the_download_will_start_after_you_reopen_it.as_ref())
         .size(12)
         .width(Length::Fill)
         .align_x(Alignment::Center)
@@ -181,35 +136,46 @@ pub(super) fn controls<'a>(
     .into()
 }
 
-fn summary(form: &ScheduleForm, language: Language) -> String {
+fn summary(form: &ScheduleForm, language: &Language) -> String {
     if form.valid_fields() {
+        let catalog = language.catalog();
         let meridiem = if form.is_12_hour() {
-            if form.is_pm() { " PM" } else { " AM" }
+            format!(
+                " {}",
+                if form.is_pm() {
+                    catalog.dialog_schedule_pm.as_ref()
+                } else {
+                    catalog.dialog_schedule_am.as_ref()
+                }
+            )
         } else {
-            ""
+            String::new()
         };
-        format!(
-            "{} {} {} {} · {:0>2}:{:0>2}{meridiem}",
-            tr(language, "Local time:", "Hora local:"),
-            form.selected_day().unwrap_or_default(),
-            month_name(form, language),
-            form.year(),
-            form.hour(),
-            form.minute(),
+        radiance_desktop::i18n::render(
+            catalog.dialog_schedule_local_time_summary.as_ref(),
+            &[
+                ("day", &form.selected_day().unwrap_or_default().to_string()),
+                ("month", month_name(form, language)),
+                ("year", &form.year().to_string()),
+                (
+                    "time",
+                    &format!("{:0>2}:{:0>2}", form.hour(), form.minute()),
+                ),
+                ("meridiem", &meridiem),
+            ],
         )
     } else {
-        tr(
-            language,
-            "Choose a date and enter a valid time.",
-            "Elige una fecha e introduce una hora válida.",
-        )
-        .to_owned()
+        language
+            .catalog()
+            .dialog_schedule_choose_a_date_and_enter_a_valid_time
+            .as_ref()
+            .to_owned()
     }
 }
 
 pub(super) fn selected<'a>(
     form: &ScheduleForm,
-    language: Language,
+    language: &Language,
     colors: Colors,
 ) -> Element<'a, Message> {
     row![
@@ -220,7 +186,7 @@ pub(super) fn selected<'a>(
         ))
         .size(13)
         .color(color(colors.muted)),
-        super::dialog_button(tr(language, "Change", "Cambiar"), colors)
+        super::dialog_button(language.catalog().dialog_schedule_change.clone(), colors)
             .on_press(Message::EditScheduleTime),
     ]
     .spacing(4)
@@ -228,25 +194,25 @@ pub(super) fn selected<'a>(
     .into()
 }
 
-pub(crate) fn editor(
-    form: &ScheduleForm,
+pub(crate) fn editor<'a>(
+    form: &'a ScheduleForm,
     invalid_time: bool,
-    language: Language,
+    language: &'a Language,
     colors: Colors,
-) -> Element<'_, Message> {
+) -> Element<'a, Message> {
     iced::widget::responsive(move |viewport| {
         editor_content(form, invalid_time, language, colors, viewport)
     })
     .into()
 }
 
-fn editor_content(
-    form: &ScheduleForm,
+fn editor_content<'a>(
+    form: &'a ScheduleForm,
     invalid_time: bool,
-    language: Language,
+    language: &'a Language,
     colors: Colors,
     viewport: iced::Size,
-) -> Element<'_, Message> {
+) -> Element<'a, Message> {
     use super::{
         ACTION_HEIGHT, controls::ACTION_WIDTH, dialog_button, flat_scrollbar,
         modal::modal_panel_with_insets,
@@ -261,22 +227,28 @@ fn editor_content(
     let action_width = if compact { 108.0 } else { ACTION_WIDTH };
 
     let mut content = column![
-        text(tr(language, "Schedule download", "Programar descarga"))
-            .font(HEADING)
-            .size(if compact { 21 } else { 28 })
-            .width(Length::Fill)
-            .align_x(Alignment::Center),
+        text(
+            language
+                .catalog()
+                .dialog_schedule_schedule_download
+                .as_ref()
+        )
+        .font(HEADING)
+        .size(if compact { 21 } else { 28 })
+        .width(Length::Fill)
+        .align_x(Alignment::Center),
         hatched_rule(colors),
         container(controls(form, language, colors)).center_x(Length::Fill),
     ]
     .spacing(if compact { 6 } else { 10 });
     if invalid_time {
         content = content.push(
-            text(tr(
-                language,
-                "Choose a future local time that exists and is not ambiguous.",
-                "Elige una hora local futura que exista y no sea ambigua.",
-            ))
+            text(
+                language
+                    .catalog()
+                    .dialog_schedule_choose_a_future_local_time_that_exists_and_is_not_ambiguous
+                    .as_ref(),
+            )
             .size(13)
             .width(Length::Fill)
             .align_x(Alignment::Center)
@@ -284,10 +256,10 @@ fn editor_content(
         );
     }
 
-    let cancel = dialog_button(tr(language, "Cancel", "Cancelar"), colors)
+    let cancel = dialog_button(language.catalog().close.clone(), colors)
         .on_press(Message::CancelScheduleTime)
         .width(action_width);
-    let apply = dialog_button(tr(language, "Apply", "Aplicar"), colors)
+    let apply = dialog_button(language.catalog().dialog_schedule_apply.clone(), colors)
         .on_press_maybe(form.valid_fields().then_some(Message::ApplyScheduleTime))
         .width(action_width);
     let stacked = viewport.width < frame_inset + action_width * 2.0 + GAP;
@@ -324,7 +296,10 @@ fn editor_content(
 
 // An explicit local name takes priority. For a folder use only a verified
 // response header, never a guessed URL segment or any URL credentials.
-pub(crate) fn queue_name(job: &crate::profile::scheduled::Scheduled, language: Language) -> String {
+pub(crate) fn queue_name(
+    job: &crate::profile::scheduled::Scheduled,
+    language: &Language,
+) -> String {
     use std::{ffi::OsStr, path::Path};
     let explicit = (!job.configured_destination)
         .then(|| Path::new(&job.destination).file_name())
@@ -337,24 +312,34 @@ pub(crate) fn queue_name(job: &crate::profile::scheduled::Scheduled, language: L
         .and_then(|name| name.clone())
         .or_else(|| radiance_http::suggested_filename(&job.url).ok())
         .map_or_else(
-            || tr(language, "File name pending", "Nombre pendiente").to_owned(),
+            || {
+                language
+                    .catalog()
+                    .dialog_schedule_file_name_pending
+                    .as_ref()
+                    .to_owned()
+            },
             |name| crate::ui::picker::display(OsStr::new(&name)),
         )
 }
 
-fn queue_deadline(label: &str, language: Language) -> String {
+fn queue_deadline(label: &str, language: &Language) -> String {
     let Some((day, time)) = label.split_once(' ') else {
         return label.to_owned();
     };
     let Ok(day) = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d") else {
         return label.to_owned();
     };
-    let pattern = tr(language, "%Y-%m-%d", "%d/%m/%Y");
-    format!("{} · {time}", day.format(pattern))
+    let date = radiance_desktop::i18n::render(
+        language.catalog().dialog_schedule_deadline_date.as_ref(),
+        &[
+            ("year", &day.format("%Y").to_string()),
+            ("month", &day.format("%m").to_string()),
+            ("day", &day.format("%d").to_string()),
+        ],
+    );
+    format!("{date} · {time}")
 }
-
-const QUEUE_REMOVE: (&str, &str) = ("Remove", "Quitar de la cola");
-const QUEUE_CLOSE: (&str, &str) = ("Close", "Cerrar");
 
 pub(crate) fn queue<'a>(
     jobs: &'a [crate::profile::scheduled::Scheduled],
@@ -365,7 +350,7 @@ pub(crate) fn queue<'a>(
     ) -> (String, Option<crate::app::SiteCredentialStatus>)
     + 'a,
     write_error: bool,
-    language: Language,
+    language: &'a Language,
     colors: Colors,
 ) -> Element<'a, Message> {
     iced::widget::responsive(move |viewport| {
@@ -390,7 +375,7 @@ fn queue_content<'a>(
         &crate::profile::scheduled::Scheduled,
     ) -> (String, Option<crate::app::SiteCredentialStatus>),
     write_error: bool,
-    (language, colors): (Language, Colors),
+    (language, colors): (&'a Language, Colors),
     viewport: iced::Size,
 ) -> Element<'a, Message> {
     use super::{ACTION_HEIGHT, dialog_actions, dialog_button, flat_scrollbar, modal_panel};
@@ -399,7 +384,7 @@ fn queue_content<'a>(
     let mut content = column![
         text(format!(
             "{} ({})",
-            tr(language, "Download queue", "Cola de descargas"),
+            language.catalog().dialog_schedule_download_queue.as_ref(),
             jobs.len()
         ))
         .font(HEADING)
@@ -410,22 +395,24 @@ fn queue_content<'a>(
     .spacing(if compact { 6 } else { 10 });
     if write_error {
         content = content.push(
-            text(tr(
-                language,
-                "Radiance could not save changes to scheduled downloads.",
-                "Radiance no pudo guardar los cambios de las descargas programadas.",
-            ))
+            text(
+                language
+                    .catalog()
+                    .dialog_schedule_radiance_could_not_save_changes_to_scheduled_downloads
+                    .as_ref(),
+            )
             .size(13)
             .color(color(colors.error)),
         );
     }
     if jobs.is_empty() {
         content = content.push(
-            text(tr(
-                language,
-                "The download queue is empty.",
-                "La cola de descargas está vacía.",
-            ))
+            text(
+                language
+                    .catalog()
+                    .dialog_schedule_the_download_queue_is_empty
+                    .as_ref(),
+            )
             .size(15),
         );
     }
@@ -450,11 +437,11 @@ fn queue_content<'a>(
         let status = if let Some(credentials) = credentials {
             credentials.label(language)
         } else if active {
-            tr(language, "In progress", "En curso")
+            language.catalog().dialog_schedule_in_progress.as_ref()
         } else if job.launched {
-            tr(language, "Needs attention", "Requiere atención")
+            language.catalog().dialog_schedule_needs_attention.as_ref()
         } else {
-            tr(language, "Queued", "En cola")
+            language.catalog().dialog_schedule_queued.as_ref()
         };
         let details = if job.when == 0 {
             status.to_owned()
@@ -468,7 +455,10 @@ fn queue_content<'a>(
         let mut item = column![
             ellipsized_label(name, 16.0, 23.0, None),
             ellipsized_label(
-                format!("{}: {target}", tr(language, "Destination", "Destino")),
+                format!(
+                    "{}: {target}",
+                    language.catalog().dialog_schedule_destination.as_ref()
+                ),
                 13.0,
                 19.0,
                 Some(color(colors.muted)),
@@ -480,17 +470,17 @@ fn queue_content<'a>(
             let mut actions = Vec::new();
             if awaits_credentials {
                 actions.push(
-                    dialog_button(tr(language, "Sign in", "Iniciar sesión"), colors)
+                    dialog_button(language.catalog().dialog_schedule_sign_in.clone(), colors)
                         .on_press(Message::OpenSiteCredentials(id)),
                 );
             } else if job.launched {
                 actions.push(
-                    dialog_button(tr(language, "Retry", "Reintentar"), colors)
+                    dialog_button(language.catalog().browser_security_retry.clone(), colors)
                         .on_press(Message::RetryScheduled(job.id)),
                 );
             }
             actions.push(
-                dialog_button(tr(language, QUEUE_REMOVE.0, QUEUE_REMOVE.1), colors)
+                dialog_button(language.catalog().dialog_schedule_remove.clone(), colors)
                     .on_press(Message::CancelScheduled(job.id)),
             );
             item = item.push(dialog_actions(actions));
@@ -511,8 +501,7 @@ fn queue_content<'a>(
     )
     .max_height(available.min(500.0));
     let footer = container(
-        dialog_button(tr(language, QUEUE_CLOSE.0, QUEUE_CLOSE.1), colors)
-            .on_press(Message::CloseScheduled),
+        dialog_button(language.catalog().dismiss.clone(), colors).on_press(Message::CloseScheduled),
     )
     .align_x(Alignment::End)
     .width(Length::Fill);
@@ -562,6 +551,7 @@ mod tests {
             .collect::<Vec<_>>();
         let running = std::collections::HashSet::new();
         let labels = std::collections::HashMap::new();
+        let language = Language::Spanish;
         for (count, size) in [(2, Size::new(1120.0, 900.0)), (12, Size::new(330.0, 220.0))] {
             let mut element = queue(
                 &jobs[..count],
@@ -569,7 +559,7 @@ mod tests {
                 &labels,
                 |_| ("test.zip".to_owned(), None),
                 false,
-                Language::Spanish,
+                &language,
                 *Appearance::Dark.colors(),
             );
             let mut tree = Tree::new(element.as_widget());
@@ -628,22 +618,22 @@ mod tests {
             name_probe: None,
             browser: None,
         };
-        assert_eq!(queue_name(&item, Language::Spanish), "manual.pdf");
+        assert_eq!(queue_name(&item, &Language::Spanish), "manual.pdf");
         item.name_probe = Some(None);
-        assert_eq!(queue_name(&item, Language::Spanish), "manual.pdf");
+        assert_eq!(queue_name(&item, &Language::Spanish), "manual.pdf");
         item.name_probe = Some(Some("server.pdf".into()));
-        assert_eq!(queue_name(&item, Language::Spanish), "server.pdf");
+        assert_eq!(queue_name(&item, &Language::Spanish), "server.pdf");
         item.configured_destination = false;
         item.destination = "/downloads/guide.pdf".into();
-        assert_eq!(queue_name(&item, Language::English), "guide.pdf");
+        assert_eq!(queue_name(&item, &Language::English), "guide.pdf");
         assert_eq!(
-            queue_deadline("2026-12-20 09:05 PM -04:00", Language::Spanish),
+            queue_deadline("2026-12-20 09:05 PM -04:00", &Language::Spanish),
             "20/12/2026 · 09:05 PM -04:00"
         );
         for language in [Language::Spanish, Language::English] {
             assert_ne!(
-                tr(language, QUEUE_CLOSE.0, QUEUE_CLOSE.1),
-                tr(language, QUEUE_REMOVE.0, QUEUE_REMOVE.1),
+                language.catalog().dismiss.as_ref(),
+                language.catalog().dialog_schedule_remove.as_ref(),
             );
         }
     }
@@ -660,11 +650,12 @@ mod tests {
             .flatten()
             .expect("headless renderer");
         let form = ScheduleForm::new(crate::app::schedule_time::ClockFormat::H12);
+        let language = Language::Spanish;
         for (size, compact) in [
             (Size::new(1120.0, 900.0), false),
             (Size::new(330.0, 220.0), true),
         ] {
-            let mut element = editor(&form, false, Language::Spanish, *Appearance::Dark.colors());
+            let mut element = editor(&form, false, &language, *Appearance::Dark.colors());
             let mut tree = Tree::new(element.as_widget());
             let widget = element.as_widget_mut();
             let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
@@ -720,7 +711,7 @@ mod tests {
             .expect("headless renderer");
         let form = ScheduleForm::new(crate::app::schedule_time::ClockFormat::H12);
         for language in [Language::English, Language::Spanish] {
-            let mut controls = controls(&form, language, *Appearance::Dark.colors());
+            let mut controls = controls(&form, &language, *Appearance::Dark.colors());
             let mut tree = Tree::new(controls.as_widget());
             let width = 224.0;
             let node = controls.as_widget_mut().layout(
@@ -728,7 +719,7 @@ mod tests {
                 &renderer,
                 &layout::Limits::new(Size::ZERO, Size::new(width, 600.0)),
             );
-            let mut centered = self::controls(&form, language, *Appearance::Dark.colors());
+            let mut centered = self::controls(&form, &language, *Appearance::Dark.colors());
             let mut centered_tree = Tree::new(centered.as_widget());
             let centered_node = centered.as_widget_mut().layout(
                 &mut centered_tree,
@@ -738,7 +729,7 @@ mod tests {
             let time = centered_node.children()[1].children()[0].bounds();
             assert!((2.0 * time.x + time.width - 350.0).abs() < 0.1, "{time:?}");
             let size = Size::new(330.0, 220.0);
-            let mut dialog = editor(&form, false, language, *Appearance::Dark.colors());
+            let mut dialog = editor(&form, false, &language, *Appearance::Dark.colors());
             let mut dialog_tree = Tree::new(dialog.as_widget());
             let dialog_node = dialog.as_widget_mut().layout(
                 &mut dialog_tree,

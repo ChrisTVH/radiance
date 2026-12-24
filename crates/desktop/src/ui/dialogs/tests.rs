@@ -53,8 +53,13 @@ fn properties_keeps_all_four_actions_reachable_at_the_panel_width() {
         // The properties panel is 570 px wide including 22 px padding
         // on each side, even when the application has ample room.
         for width in [526.0, 300.0, 250.0] {
-            let mut footer =
-                properties_actions(language, *Appearance::Dark.colors(), true, true, true);
+            let mut footer = properties_actions(
+                language.clone(),
+                *Appearance::Dark.colors(),
+                true,
+                true,
+                true,
+            );
             let mut tree = Tree::new(footer.as_widget());
             let node = footer.as_widget_mut().layout(
                 &mut tree,
@@ -222,11 +227,11 @@ fn copy_link_button_label_fits_in_one_line_with_the_software_renderer() {
         (Language::Spanish, "Copiar enlace"),
         (Language::English, "Copy link"),
     ] {
-        let label = language.catalog().copy_original_link;
-        assert_eq!(label, expected);
+        let label = &language.catalog().copy_original_link;
+        assert_eq!(label.as_ref(), expected);
         for width in [112.0, ACTION_WIDTH] {
             let mut element: Element<'_, Message> =
-                dialog_button(label, *Appearance::Dark.colors()).into();
+                dialog_button(label.clone(), *Appearance::Dark.colors()).into();
             let widget = element.as_widget_mut();
             let node = widget.layout(
                 &mut Tree::new(&*widget),

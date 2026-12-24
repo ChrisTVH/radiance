@@ -6,9 +6,19 @@ use crate::{
 use radiance_browser::{ProfileCatalog, ProfileMode};
 use serde::{Deserialize, Serialize};
 
+/// Regional content-blocking subscriptions, independent of presentation language.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FilterRegion {
+    #[default]
+    English,
+    Spanish,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub language: Language,
+    #[serde(default)]
+    pub filter_region: FilterRegion,
     #[serde(default)]
     pub units: ByteUnits,
     pub colors: Colors,

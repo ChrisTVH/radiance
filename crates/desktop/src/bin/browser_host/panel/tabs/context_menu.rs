@@ -1,10 +1,10 @@
 //! Native tab context actions. Right-clicking never changes selection.
-use super::{Inner, Tab, tr};
+use super::{Inner, Tab};
 use radiance_browser::gtk::{self, gdk, gio, prelude::*};
 use std::rc::Rc;
 
 impl Tab {
-    pub(super) fn dismiss_menu(&self) {
+    pub(in crate::panel) fn dismiss_menu(&self) {
         if let Some(menu) = self.menu.borrow_mut().take() {
             menu.popdown();
             menu.unparent();
@@ -101,28 +101,30 @@ impl Inner {
         tab.strip.insert_action_group("tab", Some(&actions));
         let model = gio::Menu::new();
         model.append(
-            Some(tr(config.language, "Close tab", "Cerrar pestaña")),
+            Some(config.language.catalog().browser_ui_close_tab.as_ref()),
             Some("tab.close"),
         );
         model.append(
-            Some(tr(
-                config.language,
-                "Close other tabs",
-                "Cerrar otras pestañas",
-            )),
+            Some(
+                config
+                    .language
+                    .catalog()
+                    .browser_ui_close_other_tabs
+                    .as_ref(),
+            ),
             Some("tab.close-others"),
         );
         model.append(
             Some(if tab.is_pinned() {
-                tr(config.language, "Unpin tab", "Desfijar pestaña")
+                config.language.catalog().browser_ui_unpin_tab.as_ref()
             } else {
-                tr(config.language, "Pin tab", "Fijar pestaña")
+                config.language.catalog().browser_ui_pin_tab.as_ref()
             }),
             Some("tab.pin"),
         );
         if tab.is_pinned() {
             model.append(
-                Some(tr(config.language, "Hibernate tab", "Hibernar pestaña")),
+                Some(config.language.catalog().browser_ui_hibernate_tab.as_ref()),
                 Some("tab.hibernate"),
             );
         }

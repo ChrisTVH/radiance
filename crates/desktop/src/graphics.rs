@@ -51,14 +51,17 @@ impl TextSize {
         }
     }
 
-    pub fn label(self, catalog: &'static radiance_desktop::i18n::Catalog) -> &'static str {
+    pub fn label(
+        self,
+        catalog: &radiance_desktop::i18n::Catalog,
+    ) -> radiance_desktop::i18n::LocalizedText {
         match self {
-            Self::Default => catalog.text_size_default,
-            Self::P110 => "110%",
-            Self::P125 => "125%",
-            Self::P150 => "150%",
-            Self::P175 => "175%",
-            Self::P200 => "200%",
+            Self::Default => catalog.text_size_default.clone(),
+            Self::P110 => "110%".into(),
+            Self::P125 => "125%".into(),
+            Self::P150 => "150%".into(),
+            Self::P175 => "175%".into(),
+            Self::P200 => "200%".into(),
         }
     }
 }
@@ -94,11 +97,14 @@ impl Backend {
         }
     }
 
-    pub fn label(self, catalog: &radiance_desktop::i18n::Catalog) -> &str {
+    pub fn label(
+        self,
+        catalog: &radiance_desktop::i18n::Catalog,
+    ) -> radiance_desktop::i18n::LocalizedText {
         match self {
-            Self::Vulkan => "Vulkan",
-            Self::OpenGl => "OpenGL",
-            Self::Software => catalog.graphics_software,
+            Self::Vulkan => "Vulkan".into(),
+            Self::OpenGl => "OpenGL".into(),
+            Self::Software => catalog.graphics_software.clone(),
         }
     }
 

@@ -15,26 +15,22 @@ use std::{
 };
 
 pub(super) fn scheduled_labels(app: &App, job: &Scheduled) -> RowLabels {
-    let language = app.language;
+    let language = &app.language;
+    let catalog = language.catalog();
     let status = if let Some(credentials) = app.site_credential_status(DownloadId(job.id)) {
         credentials.label(language)
     } else {
         match (
-            language,
             app.schedule_running.contains(&DownloadId(job.id)),
             job.launched,
         ) {
-            (Language::Spanish, true, _) => "Iniciando",
-            (Language::English, true, _) => "Starting",
-            (Language::Spanish, false, true) => "Requiere intervención",
-            (Language::English, false, true) => "Needs attention",
-            (Language::Spanish, false, false) if job.when == 0 => "En cola",
-            (Language::English, false, false) if job.when == 0 => "Queued",
-            (Language::Spanish, false, false) => "Programada",
-            (Language::English, false, false) => "Scheduled",
+            (true, _) => catalog.ui_views_schedule_starting.as_ref(),
+            (false, true) => catalog.ui_views_schedule_attention.as_ref(),
+            (false, false) if job.when == 0 => catalog.ui_views_schedule_queued.as_ref(),
+            (false, false) => catalog.ui_views_schedule_scheduled.as_ref(),
         }
     };
-    let category = language.catalog().categories[app.scheduled_category(job).index() + 1];
+    let category = language.catalog().categories[app.scheduled_category(job).index() + 1].as_ref();
     let description = if job.description.is_empty() {
         "—"
     } else {
@@ -62,10 +58,10 @@ pub(super) struct CachedRow {
     pub(super) generation: u64,
     name: CellLabel<String>,
     description: CellLabel<String>,
-    category: CellLabel<&'static str>,
+    category: CellLabel<(Language, Category)>,
     size: CellLabel<(Language, ByteUnits, Option<u64>)>,
     date: CellLabel<(Language, Option<SystemTime>)>,
-    status: CellLabel<(Language, ByteUnits, &'static str, StatusDetail)>,
+    status: CellLabel<(Language, ByteUnits, String, StatusDetail)>,
     eta: CellLabel<(Language, Option<u64>)>,
 }
 
@@ -105,6 +101,30 @@ impl CellLabel<String> {
     }
 }
 
+// Compare status by reference on the hot path; localized labels may be owned
+// by a custom catalog and must not be copied on every progress redraw.
+impl CellLabel<(Language, ByteUnits, String, StatusDetail)> {
+    fn status_label(
+        &mut self,
+        language: &Language,
+        units: ByteUnits,
+        status: &str,
+        detail: StatusDetail,
+    ) -> Arc<str> {
+        if !self
+            .key
+            .as_ref()
+            .is_some_and(|(lang, size_units, text, extra)| {
+                lang == language && *size_units == units && text == status && *extra == detail
+            })
+        {
+            self.key = Some((language.clone(), units, status.to_owned(), detail));
+            self.text = Arc::from(detail.format(status, language, units));
+        }
+        Arc::clone(&self.text)
+    }
+}
+
 pub(super) fn compact_eta(duration: Duration) -> u64 {
     let seconds = duration
         .as_secs()
@@ -123,7 +143,7 @@ pub(super) fn compact_eta(duration: Duration) -> u64 {
 
 impl CachedRow {
     pub(super) fn labels(&mut self, app: &App, entry: &Entry, now: Instant) -> RowLabels {
-        let language = app.language;
+        let language = &app.language;
         let units = app.preferences.units;
         let total = entry.transfer.progress().total();
         let last = entry.transfer.last_attempt();
@@ -132,11 +152,7 @@ impl CachedRow {
             (warning, StatusDetail::None)
         } else if app.cancel_in_progress(entry.transfer.id()) {
             (
-                if language == Language::Spanish {
-                    "Deteniendo para eliminar…"
-                } else {
-                    "Stopping to delete…"
-                },
+                language.catalog().ui_transfer_stopping_to_delete.as_ref(),
                 StatusDetail::None,
             )
         } else {
@@ -145,26 +161,28 @@ impl CachedRow {
         [
             self.name.text_label(&entry.name),
             self.category
-                .label(category_label(entry, language), |label| (*label).to_owned()),
-            self.size
-                .label((language, units, total), |&(language, units, total)| {
-                    total.map_or_else(no_history_value, |size| {
-                        language.format_byte_size(size, units)
-                    })
+                .label((language.clone(), entry.category), |(lang, kind)| {
+                    category_label(*kind, lang).to_owned()
                 }),
-            self.status.label(
-                (language, units, status, detail),
-                |&(language, units, status, detail)| detail.format(status, language, units),
+            self.size.label(
+                (language.clone(), units, total),
+                |(language, units, total)| {
+                    total.map_or_else(no_history_value, |size| {
+                        language.format_byte_size(size, *units)
+                    })
+                },
             ),
-            self.eta.label((language, eta), |&(language, eta)| {
+            self.status.status_label(language, units, status, detail),
+            self.eta.label((language.clone(), eta), |(language, eta)| {
                 eta.map_or_else(no_history_value, |seconds| {
                     language.format_history_duration(Duration::from_secs(seconds))
                 })
             }),
-            self.date.label((language, last), |&(language, last)| {
-                last.and_then(|time| language.format_history_date(time))
-                    .unwrap_or_else(no_history_value)
-            }),
+            self.date
+                .label((language.clone(), last), |(language, last)| {
+                    last.and_then(|time| language.format_history_date(time))
+                        .unwrap_or_else(no_history_value)
+                }),
             self.description.text_label(&entry.description),
         ]
     }
@@ -178,16 +196,29 @@ enum StatusDetail {
 }
 
 impl StatusDetail {
-    fn format(self, status: &str, language: Language, units: ByteUnits) -> String {
+    fn format(self, status: &str, language: &Language, units: ByteUnits) -> String {
+        let catalog = language.catalog();
         match self {
             Self::None => status.to_owned(),
-            Self::Percent(percent) => format!("{status} · {}%", language.format_number(percent)),
-            Self::Bytes(bytes) => format!("{status} · {}", language.format_byte_size(bytes, units)),
+            Self::Percent(percent) => radiance_desktop::i18n::render(
+                catalog.ui_views_status_percent.as_ref(),
+                &[
+                    ("status", status),
+                    ("percent", language.format_number(percent).as_str()),
+                ],
+            ),
+            Self::Bytes(bytes) => radiance_desktop::i18n::render(
+                catalog.ui_views_status_bytes.as_ref(),
+                &[
+                    ("status", status),
+                    ("bytes", language.format_byte_size(bytes, units).as_str()),
+                ],
+            ),
         }
     }
 }
 
-fn status_parts(entry: &Entry, language: Language) -> (&'static str, StatusDetail) {
+fn status_parts<'a>(entry: &Entry, language: &'a Language) -> (&'a str, StatusDetail) {
     let state = entry.transfer.state();
     let progress = entry.transfer.progress();
     let received = entry
@@ -212,23 +243,23 @@ fn status_parts(entry: &Entry, language: Language) -> (&'static str, StatusDetai
     (status_label(state, language.catalog()), detail)
 }
 
-fn category_label(entry: &Entry, language: Language) -> &'static str {
+fn category_label(kind: Category, language: &Language) -> &str {
     let category = Category::ALL
         .iter()
-        .position(|category| *category == entry.category)
+        .position(|category| *category == kind)
         .map_or(6, |index| index + 1);
-    language.catalog().categories[category]
+    language.catalog().categories[category].as_ref()
 }
 
 fn no_history_value() -> String {
     "—".into()
 }
 
-pub(crate) fn cells(entry: &Entry, language: Language, units: ByteUnits) -> [String; 7] {
+pub(crate) fn cells(entry: &Entry, language: &Language, units: ByteUnits) -> [String; 7] {
     let (status, detail) = status_parts(entry, language);
     [
         entry.name.clone(),
-        category_label(entry, language).to_owned(),
+        category_label(entry.category, language).to_owned(),
         entry
             .transfer
             .progress()

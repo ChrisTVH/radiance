@@ -1,5 +1,5 @@
 use iced::{Theme, theme::Palette};
-use radiance_desktop::theme::{Appearance, Colors};
+use radiance_desktop::theme::{Appearance, Colors, ThemeResource};
 use std::time::{Duration, Instant};
 
 const DURATION: Duration = Duration::from_millis(210);
@@ -9,7 +9,6 @@ const MAX_WALL_DURATION: Duration = Duration::from_millis(450);
 #[derive(Clone, Copy, Debug)]
 struct Animation {
     from: Colors,
-    target: Appearance,
     started_at: Instant,
     sampled_at: Instant,
     elapsed: Duration,
@@ -17,6 +16,7 @@ struct Animation {
 
 pub struct AppearanceState {
     settled: Appearance,
+    resource: ThemeResource,
     shown: Colors,
     iced_theme: Theme,
     animation: Option<Animation>,
@@ -30,9 +30,15 @@ impl Default for AppearanceState {
 
 impl AppearanceState {
     pub fn new(settled: Appearance) -> Self {
-        let shown = *settled.colors();
+        Self::from_resource(ThemeResource::builtin(settled))
+    }
+
+    pub fn from_resource(resource: ThemeResource) -> Self {
+        let settled = resource.base;
+        let shown = resource.colors;
         Self {
             settled,
+            resource,
             shown,
             iced_theme: make_iced_theme(settled, iced_palette(shown)),
             animation: None,
@@ -52,9 +58,16 @@ impl AppearanceState {
         }
     }
 
+    #[cfg(test)]
     pub fn target(&self) -> Appearance {
-        self.animation
-            .map_or(self.settled, |animation| animation.target)
+        self.resource.base
+    }
+
+    /// The selected resource, including its stable identity and final palette,
+    /// even while the visible palette is between two frames.
+    #[cfg(test)]
+    pub fn resource(&self) -> &ThemeResource {
+        &self.resource
     }
 
     pub fn palette(&self) -> Colors {
@@ -66,18 +79,24 @@ impl AppearanceState {
     }
 
     /// Transition from the actual displayed frame, without queuing another animation.
+    #[cfg(test)]
     pub fn set(&mut self, target: Appearance, now: Instant) {
-        if target == self.target() {
+        self.set_resource(ThemeResource::builtin(target), now);
+    }
+
+    pub fn set_resource(&mut self, target: ThemeResource, now: Instant) {
+        if target == self.resource {
             return;
         }
-        if self.shown == *target.colors() {
-            self.settled = target;
+        let palette_changed = target.colors != self.resource.colors;
+        self.resource = target;
+        if self.shown == self.resource.colors {
+            self.settled = self.resource.base;
             self.animation = None;
             self.sync_iced_theme();
-        } else {
+        } else if palette_changed {
             self.animation = Some(Animation {
                 from: self.shown,
-                target,
                 started_at: now,
                 sampled_at: now,
                 elapsed: Duration::ZERO,
@@ -100,13 +119,13 @@ impl AppearanceState {
         if animation.elapsed >= DURATION
             || visible_intermediate && now.duration_since(animation.started_at) >= MAX_WALL_DURATION
         {
-            self.settled = animation.target;
-            self.shown = *self.settled.colors();
+            self.settled = self.resource.base;
+            self.shown = self.resource.colors;
             self.animation = None;
         } else {
             let t = animation.elapsed.as_secs_f32() / DURATION.as_secs_f32();
             let eased = t * t * (3.0 - 2.0 * t);
-            self.shown = animation.from.blend(*animation.target.colors(), eased);
+            self.shown = animation.from.blend(self.resource.colors, eased);
         }
         self.sync_iced_theme();
     }
@@ -250,6 +269,86 @@ mod tests {
         state.toggle(now);
         state.toggle(now);
         assert_eq!(state.palette(), *Appearance::Dark.colors());
+        assert!(!state.animating());
+    }
+
+    #[test]
+    fn reloading_changed_colors_for_the_same_id_blends_from_the_visible_frame() {
+        use radiance_desktop::theme::ThemeId;
+        let start = Instant::now();
+        let id = ThemeId::parse("ocean").unwrap();
+        let resource = |source| ThemeResource::parse_custom(id.clone(), source).unwrap();
+        let original = resource(r##"background = "#101820""##);
+        let next = resource(r##"background = "#405060""##);
+        let last = resource(r##"background = "#8090a0""##);
+        let mut state = AppearanceState::from_resource(original.clone());
+        assert_eq!(state.palette(), original.colors);
+        state.set_resource(next.clone(), start);
+        assert_eq!(state.resource(), &next);
+        assert_eq!(state.palette(), original.colors);
+        state.advance(start + Duration::from_millis(40));
+        let displayed = state.palette();
+        assert_ne!(displayed, original.colors);
+        assert_ne!(displayed, next.colors);
+        state.set_resource(last.clone(), start + Duration::from_millis(42));
+        assert_eq!(state.resource(), &last);
+        assert_eq!(state.palette(), displayed);
+        state.advance(start + Duration::from_millis(80));
+        assert_ne!(state.palette(), displayed);
+        let frame = state.palette();
+        state.set_resource(last.clone(), start + Duration::from_millis(80));
+        assert_eq!(state.palette(), frame);
+        for ms in [120, 160, 200, 240, 280] {
+            state.advance(start + Duration::from_millis(ms));
+        }
+        assert_eq!(state.palette(), last.colors);
+        assert!(!state.animating());
+    }
+
+    #[test]
+    fn metadata_sets_the_base_and_name_changes_do_not_restart_an_animation() {
+        use radiance_desktop::theme::ThemeId;
+        let now = Instant::now();
+        let id = ThemeId::parse("twilight").unwrap();
+        let light = ThemeResource::parse_custom(
+            id,
+            r##"background = "#101010"
+[meta]
+name = "Twilight"
+base = "light"
+"##,
+        )
+        .unwrap();
+        let mut state = AppearanceState::from_resource(light.clone());
+        // Explicit metadata, not the darkness of a particular RGB role.
+        assert_eq!(state.target(), Appearance::Light);
+        assert!(!state.iced_theme().extended_palette().is_dark);
+        let dark = ThemeResource::builtin(Appearance::Dark);
+        state.set_resource(dark, now);
+        for ms in [35, 70, 105] {
+            state.advance(now + Duration::from_millis(ms));
+        }
+        let displayed = state.palette();
+        let mut renamed = state.resource().clone();
+        renamed.name = "Updated label".into();
+        state.set_resource(renamed.clone(), now + Duration::from_millis(105));
+        assert_eq!(state.resource(), &renamed);
+        assert_eq!(state.palette(), displayed);
+        for ms in [140, 175, 210] {
+            state.advance(now + Duration::from_millis(ms));
+        }
+        assert!(!state.animating());
+        assert!(state.iced_theme().extended_palette().is_dark);
+        assert_eq!(state.palette(), renamed.colors);
+    }
+
+    #[test]
+    fn builtin_wrapper_replaces_a_custom_resource_with_the_same_base() {
+        use radiance_desktop::theme::ThemeId;
+        let custom = ThemeResource::parse_custom(ThemeId::parse("ocean").unwrap(), "").unwrap();
+        let mut state = AppearanceState::from_resource(custom);
+        state.set(Appearance::Dark, Instant::now());
+        assert!(state.resource().id.is_builtin());
         assert!(!state.animating());
     }
 }

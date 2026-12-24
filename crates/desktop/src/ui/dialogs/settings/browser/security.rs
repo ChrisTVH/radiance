@@ -4,7 +4,10 @@ use iced::{
     Element, Length,
     widget::{column, text},
 };
-use radiance_desktop::{i18n::Catalog, theme::Colors};
+use radiance_desktop::{
+    i18n::{Catalog, LocalizedText},
+    theme::Colors,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
@@ -18,12 +21,8 @@ pub(crate) struct State {
     pub(crate) failed: bool,
 }
 
-pub(super) fn view<'a>(
-    state: &State,
-    catalog: &'static Catalog,
-    colors: Colors,
-) -> Element<'a, Message> {
-    let message = |value: &'static str, ink| {
+pub(super) fn view<'a>(state: &State, catalog: &Catalog, colors: Colors) -> Element<'a, Message> {
+    let message = |value: LocalizedText, ink| {
         text(value)
             .size(13)
             .line_height(iced::Pixels(19.0))
@@ -33,24 +32,33 @@ pub(super) fn view<'a>(
     let mut content = column![].spacing(8).width(Length::Fill);
     if state.busy {
         return content
-            .push(message(catalog.browser_security_working, colors.muted))
+            .push(message(
+                catalog.browser_security_working.clone(),
+                colors.muted,
+            ))
             .into();
     }
     if state.failed {
-        content = content.push(message(catalog.browser_security_failed, colors.error));
+        content = content.push(message(
+            catalog.browser_security_failed.clone(),
+            colors.error,
+        ));
     }
     content
-        .push(message(catalog.browser_security_locked, colors.muted))
-        .push(
-            fitted_dialog_button(catalog.browser_security_retry, colors)
-                .on_press(action(Action::Retry)),
-        )
         .push(message(
-            catalog.browser_security_temporary_hint,
+            catalog.browser_security_locked.clone(),
             colors.muted,
         ))
         .push(
-            fitted_dialog_button(catalog.browser_security_temporary, colors)
+            fitted_dialog_button(catalog.browser_security_retry.clone(), colors)
+                .on_press(action(Action::Retry)),
+        )
+        .push(message(
+            catalog.browser_security_temporary_hint.clone(),
+            colors.muted,
+        ))
+        .push(
+            fitted_dialog_button(catalog.browser_security_temporary.clone(), colors)
                 .on_press(action(Action::Temporary)),
         )
         .into()

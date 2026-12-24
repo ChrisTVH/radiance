@@ -18,18 +18,18 @@ use iced::{
 };
 use radiance_desktop::{
     ConnectionLimit,
-    i18n::{Catalog, Language},
+    i18n::{Catalog, LocalizedText},
     theme::Colors,
 };
 
 pub(super) fn connection<'a>(
     editor: &'a Editor,
-    catalog: &'static Catalog,
+    catalog: &Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
-    let info = |label: &'static str| text(label).size(13).color(color(colors.muted));
-    let invalid = |label: &'static str| text(label).size(13).color(color(colors.error));
-    let number = |field: ConnectionField, label: &'static str| {
+    let info = |label: LocalizedText| text(label).size(13).color(color(colors.muted));
+    let invalid = |label: LocalizedText| text(label).size(13).color(color(colors.error));
+    let number = |field: ConnectionField, label: LocalizedText| {
         column![
             text(label).size(14),
             super::super::editable_text(
@@ -37,7 +37,7 @@ pub(super) fn connection<'a>(
                     .width(150)
                     .on_input(move |value| Message::SettingsConnectionNumber(field, value)),
                 &editor.connection_draft[field as usize],
-                super::super::menu_language(catalog),
+                catalog,
                 colors,
             ),
         ]
@@ -62,51 +62,58 @@ pub(super) fn connection<'a>(
         );
     }
     let mut speed = column![
-        heading(catalog.connection_speed),
+        heading(catalog.connection_speed.clone()),
         checkbox(
-            catalog.connection_speed_enabled,
+            catalog.connection_speed_enabled.clone(),
             editor.values.speed_limit_enabled,
             Message::SettingsSpeedLimitEnabled(!editor.values.speed_limit_enabled),
             colors,
         ),
-        number(ConnectionField::Speed, catalog.connection_speed_value),
-        info(catalog.connection_speed_hint),
+        number(
+            ConnectionField::Speed,
+            catalog.connection_speed_value.clone()
+        ),
+        info(catalog.connection_speed_hint.clone()),
     ]
     .spacing(6);
     if !valid(ConnectionField::Speed) {
-        speed = speed.push(invalid(catalog.connection_speed_invalid));
+        speed = speed.push(invalid(catalog.connection_speed_invalid.clone()));
     }
 
     let mut quota = column![
-        heading(catalog.connection_quota),
+        heading(catalog.connection_quota.clone()),
         checkbox(
-            catalog.connection_quota_enabled,
+            catalog.connection_quota_enabled.clone(),
             editor.values.quota_enabled,
             Message::SettingsQuotaEnabled(!editor.values.quota_enabled),
             colors,
         ),
         row![
-            number(ConnectionField::QuotaAmount, catalog.connection_quota_value),
-            number(ConnectionField::QuotaHours, catalog.connection_quota_period),
+            number(
+                ConnectionField::QuotaAmount,
+                catalog.connection_quota_value.clone()
+            ),
+            number(
+                ConnectionField::QuotaHours,
+                catalog.connection_quota_period.clone()
+            ),
         ]
         .spacing(10)
         .wrap(),
         checkbox(
-            catalog.connection_quota_warn,
+            catalog.connection_quota_warn.clone(),
             editor.values.quota_warn,
             Message::SettingsQuotaWarning(!editor.values.quota_warn),
             colors,
         ),
-        info(catalog.connection_quota_hint),
+        info(catalog.connection_quota_hint.clone()),
     ]
     .spacing(6);
     if !valid(ConnectionField::QuotaAmount) || !valid(ConnectionField::QuotaHours) {
-        quota = quota.push(invalid(catalog.connection_quota_invalid));
+        quota = quota.push(invalid(catalog.connection_quota_invalid.clone()));
     }
 
-    let spanish = std::ptr::eq(catalog, Language::Spanish.catalog());
-    let caption = |en, es| if spanish { es } else { en };
-    let concurrency = |label: &'static str, limit, value: u8| {
+    let concurrency = |label: LocalizedText, limit, value: u8| {
         let update = |value| Message::SettingsConcurrency(limit, value);
         column![
             text(label).size(14),
@@ -128,22 +135,30 @@ pub(super) fn connection<'a>(
         .spacing(3)
     };
     column![
-        heading(caption("Files at a time", "Archivos a la vez")),
-        info(caption(
-            "The queue cannot exceed the total or per-server limit. The server is taken from the original link.",
-            "La cola no puede superar el límite total ni el del mismo servidor, que se determina por el enlace original.",
-        )),
+        heading(catalog.ui_settings_concurrent_files.clone()),
+        info(catalog.ui_settings_concurrent_files_hint.clone()),
         row![
-            concurrency(caption("Total", "En total"), Concurrency::Global, editor.values.max_active_downloads),
-            concurrency(caption("Same server", "Mismo servidor"), Concurrency::Host, editor.values.max_active_per_host),
-            concurrency(caption("From queue", "Desde la cola"), Concurrency::Queue, editor.values.max_active_queued),
-        ].spacing(18).wrap(),
+            concurrency(
+                catalog.ui_settings_concurrency_total.clone(),
+                Concurrency::Global,
+                editor.values.max_active_downloads
+            ),
+            concurrency(
+                catalog.ui_settings_concurrency_host.clone(),
+                Concurrency::Host,
+                editor.values.max_active_per_host
+            ),
+            concurrency(
+                catalog.ui_settings_concurrency_queue.clone(),
+                Concurrency::Queue,
+                editor.values.max_active_queued
+            ),
+        ]
+        .spacing(18)
+        .wrap(),
         hatched_rule(colors),
-        heading(caption("Connections per file", "Conexiones por archivo")),
-        info(caption(
-            "A single file can use several connections. Changes apply to new transfers.",
-            "Un mismo archivo puede usar varias conexiones. Los cambios se aplican a las transferencias nuevas.",
-        )),
+        heading(catalog.ui_settings_connections_per_file.clone()),
+        info(catalog.ui_settings_connections_per_file_hint.clone()),
         limits.wrap(),
         hatched_rule(colors),
         speed,

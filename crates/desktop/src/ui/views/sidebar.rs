@@ -21,11 +21,7 @@ fn category_glyph(category: Option<Category>) -> Glyph {
     }
 }
 
-pub(super) fn sidebar(
-    app: &App,
-    catalog: &'static Catalog,
-    colors: Colors,
-) -> Element<'static, Message> {
+pub(super) fn sidebar(app: &App, catalog: &Catalog, colors: Colors) -> Element<'static, Message> {
     let mut statuses = Column::new()
         .spacing(3)
         .width(Length::Fill)
@@ -33,7 +29,7 @@ pub(super) fn sidebar(
     for (i, filter) in StatusFilter::ALL.into_iter().enumerate() {
         statuses = statuses.push(icon_control(
             status_glyph(filter),
-            catalog.statuses[i].to_owned(),
+            catalog.statuses[i].to_string(),
             (!app.has_modal()).then_some(Message::Filter(filter)),
             app.filter == filter,
             colors,

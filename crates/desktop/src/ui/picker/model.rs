@@ -61,7 +61,7 @@ pub enum Layout {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Hint {
-    Tool(&'static str),
+    Tool(String),
     Entry(PathBuf),
 }
 

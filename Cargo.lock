@@ -2945,11 +2945,11 @@ dependencies = [
  "radiance-core",
  "radiance-http",
  "radiance-platform",
+ "radiance-presentation",
  "radiance-storage",
  "serde",
  "serde_json",
  "tokio",
- "toml 0.8.23",
  "unicode-segmentation",
 ]
 
@@ -2976,6 +2976,16 @@ dependencies = [
  "webkit6",
  "zbus",
  "zeroize",
+]
+
+[[package]]
+name = "radiance-presentation"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "radiance-platform",
+ "serde",
+ "toml 0.8.23",
 ]
 
 [[package]]

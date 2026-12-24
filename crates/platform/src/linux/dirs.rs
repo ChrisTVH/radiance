@@ -15,6 +15,18 @@ pub fn root_dir() -> PathBuf {
     PathBuf::from("/")
 }
 
+/// The per-user XDG configuration base directory, without an application suffix.
+pub fn config_dir() -> Option<PathBuf> {
+    config_dir_from(env::var_os("XDG_CONFIG_HOME"), || env::var_os("HOME"))
+}
+
+pub(super) fn config_dir_from(
+    xdg: Option<OsString>,
+    home: impl FnOnce() -> Option<OsString>,
+) -> Option<PathBuf> {
+    xdg_base(xdg, home, ".config")
+}
+
 /// The per-user XDG persistent state base directory, without an application suffix.
 pub fn state_dir() -> Option<PathBuf> {
     state_dir_from(env::var_os("XDG_STATE_HOME"), || env::var_os("HOME"))
@@ -24,13 +36,21 @@ fn state_dir_from(
     xdg: Option<OsString>,
     home: impl FnOnce() -> Option<OsString>,
 ) -> Option<PathBuf> {
+    xdg_base(xdg, home, ".local/state")
+}
+
+fn xdg_base(
+    xdg: Option<OsString>,
+    home: impl FnOnce() -> Option<OsString>,
+    suffix: &str,
+) -> Option<PathBuf> {
     xdg.map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
             home()
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
-                .map(|home| home.join(".local/state"))
+                .map(|home| home.join(suffix))
         })
 }
 
