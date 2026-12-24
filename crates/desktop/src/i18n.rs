@@ -240,6 +240,8 @@ pub struct Catalog {
     pub browser_disabled_hint: &'static str,
     pub browser_host_hint: &'static str,
     pub browser_loading: &'static str,
+    pub browser_waiting_for_exit: &'static str,
+    pub browser_exit_unconfirmed: &'static str,
     pub browser_host_failed: &'static str,
     pub browser_memory_saver: &'static str,
     pub browser_memory_saver_hint: &'static str,

@@ -204,36 +204,51 @@ impl Connection {
     pub(super) fn send(&self, command: HostCommand) -> bool {
         self.outbox.send(command)
     }
-}
-impl Drop for Connection {
-    fn drop(&mut self) {
+    pub(super) fn released(mut self) -> iced::futures::channel::oneshot::Receiver<()> {
+        let (done, exited) = iced::futures::channel::oneshot::channel();
+        self.reap(Some(done));
+        exited
+    }
+    fn reap(&mut self, done: Option<iced::futures::channel::oneshot::Sender<()>>) {
         // EOF is the authoritative end of the relationship; GTK can quit cleanly.
         // Do not stall the Iced thread if a broken/mismatched helper is unresponsive.
         self.close_input();
         let Some(mut child) = self.child.take() else {
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
             return;
         };
         let accepted = self.accepted;
         let display = self.display.take();
         thread::spawn(move || {
             let _display = display;
-            if accepted {
-                let _ = child.wait();
-                return;
-            }
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(40))
+            if !accepted {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(40))
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            break;
+                        }
                     }
-                    _ => break,
                 }
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            if child.wait().is_ok()
+                && let Some(done) = done
+            {
+                let _ = done.send(());
+            }
         });
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.reap(None);
     }
 }
 

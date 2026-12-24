@@ -99,7 +99,10 @@ impl Desktop {
         }
     }
     pub(super) fn sync_viewport(&mut self) -> Task<Msg> {
-        if !self.visible() || self.connection.is_none() || self.last_viewport == Some(self.viewport)
+        if !matches!(self.phase, Phase::Booting | Phase::Native)
+            || !self.visible()
+            || self.connection.is_none()
+            || self.last_viewport == Some(self.viewport)
         {
             return Task::none();
         }

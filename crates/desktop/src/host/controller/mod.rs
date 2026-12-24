@@ -31,10 +31,7 @@ use iced::{
 use radiance_desktop::browser_bridge::{
     BrowserInput, Config, DownloadOffer, HostCommand, HostEvent, ImeSpec, UploadFiles,
 };
-use std::{
-    collections::{HashMap, VecDeque},
-    fmt,
-};
+use std::{collections::VecDeque, fmt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -42,6 +39,9 @@ enum Phase {
     Booting,
     Native,
     Retiring,
+    Draining,
+    Reaping,
+    ExitUnconfirmed,
 }
 
 enum Msg {
@@ -53,7 +53,9 @@ enum Msg {
         Result<iced_runtime::image::Allocation, iced_runtime::image::Error>,
     ),
     Deadline(u64),
+    OpenBrowser(u64),
     RetireTimeout(u64),
+    Reaped(u64, bool),
     Scale(u64, u64, f32),
     Keymap(u64, Option<String>),
     HistorySearch(u64, u64, Option<(i32, bool)>),
@@ -88,7 +90,6 @@ struct Desktop {
     gen_id: u64,
     surface_epoch: u64,
     connection: Option<Connection>,
-    draining: HashMap<u64, Connection>,
     presentation: Presentation,
     transition: Option<PanelTransition>,
     cursor: String,
@@ -178,7 +179,7 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
                         && s.visible()
                         && s.presentation.matches_viewport(),
                     revealed_at: s.presentation.revealed_at(),
-                    loading_label: s.app.language.catalog().browser_loading,
+                    loading_label: s.browser_status(),
                     transition: transition.map(|t| surface::TransitionView {
                         old: &t.old,
                         progress: t.progress.unwrap_or(0.),
@@ -221,7 +222,6 @@ impl Desktop {
             gen_id: 0,
             surface_epoch: 0,
             connection: None,
-            draining: HashMap::new(),
             presentation: Presentation::default(),
             transition: None,
             cursor: String::from("default"),
@@ -283,17 +283,10 @@ impl Desktop {
                     task
                 }
             }
-            Msg::Input(g, Incoming::FrameAvailable) => {
-                if let Some(c) = self.draining.get(&g) {
-                    let _ = c.take_frame();
-                }
-                Task::none()
-            }
             Msg::Input(g, Incoming::Event(HostEvent::DownloadOffer(offer)))
-                if self.connection_for(g).is_some() =>
+                if g == self.gen_id && self.connection.is_some() =>
             {
-                if g == self.gen_id
-                    && self.phase == Phase::Native
+                if self.phase == Phase::Native
                     && let Some(task) = self.app.offer_browser_replacement(&offer)
                 {
                     self.replacement_navigation = None;
@@ -304,10 +297,15 @@ impl Desktop {
             Msg::Input(g, Incoming::Event(e)) if g == self.gen_id && self.connection.is_some() => {
                 self.native(e)
             }
-            Msg::Input(g, Incoming::Disconnected | Incoming::Event(HostEvent::Drained)) => {
-                self.draining.remove(&g);
-                self.maybe_show_download()
+            Msg::Reaped(g, exited) if g == self.gen_id && self.phase == Phase::Reaping => {
+                self.phase = if exited {
+                    Phase::Light
+                } else {
+                    Phase::ExitUnconfirmed
+                };
+                Task::batch([self.maybe_show_download(), self.reconcile()])
             }
+            Msg::OpenBrowser(g) if g == self.gen_id && self.can_open() => self.start(),
             Msg::Deadline(g)
                 if g == self.gen_id
                     && (self.phase == Phase::Booting
@@ -319,7 +317,7 @@ impl Desktop {
             }
             Msg::RetireTimeout(g) if g == self.gen_id && self.phase == Phase::Retiring => {
                 if self.recovering {
-                    self.restore(true, false)
+                    self.restore(true, true)
                 } else {
                     self.transport_failure()
                 }
@@ -386,15 +384,5 @@ impl Desktop {
             reconcile,
             navigation,
         ])
-    }
-
-    fn connection_for(&self, generation: u64) -> Option<&Connection> {
-        if generation == self.gen_id {
-            self.connection
-                .as_ref()
-                .or_else(|| self.draining.get(&generation))
-        } else {
-            self.draining.get(&generation)
-        }
     }
 }

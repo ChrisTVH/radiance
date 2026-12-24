@@ -132,6 +132,92 @@ fn spontaneous_retirement_preserves_the_existing_window() {
 }
 
 #[test]
+fn reopen_waits_for_drain_and_process_exit_then_requests_one_new_host() {
+    use iced::futures::StreamExt;
+    let mut state = open_demo();
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    state.phase = Phase::Native;
+    let generation = state.gen_id;
+    let _ = state.native(HostEvent::LastTabClosed);
+    state.app.browser_panel = BrowserPanelMode::Split; // reopen before Retired
+    let _ = state.native(HostEvent::Retired);
+    assert_eq!(state.phase, Phase::Draining);
+    assert!(state.visible() && !state.can_open());
+    assert_eq!(
+        state.browser_status(),
+        state.app.language.catalog().browser_waiting_for_exit
+    );
+    let _ = state.update(Msg::OpenBrowser(generation));
+    assert_eq!(state.gen_id, generation);
+    let wait = state.update(Msg::Input(generation, Incoming::Event(HostEvent::Drained)));
+    assert_eq!(state.phase, Phase::Reaping);
+    let _ = state.update(Msg::Input(generation, Incoming::Disconnected));
+    let _ = state.update(Msg::Reaped(generation.wrapping_sub(1), true));
+    assert!(!state.can_open());
+    let mut stream = iced_runtime::task::into_stream(wait).unwrap();
+    let Some(iced_runtime::Action::Output(exited)) = crate::host::block_on(stream.next()) else {
+        panic!("missing process exit");
+    };
+    let resume = state.update(exited);
+    assert!(state.can_open());
+    let mut stream = iced_runtime::task::into_stream(resume).unwrap();
+    assert!(
+        matches!(crate::host::block_on(stream.next()), Some(iced_runtime::Action::Output(Msg::OpenBrowser(g))) if g == generation)
+    );
+    // A user cancellation before launch must win even over a queued open.
+    let _ = state.message(Message::HideBrowser);
+    let _ = state.update(Msg::OpenBrowser(generation));
+    assert_eq!(state.phase, Phase::Light);
+    assert_eq!(state.gen_id, generation);
+}
+
+#[test]
+fn slow_retirement_preserves_pending_offer_and_cancellation_never_restarts() {
+    let mut state = open_demo();
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    state.phase = Phase::Native;
+    let generation = state.gen_id;
+    let _ = state.native(HostEvent::LastTabClosed);
+    state.app.browser_panel = BrowserPanelMode::Split;
+    let _ = state.update(Msg::RetireTimeout(generation));
+    let _ = state.update(Msg::RetireTimeout(generation));
+    assert_eq!(state.phase, Phase::Draining);
+    assert_eq!(state.app.browser_panel, BrowserPanelMode::Split);
+    let offer = DownloadOffer {
+        url: "https://example.test/file.zip".into(),
+        suggested: "file.zip".into(),
+        origin: None,
+        user_agent: None,
+        referer: None,
+        cookie: None,
+    };
+    let _ = state.update(Msg::Input(
+        generation,
+        Incoming::Event(HostEvent::DownloadOffer(offer)),
+    ));
+    assert!(
+        state
+            .app
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.is_browser_offer())
+    );
+    let _ = state.message(Message::CloseAdd);
+    let _ = state.message(Message::HideBrowser);
+    let _ = state.update(Msg::Input(generation, Incoming::Disconnected));
+    let _ = state.update(Msg::Reaped(generation, true));
+    assert_eq!(state.phase, Phase::Light);
+    assert!(!state.can_open());
+    assert_eq!(state.gen_id, generation);
+}
+
+#[test]
 #[ignore = "requires isolated Secret Service fixture"]
 fn confirmed_browser_offer_runs_the_real_manager_after_browser_exit() {
     use iced::futures::StreamExt;

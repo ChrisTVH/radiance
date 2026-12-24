@@ -3,6 +3,14 @@ use super::*;
 use std::time::Duration;
 
 impl Desktop {
+    pub(super) fn browser_status(&self) -> &'static str {
+        let catalog = self.app.language.catalog();
+        match self.phase {
+            Phase::Retiring | Phase::Draining | Phase::Reaping => catalog.browser_waiting_for_exit,
+            Phase::ExitUnconfirmed => catalog.browser_exit_unconfirmed,
+            _ => catalog.browser_loading,
+        }
+    }
     /// Display the last composed browser frame under floating dialogs, while
     /// settings retains its dedicated full-window layout.
     pub(super) fn display_mode(&self) -> BrowserPanelMode {
@@ -19,19 +27,20 @@ impl Desktop {
     pub(super) fn visible(&self) -> bool {
         self.display_mode() != BrowserPanelMode::Hidden && !self.app.has_modal()
     }
+    pub(super) fn can_open(&self) -> bool {
+        self.phase == Phase::Light && self.visible() && !self.app.shutdown_requested
+    }
     pub(super) fn reconcile(&mut self) -> Task<Msg> {
         let wants =
             self.app.browser_enabled() && self.app.browser_panel != BrowserPanelMode::Hidden;
         match self.phase {
-            Phase::Light if wants && self.visible() && !self.app.shutdown_requested => self.start(),
+            Phase::Light if self.can_open() => Task::done(Msg::OpenBrowser(self.gen_id)),
             Phase::Booting if !wants || self.app.shutdown_requested => {
                 self.cancel_pending_upload();
-                self.connection = None;
-                self.phase = Phase::Light;
                 self.presentation.clear();
                 self.last_config = None;
                 self.last_viewport = None;
-                Task::none()
+                self.wait_for_exit()
             }
             Phase::Native if !self.app.browser_enabled() || self.app.shutdown_requested => {
                 self.retire()
@@ -86,7 +95,7 @@ impl Desktop {
                 .map_or(self.viewport.size, |c| c.size),
         }
     }
-    fn start(&mut self) -> Task<Msg> {
+    pub(super) fn start(&mut self) -> Task<Msg> {
         self.app.browser_host_failed = false;
         self.gen_id = self.gen_id.wrapping_add(1);
         self.surface_epoch = self.surface_epoch.wrapping_add(1);
@@ -119,6 +128,13 @@ impl Desktop {
         })
     }
     pub(super) fn transport_failure(&mut self) -> Task<Msg> {
+        if self.phase == Phase::Draining {
+            // The reader may still deliver an accepted offer after the write half fails.
+            if let Some(c) = &self.connection {
+                c.close_input();
+            }
+            return Task::none();
+        }
         if !matches!(self.phase, Phase::Native | Phase::Retiring) {
             return self.disconnected();
         }
@@ -127,12 +143,14 @@ impl Desktop {
         }
         self.cancel_pending_upload();
         self.recovering = true;
+        if self.phase != Phase::Retiring {
+            self.app.browser_panel = BrowserPanelMode::Hidden;
+        }
         self.phase = Phase::Retiring;
         self.presentation.clear();
         self.transition = None;
         self.browser_focused = false;
         self.ime = None;
-        self.app.browser_panel = BrowserPanelMode::Hidden;
         if let Some(c) = &self.connection {
             c.close_input();
         }
@@ -152,21 +170,36 @@ impl Desktop {
         self.retire_timeout()
     }
     pub(super) fn disconnected(&mut self) -> Task<Msg> {
+        if self.phase == Phase::Draining {
+            return self.wait_for_exit();
+        }
         self.restore(self.recovering || self.phase != Phase::Retiring, false)
+    }
+    fn wait_for_exit(&mut self) -> Task<Msg> {
+        let Some(connection) = self.connection.take() else {
+            self.phase = Phase::Light;
+            return Task::none();
+        };
+        // A closed IPC stream is not evidence that the process released its profile.
+        self.phase = Phase::Reaping;
+        let generation = self.gen_id;
+        let exited = connection.released();
+        Task::future(async move { Msg::Reaped(generation, exited.await.is_ok()) })
     }
     pub(super) fn restore(&mut self, failed: bool, drain: bool) -> Task<Msg> {
         self.replacement_navigation = None;
         let replacement = self.app.cancel_browser_replacement().map(Msg::App);
         self.cancel_pending_upload();
-        if let Some(connection) = self.connection.take()
-            && drain
-        {
-            self.draining.insert(self.gen_id, connection);
-        }
-        self.phase = Phase::Light;
-        if failed {
+        if failed && self.phase != Phase::Retiring {
             self.app.browser_panel = BrowserPanelMode::Hidden;
         }
+        let exit = if drain && self.connection.is_some() {
+            // Retired hides the window; it does not release the profile or end offers.
+            self.phase = Phase::Draining;
+            Task::none()
+        } else {
+            self.wait_for_exit()
+        };
         self.app.browser_host_failed = failed;
         self.recovering = false;
         self.presentation.clear();
@@ -176,6 +209,11 @@ impl Desktop {
         self.cursor = "default".to_owned();
         self.browser_focused = false;
         self.ime = None;
-        Task::batch([replacement, self.maybe_show_download(), self.reconcile()])
+        Task::batch([
+            exit,
+            replacement,
+            self.maybe_show_download(),
+            self.reconcile(),
+        ])
     }
 }
