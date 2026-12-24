@@ -704,3 +704,189 @@ fn demo_settings_do_not_change_session_autostart() {
 
 #[cfg(all(feature = "browser", target_os = "linux"))]
 mod shortcuts;
+
+#[test]
+fn presentation_selectors_keep_system_and_builtins_visually_above_custom_resources() {
+    use super::{appearance::theme_options, general::language_options};
+    use radiance_desktop::{
+        i18n::{LanguageId, LocaleResource},
+        theme::{ThemeId, ThemeResource},
+    };
+
+    let mut editor = Editor::new(Preferences::default(), Backend::Vulkan, Category::Document);
+    let mut languages = vec![Language::Spanish, Language::English];
+    let mut themes = vec![
+        ThemeResource::builtin(Appearance::Light),
+        ThemeResource::builtin(Appearance::Dark),
+    ];
+    // Deliberately put built-ins out of order, and give custom resources
+    // names which would sort ahead of them in an ungrouped selector.
+    for (id, name) in [
+        ("z", "Custom Light"),
+        ("b", "Alpha"),
+        ("c", "Custom Dark"),
+        ("a", "alpha"),
+    ] {
+        let source = format!("[meta]\nname = \"{name}\"");
+        languages.insert(
+            1,
+            Language::custom(
+                LocaleResource::parse_custom(LanguageId::parse(id).unwrap(), &source).unwrap(),
+            ),
+        );
+        themes.insert(
+            1,
+            ThemeResource::parse_custom(ThemeId::parse(id).unwrap(), &source).unwrap(),
+        );
+    }
+    editor.set_presentation_resources(languages, themes);
+    editor.values.theme = Some(ThemeId::parse("c").unwrap());
+    editor.values.language = None;
+
+    let language_ids = |choices: &[super::controls::ResourceChoice]| {
+        choices
+            .iter()
+            .map(|(_, _, message)| match message {
+                Message::SettingsLanguage(id) => id.as_ref().map(|id| id.as_str().to_owned()),
+                _ => panic!("language resource expected"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let theme_ids = |choices: &[super::controls::ResourceChoice]| {
+        choices
+            .iter()
+            .map(|(_, _, message)| match message {
+                Message::SettingsTheme(id) => id.as_ref().map(|id| id.as_str().to_owned()),
+                _ => panic!("theme resource expected"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected_custom = ["a", "b", "c", "z"].map(|id| Some(id.to_owned()));
+    // Verify both translated catalogs, including locales whose built-in
+    // theme names sort in a different order when translated.
+    for language in [Language::English, Language::Spanish] {
+        let catalog = language.catalog();
+        let languages = language_options(&editor, catalog);
+        let themes = theme_options(&editor, catalog);
+        assert_eq!(
+            language_ids(&languages.preferred),
+            [None, Some("en".into()), Some("es".into())]
+        );
+        assert_eq!(
+            theme_ids(&themes.preferred),
+            [None, Some("dark".into()), Some("light".into())]
+        );
+        assert_eq!(language_ids(&languages.custom), expected_custom);
+        assert_eq!(theme_ids(&themes.custom), expected_custom);
+        assert!(languages.preferred[0].1);
+        assert!(languages.custom.iter().all(|choice| !choice.1));
+        assert!(themes.preferred.iter().all(|choice| !choice.1));
+        assert!(themes.custom[2].1);
+        assert_eq!(themes.custom.iter().filter(|choice| choice.1).count(), 1);
+    }
+
+    #[derive(Default)]
+    struct Bounds(Vec<Rectangle>);
+    impl Operation for Bounds {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            _: Option<&iced::advanced::widget::Id>,
+            bounds: Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            self.0.push(bounds);
+        }
+    }
+    let mut renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .unwrap();
+    let catalog = SPANISH.catalog();
+    for (tag, width, scale, appearance, expected_columns) in [
+        ("wide", 900., 1., Appearance::Dark, 3),
+        ("compact", 450., 1., Appearance::Dark, 2),
+        ("200-percent", 330., 2., Appearance::Light, 1),
+    ] {
+        let colors = *appearance.colors();
+        for (name, group) in [
+            ("language", language_options(&editor, catalog)),
+            ("theme", theme_options(&editor, catalog)),
+        ] {
+            let size = Size::new(width, 500.);
+            let mut element = group.view(width, colors);
+            let mut tree = Tree::new(element.as_widget());
+            let widget = element.as_widget_mut();
+            let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let layout = Layout::new(&node);
+            let mut rows = Bounds::default();
+            widget.operate(&mut tree, layout, &renderer, &mut rows);
+            assert_eq!(rows.0.len(), 7);
+            let bottom_of_preferred = rows.0[..3]
+                .iter()
+                .map(|rect| rect.y + rect.height)
+                .fold(0., f32::max);
+            assert!(rows.0[3..].iter().all(|rect| rect.y >= bottom_of_preferred));
+            let columns = rows.0[..3]
+                .iter()
+                .map(|rect| rect.x.round() as u32)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(columns.len(), expected_columns);
+            assert!(rows.0.iter().all(|rect| {
+                rect.x >= 0.
+                    && rect.x + rect.width <= size.width + 0.5
+                    && rect.y >= 0.
+                    && rect.y + rect.height <= size.height
+            }));
+            if expected_columns == 3 {
+                assert!(
+                    rows.0[..3]
+                        .windows(2)
+                        .all(|pair| { pair[0].x < pair[1].x && pair[0].y == pair[1].y })
+                );
+            }
+
+            // Render the real selector with synthetic resource descriptions,
+            // optionally capturing the resulting RGBA for visual inspection.
+            let height = node.size().height;
+            let viewport = Rectangle::with_size(Size::new(width, height));
+            renderer.reset(viewport);
+            widget.draw(
+                &tree,
+                &mut renderer,
+                &if appearance == Appearance::Dark {
+                    Theme::Dark
+                } else {
+                    Theme::Light
+                },
+                &Style {
+                    text_color: color(colors.text),
+                },
+                layout,
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            let pixels = Size::new((width * scale) as u32, (height * scale).ceil() as u32);
+            let image = renderer.screenshot(pixels, scale, color(colors.background));
+            assert!(
+                image
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[..3] == colors.selected)
+            );
+            if let Some(folder) = std::env::var_os("RADIANCE_TEST_SETTINGS_SNAPSHOTS") {
+                std::fs::write(
+                    std::path::PathBuf::from(folder).join(format!(
+                        "settings-{name}-hierarchy-{tag}-{}x{}.rgba",
+                        pixels.width, pixels.height
+                    )),
+                    &image,
+                )
+                .unwrap();
+            }
+        }
+    }
+}

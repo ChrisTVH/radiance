@@ -268,8 +268,59 @@ fn resource_columns(width: f32, count: usize) -> usize {
     fit.clamp(1, 4).min(count.max(1))
 }
 
+pub(super) type ResourceChoice = (LocalizedText, bool, Message);
+
+pub(super) struct ResourceGroups {
+    pub preferred: Vec<ResourceChoice>,
+    pub custom: Vec<ResourceChoice>,
+}
+
+impl ResourceGroups {
+    pub(super) fn new(system: ResourceChoice) -> Self {
+        Self {
+            preferred: vec![system],
+            custom: Vec::new(),
+        }
+    }
+
+    pub(super) fn push(&mut self, choice: ResourceChoice, builtin: bool) {
+        if builtin {
+            self.preferred.push(choice);
+        } else {
+            self.custom.push(choice);
+        }
+    }
+
+    pub(super) fn view(self, width: f32, colors: Colors) -> Element<'static, Message> {
+        // Keep the system and built-in choices above every custom choice,
+        // including when the viewport fits additional columns.
+        let mut groups = iced::widget::Column::new()
+            .width(Length::Fill)
+            .spacing(3)
+            .push(resource_choices(self.preferred, width, colors));
+        if !self.custom.is_empty() {
+            groups = groups.push(resource_choices(self.custom, width, colors));
+        }
+        groups.into()
+    }
+}
+
+/// Built-in resources keep their identifier order (English/Spanish, Dark/Light).
+/// Custom resources sort separately by display name, breaking ties by ID.
+pub(super) fn resource_order<I: Ord>(id: I, builtin: bool, name: &str) -> (bool, String, I) {
+    (
+        !builtin,
+        if builtin {
+            String::new()
+        } else {
+            name.to_lowercase()
+        },
+        id,
+    )
+}
+
 pub(super) fn resource_choices(
-    options: Vec<(LocalizedText, bool, Message)>,
+    options: Vec<ResourceChoice>,
     width: f32,
     colors: Colors,
 ) -> Element<'static, Message> {

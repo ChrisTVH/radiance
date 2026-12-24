@@ -1,6 +1,6 @@
 use super::{
     Autostart, Editor,
-    controls::{heading, item, resource_choices},
+    controls::{ResourceGroups, heading, item, resource_order},
 };
 use crate::{
     app::{Message, schedule_time::ClockFormat},
@@ -13,32 +13,39 @@ use iced::{
 };
 use radiance_desktop::{i18n::Catalog, theme::Colors};
 
+pub(super) fn language_options(editor: &Editor, catalog: &Catalog) -> ResourceGroups {
+    let mut languages = editor.available_languages.iter().collect::<Vec<_>>();
+    languages.sort_by_cached_key(|language| {
+        let id = language.id();
+        let builtin = id.is_builtin();
+        resource_order(id, builtin, language.display_name())
+    });
+    let mut options = ResourceGroups::new((
+        catalog.system_language.clone(),
+        editor.values.language.is_none(),
+        Message::SettingsLanguage(None),
+    ));
+    for language in languages {
+        let id = language.id();
+        let builtin = id.is_builtin();
+        options.push(
+            (
+                language.display_name().to_owned().into(),
+                editor.values.language.as_ref() == Some(&id),
+                Message::SettingsLanguage(Some(id)),
+            ),
+            builtin,
+        );
+    }
+    options
+}
+
 pub(super) fn general<'a>(
     editor: &'a Editor,
     catalog: &Catalog,
     colors: Colors,
     width: f32,
 ) -> Element<'a, Message> {
-    let mut languages = editor.available_languages.iter().collect::<Vec<_>>();
-    languages.sort_by(|a, b| {
-        a.display_name()
-            .to_lowercase()
-            .cmp(&b.display_name().to_lowercase())
-            .then_with(|| a.id().cmp(&b.id()))
-    });
-    let mut options = vec![(
-        catalog.system_language.clone(),
-        editor.values.language.is_none(),
-        Message::SettingsLanguage(None),
-    )];
-    options.extend(languages.into_iter().map(|language| {
-        let id = language.id();
-        (
-            language.display_name().to_owned().into(),
-            editor.values.language.as_ref() == Some(&id),
-            Message::SettingsLanguage(Some(id)),
-        )
-    }));
     let layout = editor.values.history_layout;
     let columns = catalog
         .columns
@@ -88,7 +95,7 @@ pub(super) fn general<'a>(
         startup,
         hatched_rule(colors),
         heading(catalog.language.clone()),
-        resource_choices(options, width, colors),
+        language_options(editor, catalog).view(width, colors),
         item(
             catalog.ui_settings_refresh_presentation.clone(),
             false,

@@ -1,6 +1,8 @@
 use super::{
     Editor,
-    controls::{choice, focusable_button, heading, item, resource_choices, step_button},
+    controls::{
+        ResourceGroups, choice, focusable_button, heading, item, resource_order, step_button,
+    },
 };
 use crate::{
     app::Message,
@@ -17,12 +19,7 @@ use radiance_desktop::{
     theme::{Colors, ThemeId},
 };
 
-pub(super) fn theme<'a>(
-    editor: &'a Editor,
-    catalog: &Catalog,
-    colors: Colors,
-    width: f32,
-) -> Element<'a, Message> {
+pub(super) fn theme_options(editor: &Editor, catalog: &Catalog) -> ResourceGroups {
     let mut themes = editor
         .available_themes
         .iter()
@@ -37,26 +34,36 @@ pub(super) fn theme<'a>(
             (theme, name)
         })
         .collect::<Vec<_>>();
-    themes.sort_by(|(a, an), (b, bn)| {
-        an.to_lowercase()
-            .cmp(&bn.to_lowercase())
-            .then_with(|| a.id.cmp(&b.id))
+    themes.sort_by_cached_key(|(theme, name)| {
+        resource_order(theme.id.clone(), theme.id.is_builtin(), name.as_ref())
     });
-    let mut options = vec![(
+    let mut options = ResourceGroups::new((
         catalog.ui_settings_system_theme.clone(),
         editor.values.theme.is_none(),
         Message::SettingsTheme(None),
-    )];
-    options.extend(themes.into_iter().map(|(theme, name)| {
-        (
-            name,
-            editor.values.theme.as_ref() == Some(&theme.id),
-            Message::SettingsTheme(Some(theme.id.clone())),
-        )
-    }));
+    ));
+    for (theme, name) in themes {
+        options.push(
+            (
+                name,
+                editor.values.theme.as_ref() == Some(&theme.id),
+                Message::SettingsTheme(Some(theme.id.clone())),
+            ),
+            theme.id.is_builtin(),
+        );
+    }
+    options
+}
+
+pub(super) fn theme<'a>(
+    editor: &'a Editor,
+    catalog: &Catalog,
+    colors: Colors,
+    width: f32,
+) -> Element<'a, Message> {
     column![
         heading(catalog.theme.clone()),
-        resource_choices(options, width, colors),
+        theme_options(editor, catalog).view(width, colors),
         item(
             catalog.ui_settings_refresh_presentation.clone(),
             false,
