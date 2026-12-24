@@ -1,6 +1,7 @@
 //! Serialize preferences and publish the record durably in the private profile.
 
 use crate::{app::schedule_time::ClockFormat, profile::proxy::ProxySettings};
+use radiance_browser::ShortcutAction;
 use radiance_desktop::{i18n::ByteUnits, resume::Profile};
 use radiance_platform::fs as native_fs;
 use std::{
@@ -32,7 +33,9 @@ impl Preferences {
         let mut temp = native_fs::create_new_private(&path)?;
         let result = (|| {
             // Keep the older record layouts when the new setting is at its default.
-            let version = if self.theme.as_ref().is_none_or(|id| !id.is_builtin())
+            let version = if !self.browser_shortcuts.is_default() {
+                21
+            } else if self.theme.as_ref().is_none_or(|id| !id.is_builtin())
                 || self.language.as_ref().is_some_and(|id| !id.is_builtin())
             {
                 20
@@ -73,6 +76,11 @@ impl Preferences {
                     u8::from(self.browser_memory_saver),
                     self.browser_memory_mode.id(),
                 )?;
+            }
+            if version >= 21 {
+                let bindings =
+                    ShortcutAction::ALL.map(|action| self.browser_shortcuts.binding(action));
+                writeln!(temp, "{}", bindings.join("|"))?;
             }
             writeln!(
                 temp,

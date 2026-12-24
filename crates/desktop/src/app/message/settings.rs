@@ -82,6 +82,10 @@ impl App {
                     editor.values.browser_memory_mode = self.preferences.browser_memory_mode;
                 }
             }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::SettingsBrowserShortcut(action) => {
+                self.update_browser_shortcut(action);
+            }
             Message::SettingsBrowserProfile(action) => {
                 #[cfg(all(feature = "browser", target_os = "linux"))]
                 if !self.browser_enabled() {
@@ -329,6 +333,53 @@ impl App {
             _ => unreachable!("router only passes settings messages"),
         }
         Task::none()
+    }
+
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    fn update_browser_shortcut(&mut self, action: crate::ui::dialogs::settings::ShortcutEdit) {
+        use crate::ui::dialogs::settings::ShortcutEdit;
+        use radiance_browser::ShortcutSet;
+
+        if !self.browser_settings_open() || !self.browser_enabled() {
+            return;
+        }
+        match action {
+            ShortcutEdit::Binding(key, value) => {
+                if let Some(editor) = &mut self.settings {
+                    editor.shortcut_draft.edit(key, value);
+                }
+            }
+            ShortcutEdit::Defaults => {
+                if let Some(editor) = &mut self.settings {
+                    editor.shortcut_draft.reset(&ShortcutSet::default());
+                }
+            }
+            ShortcutEdit::Apply => {
+                let Some(bindings) = self
+                    .settings
+                    .as_ref()
+                    .and_then(|editor| editor.shortcut_draft.candidate())
+                else {
+                    return;
+                };
+                let saved = self.edit_preferences_checked(|prefs, _| {
+                    prefs.browser_shortcuts.clone_from(&bindings)
+                });
+                if let Some(editor) = &mut self.settings {
+                    // The editable draft remains retryable after a failed
+                    // publication; the displayed applied state stays honest.
+                    editor
+                        .values
+                        .browser_shortcuts
+                        .clone_from(&self.preferences.browser_shortcuts);
+                    if saved {
+                        editor
+                            .shortcut_draft
+                            .reset(&self.preferences.browser_shortcuts);
+                    }
+                }
+            }
+        }
     }
 
     fn update_proxy_settings(&mut self, action: ProxyAction) -> Task<Message> {

@@ -5,6 +5,7 @@ mod input;
 mod keymap;
 mod loading;
 mod selection;
+mod shortcuts;
 mod sliding;
 pub(crate) use sliding::{sliding_history, transition_divider};
 
@@ -20,6 +21,7 @@ use iced::{
     window,
 };
 use iced_runtime::image::Allocation;
+use radiance_browser::{ShortcutAction, ShortcutSet};
 use radiance_desktop::{
     browser_bridge::{BrowserInput, ImeInput, ImeSpec},
     theme::Colors,
@@ -33,6 +35,7 @@ pub(crate) enum SurfaceEvent {
         history_search: Option<(i32, bool)>,
     },
     Input(BrowserInput),
+    Shortcut(ShortcutAction),
     Divider(f32),
 }
 pub(crate) fn divider_width(text_scale: f32) -> f32 {
@@ -49,6 +52,8 @@ fn safe_scale(scale: f32) -> f32 {
 pub(crate) struct FrameView<'a> {
     pub allocation: Option<&'a Allocation>,
     pub interactive: bool,
+    pub shortcuts: &'a ShortcutSet,
+    pub restore_focus: bool,
     pub revealed_at: Option<Instant>,
     pub loading_label: &'a str,
     pub transition: Option<TransitionView<'a>>,
@@ -151,6 +156,7 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
         if state.generation != Some(self.generation) {
             *state = State {
                 generation: Some(self.generation),
+                focused: self.frame.restore_focus,
                 ..Default::default()
             };
         }
@@ -190,6 +196,9 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
         state
             .ime
             .select(spec.filter(|s| !s.secure).map(|s| s.generation), shell);
+        if state.shortcut(event, self.frame.shortcuts, shell) {
+            return;
+        }
         if state.ime.update(event, spec, bounds, self.scale, shell) {
             return;
         }

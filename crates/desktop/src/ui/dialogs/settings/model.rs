@@ -40,6 +40,8 @@ pub struct Editor {
     pub write_error: bool,
     pub(crate) autostart: Autostart,
     pub(crate) browser_profiles: super::browser::BrowserEditor,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) shortcut_draft: super::browser::ShortcutEditor,
     pub(super) categories_valid: bool,
     pub(super) user_agent_valid: bool,
     pub(super) connection_draft: [String; 3],
@@ -56,6 +58,8 @@ impl Editor {
             values.quota_hours.to_string(),
         ];
         let proxy_draft = ProxyDraft::new(&values.proxy);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let shortcut_draft = super::browser::ShortcutEditor::new(&values.browser_shortcuts);
         Self {
             values,
             available_languages: vec![Language::English, Language::Spanish],
@@ -76,6 +80,8 @@ impl Editor {
             write_error: false,
             autostart: Autostart::Unavailable,
             browser_profiles: Default::default(),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            shortcut_draft,
             categories_valid,
             user_agent_valid,
             connection_draft,

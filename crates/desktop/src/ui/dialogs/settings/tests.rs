@@ -701,3 +701,6 @@ fn demo_settings_do_not_change_session_autostart() {
         Autostart::Unavailable
     );
 }
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+mod shortcuts;

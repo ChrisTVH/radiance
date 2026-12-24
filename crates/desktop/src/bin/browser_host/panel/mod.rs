@@ -157,6 +157,10 @@ impl BrowserPanel {
         });
         Self(panel)
     }
+    pub(crate) fn shortcut(&self, action: radiance_browser::ShortcutAction) {
+        self.0.shortcut(action);
+    }
+
     pub(crate) fn retire(&self) {
         self.0.retiring.set(true);
         self.0.closing_last.set(true);

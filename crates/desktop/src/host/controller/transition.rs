@@ -66,6 +66,9 @@ impl Desktop {
             last_tick: Instant::now(),
             id: self.surface_epoch,
         });
+        // Keep keyboard navigation available after the resized frame is ready,
+        // but release held keys and IME while its geometry is changing.
+        self.focus_after_transition = self.browser_focused;
         self.browser_focused = false;
         self.ime = None;
         let _ = self.send(HostCommand::Input(BrowserInput::Focus(false)));

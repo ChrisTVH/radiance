@@ -22,6 +22,8 @@ pub(crate) use browser::BrowserSecurityState;
 #[cfg(test)]
 pub(crate) use browser::PROFILE_DEFAULT_SELECTOR;
 pub use browser::ProfileAction;
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub use browser::ShortcutEdit;
 pub(crate) use browser::{PROFILE_EDITOR, PROFILE_SECTION, ProfileFeedback};
 pub(super) use controls::focusable_button;
 pub use layout::OPTIONS_SCROLL;

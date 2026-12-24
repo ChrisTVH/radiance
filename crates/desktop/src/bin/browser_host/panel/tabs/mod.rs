@@ -7,6 +7,7 @@ mod memory;
 mod navigation;
 mod pinned;
 pub(super) mod sessions;
+mod shortcuts;
 #[cfg(test)]
 mod tests;
 use super::{

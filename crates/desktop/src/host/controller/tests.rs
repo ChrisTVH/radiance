@@ -800,6 +800,7 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
     };
     let old = picture(&mut renderer, 597, [60, 164, 100, 255]);
     state.presentation.install_test_frame(old.clone());
+    state.browser_focused = true;
     let draw = |state: &Desktop, renderer: &mut Renderer| {
         let size = Size::new(pixels.width as f32, pixels.height as f32);
         let bounds = Rectangle::with_size(size);
@@ -842,6 +843,7 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
         let from = state.presentation.frame().unwrap().clone();
         let _ = state.message(Message::ExpandBrowser);
         assert!(state.transition.as_ref().is_some_and(|t| !t.animating()));
+        assert!(state.focus_after_transition && !state.browser_focused);
         assert_eq!(state.transition.as_ref().unwrap().extent(603.), from_extent);
         assert_eq!(state.presentation.frame(), Some(&from));
         // Let the real surface widget measure its target rather than injecting
@@ -914,6 +916,7 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
             }
         }
         assert!(state.transition.is_none());
+        assert!(state.browser_focused && !state.focus_after_transition);
         assert_eq!(
             state.app.browser_panel,
             if direction == "expand" {
@@ -1132,4 +1135,86 @@ fn shutdown_screen_controls_fit_at_two_hundred_percent() {
             }
         }
     }
+}
+
+#[test]
+fn shortcuts_are_forwarded_only_with_an_interactive_focused_browser() {
+    use iced::{
+        Font, Pixels, Renderer,
+        advanced::{image::Renderer as _, renderer::Headless},
+        futures::FutureExt,
+        widget::image::Handle,
+    };
+    use radiance_browser::ShortcutAction;
+    let mut state = open_demo();
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.phase = Phase::Native;
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .unwrap();
+    state.presentation.expect_size([2, 1]);
+    state.presentation.install_test_frame(
+        renderer
+            .load_image(&Handle::from_rgba(2, 1, vec![42; 8]))
+            .unwrap(),
+    );
+    let shortcut = || SurfaceEvent::Shortcut(ShortcutAction::NewTab);
+    let _ = state.surface(shortcut());
+    assert!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .is_empty()
+    );
+    state.browser_focused = true;
+    let _ = state.surface(shortcut());
+    assert!(matches!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .as_slice(),
+        [HostCommand::Shortcut(ShortcutAction::NewTab)]
+    ));
+    let _ = state.message(Message::Preferences);
+    let _ = state.connection.as_ref().unwrap().take_test_commands();
+    let _ = state.surface(shortcut());
+    assert!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .is_empty()
+    );
+}
+
+#[test]
+fn only_blurring_the_current_window_cancels_pending_browser_refocus() {
+    let mut state = open_demo();
+    let current = state.app.presentation_window().unwrap();
+    let epoch = state.surface_epoch;
+    state.focus_after_transition = true;
+    let _ = state.message(Message::TrayWindow(
+        window::Id::unique(),
+        window::Event::Unfocused,
+    ));
+    assert!(state.focus_after_transition);
+    assert_eq!(state.surface_epoch, epoch);
+
+    let _ = state.message(Message::TrayWindow(current, window::Event::Unfocused));
+    assert!(!state.focus_after_transition && !state.browser_focused);
+    assert_ne!(state.surface_epoch, epoch);
+    let _ = state.update(Msg::Surface(
+        epoch,
+        SurfaceEvent::Input(BrowserInput::Focus(true)),
+    ));
+    assert!(!state.browser_focused);
 }

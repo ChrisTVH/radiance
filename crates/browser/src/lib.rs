@@ -4,6 +4,7 @@
 #[cfg(feature = "blocking")]
 mod blocking;
 mod profiles;
+mod shortcuts;
 #[cfg(feature = "blocking")]
 mod site;
 #[cfg(feature = "blocking")]
@@ -19,6 +20,8 @@ pub use blocking::{
 pub use profiles::{
     Profile, ProfileCatalog, ProfileColor, ProfileDraft, ProfileMode, ProfileStore, SessionProfile,
 };
+
+pub use shortcuts::{ShortcutAction, ShortcutSet};
 
 #[cfg(feature = "blocking")]
 pub use profiles::{PIN_ICON_BYTES, PIN_ICON_SIZE, PinnedPage, PinnedStore, PinnedTab};

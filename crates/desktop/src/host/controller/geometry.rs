@@ -73,6 +73,7 @@ impl Desktop {
             {
                 let refresh = matches!(input, BrowserInput::Focus(true));
                 if let BrowserInput::Focus(active) = &input {
+                    self.focus_after_transition = false;
                     self.browser_focused = *active;
                     if !*active {
                         self.ime = None;
@@ -84,6 +85,19 @@ impl Desktop {
                     self.refresh_keymap()
                 } else {
                     Task::none()
+                }
+            }
+            SurfaceEvent::Shortcut(action)
+                if self.phase == Phase::Native
+                    && self.visible()
+                    && self.browser_focused
+                    && self.presentation.matches_viewport()
+                    && self.transition.is_none() =>
+            {
+                if self.send(HostCommand::Shortcut(action)) {
+                    Task::none()
+                } else {
+                    self.transport_failure()
                 }
             }
             SurfaceEvent::Divider(ratio)

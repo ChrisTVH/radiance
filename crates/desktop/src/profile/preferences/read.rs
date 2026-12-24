@@ -8,6 +8,7 @@ use crate::{
         proxy::{AdvancedProxy, ManualProxy, ProxyEndpoint, ProxySettings, valid_pac_url},
     },
 };
+use radiance_browser::ShortcutSet;
 use radiance_desktop::{
     ConnectionLimit,
     i18n::{ByteUnits, LanguageId},
@@ -57,18 +58,25 @@ impl Preferences {
     fn parse(raw: &str) -> Option<Self> {
         let mut v = raw.lines();
         let record = v.next()?;
-        // Browser preferences precede the version 17 fields in both layouts.
+        // Browser preferences precede the version 17 fields in newer layouts.
         let browser_enabled = match record {
-            "18" | "19" | "20" => parse_flag(v.next()?)?,
+            "18" | "19" | "20" | "21" => parse_flag(v.next()?)?,
             _ => true,
         };
-        let (browser_memory_saver, browser_memory_mode) = if matches!(record, "19" | "20") {
+        let (browser_memory_saver, browser_memory_mode) = if matches!(record, "19" | "20" | "21") {
             (parse_flag(v.next()?)?, BrowserMemoryMode::parse(v.next()?)?)
         } else {
             (true, BrowserMemoryMode::Balanced)
         };
+        let browser_shortcuts = if record == "21" {
+            // A malformed optional binding must not reset unrelated settings
+            // or change the saved routing policy.
+            ShortcutSet::from_draft(v.next()?.split('|')).unwrap_or_default()
+        } else {
+            ShortcutSet::default()
+        };
         let version = match record {
-            "18" | "19" | "20" => "17",
+            "18" | "19" | "20" | "21" => "17",
             legacy => legacy,
         };
         let (theme, language, max_connections, units) = match version {
@@ -78,15 +86,15 @@ impl Preferences {
                 let theme = match v.next()? {
                     "dark" => Some(ThemeId::dark()),
                     "light" => Some(ThemeId::light()),
-                    "system" if record == "20" => None,
-                    id if record == "20" => Some(ThemeId::parse(id).ok()?),
+                    "system" if matches!(record, "20" | "21") => None,
+                    id if matches!(record, "20" | "21") => Some(ThemeId::parse(id).ok()?),
                     _ => return None,
                 };
                 let language = match v.next()? {
                     "system" => None,
                     "es" => Some(LanguageId::spanish()),
                     "en" => Some(LanguageId::english()),
-                    id if record == "20" => Some(LanguageId::parse(id).ok()?),
+                    id if matches!(record, "20" | "21") => Some(LanguageId::parse(id).ok()?),
                     _ => return None,
                 };
                 let max_connections = ConnectionLimit::new(v.next()?.parse().ok()?)?;
@@ -311,6 +319,7 @@ impl Preferences {
             browser_enabled,
             browser_memory_saver,
             browser_memory_mode,
+            browser_shortcuts,
             last_folder,
             theme,
             language,

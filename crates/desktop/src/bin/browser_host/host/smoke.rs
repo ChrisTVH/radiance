@@ -4173,6 +4173,9 @@ mod fractional_scale;
 #[path = "smoke/accessibility.rs"]
 mod accessibility;
 
+#[path = "smoke/shortcuts.rs"]
+mod shortcuts;
+
 mod filter_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),

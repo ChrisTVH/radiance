@@ -62,6 +62,7 @@ impl Desktop {
                         }
                         self.surface_epoch = self.surface_epoch.wrapping_add(1);
                         self.browser_focused = false;
+                        self.focus_after_transition = false;
                         self.ime = None;
                         let _ = self.send(HostCommand::Input(BrowserInput::Focus(false)));
                     }
@@ -160,6 +161,7 @@ impl Desktop {
         self.presentation.clear();
         self.transition = None;
         self.browser_focused = false;
+        self.focus_after_transition = false;
         self.ime = None;
         if let Some(c) = &self.connection {
             c.close_input();
@@ -172,6 +174,7 @@ impl Desktop {
         self.presentation.clear();
         self.transition = None;
         self.browser_focused = false;
+        self.focus_after_transition = false;
         self.ime = None;
         self.app.browser_panel = BrowserPanelMode::Hidden;
         if !self.send(HostCommand::Retire) {
@@ -235,6 +238,7 @@ impl Desktop {
         self.last_viewport = None;
         self.cursor = "default".to_owned();
         self.browser_focused = false;
+        self.focus_after_transition = false;
         self.ime = None;
         Task::batch([
             exit,

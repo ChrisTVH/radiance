@@ -217,6 +217,21 @@ impl EventSink {
             .count()
     }
     #[cfg(test)]
+    pub(super) fn shortcut_events(&self) -> (bool, bool) {
+        let state = self.0.0.lock().expect("browser events");
+        (
+            state
+                .events
+                .iter()
+                .any(|event| matches!(event, HostEvent::ExpandToggle)),
+            state
+                .events
+                .iter()
+                .any(|event| matches!(event, HostEvent::LastTabClosed)),
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn manage_profiles_requested(&self) -> bool {
         self.0
             .0

@@ -210,7 +210,7 @@ fn options_panel<'a>(
         Page::Credentials => {
             super::super::credentials::settings(site_rules.0, site_rules.1, catalog, colors)
         }
-        Page::Browser => browser(editor, catalog, colors),
+        Page::Browser => browser(editor, catalog, colors, width),
         Page::Notifications => notifications(editor, catalog, colors, compact),
         Page::Theme => theme(editor, catalog, colors, width),
         Page::Graphics => graphics(editor, catalog, colors, compact),

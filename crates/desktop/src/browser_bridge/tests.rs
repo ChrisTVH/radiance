@@ -3,10 +3,16 @@ use super::*;
 
 #[test]
 fn rejects_wrong_version_without_accepting_commands() {
-    let mut buf = Vec::new();
-    write_hello(&mut buf).unwrap();
-    *buf.last_mut().unwrap() ^= 1;
-    assert!(read_hello(&buf[..]).is_err());
+    let mut buf = b"RadianceGUI\0\x07".to_vec();
+    let mut command = Vec::new();
+    write_command(&mut command, &HostCommand::Present).unwrap();
+    buf.extend_from_slice(&command);
+    let mut stream = buf.as_slice();
+    assert_eq!(
+        read_hello(&mut stream).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(stream, command);
 }
 #[test]
 fn frames_are_exact_and_do_not_consume_the_next_packet() {
@@ -176,4 +182,31 @@ fn custom_catalog_snapshot_and_filter_region_travel_independently() {
     let mut invalid = snapshot;
     invalid["browser_ui_new_tab"] = serde_json::json!(["not a label"]);
     assert!(serde_json::from_value::<crate::i18n::Catalog>(invalid).is_err());
+}
+
+#[test]
+fn shortcut_actions_roundtrip_as_a_bounded_enum() {
+    use radiance_browser::ShortcutAction;
+    for action in ShortcutAction::ALL {
+        let mut wire = Vec::new();
+        write_command(&mut wire, &HostCommand::Shortcut(action)).unwrap();
+        assert!(
+            matches!(read_command(&wire[..]), Ok(HostCommand::Shortcut(decoded)) if decoded == action)
+        );
+    }
+}
+
+#[test]
+fn shortcut_commands_reject_unknown_actions_and_arguments() {
+    for json in [
+        r#"{"Shortcut":"UnknownAction"}"#,
+        r#"{"Shortcut":{"NewTab":{"url":"about:blank"}}}"#,
+    ] {
+        let mut wire = (json.len() as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(json.as_bytes());
+        assert_eq!(
+            read_command(&wire[..]).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 }

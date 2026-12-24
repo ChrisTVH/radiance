@@ -140,6 +140,8 @@ pub enum Message {
     SettingsBrowserMemorySaver(bool),
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserMemoryMode(crate::profile::preferences::BrowserMemoryMode),
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    SettingsBrowserShortcut(crate::ui::dialogs::settings::ShortcutEdit),
     SettingsClockFormat(super::schedule_time::ClockFormat),
     SettingsAutostart(bool),
     SettingsConnections(ConnectionLimit),
@@ -302,6 +304,8 @@ impl fmt::Debug for Message {
             Self::SettingsBrowserMemorySaver(_) => "SettingsBrowserMemorySaver",
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserMemoryMode(_) => "SettingsBrowserMemoryMode",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::SettingsBrowserShortcut(_) => "SettingsBrowserShortcut",
             Self::SettingsClockFormat(_) => "SettingsClockFormat",
             Self::SettingsAutostart(_) => "SettingsAutostart",
             Self::SettingsConnections(_) => "SettingsConnections",
@@ -437,6 +441,7 @@ impl App {
             message @ (Message::SettingsBrowserEnabled(_)
             | Message::SettingsBrowserMemorySaver(_)
             | Message::SettingsBrowserMemoryMode(_)
+            | Message::SettingsBrowserShortcut(_)
             | Message::SettingsBrowserSecurity(_)
             | Message::BrowserSecurityFinished(..)) => return self.update_settings(message),
             message @ (Message::SettingsMinimizeToTray(..)

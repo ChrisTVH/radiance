@@ -30,6 +30,14 @@ mod security;
 pub use security::Action as BrowserSecurityAction;
 #[cfg(all(feature = "browser", target_os = "linux"))]
 pub(crate) use security::State as BrowserSecurityState;
+#[cfg(all(feature = "browser", target_os = "linux"))]
+mod shortcuts;
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub use shortcuts::ShortcutEdit;
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub(crate) use shortcuts::ShortcutEditor;
+#[cfg(all(test, feature = "browser", target_os = "linux"))]
+pub(super) use shortcuts::{SHORTCUT_SECTION, field_id as shortcut_field_id};
 
 #[derive(Clone, Debug)]
 pub enum ProfileAction {
@@ -84,6 +92,7 @@ pub(super) fn browser<'a>(
     editor: &'a Editor,
     catalog: &Catalog,
     colors: Colors,
+    width: f32,
 ) -> Element<'a, Message> {
     #[cfg(all(feature = "browser", target_os = "linux"))]
     {
@@ -107,7 +116,9 @@ pub(super) fn browser<'a>(
             options = options
                 .push(memory_saver(editor, catalog, colors))
                 .push(hatched_rule(colors))
-                .push(container(browser_profiles(editor, catalog, colors)).id(PROFILE_SECTION));
+                .push(container(browser_profiles(editor, catalog, colors)).id(PROFILE_SECTION))
+                .push(hatched_rule(colors))
+                .push(shortcuts::view(editor, catalog, colors, width));
         } else {
             options = options.push(
                 text(catalog.browser_disabled_hint.clone())
@@ -119,9 +130,12 @@ pub(super) fn browser<'a>(
         options.into()
     }
     #[cfg(not(all(feature = "browser", target_os = "linux")))]
-    container(browser_profiles(editor, catalog, colors))
-        .id(PROFILE_SECTION)
-        .into()
+    {
+        let _ = width;
+        container(browser_profiles(editor, catalog, colors))
+            .id(PROFILE_SECTION)
+            .into()
+    }
 }
 
 #[cfg(all(feature = "browser", target_os = "linux"))]

@@ -3,6 +3,7 @@ use crate::{
     graphics::{Backend, TextSize},
     profile::formats::Category,
 };
+use radiance_browser::{ShortcutAction, ShortcutSet};
 use radiance_desktop::{
     ConnectionLimit,
     i18n::{ByteUnits, LanguageId},
@@ -71,6 +72,7 @@ fn the_browser_flag_round_trips_with_non_default_routing() {
     settings.save(&profile).unwrap();
     assert!(fs::read_to_string(&path).unwrap().starts_with("16\n"));
     assert!(Preferences::load(&profile).unwrap().browser_enabled);
+    assert!(Preferences::load(&profile).unwrap().browser_shortcuts == ShortcutSet::default());
     settings.browser_enabled = false;
     settings.save(&profile).unwrap();
     assert!(fs::read_to_string(&path).unwrap().starts_with("18\n0\n"));
@@ -119,6 +121,7 @@ fn a_v1_record_keeps_categories_and_uses_safe_defaults_for_new_settings() {
     let prefs = Preferences::load(&profile).unwrap();
     assert_eq!(prefs.theme, None);
     assert_eq!(prefs.language, None);
+    assert!(prefs.browser_shortcuts == ShortcutSet::default());
     assert_eq!(prefs.max_connections.get(), 4);
     assert_eq!(prefs.units, ByteUnits::Iec);
     assert_eq!(prefs.graphics, Backend::Vulkan);
@@ -710,6 +713,75 @@ fn dynamic_presentation_preferences_round_trip_and_default_to_system() {
     settings.language = Some(LanguageId::parse("fr-ca").unwrap());
     settings.save(&profile).unwrap();
     assert!(Preferences::load(&profile).unwrap() == settings);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn custom_browser_shortcuts_round_trip_and_reset_to_the_previous_layout() {
+    use crate::profile::proxy::{ManualProxy, ProxySettings};
+
+    let root = std::env::temp_dir().join(format!("radiance-shortcut-prefs-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let mut legacy = Preferences {
+        browser_enabled: false,
+        browser_memory_saver: false,
+        browser_memory_mode: super::BrowserMemoryMode::Maximum,
+        theme: Some(ThemeId::parse("ocean").unwrap()),
+        language: Some(LanguageId::parse("fr-ca").unwrap()),
+        max_active_queued: 2,
+        quota_enabled: true,
+        proxy: ProxySettings::Manual(
+            ManualProxy::new("socks5h://proxy.example:1080".into(), true, false, true).unwrap(),
+        ),
+        ..Preferences::default()
+    };
+    let mut draft = ShortcutSet::default().draft();
+    // Exchange two actions and disable another one without introducing
+    // a new chord or relying on the parser's choice of spelling.
+    draft.swap(0, 1);
+    draft[2].clear();
+    let custom = ShortcutSet::from_draft(&draft).unwrap();
+    assert!(custom != ShortcutSet::default());
+    for dynamic_presentation in [true, false] {
+        if !dynamic_presentation {
+            legacy.theme = Some(ThemeId::dark());
+            legacy.language = Some(LanguageId::english());
+        }
+        legacy.save(&profile).unwrap();
+        let earlier = fs::read_to_string(&path).unwrap();
+        assert!(earlier.starts_with(if dynamic_presentation { "20\n" } else { "19\n" }));
+        assert!(Preferences::load(&profile).unwrap() == legacy);
+
+        let mut settings = legacy.clone();
+        settings.browser_shortcuts = custom.clone();
+        settings.save(&profile).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with("21\n0\n0\nmaximum\n"));
+        assert_eq!(
+            raw.lines().nth(4),
+            Some(
+                ShortcutAction::ALL
+                    .map(|action| settings.browser_shortcuts.binding(action))
+                    .join("|")
+                    .as_str()
+            )
+        );
+        assert!(Preferences::load(&profile).unwrap() == settings);
+
+        // Only the optional shortcut field is invalid; preserve a proxy,
+        // quota, theme, language, and browser choices that still decode.
+        let mut lines: Vec<_> = raw.lines().collect();
+        lines[4] = "not-a-shortcut-record";
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        assert!(Preferences::load(&profile).unwrap() == legacy);
+
+        // Restoring defaults returns the file to the exact prior format.
+        settings.browser_shortcuts = ShortcutSet::default();
+        settings.save(&profile).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), earlier);
+        assert!(Preferences::load(&profile).unwrap() == legacy);
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

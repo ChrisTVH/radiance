@@ -3,7 +3,7 @@ use crate::{
     i18n::{ByteUnits, Language},
     theme::Colors,
 };
-use radiance_browser::{ProfileCatalog, ProfileMode};
+use radiance_browser::{ProfileCatalog, ProfileMode, ShortcutAction};
 use serde::{Deserialize, Serialize};
 
 /// Regional content-blocking subscriptions, independent of presentation language.
@@ -171,6 +171,7 @@ pub enum HostCommand {
         history_search: Option<(i32, bool)>,
     },
     Input(BrowserInput),
+    Shortcut(ShortcutAction),
     UploadResult {
         id: u64,
         files: UploadFiles,

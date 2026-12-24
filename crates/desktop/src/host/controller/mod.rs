@@ -106,6 +106,7 @@ struct Desktop {
     transition: Option<PanelTransition>,
     cursor: String,
     browser_focused: bool,
+    focus_after_transition: bool,
     ime: Option<ImeSpec>,
     last_config: Option<Config>,
     viewport: Viewport,
@@ -209,6 +210,11 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
                 surface::FrameView {
                     allocation: s.presentation.frame(),
                     interactive: s.phase == Phase::Native
+                        && s.visible()
+                        && s.presentation.matches_viewport(),
+                    shortcuts: &s.app.preferences.browser_shortcuts,
+                    restore_focus: s.focus_after_transition
+                        && transition.is_none()
                         && s.visible()
                         && s.presentation.matches_viewport(),
                     revealed_at: s.presentation.revealed_at(),
@@ -315,6 +321,7 @@ impl Desktop {
             transition: None,
             cursor: String::from("default"),
             browser_focused: false,
+            focus_after_transition: false,
             ime: None,
             last_config: None,
             viewport: Viewport::default(),
@@ -478,6 +485,16 @@ impl Desktop {
     }
 
     fn message(&mut self, m: Message) -> Task<Msg> {
+        // The surface ignores input while resizing. A window blur during that
+        // interval must still revoke the queued restoration and any focus
+        // event already published for its old surface generation.
+        if self.focus_after_transition
+            && matches!(&m, Message::TrayWindow(id, window::Event::Unfocused)
+                if Some(*id) == self.app.presentation_window())
+        {
+            self.focus_after_transition = false;
+            self.surface_epoch = self.surface_epoch.wrapping_add(1);
+        }
         if matches!(m, Message::ExpandBrowser)
             && (self.transition.is_some() || self.app.replacement_waiting.is_some())
         {

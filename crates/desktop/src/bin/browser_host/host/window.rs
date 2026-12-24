@@ -224,6 +224,11 @@ impl Host {
                     BrowserInput::Clipboard(s) => Input::Clipboard(s),
                 });
             }
+            HostCommand::Shortcut(action) => {
+                if self.presented.get() && self.enabled_visible.get() {
+                    self.panel.shortcut(action);
+                }
+            }
             HostCommand::UploadResult { id, files } => self.panel.finish_upload(id, files),
             HostCommand::OpenReplacement(origin) => self.panel.open_replacement(origin),
             HostCommand::Retire => self.retire(),

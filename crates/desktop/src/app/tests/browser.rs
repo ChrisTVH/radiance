@@ -397,3 +397,6 @@ fn encrypted_catalog_retry_restores_profiles_without_a_migration_flow() {
     assert_eq!(std::fs::read(&sealed).unwrap(), ciphertext);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+mod shortcuts;
