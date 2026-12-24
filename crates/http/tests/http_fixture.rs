@@ -462,3 +462,96 @@ fn plain_http_basic_and_non_origin_auth_statuses_do_not_request_site_credentials
         server.join().unwrap();
     }
 }
+
+#[test]
+fn browser_headers_apply_to_full_and_range_requests_but_not_redirects() {
+    use radiance_http::{
+        BrowserRequestContext, ProxyPolicy, UserAgent, get_range_with_browser_context,
+        get_with_browser_context,
+    };
+    let expected = &[
+        "cookie: sid=synthetic",
+        "referer: http://example.test/page",
+        "user-agent: SyntheticBrowser/1",
+    ];
+    let context = |url: &str| {
+        BrowserRequestContext::new(
+            url,
+            Some("SyntheticBrowser/1"),
+            Some("http://example.test/page"),
+            Some("sid=synthetic"),
+        )
+        .unwrap()
+    };
+    let (url, server) = origin_with_expected(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+        expected,
+    );
+    let mut response = get_with_browser_context(
+        &url,
+        &UserAgent::default(),
+        None,
+        &ProxyPolicy::default(),
+        Some(&context(&url)),
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    response.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"hello");
+    server.join().unwrap();
+    let (url, server) = origin_with_expected(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 2-4/5\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nllo", expected);
+    let mut response = get_range_with_browser_context(
+        &url,
+        2,
+        "\"v1\"",
+        5,
+        &UserAgent::default(),
+        None,
+        &ProxyPolicy::default(),
+        Some(&context(&url)),
+    )
+    .unwrap();
+    let mut bytes = Vec::new();
+    response.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"llo");
+    server.join().unwrap();
+
+    let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = target.local_addr().unwrap();
+    let redirect = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let url = format!("http://{}/fixture", redirect.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let reply = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{address}/fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        serve(&redirect, reply.as_bytes(), expected);
+        let (mut socket, _) = target.accept().unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut request = BufReader::new(&mut socket);
+        let mut text = String::new();
+        loop {
+            let mut line = String::new();
+            assert!(request.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            text.push_str(&line);
+        }
+        let text = text.to_ascii_lowercase();
+        assert!(!text.contains("cookie:"));
+        assert!(!text.contains("referer:"));
+        assert!(!text.contains("syntheticbrowser"));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    get_with_browser_context(
+        &url,
+        &UserAgent::default(),
+        None,
+        &ProxyPolicy::default(),
+        Some(&context(&url)),
+    )
+    .unwrap();
+    server.join().unwrap();
+}

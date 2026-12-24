@@ -168,6 +168,7 @@ fn get_using(
         || builder.take().unwrap(),
         credentials,
         &ProxyPolicy::default(),
+        None,
     )
 }
 
@@ -193,6 +194,7 @@ fn range_client_using(
         transport: RangeTransport::Reusable(build_range_client(builder)?),
         credentials: credentials.cloned(),
         proxy: ProxyPolicy::default(),
+        browser: None,
     })
 }
 

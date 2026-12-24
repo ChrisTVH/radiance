@@ -24,6 +24,9 @@ use crate::{
     response::Response,
 };
 
+mod browser_context;
+pub use browser_context::BrowserRequestContext;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -87,12 +90,23 @@ pub fn get_with_proxy(
     credentials: Option<&SiteCredentials>,
     proxy: &ProxyPolicy,
 ) -> Result<Response, Error> {
+    get_with_browser_context(url, user_agent, credentials, proxy, None)
+}
+
+pub fn get_with_browser_context(
+    url: &str,
+    user_agent: &UserAgent,
+    credentials: Option<&SiteCredentials>,
+    proxy: &ProxyPolicy,
+    browser: Option<&BrowserRequestContext>,
+) -> Result<Response, Error> {
     let url = parse_url(url)?;
     get_using(
         url,
         || client_builder().user_agent(user_agent.0.clone()),
         credentials,
         proxy,
+        browser,
     )
 }
 
@@ -142,6 +156,7 @@ fn probe_using(
         credentials,
         proxy,
         Some(Instant::now() + PROBE_TIMEOUT),
+        None,
     )?;
     if response.status() != StatusCode::OK {
         return Err(response_status(&response));
@@ -168,6 +183,7 @@ fn request_following(
     credentials: Option<&SiteCredentials>,
     proxy: &ProxyPolicy,
     deadline: Option<Instant>,
+    browser: Option<&BrowserRequestContext>,
 ) -> Result<(HttpResponse, bool, bool), Error> {
     let state = Arc::new(Mutex::new(RedirectState::default()));
     let mut client = None;
@@ -186,10 +202,16 @@ fn request_following(
             );
         }
         let current = client.as_ref().ok_or(Error::ClientSetup)?;
-        let make_request = |url| {
-            current
-                .request(method.clone(), url)
-                .header(header::ACCEPT_ENCODING, "identity")
+        let make_request = |url: Url| {
+            let request = current
+                .request(method.clone(), url.clone())
+                .header(header::ACCEPT_ENCODING, "identity");
+            // Never add browser headers to a redirect hop, even back to the original URL.
+            if let Some(browser) = browser.filter(|_| state.lock().is_ok_and(|s| s.hops == 0)) {
+                browser.apply(&url, request)
+            } else {
+                request
+            }
         };
         let (response, authenticated) =
             send_with_basic(target, make_request, credentials, deadline)?;
@@ -272,9 +294,10 @@ fn get_using(
     builder: impl FnMut() -> ClientBuilder,
     credentials: Option<&SiteCredentials>,
     proxy: &ProxyPolicy,
+    browser: Option<&BrowserRequestContext>,
 ) -> Result<Response, Error> {
     let (inner, redirected, authenticated) =
-        request_following(Method::GET, url, builder, credentials, proxy, None)?;
+        request_following(Method::GET, url, builder, credentials, proxy, None, browser)?;
     if inner.status() != StatusCode::OK {
         return Err(response_status(&inner));
     }
@@ -346,11 +369,34 @@ pub fn get_range_with_proxy(
     credentials: Option<&SiteCredentials>,
     proxy: &ProxyPolicy,
 ) -> Result<Response, Error> {
+    get_range_with_browser_context(
+        url,
+        offset,
+        strong_etag,
+        expected_total,
+        user_agent,
+        credentials,
+        proxy,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn get_range_with_browser_context(
+    url: &str,
+    offset: u64,
+    strong_etag: &str,
+    expected_total: u64,
+    user_agent: &UserAgent,
+    credentials: Option<&SiteCredentials>,
+    proxy: &ProxyPolicy,
+    browser: Option<&BrowserRequestContext>,
+) -> Result<Response, Error> {
     let url = parse_url(url)?;
     if offset >= expected_total || !is_strong_etag(strong_etag) {
         return Err(Error::InvalidFraming);
     }
-    RangeClient::with_proxy(user_agent, credentials, proxy)?.fetch(
+    RangeClient::with_browser_context(user_agent, credentials, proxy, browser)?.fetch(
         url,
         offset,
         None,
@@ -364,6 +410,7 @@ pub struct RangeClient {
     transport: RangeTransport,
     credentials: Option<SiteCredentials>,
     proxy: ProxyPolicy,
+    browser: Option<BrowserRequestContext>,
 }
 
 enum RangeTransport {
@@ -392,6 +439,15 @@ impl RangeClient {
         credentials: Option<&SiteCredentials>,
         proxy: &ProxyPolicy,
     ) -> Result<Self, Error> {
+        Self::with_browser_context(user_agent, credentials, proxy, None)
+    }
+
+    pub fn with_browser_context(
+        user_agent: &UserAgent,
+        credentials: Option<&SiteCredentials>,
+        proxy: &ProxyPolicy,
+        browser: Option<&BrowserRequestContext>,
+    ) -> Result<Self, Error> {
         let transport = if proxy.is_automatic() {
             RangeTransport::Automatic(user_agent.clone())
         } else {
@@ -405,6 +461,7 @@ impl RangeClient {
             transport,
             credentials: credentials.cloned(),
             proxy: proxy.clone(),
+            browser: browser.cloned(),
         })
     }
 
@@ -451,11 +508,16 @@ impl RangeClient {
         let (inner, authenticated) = send_with_basic(
             url,
             |url| {
-                client
-                    .get(url)
+                let request = client
+                    .get(url.clone())
                     .header(header::ACCEPT_ENCODING, "identity")
                     .header(header::RANGE, &range)
-                    .header(header::IF_RANGE, etag)
+                    .header(header::IF_RANGE, etag);
+                if let Some(browser) = &self.browser {
+                    browser.apply(&url, request)
+                } else {
+                    request
+                }
             },
             self.credentials.as_ref(),
             None,
@@ -509,6 +571,7 @@ mod deadline_tests {
             None,
             &proxy,
             Some(Instant::now()),
+            None,
         );
         assert_eq!(result.unwrap_err(), Error::TimedOut);
         assert_eq!(remaining(None).unwrap(), None);
