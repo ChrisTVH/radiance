@@ -102,7 +102,17 @@ fn continue_from(
     options: &TransferOptions,
     mut notify: impl FnMut(TransferUpdate<'_>),
 ) -> io::Result<u64> {
-    let mut part = match RecoverablePartial::open(journal)? {
+    check_stop(stop)?;
+    // Opening authenticates the whole checkpoint before touching its partial
+    // or accepting a replacement URL. The protected mode also migrates
+    // the old format while holding the existing recovery locks.
+    let protected = options.protected_journal(journal)?;
+    let recovery = if protected {
+        RecoverablePartial::open_protected(journal).map_err(super::protection_failure)
+    } else {
+        RecoverablePartial::open(journal)
+    }?;
+    let mut part = match recovery {
         StorageRecovery::Published { destination, total } => {
             notify(TransferUpdate::Destination(&destination));
             notify(TransferUpdate::DurableOffset {
@@ -121,11 +131,27 @@ fn continue_from(
         received: offset,
         total,
     });
+    if protected && replacement.is_none() {
+        notify(TransferUpdate::AuthenticatedSource(part.url()));
+    }
     check_stop(stop)?;
     if part.ready_to_publish() {
         apply_remote_modified(&part, options)?;
         part.publish()?;
         return Ok(total);
+    }
+    // A credential candidate parked on an earlier URL must not follow a
+    // checkpoint replaced while its lock was released. Never authenticate
+    // against untrusted public recovery metadata or a stale source cache.
+    let requested_url = replacement.unwrap_or(part.url());
+    if options.credentials.is_some()
+        && (options
+            .credential_source
+            .as_ref()
+            .is_some_and(|source| !source.matches(requested_url))
+            || (protected && options.credential_source.is_none()))
+    {
+        return Err(io::Error::other(super::CredentialSourceChanged));
     }
     options.connection.check_quota()?;
     // An explicitly re-entered identical URL can use the same strong validator

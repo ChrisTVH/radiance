@@ -224,6 +224,39 @@ impl std::fmt::Display for ConnectionLimit {
     }
 }
 
+/// Exact, ephemeral URL binding of a UI-approved credential.
+#[derive(Clone)]
+pub struct CredentialSource(String);
+
+impl CredentialSource {
+    pub fn new(url: String) -> Self {
+        Self(url)
+    }
+
+    fn matches(&self, url: &str) -> bool {
+        self.0 == url
+    }
+}
+
+impl std::fmt::Debug for CredentialSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CredentialSource([redacted])")
+    }
+}
+
+/// The authenticated checkpoint no longer matches the URL bound to a
+/// previously approved credential. Explicit reauthorization is required.
+#[derive(Debug)]
+pub struct CredentialSourceChanged;
+
+impl std::fmt::Display for CredentialSourceChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("resume credential source changed")
+    }
+}
+
+impl std::error::Error for CredentialSourceChanged {}
+
 /// HTTP and concurrency settings captured once for a transfer attempt.
 #[derive(Clone, Debug, Default)]
 pub struct TransferOptions {
@@ -233,11 +266,53 @@ pub struct TransferOptions {
     pub proxy: radiance_http::ProxyPolicy,
     /// User-approved HTTPS Basic credentials, scoped by the HTTP client.
     pub credentials: Option<radiance_http::SiteCredentials>,
+    pub credential_source: Option<CredentialSource>,
     pub browser_context: Option<radiance_http::BrowserRequestContext>,
+    /// Provenance supplied by the source store before admitting a transfer.
+    /// An existing protected journal always overrides this request flag.
+    pub protected_source: bool,
     pub connection: ConnectionControl,
     /// Storage for newly allocated partial files; current checkpoints never move.
     pub partial_directory: Option<PathBuf>,
     pub preserve_remote_modified: bool,
+}
+
+impl TransferOptions {
+    pub(crate) fn protected_journal(&self, journal: &Path) -> io::Result<bool> {
+        let persisted = resume::Profile::protected_journal(journal).map_err(protection_failure)?;
+        Ok(self.protected_source || self.browser_context.is_some() || persisted)
+    }
+}
+
+/// Freeze provenance before any restart can remove a prior checkpoint.
+struct JournalTarget<'a> {
+    path: &'a Path,
+    protected: bool,
+    prepared: Option<radiance_storage::PreparedCheckpoint>,
+    restarting: bool,
+}
+
+impl<'a> JournalTarget<'a> {
+    fn select(path: Option<&'a Path>, options: &TransferOptions) -> io::Result<Option<Self>> {
+        path.map(|path| {
+            Ok(Self {
+                path,
+                protected: options.protected_journal(path)?,
+                prepared: None,
+                restarting: false,
+            })
+        })
+        .transpose()
+    }
+
+    fn authenticate_previous(&self) -> io::Result<bool> {
+        if self.protected {
+            radiance_storage::authenticate_protected_checkpoint(self.path)
+                .map_err(protection_failure)
+        } else {
+            Ok(false)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -261,6 +336,8 @@ pub enum ConnectionPhase {
 
 pub enum TransferUpdate<'a> {
     Destination(&'a Path),
+    /// An authenticated protected checkpoint's URL, for ephemeral credential binding.
+    AuthenticatedSource(&'a str),
     Recoverable,
     /// The next retained partial has no usable strong validator for the requested URL.
     MissingResumeValidator,
@@ -361,6 +438,19 @@ pub fn download_with_options(
     if let Err(error) = resume::check_stop(stop).and_then(|()| options.connection.check_quota()) {
         return (destination.preview(), Err(error));
     }
+    let journal = match JournalTarget::select(journal, options).and_then(|journal| {
+        if let Some(target) = &journal
+            && target.authenticate_previous()?
+        {
+            return Err(io::Error::other(
+                "existing protected checkpoint requires recovery",
+            ));
+        }
+        Ok(journal)
+    }) {
+        Ok(journal) => journal,
+        Err(error) => return (destination.preview(), Err(error)),
+    };
     let (path, source, _name_reservation) = match destination.0 {
         DestinationKind::File(path) => {
             let get = || {
@@ -493,6 +583,10 @@ pub fn restart_with_options(
 ) -> io::Result<u64> {
     resume::check_stop(stop)?;
     options.connection.check_quota()?;
+    let journal = JournalTarget::select(journal, options)?;
+    if let Some(target) = &journal {
+        target.authenticate_previous()?;
+    }
     let response = resume::checked_response(
         radiance_http::get_with_browser_context(
             url,
@@ -522,6 +616,25 @@ pub fn restart_with_options(
     if !response.is_at_framed_end() {
         options.connection.check_quota()?;
     }
+    // Recheck protection immediately before destructive replacement. A
+    // concurrent migration must not permit plaintext recovery afterward.
+    let journal = journal
+        .map(|mut target| {
+            target.protected |= options.protected_journal(target.path)?;
+            target.authenticate_previous()?;
+            target.restarting = true;
+            if target.protected && response.strong_etag().is_some() && response.total().is_some() {
+                // Obtain the replacement cipher while the previous partial
+                // still exists. No wallet access is needed to enroll afterward.
+                target.prepared = Some(
+                    radiance_storage::PreparedCheckpoint::new(target.path)
+                        .map_err(protection_failure)?,
+                );
+            }
+            Ok::<_, io::Error>(target)
+        })
+        .transpose()?;
+    resume::check_stop(stop)?;
     discard_previous()?;
     notify(TransferUpdate::Restarted);
     notify(TransferUpdate::Destination(path));
@@ -532,7 +645,7 @@ fn copy_response(
     url: &str,
     response: MeteredResponse<'_>,
     mut partial: radiance_storage::PartialFile,
-    journal: Option<&Path>,
+    mut journal: Option<JournalTarget<'_>>,
     stop: &AtomicBool,
     options: &TransferOptions,
     notify: &mut impl FnMut(TransferUpdate<'_>),
@@ -542,8 +655,28 @@ fn copy_response(
     let modified = response.last_modified();
     let strong_etag = response.strong_etag();
     let missing_resume_validator = strong_etag.is_none();
-    if let (Some(journal), Some(etag), Some(total)) = (journal, strong_etag, total) {
-        let mut part = partial.enroll(journal, url, etag, total)?;
+    if let (Some(journal), Some(etag), Some(total)) = (journal.as_mut(), strong_etag, total) {
+        // A replacement can acquire browser provenance between request
+        // admission and enrollment. Never downgrade a captured protected mode.
+        let persisted = options.protected_journal(journal.path)?;
+        let mut part = if let Some(prepared) = journal.prepared.take() {
+            partial
+                .enroll_prepared(journal.path, url, etag, total, prepared)
+                .map_err(protection_failure)?
+        } else if journal.protected || persisted {
+            // A protected restart must never query a fresh key after discard.
+            // Abort if another writer changed the mode after preflight.
+            if journal.restarting {
+                return Err(io::Error::other(
+                    "checkpoint protection changed during restart",
+                ));
+            }
+            partial
+                .enroll_protected(journal.path, url, etag, total)
+                .map_err(protection_failure)?
+        } else {
+            partial.enroll(journal.path, url, etag, total)?
+        };
         notify(TransferUpdate::Recoverable);
         part.remember_remote_modified(modified)?;
         return parallel::copy_eligible(response, part, stop, options, notify);
@@ -574,7 +707,7 @@ fn copy_response(
         Ok(received) => Ok(received),
         Err(error) => {
             if let Some(journal) = journal
-                && let Some(path) = partial.retain_unverified_for(journal)?
+                && let Some(path) = partial.retain_unverified_for(journal.path)?
             {
                 if missing_resume_validator {
                     notify(TransferUpdate::MissingResumeValidator);
@@ -590,6 +723,13 @@ fn emit_quota_warning(options: &TransferOptions, notify: &mut impl FnMut(Transfe
     if let Some(event) = options.connection.take_warning() {
         notify(TransferUpdate::QuotaWarning(event));
     }
+}
+
+/// Protection failures are storage failures, even if the wallet's underlying
+/// transport used a timeout or disconnected. They must not trigger an HTTP
+/// retry or offer a new link as though a remote representation changed.
+fn protection_failure(_error: io::Error) -> io::Error {
+    io::Error::other("checkpoint protection could not be verified")
 }
 
 fn source_error(error: radiance_http::Error) -> io::Error {

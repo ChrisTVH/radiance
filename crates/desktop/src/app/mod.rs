@@ -3,7 +3,6 @@ mod batch;
 #[cfg(all(feature = "browser", target_os = "linux"))]
 mod browser_download;
 mod browser_profiles;
-#[cfg(all(feature = "browser", target_os = "linux"))]
 mod browser_security;
 mod browser_upload;
 pub(crate) mod completed_files;
@@ -249,6 +248,8 @@ pub struct ReplacementPrompt {
     pub(crate) browser_suggested: Option<String>,
     #[cfg(all(feature = "browser", target_os = "linux"))]
     pub(crate) browser_catalog_unavailable: bool,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) browser_catalog_loading: bool,
 }
 
 pub(crate) const MAX_AUTO_RETRIES: u8 = 3;
@@ -286,6 +287,12 @@ pub struct App {
     #[cfg(all(feature = "browser", target_os = "linux"))]
     pub(crate) replacement_waiting: Option<ReplacementPrompt>,
     #[cfg(all(feature = "browser", target_os = "linux"))]
+    replacement_waiting_origin: Option<radiance_desktop::browser_bridge::BrowserOrigin>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    browser_offer_pending: Option<radiance_desktop::browser_bridge::DownloadOffer>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    browser_offer_unmatched: Option<radiance_desktop::browser_bridge::DownloadOffer>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
     replacement_context: Option<radiance_http::BrowserRequestContext>,
     #[cfg(all(feature = "browser", target_os = "linux"))]
     replacement_contexts: HashMap<DownloadId, radiance_http::BrowserRequestContext>,
@@ -303,10 +310,16 @@ pub struct App {
     #[cfg(all(feature = "browser", target_os = "linux"))]
     pub(crate) browser_gpu_fallback: bool,
     browser_deletion: browser_profiles::Deletion,
-    #[cfg(all(feature = "browser", target_os = "linux"))]
     browser_access: browser_security::Access,
     pub(crate) browser_profiles: Option<radiance_browser::ProfileCatalog>,
-    browser_catalog_requested: bool,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) browser_temporary_session: bool,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) browser_has_protected_host: bool,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) browser_has_temporary_host: bool,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    browser_replacement_navigation: Option<radiance_desktop::browser_bridge::BrowserOrigin>,
     pub(crate) proxy_credentials: proxy::ProxySession,
     connection: ConnectionControl,
     notifications: notifications::State,
@@ -321,6 +334,9 @@ pub struct App {
     pub descending: bool,
     profile: Option<Profile>,
     recoverable: HashSet<DownloadId>,
+    pub(super) unverified_checkpoints: HashSet<DownloadId>,
+    // Memory-only authenticated URL snapshots for the specific credential flow.
+    pub(super) authenticated_checkpoint_sources: HashMap<DownloadId, String>,
     retries: HashMap<DownloadId, u8>,
     pub(crate) shutdown_requested: bool,
     worker: HashMap<DownloadId, Arc<AtomicBool>>,
@@ -530,6 +546,10 @@ impl App {
         }
     }
 
+    pub(crate) fn protected_checkpoint_unverified(&self, id: DownloadId) -> bool {
+        self.unverified_checkpoints.contains(&id)
+    }
+
     pub fn has_checkpoint(&self, id: DownloadId) -> bool {
         self.recoverable.contains(&id)
     }
@@ -537,20 +557,27 @@ impl App {
     pub fn can_offer_replacement(&self) -> bool {
         self.engine == Engine::Real
             && !self.other_modal()
-            && self.progress_entry().is_some_and(should_offer_replacement)
+            && self.progress_entry().is_some_and(|entry| {
+                !self.protected_checkpoint_unverified(entry.transfer.id())
+                    && should_offer_replacement(entry)
+            })
     }
 
     pub fn can_resume(&self) -> bool {
         !self.other_modal()
             && (self.showing_progress.is_none() || self.showing_progress == self.selected)
             && self.selected_entry().is_some_and(|entry| {
-                is_manually_resumable(entry.transfer.state())
-                    && self.has_capacity_for(
-                        self.sources
-                            .get(&entry.transfer.id())
-                            .and_then(|url| radiance_http::server_key(url))
-                            .as_deref(),
-                    )
+                let id = entry.transfer.id();
+                let protected = self.protected_checkpoint_unverified(id);
+                let host = (!protected)
+                    .then(|| self.sources.get(&id))
+                    .flatten()
+                    .and_then(|url| radiance_http::server_key(url));
+                (is_manually_resumable(entry.transfer.state())
+                    || (entry.transfer.state() == State::Failed(Failure::Storage)
+                        && protected
+                        && self.recoverable.contains(&id)))
+                    && self.has_capacity_for(host.as_deref())
             })
     }
 }

@@ -1,7 +1,9 @@
 //! Key custody and encrypted browser storage on Linux.
 mod keys;
 mod record;
-pub use record::{OVERHEAD, open_record, read_private_record, reject_legacy, seal_record};
+pub use record::{
+    OVERHEAD, RecordCipher, open_record, read_private_record, reject_legacy, seal_record,
+};
 
 mod filesystem;
 pub(super) use filesystem::MountedVault;

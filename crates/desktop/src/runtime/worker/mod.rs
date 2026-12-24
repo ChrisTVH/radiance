@@ -55,6 +55,8 @@ pub struct RetainedPartial {
 #[derive(Clone)]
 pub enum Notice {
     Destination(PathBuf),
+    /// Authenticated protected checkpoint URL, never persisted or displayed.
+    AuthenticatedSource(String),
     Recoverable,
     Connections(u8),
     ConnectionProgress(ConnectionProgress),

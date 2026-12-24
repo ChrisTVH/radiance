@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "../src/test_support/keyring.rs"]
+mod keyring;
+
 use radiance_desktop::{
     TransferUpdate, download_recoverable, resolve_destination, restart_download,
     resume::{Profile, continue_transfer},
@@ -380,7 +383,9 @@ fn periodic_and_cleanup_notices_match_the_durable_offset_after_pausing() {
 }
 
 #[test]
+#[ignore = "requires isolated Secret Service fixture"]
 fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
+    keyring::assert_isolated();
     let _fixture = FIXTURES.lock().unwrap_or_else(|poison| poison.into_inner());
     const NEXT: usize = CUT + 3;
     let root = std::env::temp_dir().join(format!("radiance-new-link-{}", std::process::id()));
@@ -486,8 +491,28 @@ fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
             .and_then(|source| source.downcast_ref::<radiance_http::Error>()),
         Some(radiance_http::Error::RepresentationChanged),
     ));
-    assert_eq!(fs::read(&journal).unwrap(), original);
-    assert_eq!(profile.recover().unwrap()[0].received, CUT as u64);
+    // The browser context requires migrating the original checkpoint even
+    // when the unverified replacement is rejected. Its identity is unchanged.
+    let migrated = fs::read(&journal).unwrap();
+    assert_ne!(migrated, original);
+    assert!(
+        !migrated
+            .windows(old_url.len())
+            .any(|bytes| bytes == old_url.as_bytes())
+    );
+    assert!(
+        !migrated
+            .windows(wrong_url.len())
+            .any(|bytes| bytes == wrong_url.as_bytes())
+    );
+    let radiance_storage::Recovery::Partial(part) =
+        radiance_storage::RecoverablePartial::open_protected(&journal).unwrap()
+    else {
+        panic!("expected a protected partial");
+    };
+    assert_eq!(part.url(), old_url);
+    assert_eq!(part.offset(), CUT as u64);
+    drop(part);
     assert!(!target.exists());
 
     let mut notified = false;
@@ -514,8 +539,14 @@ fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
     assert_eq!(failure.kind(), std::io::ErrorKind::UnexpectedEof);
     assert!(notified);
     assert_eq!(verified_prefix.first(), Some(&(0, CUT as u64)));
-    assert_eq!(profile.recover().unwrap()[0].received, NEXT as u64);
-    assert_eq!(profile.restart_source(ID).unwrap().unwrap().0, fresh_url);
+    let radiance_storage::Recovery::Partial(part) =
+        radiance_storage::RecoverablePartial::open_protected(&journal).unwrap()
+    else {
+        panic!("expected a protected partial");
+    };
+    assert_eq!(part.offset(), NEXT as u64);
+    assert_eq!(part.url(), fresh_url);
+    drop(part);
     assert!(!target.exists());
     assert_eq!(
         radiance_desktop::resume::continue_with_options(&journal, &stop, &options, |_| {}).unwrap(),

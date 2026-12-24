@@ -30,6 +30,7 @@ fn configured_shortcuts_use_native_browser_actions() {
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),
+        catalog_available: true,
         profiles: Default::default(),
         enabled: true,
         memory_saver_secs: None,

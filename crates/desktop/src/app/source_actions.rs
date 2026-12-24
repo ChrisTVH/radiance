@@ -17,7 +17,7 @@ pub enum Resolution {
     Download {
         target: PathBuf,
         availability: Availability,
-        url: Option<String>,
+        source: Option<sources::RedownloadSource>,
         destination: Option<Destination>,
     },
     Cancelled,
@@ -103,20 +103,12 @@ impl App {
         let id = entry.transfer.id();
         let profile = self.profile.clone();
         let current = self.sources.get(&id).cloned();
+        let known_sensitive =
+            self.browser_contexts.contains_key(&id) || self.protected_checkpoint_unverified(id);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let known_sensitive = known_sensitive || self.browser_origins.contains_key(&id);
         self.begin_source_action(id, Action::Download, move || {
-            let availability = inspect(&target);
-            let url = current.or_else(|| sources::load(profile.as_ref()?, id).ok().flatten());
-            let destination = (availability == Availability::Missing
-                && target.parent().is_some_and(|parent| parent.is_dir()))
-            .then(|| super::resolve_destination(url.as_deref()?, target.to_str()?))
-            .flatten()
-            .filter(|choice| choice.explicit_file() == Some(target.as_path()));
-            Resolution::Download {
-                target,
-                availability,
-                url,
-                destination,
-            }
+            resolve_redownload(profile.as_ref(), id, target, current, known_sensitive)
         })
     }
 
@@ -165,7 +157,7 @@ impl App {
             Resolution::Download {
                 target,
                 availability,
-                url,
+                source,
                 destination,
             } if action == Action::Download
                 && self.showing_progress == Some(id)
@@ -182,8 +174,18 @@ impl App {
                     self.completed_files_checked(Some(vec![(id, target, availability)]));
                     return Task::none();
                 }
+                let browser_filename =
+                    source
+                        .as_ref()
+                        .filter(|source| source.protected)
+                        .map(|source| {
+                            sources::source_name(&source.url).unwrap_or_else(|| "download".into())
+                        });
                 let draft = Draft {
-                    url: url.unwrap_or_default(),
+                    #[cfg(all(feature = "browser", target_os = "linux"))]
+                    browser_origin: source.as_ref().and_then(|source| source.origin.clone()),
+                    browser_filename,
+                    url: source.map_or_else(String::new, |source| source.url),
                     destination: target.to_str().unwrap_or_default().to_owned(),
                     description: entry.description.clone(),
                     category: entry.category_override,
@@ -211,15 +213,44 @@ impl App {
                     self.showing_progress = self.selected;
                     task
                 } else {
+                    let field = draft.focus_field();
                     self.draft = Some(draft);
                     Task::batch([
-                        iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD),
+                        iced::widget::operation::focus(field),
                         self.refresh_draft_destination_preview(),
                     ])
                 }
             }
             _ => Task::none(),
         }
+    }
+}
+
+fn resolve_redownload(
+    profile: Option<&radiance_desktop::resume::Profile>,
+    id: DownloadId,
+    target: PathBuf,
+    cached: Option<String>,
+    known_sensitive: bool,
+) -> Resolution {
+    let availability = inspect(&target);
+    let source = match profile {
+        Some(profile) => sources::load_for_redownload(profile, id, cached, known_sensitive)
+            .ok()
+            .flatten(),
+        None if !known_sensitive => cached.map(sources::RedownloadSource::ordinary),
+        None => None,
+    };
+    let destination = (availability == Availability::Missing
+        && target.parent().is_some_and(|parent| parent.is_dir()))
+    .then(|| super::resolve_destination(&source.as_ref()?.url, target.to_str()?))
+    .flatten()
+    .filter(|choice| choice.explicit_file() == Some(target.as_path()));
+    Resolution::Download {
+        target,
+        availability,
+        source,
+        destination,
     }
 }
 
@@ -262,7 +293,7 @@ mod tests {
             Resolution::Download {
                 target: target.clone(),
                 availability: Availability::Missing,
-                url: None,
+                source: None,
                 destination: None,
             },
         );
@@ -275,6 +306,17 @@ mod tests {
 
     #[test]
     fn redownloading_a_missing_file_joins_the_queue_when_another_is_active() {
+        redownload_queue(false);
+    }
+
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture"]
+    fn protected_redownload_joins_the_encrypted_queue() {
+        crate::test_keyring::assert_isolated();
+        redownload_queue(true);
+    }
+
+    fn redownload_queue(protected: bool) {
         use radiance_desktop::resume::Profile;
         use std::time::{SystemTime, UNIX_EPOCH};
         let root = std::env::temp_dir().join(format!(
@@ -307,22 +349,67 @@ mod tests {
         app.entries.push(active_entry);
         assert!(app.can_redownload_completed(&app.entries[0]));
         app.source_actions.pending = Some((1, ID, Action::Download));
-        let url = "http://127.0.0.1:9/fixture.zip";
-        let _ = app.finish_source_action(
-            1,
-            Resolution::Download {
-                availability: Availability::Missing,
-                destination: super::super::resolve_destination(url, target.to_str().unwrap()),
-                url: Some(url.into()),
-                target: target.clone(),
-            },
-        );
+        let url = "http://127.0.0.1:9/fixture.zip?token=synthetic-redownload";
+        if protected {
+            sources::prepare_protection(&profile, ID, true).unwrap();
+        }
+        sources::save(&profile, ID, url).unwrap();
+        let result = resolve_redownload(Some(&profile), ID, target.clone(), None, false);
+        let _ = app.finish_source_action(1, result);
         let saved = crate::profile::scheduled::load(&profile).unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].url, url);
+        assert_eq!(saved[0].browser.is_some(), protected);
+        if protected {
+            let sealed = std::fs::read(root.join("scheduled-downloads")).unwrap();
+            assert!(sealed.starts_with(b"4\n"));
+            assert!(
+                !sealed
+                    .windows(url.len())
+                    .any(|bytes| bytes == url.as_bytes())
+            );
+        }
         assert_eq!(saved[0].destination, target.to_str().unwrap());
         assert!(!saved[0].launched && !saved[0].configured_destination);
         assert!(app.showing_scheduled && app.entries.len() == 2);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn protected_redownload_does_not_fall_back_to_a_cached_link() {
+        use radiance_desktop::resume::Profile;
+        use std::{
+            io::Write,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let root = std::env::temp_dir().join(format!(
+            "radiance-redownload-locked-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let profile = Profile::open(&root).unwrap();
+        let (mut app, _) = missing_completed();
+        let target = root.join("missing.zip");
+        app.entries[0].path = Some(target.clone());
+        app.completed_files_checked(Some(vec![(ID, target.clone(), Availability::Missing)]));
+        app.profile = Some(profile.clone());
+        // Malformed provenance must deny access before any keyring call.
+        let marker = root.join(format!("{}.browser-source", ID.0));
+        let mut file = radiance_platform::fs::create_new_private(&marker).unwrap();
+        file.write_all(b"invalid").unwrap();
+        drop(file);
+        let url = "https://example.test/fixture.zip?token=synthetic-secret";
+        let result = resolve_redownload(Some(&profile), ID, target, Some(url.into()), false);
+        app.source_actions.pending = Some((1, ID, Action::Download));
+        let _ = app.finish_source_action(1, result);
+        assert!(!app.active());
+        assert!(app.schedule_queue.is_empty());
+        assert!(app.draft.as_ref().unwrap().url.is_empty());
+        assert!(!app.draft.as_ref().unwrap().can_submit());
         drop(app);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -336,7 +423,9 @@ mod tests {
             Resolution::Download {
                 target,
                 availability: Availability::Present,
-                url: Some("https://example.test/fixture.zip".into()),
+                source: Some(sources::RedownloadSource::ordinary(
+                    "https://example.test/fixture.zip".into(),
+                )),
                 destination: None,
             },
         );
@@ -347,6 +436,17 @@ mod tests {
 
     #[test]
     fn downloading_again_publishes_a_fresh_file_and_keeps_the_old_history() {
+        redownload_direct(false);
+    }
+
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture"]
+    fn protected_redownload_direct_keeps_the_new_source_encrypted() {
+        crate::test_keyring::assert_isolated();
+        redownload_direct(true);
+    }
+
+    fn redownload_direct(protected: bool) {
         use std::{
             fs,
             io::{self, Read, Write},
@@ -406,13 +506,22 @@ mod tests {
                 .unwrap();
         });
 
+        let profile = protected.then(|| {
+            let profile =
+                radiance_desktop::resume::Profile::open(&scratch.join("profile")).unwrap();
+            sources::prepare_protection(&profile, ID, true).unwrap();
+            sources::save(&profile, ID, &url).unwrap();
+            profile
+        });
+        app.profile = profile.clone();
         app.source_actions.pending = Some((1, ID, Action::Download));
-        let result = Resolution::Download {
-            availability: Availability::Missing,
-            destination: super::super::resolve_destination(&url, target.to_str().unwrap()),
-            url: Some(url),
-            target: target.clone(),
-        };
+        let result = resolve_redownload(
+            profile.as_ref(),
+            ID,
+            target.clone(),
+            Some(url.clone()),
+            false,
+        );
         let task = app.finish_source_action(1, result);
         assert_eq!(app.entries.len(), 2);
         assert!(app.preferences.last_folder.is_empty());
@@ -428,6 +537,37 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(fs::read(&target).unwrap(), b"fresh");
+        if let Some(profile) = profile.as_ref() {
+            assert!(
+                !profile
+                    .directory()
+                    .join(format!("{}.source", fresh.0))
+                    .exists()
+            );
+            assert!(
+                !profile
+                    .directory()
+                    .join(format!("{}.original-source", fresh.0))
+                    .exists()
+            );
+            assert!(
+                profile
+                    .directory()
+                    .join(format!("{}.browser-source", fresh.0))
+                    .exists()
+            );
+            assert_eq!(
+                sources::load(profile, fresh).unwrap().as_deref(),
+                Some(url.as_str())
+            );
+            let sealed =
+                fs::read(profile.directory().join("browser-download-sources.sealed")).unwrap();
+            assert!(
+                !sealed
+                    .windows(url.len())
+                    .any(|bytes| bytes == url.as_bytes())
+            );
+        }
         let attempt = app.entries[1].transfer.active_attempt().unwrap();
         let _ = app.on_transfer(
             fresh,

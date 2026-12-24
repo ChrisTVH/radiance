@@ -5,7 +5,11 @@ use super::*;
 fn rejects_wrong_version_without_accepting_commands() {
     let mut command = Vec::new();
     write_command(&mut command, &HostCommand::Present).unwrap();
-    for greeting in [b"RadianceGUI\0\x09", b"RadianceGUI\0\x0a"] {
+    for greeting in [
+        b"RadianceGUI\0\x09",
+        b"RadianceGUI\0\x0a",
+        b"RadianceGUI\0\x0b",
+    ] {
         let mut buf = greeting.to_vec();
         buf.extend_from_slice(&command);
         let mut stream = buf.as_slice();
@@ -153,6 +157,7 @@ fn custom_catalog_snapshot_and_filter_region_travel_independently() {
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
+        catalog_available: true,
         profiles: Default::default(),
         enabled: true,
         memory_saver_secs: None,
@@ -179,6 +184,21 @@ fn custom_catalog_snapshot_and_filter_region_travel_independently() {
     let decoded: Config = serde_json::from_value(legacy).unwrap();
     assert_eq!(decoded.filter_region, FilterRegion::English);
     assert_eq!(decoded.language, config.language);
+
+    let mut stale = config.clone();
+    stale.catalog_available = false;
+    let mut buffer = Vec::new();
+    write_command(&mut buffer, &HostCommand::Configure(Box::new(stale))).unwrap();
+    let HostCommand::Configure(decoded) = read_command(&buffer[..]).unwrap() else {
+        panic!("stale configuration did not round trip");
+    };
+    assert!(!decoded.catalog_available);
+    let mut incomplete = serde_json::to_value(config.clone()).unwrap();
+    incomplete
+        .as_object_mut()
+        .unwrap()
+        .remove("catalog_available");
+    assert!(serde_json::from_value::<Config>(incomplete).is_err());
 
     let snapshot = serde_json::to_value(config.language.catalog()).unwrap();
     let mut incomplete = snapshot.clone();

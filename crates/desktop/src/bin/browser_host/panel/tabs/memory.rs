@@ -4,7 +4,7 @@ impl Inner {
     pub(in crate::panel) fn sync_memory_timer(self: &Rc<Self>) {
         let should_run = self
             .current()
-            .is_some_and(|c| c.enabled && c.memory_saver.is_some())
+            .is_some_and(|c| c.enabled && c.catalog_available && c.memory_saver.is_some())
             && self
                 .tabs
                 .borrow()
@@ -41,7 +41,7 @@ impl Inner {
     pub(in crate::panel) fn sweep_memory(&self, now: Instant) -> usize {
         let Some(timeout) = self
             .current()
-            .filter(|c| c.enabled && !c.blocked)
+            .filter(|c| c.enabled && !c.blocked && c.catalog_available)
             .and_then(|c| c.memory_saver)
         else {
             return 0;

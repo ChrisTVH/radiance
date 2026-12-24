@@ -1,3 +1,4 @@
+use super::journal::{read_record, write_record};
 use super::*;
 use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
@@ -660,4 +661,572 @@ fn resuming_after_an_interrupted_publication_cleans_only_the_recorded_stage() {
     partial(&journal).publish().unwrap();
     assert!(!stage_path.exists());
     assert_eq!(fs::read(&target).unwrap(), b"abc");
+}
+
+#[test]
+fn browser_marker_blocks_plaintext_enrollment_and_legacy_open_without_keyring() {
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("42.resume");
+    let marker = scratch.0.join("42.browser-source");
+    let mut part = PartialFile::create(&scratch.destination())
+        .unwrap()
+        .enroll(&journal, URL, ETAG, 8)
+        .unwrap();
+    part.write_all(b"abc").unwrap();
+    part.checkpoint().unwrap();
+    drop(part);
+    radiance_platform::fs::create_new_private(&marker).unwrap();
+    let original = fs::read(&journal).unwrap();
+    assert!(checkpoint_is_protected(&journal).unwrap());
+    assert_eq!(
+        inspect_protected_checkpoint(&journal, false)
+            .unwrap()
+            .unwrap()
+            .received,
+        3
+    );
+    assert!(RecoverablePartial::open_unprotected(&journal).is_err());
+    assert!(RecoverablePartial::open(&journal).is_err());
+    assert!(discard_checkpoint(&journal, &scratch.destination(), false).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), original);
+
+    let new_journal = scratch.0.join("43.resume");
+    radiance_platform::fs::create_new_private(&scratch.0.join("43.browser-source")).unwrap();
+    assert!(
+        PartialFile::create(&scratch.0.join("other"))
+            .unwrap()
+            .enroll(&new_journal, URL, ETAG, 8)
+            .is_err()
+    );
+    assert!(!new_journal.exists());
+}
+
+#[test]
+fn durable_protection_marker_rejects_legacy_and_plaintext_downgrade_without_wallet() {
+    let scratch = Scratch::new();
+    let journal = scratch.journal();
+    let part = scratch.enroll(8);
+    drop(part);
+    let original = fs::read(&journal).unwrap();
+    journal::mark_protected(&journal).unwrap();
+    assert!(checkpoint_is_protected(&journal).unwrap());
+    assert!(inspect_protected_checkpoint(&journal, true).is_err());
+    assert!(RecoverablePartial::open(&journal).is_err());
+    assert!(RecoverablePartial::open_protected(&journal).is_err());
+    assert!(authenticate_protected_checkpoint(&journal).is_err());
+    assert!(discard_checkpoint(&journal, &scratch.destination(), false).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), original);
+}
+
+#[test]
+fn absent_checkpoint_distinguishes_provenance_from_durable_protection() {
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("42.resume");
+    radiance_platform::fs::create_new_private(&scratch.0.join("42.browser-source")).unwrap();
+    assert!(checkpoint_is_protected(&journal).unwrap());
+    assert!(!checkpoint_requires_authentication(&journal).unwrap());
+    assert!(!authenticate_protected_checkpoint(&journal).unwrap());
+    assert!(!discard_checkpoint(&journal, &scratch.destination(), false).unwrap());
+    journal::mark_protected(&journal).unwrap();
+    assert!(checkpoint_requires_authentication(&journal).unwrap());
+    assert!(authenticate_protected_checkpoint(&journal).is_err());
+    assert!(discard_checkpoint(&journal, &scratch.destination(), false).is_err());
+}
+
+#[cfg(feature = "protected-journals")]
+fn assert_isolated_keyring() {
+    assert!(
+        std::process::Command::new("/usr/bin/dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus.NameHasOwner",
+                "string:org.radiance.TestKeyring",
+            ])
+            .output()
+            .is_ok_and(|output| output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("boolean true")),
+        "Use tools/utils/test-browser-vault.sh",
+    );
+}
+
+#[cfg(feature = "protected-journals")]
+#[test]
+#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+fn protected_checkpoint_migration_and_crash_prefixes() {
+    assert_isolated_keyring();
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("42.resume");
+    let mut part = PartialFile::create(&scratch.destination())
+        .unwrap()
+        .enroll(&journal, URL, ETAG, 8)
+        .unwrap();
+    let partial = part.record.temporary.clone();
+    part.write_all(b"abc").unwrap();
+    part.checkpoint().unwrap();
+    part.write_all(b"de").unwrap();
+    drop(part);
+    radiance_platform::fs::create_new_private(&scratch.0.join("42.browser-source")).unwrap();
+    let plain = fs::read(&journal).unwrap();
+    assert!(
+        plain
+            .windows(URL.len())
+            .any(|window| window == URL.as_bytes())
+    );
+    assert_eq!(fs::metadata(&partial).unwrap().len(), 5);
+    assert!(authenticate_protected_checkpoint(&journal).unwrap());
+    let sealed = fs::read(&journal).unwrap();
+    assert!(envelope::is_sealed(&sealed));
+    assert!(
+        !sealed
+            .windows(URL.len())
+            .any(|window| window == URL.as_bytes())
+    );
+    assert!(
+        !sealed
+            .windows(ETAG.len())
+            .any(|window| window == ETAG.as_bytes())
+    );
+    assert_eq!(fs::metadata(&partial).unwrap().len(), 5); // migration didn't truncate
+    assert_eq!(
+        inspect_protected_checkpoint(&journal, false)
+            .unwrap()
+            .unwrap()
+            .received,
+        3
+    );
+    assert!(journal::protected_marker(&journal).unwrap());
+
+    // Simulate a crash after the durable v3 rename and before marker publication.
+    fs::remove_file(journal.with_extension("resume-protected")).unwrap();
+    assert!(checkpoint_is_protected(&journal).unwrap());
+    let mut resumed = self::partial(&journal);
+    assert!(journal::protected_marker(&journal).unwrap());
+    assert_eq!(resumed.offset(), 3);
+    assert_eq!(resumed.url(), URL);
+    assert_eq!(resumed.etag(), ETAG);
+    assert_eq!(fs::metadata(&partial).unwrap().len(), 3);
+    resumed.write_all(b"def").unwrap();
+    assert_eq!(resumed.checkpoint().unwrap(), 6);
+    let before_replacement = fs::read(&journal).unwrap();
+    let replacement_url = "https://example.test/replacement?token=synthetic";
+    let replacement_etag = "\"new-tag\"";
+    let mut source = &b"abcdefgh"[..];
+    resumed
+        .verify_and_replace_source(
+            replacement_url,
+            replacement_etag,
+            &mut source,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(source, b"gh");
+    let after_replacement = fs::read(&journal).unwrap();
+    let record_key = |bytes: &[u8]| {
+        let length = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+        bytes[13 + length + 8..13 + length + 24].to_vec()
+    };
+    assert_eq!(
+        record_key(&before_replacement),
+        record_key(&after_replacement)
+    );
+    assert_ne!(before_replacement, after_replacement);
+    assert!(
+        !after_replacement
+            .windows(replacement_url.len())
+            .any(|window| window == replacement_url.as_bytes())
+    );
+    assert!(
+        !after_replacement
+            .windows(replacement_etag.len())
+            .any(|window| window == replacement_etag.as_bytes())
+    );
+    drop(resumed);
+
+    // Authenticated inner Record must match every public hint field, and the
+    // envelope cannot be substituted at a different checkpoint pathname.
+    let sealed = fs::read(&journal).unwrap();
+    let other = scratch.0.join("43.resume");
+    journal::write_private(&other, &sealed, false).unwrap();
+    assert!(RecoverablePartial::open(&other).is_err());
+    let mut tampered = sealed.clone();
+    tampered[13] ^= 1; // first byte of received hint
+    journal::write_private(&journal, &tampered, true).unwrap();
+    assert!(RecoverablePartial::open(&journal).is_err());
+    assert!(discard_checkpoint(&journal, &scratch.destination(), false).is_err());
+    assert_eq!(fs::metadata(&partial).unwrap().len(), 6);
+    assert_eq!(fs::read(&journal).unwrap(), tampered);
+
+    // Restoring a previously published plaintext record must not downgrade it.
+    journal::write_private(&journal, &plain, true).unwrap();
+    assert!(RecoverablePartial::open_protected(&journal).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), plain);
+    journal::write_private(&journal, &sealed, true).unwrap();
+    let mut resumed = self::partial(&journal);
+    assert_eq!(resumed.url(), replacement_url);
+    assert_eq!(resumed.etag(), replacement_etag);
+    resumed.write_all(b"gh").unwrap();
+    resumed.publish().unwrap();
+    assert_eq!(fs::read(scratch.destination()).unwrap(), b"abcdefgh");
+    assert!(matches!(
+        RecoverablePartial::open(&journal).unwrap(),
+        Recovery::Published { total: 8, .. }
+    ));
+}
+
+#[cfg(feature = "protected-journals")]
+#[test]
+#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+fn completed_legacy_browser_checkpoint_can_migrate_without_rewriting_download() {
+    assert_isolated_keyring();
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("12.resume");
+    let mut part = PartialFile::create(&scratch.destination())
+        .unwrap()
+        .enroll(&journal, URL, ETAG, 3)
+        .unwrap();
+    part.write_all(b"abc").unwrap();
+    part.publish().unwrap();
+    let identity = Identity::from_metadata(&fs::metadata(scratch.destination()).unwrap());
+    radiance_platform::fs::create_new_private(&scratch.0.join("12.browser-source")).unwrap();
+    assert!(matches!(
+        RecoverablePartial::open_protected(&journal).unwrap(),
+        Recovery::Published { total: 3, .. }
+    ));
+    assert!(identity.matches(&scratch.destination()));
+    assert_eq!(fs::read(scratch.destination()).unwrap(), b"abc");
+    assert!(envelope::is_sealed(&fs::read(&journal).unwrap()));
+    assert!(journal::protected_marker(&journal).unwrap());
+}
+
+#[cfg(feature = "protected-journals")]
+#[test]
+#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+fn prepared_protected_enrollment_and_missing_key_fail_closed() {
+    assert_isolated_keyring();
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("1.resume");
+    let prepared = PreparedCheckpoint::new(&journal).unwrap();
+    assert!(!journal.exists());
+    let mut part = PartialFile::create(&scratch.destination())
+        .unwrap()
+        .enroll_prepared(&journal, URL, ETAG, 8, prepared)
+        .unwrap();
+    part.write_all(b"abc").unwrap();
+    part.checkpoint().unwrap();
+    let partial = part.record.temporary.clone();
+    drop(part);
+    let sealed = fs::read(&journal).unwrap();
+    let hint_length = u32::from_le_bytes(sealed[9..13].try_into().unwrap()) as usize;
+    let mut missing_key = sealed.clone();
+    // Key ID begins immediately after the inner ciphertext magic.
+    missing_key[13 + hint_length + 8..13 + hint_length + 24].fill(0);
+    journal::write_private(&journal, &missing_key, true).unwrap();
+    assert!(checkpoint_is_protected(&journal).unwrap());
+    assert_eq!(
+        inspect_protected_checkpoint(&journal, false)
+            .unwrap()
+            .unwrap()
+            .received,
+        3
+    );
+    assert_eq!(
+        authenticate_protected_checkpoint(&journal)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert!(RecoverablePartial::open_protected(&journal).is_err());
+    assert!(discard_checkpoint(&journal, &scratch.destination(), false).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), missing_key);
+    assert_eq!(fs::read(&partial).unwrap(), b"abc");
+}
+
+#[test]
+fn strict_protected_publication_discard_rejects_plain_and_missing_checkpoint() {
+    let scratch = Scratch::new();
+    let journal = scratch.journal();
+    let destination = scratch.destination();
+    let mut transfer = scratch.enroll(3);
+    transfer.write_all(b"abc").unwrap();
+    transfer.publish().unwrap();
+    let confirmed = ConfirmedFile::capture(&destination).unwrap().unwrap();
+    let original = fs::read(&journal).unwrap();
+    assert!(discard_confirmed_protected_publication(&journal, &destination, &confirmed).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), original);
+    assert_eq!(fs::read(&destination).unwrap(), b"abc");
+    assert!(
+        discard_confirmed_protected_publication(
+            &scratch.0.join("missing.resume"),
+            &destination,
+            &confirmed
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&destination).unwrap(), b"abc");
+}
+
+#[cfg(feature = "protected-journals")]
+#[test]
+#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+fn strict_protected_publication_discard_authenticates_completed_identity_only() {
+    assert_isolated_keyring();
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("1.resume");
+    let destination = scratch.destination();
+    let mut transfer = PartialFile::create(&destination)
+        .unwrap()
+        .enroll_protected(&journal, URL, ETAG, 3)
+        .unwrap();
+    transfer.write_all(b"ab").unwrap();
+    transfer.checkpoint().unwrap();
+    let partial = transfer.record.temporary.clone();
+    drop(transfer);
+
+    let unrelated = scratch.0.join("unrelated");
+    fs::write(&unrelated, b"abc").unwrap();
+    let unrelated_confirmation = ConfirmedFile::capture(&unrelated).unwrap().unwrap();
+    let before = fs::read(&journal).unwrap();
+    assert!(
+        discard_confirmed_protected_publication(&journal, &destination, &unrelated_confirmation)
+            .is_err()
+    );
+    assert_eq!(fs::read(&partial).unwrap(), b"ab");
+    assert_eq!(fs::read(&journal).unwrap(), before);
+    assert_eq!(fs::read(&unrelated).unwrap(), b"abc");
+
+    let mut transfer = self::partial(&journal);
+    transfer.write_all(b"c").unwrap();
+    transfer.publish().unwrap();
+    let before = fs::read(&journal).unwrap();
+    assert!(
+        discard_confirmed_protected_publication(&journal, &destination, &unrelated_confirmation)
+            .is_err()
+    );
+    assert_eq!(fs::read(&journal).unwrap(), before);
+    assert_eq!(fs::read(&destination).unwrap(), b"abc");
+
+    let confirmed = ConfirmedFile::capture(&destination).unwrap().unwrap();
+    assert!(discard_confirmed_protected_publication(&journal, &destination, &confirmed).unwrap());
+    assert!(!destination.exists());
+    assert!(!journal.exists());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"abc");
+}
+
+#[test]
+fn strict_legacy_publication_discard_checks_completion_and_confirmation_before_migration() {
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("1.resume");
+    let destination = scratch.destination();
+    let mut transfer = PartialFile::create(&destination)
+        .unwrap()
+        .enroll(&journal, URL, ETAG, 3)
+        .unwrap();
+    transfer.write_all(b"ab").unwrap();
+    transfer.checkpoint().unwrap();
+    let partial = transfer.record.temporary.clone();
+    drop(transfer);
+    let unrelated = scratch.0.join("unrelated");
+    fs::write(&unrelated, b"abc").unwrap();
+    let unrelated_confirmation = ConfirmedFile::capture(&unrelated).unwrap().unwrap();
+    // Even a correctly identified legacy marker must not authenticate an
+    // incomplete checkpoint or trigger wallet access for an unrelated file.
+    let browser_marker = journal.with_extension("browser-source");
+    radiance_platform::fs::create_new_private(&browser_marker).unwrap();
+    let plain = fs::read(&journal).unwrap();
+    assert!(
+        discard_confirmed_protected_publication(&journal, &destination, &unrelated_confirmation)
+            .is_err()
+    );
+    assert_eq!(fs::read(&partial).unwrap(), b"ab");
+    assert_eq!(fs::read(&journal).unwrap(), plain);
+    assert!(!journal::protected_marker(&journal).unwrap());
+    // Complete the fixture as an ordinary transfer, then identify it as legacy.
+    fs::remove_file(&browser_marker).unwrap();
+    let mut transfer = self::partial(&journal);
+    transfer.write_all(b"c").unwrap();
+    transfer.publish().unwrap();
+    radiance_platform::fs::create_new_private(&browser_marker).unwrap();
+    let plain = fs::read(&journal).unwrap();
+    let confirmed = ConfirmedFile::capture(&destination).unwrap().unwrap();
+    assert!(discard_confirmed_protected_publication(&journal, &unrelated, &confirmed).is_err());
+    assert!(
+        discard_confirmed_protected_publication(&journal, &destination, &unrelated_confirmation)
+            .is_err()
+    );
+    // A publisher owning the final inode prevents both migration and deletion.
+    let held = fs::File::open(&destination).unwrap();
+    held.try_lock().unwrap();
+    assert!(discard_confirmed_protected_publication(&journal, &destination, &confirmed).is_err());
+    drop(held);
+    fs::write(&destination, b"xyz").unwrap();
+    assert!(discard_confirmed_protected_publication(&journal, &destination, &confirmed).is_err());
+    assert_eq!(fs::read(&destination).unwrap(), b"xyz");
+    assert_eq!(fs::read(&unrelated).unwrap(), b"abc");
+    assert_eq!(fs::read(&journal).unwrap(), plain);
+    assert!(!journal::protected_marker(&journal).unwrap());
+    // A previously marked protected journal can never migrate a plaintext
+    // substitute, even when the caller freshly confirms its destination.
+    journal::mark_protected(&journal).unwrap();
+    let confirmed = ConfirmedFile::capture(&destination).unwrap().unwrap();
+    assert!(discard_confirmed_protected_publication(&journal, &destination, &confirmed).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), plain);
+    assert_eq!(fs::read(&destination).unwrap(), b"xyz");
+}
+
+#[cfg(feature = "protected-journals")]
+#[test]
+#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+fn strict_legacy_publication_discard_migrates_only_the_confirmed_publication() {
+    assert_isolated_keyring();
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("1.resume");
+    let destination = scratch.destination();
+    let mut transfer = PartialFile::create(&destination)
+        .unwrap()
+        .enroll(&journal, URL, ETAG, 3)
+        .unwrap();
+    transfer.write_all(b"abc").unwrap();
+    transfer.publish().unwrap();
+    radiance_platform::fs::create_new_private(&journal.with_extension("browser-source")).unwrap();
+    let unrelated = scratch.0.join("unrelated");
+    fs::write(&unrelated, b"abc").unwrap();
+    let confirmed = ConfirmedFile::capture(&destination).unwrap().unwrap();
+    assert!(!envelope::is_sealed(&fs::read(&journal).unwrap()));
+    assert!(discard_confirmed_protected_publication(&journal, &destination, &confirmed).unwrap());
+    assert!(!journal.exists());
+    assert!(!destination.exists());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"abc");
+    // Retirement still keeps the downgrade guard for this transfer ID.
+    assert!(checkpoint_is_protected(&journal).unwrap());
+}
+
+#[cfg(feature = "protected-journals")]
+#[test]
+#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+fn retired_checkpoint_absence_is_authenticated_and_cannot_downgrade_enrollment() {
+    assert_isolated_keyring();
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("retired.resume");
+    let target = scratch.destination();
+    let marker = journal.with_extension("resume-protected");
+    let mut part = PartialFile::create(&target)
+        .unwrap()
+        .enroll_protected(&journal, URL, ETAG, 8)
+        .unwrap();
+    part.write_all(b"abc").unwrap();
+    part.checkpoint().unwrap();
+    let plain = part.record.encode().unwrap();
+    let temporary = part.record.temporary.clone();
+    let prepared = PreparedCheckpoint::new(&journal).unwrap();
+    drop(part);
+
+    assert!(discard_checkpoint(&journal, &target, false).unwrap());
+    assert!(!journal.exists());
+    assert!(!temporary.exists());
+    assert!(checkpoint_is_protected(&journal).unwrap());
+    assert!(!checkpoint_requires_authentication(&journal).unwrap());
+    assert!(!authenticate_protected_checkpoint(&journal).unwrap());
+    assert!(!discard_checkpoint(&journal, &target, false).unwrap());
+    let retirement = fs::read(&marker).unwrap();
+    assert!(!retirement.is_empty());
+
+    // Structural discovery does not grant authority. Corrupt ciphertext and
+    // missing keys must reject absence before permitting another operation.
+    let mut corrupt = retirement.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    journal::write_private(&marker, &corrupt, true).unwrap();
+    assert!(!checkpoint_requires_authentication(&journal).unwrap());
+    assert!(authenticate_protected_checkpoint(&journal).is_err());
+    assert!(discard_checkpoint(&journal, &target, false).is_err());
+    assert_eq!(fs::read(&marker).unwrap(), corrupt);
+    let mut missing_key = retirement.clone();
+    let id_start = envelope::RETIREMENT_MAGIC.len() + 8;
+    missing_key[id_start..id_start + 16].fill(0);
+    journal::write_private(&marker, &missing_key, true).unwrap();
+    assert_eq!(
+        authenticate_protected_checkpoint(&journal)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert!(discard_checkpoint(&journal, &target, false).is_err());
+    journal::write_private(&marker, &retirement, true).unwrap();
+
+    // A valid retirement proof is path-bound and does not permit replaying
+    // plaintext, or enrolling a new ordinary checkpoint under this ID.
+    let other = scratch.0.join("other.resume");
+    journal::write_private(
+        &other.with_extension("resume-protected"),
+        &retirement,
+        false,
+    )
+    .unwrap();
+    assert!(authenticate_protected_checkpoint(&other).is_err());
+    journal::write_private(&journal, &plain, false).unwrap();
+    assert!(checkpoint_requires_authentication(&journal).unwrap());
+    assert!(RecoverablePartial::open_protected(&journal).is_err());
+    assert!(discard_checkpoint(&journal, &target, false).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), plain);
+    fs::remove_file(&journal).unwrap();
+    assert!(
+        PartialFile::create(&target)
+            .unwrap()
+            .enroll(&journal, URL, ETAG, 8)
+            .is_err()
+    );
+    assert_eq!(fs::read(&marker).unwrap(), retirement);
+
+    // The replacement cipher was obtained before discard and can reactivate
+    // protection for a new durable checkpoint, without a fresh key lookup.
+    let mut replacement = PartialFile::create(&target)
+        .unwrap()
+        .enroll_prepared(&journal, URL, ETAG, 4, prepared)
+        .unwrap();
+    replacement.write_all(b"xy").unwrap();
+    replacement.checkpoint().unwrap();
+    drop(replacement);
+    assert!(matches!(
+        journal::marker_state(&journal).unwrap(),
+        journal::MarkerState::Active(_)
+    ));
+    assert!(checkpoint_requires_authentication(&journal).unwrap());
+    assert!(authenticate_protected_checkpoint(&journal).unwrap());
+}
+
+#[cfg(feature = "protected-journals")]
+#[test]
+#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+fn retirement_prefix_with_existing_sealed_record_still_requires_authentication() {
+    assert_isolated_keyring();
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("prefix.resume");
+    let target = scratch.destination();
+    let mut part = PartialFile::create(&target)
+        .unwrap()
+        .enroll_protected(&journal, URL, ETAG, 5)
+        .unwrap();
+    part.write_all(b"abc").unwrap();
+    part.checkpoint().unwrap();
+    drop(part);
+    let sealed = fs::read(&journal).unwrap();
+    assert!(discard_checkpoint(&journal, &target, false).unwrap());
+    // Model the crash prefix after retired marker publication, before
+    // manifest unlink: data removal was already synchronized.
+    journal::write_private(&journal, &sealed, false).unwrap();
+    assert!(checkpoint_requires_authentication(&journal).unwrap());
+    assert!(RecoverablePartial::open_unprotected(&journal).is_err());
+    assert!(authenticate_protected_checkpoint(&journal).unwrap());
+    assert!(matches!(
+        journal::marker_state(&journal).unwrap(),
+        journal::MarkerState::Active(_)
+    ));
+    assert!(RecoverablePartial::open_protected(&journal).is_err());
+    // Still an authenticated record that can be explicitly discarded again,
+    // despite the interrupted data deletion and missing partial.
+    assert!(discard_checkpoint(&journal, &target, false).unwrap());
+    assert!(!checkpoint_requires_authentication(&journal).unwrap());
+    assert!(!authenticate_protected_checkpoint(&journal).unwrap());
 }

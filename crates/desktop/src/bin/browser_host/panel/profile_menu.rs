@@ -82,6 +82,7 @@ impl Inner {
         );
         for (id, name, color) in items {
             let row = profile_row(name, color, id == default_id, config.text_scale_millis);
+            row.set_sensitive(config.catalog_available);
             row.set_widget_name(match id {
                 None => "radiance-browser-profile-none",
                 Some(_) => "radiance-browser-profile-choice",

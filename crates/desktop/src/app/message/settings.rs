@@ -23,28 +23,6 @@ impl App {
                 .is_some_and(|editor| editor.page == SettingsPage::Browser)
     }
 
-    fn refresh_browser_editor_catalog(&mut self) {
-        if self
-            .settings
-            .as_ref()
-            .is_some_and(|editor| editor.browser_profiles.catalog.is_some())
-        {
-            // Keep the editor's optimistic-write base stable when switching
-            // sections with an outstanding draft or deletion confirmation.
-            return;
-        }
-        self.request_browser_catalog(super::super::browser_profiles::CatalogRequest::Refresh);
-        #[cfg(all(feature = "browser", target_os = "linux"))]
-        let security = self.browser_security_state();
-        if let Some(editor) = &mut self.settings {
-            editor.browser_profiles.catalog = self.browser_profiles.clone();
-            #[cfg(all(feature = "browser", target_os = "linux"))]
-            {
-                editor.browser_profiles.security.busy = security.busy;
-            }
-        }
-    }
-
     pub(super) fn update_settings(&mut self, message: Message) -> Task<Message> {
         // Ordinary and page-specific entry points share the same editor.
         let message = match message {
@@ -61,12 +39,12 @@ impl App {
                     return Task::future(job.run());
                 }
             }
-            #[cfg(all(feature = "browser", target_os = "linux"))]
             Message::BrowserSecurityFinished(serial, result) => {
-                self.finish_browser_security(serial, *result)
+                return self.finish_browser_security(serial, *result);
             }
-            Message::BrowserProfileDeleted(serial, result) => {
-                self.finish_browser_delete(serial, *result)
+            Message::BrowserProfileWritten(serial, result) => {
+                self.finish_browser_write(serial, *result);
+                return self.finish_shutdown();
             }
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Message::SettingsBrowserEnabled(enabled) => {
@@ -83,7 +61,7 @@ impl App {
                     editor.values.browser_enabled = self.preferences.browser_enabled;
                 }
                 if self.browser_settings_open() && self.browser_enabled() {
-                    self.refresh_browser_editor_catalog();
+                    return self.request_browser_editor_catalog();
                 }
             }
             #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
@@ -158,17 +136,6 @@ impl App {
                     .proxy_draft
                     .set_active_credentials(&self.proxy_credentials);
                 editor.autostart = startup_status(self.engine);
-                editor.browser_profiles.busy = self.browser_deletion.busy();
-                if page == SettingsPage::Browser {
-                    self.request_browser_catalog(
-                        super::super::browser_profiles::CatalogRequest::Refresh,
-                    );
-                    editor.browser_profiles.catalog = self.browser_profiles.clone();
-                }
-                #[cfg(all(feature = "browser", target_os = "linux"))]
-                {
-                    editor.browser_profiles.security = self.browser_security_state();
-                }
                 editor.notification_sounds = self.notification_sounds.clone();
                 editor.notification_sounds_available =
                     self.engine == Engine::Real && self.profile.is_some();
@@ -180,9 +147,12 @@ impl App {
                 );
                 self.settings = Some(editor);
                 if page == SettingsPage::Browser {
-                    return crate::ui::dialogs::settings::reveal_form(
-                        crate::ui::dialogs::settings::PROFILE_SECTION,
-                    );
+                    return Task::batch([
+                        crate::ui::dialogs::settings::reveal_form(
+                            crate::ui::dialogs::settings::PROFILE_SECTION,
+                        ),
+                        self.request_browser_editor_catalog(),
+                    ]);
                 }
                 if matches!(page, SettingsPage::General | SettingsPage::Theme) {
                     return self.refresh_presentation();
@@ -196,15 +166,14 @@ impl App {
                     if page == SettingsPage::General {
                         editor.autostart = startup_status(self.engine);
                     }
-                    if page == SettingsPage::Browser {
-                        self.refresh_browser_editor_catalog();
-                    }
                     let scroll = iced::widget::operation::snap_to(
                         crate::ui::dialogs::settings::OPTIONS_SCROLL,
                         iced::widget::scrollable::RelativeOffset::START,
                     );
                     return if matches!(page, SettingsPage::General | SettingsPage::Theme) {
                         Task::batch([scroll, self.refresh_presentation()])
+                    } else if page == SettingsPage::Browser {
+                        Task::batch([scroll, self.request_browser_editor_catalog()])
                     } else {
                         scroll
                     };

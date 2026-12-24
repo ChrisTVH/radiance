@@ -44,8 +44,12 @@ pub(super) fn download_layout<'a>(
         .and_then(|value| quota_label(value, &app.language));
     #[cfg(all(feature = "browser", target_os = "linux"))]
     let browser_notice = app
-        .browser_host_failed
-        .then_some(catalog.browser_host_failed.as_ref())
+        .browser_catalog_opening()
+        .then_some(catalog.browser_security_working.as_ref())
+        .or_else(|| {
+            app.browser_host_failed
+                .then_some(catalog.browser_host_failed.as_ref())
+        })
         .or_else(|| {
             (app.preferences.browser_gpu && app.browser_gpu_fallback)
                 .then_some(catalog.browser_gpu_fallback.as_ref())

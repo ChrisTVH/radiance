@@ -224,3 +224,35 @@ fn invalid_initial_progress_keeps_a_queue_slot_without_admitting_the_row() {
     assert!(app.has_transfer_slot("https://example.test/next"));
     assert!(app.entries.is_empty() && app.notifications.observed.is_empty());
 }
+
+#[test]
+fn unknown_checkpoint_hosts_reserve_capacity_conservatively() {
+    let mut app = App::with_profile(Engine::Real, None);
+    app.preferences.max_active_downloads = 4;
+    app.preferences.max_active_per_host = 2;
+    let known = DownloadId(911);
+    let unknown = DownloadId(912);
+    for id in [known, unknown] {
+        let mut transfer = Download::new(id);
+        transfer.command(Command::Start, SystemTime::now()).unwrap();
+        app.entries.push(test_entry(transfer, None));
+    }
+    app.transfer_hosts.insert(known, "example.test".into());
+    app.remember_source(unknown, "https://stale.test/prior");
+    app.retry_request.insert(
+        unknown,
+        Request::Resume(PathBuf::from("/tmp/unread-protected.resume")),
+    );
+
+    // The unresolved protected resume might target example.test too. Its stale
+    // URL cache cannot reduce the number of reserved slots.
+    assert!(!app.has_capacity_for(Some("example.test")));
+    assert!(app.has_capacity_for(Some("elsewhere.test")));
+    assert!(!app.has_capacity_for(None));
+
+    app.preferences.max_active_per_host = 3;
+    assert!(app.has_capacity_for(None));
+    app.preferences.max_active_downloads = 2;
+    assert!(!app.has_capacity_for(None));
+    assert!(!app.has_capacity_for(Some("elsewhere.test")));
+}

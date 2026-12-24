@@ -19,6 +19,7 @@ pub enum Action {
 pub(crate) struct State {
     pub(crate) busy: bool,
     pub(crate) failed: bool,
+    pub(crate) temporary_allowed: bool,
 }
 
 pub(super) fn view<'a>(state: &State, catalog: &Catalog, colors: Colors) -> Element<'a, Message> {
@@ -44,7 +45,7 @@ pub(super) fn view<'a>(state: &State, catalog: &Catalog, colors: Colors) -> Elem
             colors.error,
         ));
     }
-    content
+    content = content
         .push(message(
             catalog.browser_security_locked.clone(),
             colors.muted,
@@ -52,14 +53,45 @@ pub(super) fn view<'a>(state: &State, catalog: &Catalog, colors: Colors) -> Elem
         .push(
             fitted_dialog_button(catalog.browser_security_retry.clone(), colors)
                 .on_press(action(Action::Retry)),
-        )
-        .push(message(
-            catalog.browser_security_temporary_hint.clone(),
-            colors.muted,
-        ))
-        .push(
-            fitted_dialog_button(catalog.browser_security_temporary.clone(), colors)
-                .on_press(action(Action::Temporary)),
-        )
-        .into()
+        );
+    if state.temporary_allowed {
+        // Never suggest a replacement temporary browser while an existing
+        // authenticated browser session is still open.
+        content = content
+            .push(message(
+                catalog.browser_security_temporary_hint.clone(),
+                colors.muted,
+            ))
+            .push(
+                fitted_dialog_button(catalog.browser_security_temporary.clone(), colors)
+                    .on_press(action(Action::Temporary)),
+            );
+    }
+    content.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use radiance_desktop::{i18n::Language, theme::Appearance};
+
+    #[test]
+    fn temporary_session_controls_appear_only_when_authorized() {
+        let language = Language::English;
+        let catalog = language.catalog();
+        let colors = *Appearance::Dark.colors();
+        let count = |state: &State| view(state, catalog, colors).as_widget().children().len();
+        let mut state = State {
+            busy: false,
+            failed: true,
+            temporary_allowed: false,
+        };
+        // Failure and recovery hint, plus retry; no temporary session.
+        assert_eq!(count(&state), 3);
+        state.temporary_allowed = true;
+        assert_eq!(count(&state), 5);
+        state.busy = true;
+        // While checking, neither retry nor temporary is available.
+        assert_eq!(count(&state), 1);
+    }
 }

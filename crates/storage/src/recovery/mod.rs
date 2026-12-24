@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+mod envelope;
 pub(super) mod journal;
 mod record;
 mod verify;
@@ -14,10 +15,12 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
-use journal::{
-    decode_record, journal_path, open_regular, parent, private_regular, read_record, sync_parent,
-    write_record,
+use envelope::Protection;
+pub use envelope::{
+    RecoveryHint, checkpoint_is_protected, checkpoint_requires_authentication,
+    inspect_protected_checkpoint,
 };
+use journal::{journal_path, open_regular, parent, private_regular, sync_parent};
 use record::Record;
 pub use verify::SourceMismatch;
 
@@ -36,7 +39,26 @@ pub struct RecoverablePartial {
     partial: PartialFile,
     journal: PathBuf,
     record: Box<Record>,
+    protection: Protection,
     written: u64,
+}
+
+/// A fresh checkpoint credential reserved before a previous checkpoint may
+/// be discarded by an explicitly requested restart.
+pub struct PreparedCheckpoint {
+    journal: PathBuf,
+    protection: Protection,
+}
+
+impl PreparedCheckpoint {
+    pub fn new(journal: &Path) -> io::Result<Self> {
+        let journal = journal_path(journal)?;
+        let protection = Protection::create(&journal)?;
+        Ok(Self {
+            journal,
+            protection,
+        })
+    }
 }
 
 impl fmt::Debug for RecoverablePartial {
@@ -81,11 +103,126 @@ pub fn discard_confirmed_checkpoint(
     )
 }
 
+/// Delete only a currently published, authenticated protected transfer. This
+/// strict route requires a sealed journal, or explicit migration of a legacy
+/// browser checkpoint after verifying the confirmed publication. Incomplete,
+/// missing and ordinary plaintext checkpoints never grant deletion authority.
+pub fn discard_confirmed_protected_publication(
+    journal: &Path,
+    expected_destination: &Path,
+    confirmed: &ConfirmedFile,
+) -> io::Result<bool> {
+    discard(
+        journal,
+        expected_destination,
+        PublishedRemoval::ProtectedPublication(confirmed),
+    )
+}
+
 enum PublishedRemoval<'a> {
     Allow,
     Forbid,
     EmptyOnly,
     Confirm(Option<&'a ConfirmedFile>),
+    ProtectedPublication(&'a ConfirmedFile),
+}
+
+/// Authenticate an existing protected checkpoint, explicitly migrating a
+/// legacy record under its locks without truncating or recovering its partial.
+/// Returns false only when the journal itself does not exist.
+pub fn authenticate_protected_checkpoint(journal: &Path) -> io::Result<bool> {
+    let journal = journal_path(journal)?;
+    let manifest = match open_regular(&journal, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            envelope::check_absent_checkpoint(&journal)?;
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    manifest.try_lock()?;
+    let manifest_identity = Identity::from_metadata(&manifest.metadata()?);
+    let (record, protection) = Protection::load(&journal, &manifest, true)?;
+    if protection.is_protected() {
+        if !manifest_identity.matches(&journal) || protection.read_current(&journal)? != record {
+            return Err(invalid("protected checkpoint changed while authenticating"));
+        }
+        journal::mark_protected(&journal)?;
+        return Ok(true);
+    }
+
+    // Plaintext is permitted here only for explicit migration and never
+    // after a durable protected marker. Validate the same path and ownership
+    // constraints as regular recovery before replacing the journal.
+    if journal == record.temporary
+        || journal == record.destination
+        || record
+            .stage
+            .as_ref()
+            .is_some_and(|(path, _)| *path == journal)
+        || parent(&record.destination)?.canonicalize()? != parent(&record.destination)?
+    {
+        return Err(invalid("checkpoint path changed while migrating"));
+    }
+    let completed = published(&record)?.is_some();
+    let transfer = if completed {
+        match fs::symlink_metadata(&record.temporary) {
+            Ok(_) => {
+                if parent(&record.temporary)?.canonicalize()? != parent(&record.temporary)? {
+                    return Err(invalid("partial directory changed while migrating"));
+                }
+                open_publication_inode(&record.temporary, record.identity, record.total)?
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                open_published_file(&record.destination, &record)?
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        if parent(&record.temporary)?.canonicalize()? != parent(&record.temporary)? {
+            return Err(invalid("partial directory changed while migrating"));
+        }
+        open_regular(&record.temporary, false)?
+    };
+    transfer.try_lock()?;
+    let metadata = transfer.metadata()?;
+    if completed {
+        let identity = Identity::from_metadata(&metadata);
+        if metadata.len() != record.total
+            || (identity != record.identity
+                && identity != record.stage.as_ref().map_or(record.identity, |(_, id)| *id))
+        {
+            return Err(invalid("published checkpoint changed while migrating"));
+        }
+    } else if !record.identity.matches(&record.temporary)
+        || Identity::from_metadata(&metadata) != record.identity
+        || link_count(&metadata) != 1
+        || metadata.len() < record.committed
+    {
+        return Err(invalid("partial checkpoint changed while migrating"));
+    }
+    let unchanged = || -> io::Result<bool> {
+        if !manifest_identity.matches(&journal) || journal::protected_marker(&journal)? {
+            return Ok(false);
+        }
+        let current = journal::read_bytes(&open_regular(&journal, false)?)?;
+        Ok(!envelope::is_sealed(&current)
+            && Record::decode(&current)? == record
+            && published(&record)?.is_some() == completed)
+    };
+    if !unchanged()? {
+        return Err(invalid("checkpoint changed while migrating"));
+    }
+    let sealed = Protection::create(&journal)?;
+    if !unchanged()? {
+        return Err(invalid("checkpoint changed while migrating"));
+    }
+    sealed.write(&journal, &record, true)?;
+    // Establish the marker only after the protected record is durable. A
+    // crash between these steps leaves a recognizable encrypted envelope.
+    sync_parent(&journal)?;
+    journal::mark_protected(&journal)?;
+    Ok(true)
 }
 
 fn discard(
@@ -93,19 +230,33 @@ fn discard(
     expected_destination: &Path,
     policy: PublishedRemoval<'_>,
 ) -> io::Result<bool> {
+    let protected_publication = matches!(policy, PublishedRemoval::ProtectedPublication(_));
     let journal = match journal_path(journal) {
         Ok(path) => path,
+        Err(error) if protected_publication => return Err(error),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
     let manifest = match open_regular(&journal, false) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if protected_publication {
+                return Err(invalid("protected checkpoint is missing"));
+            }
+            envelope::check_absent_checkpoint(&journal)?;
+            return Ok(false);
+        }
         Err(error) => return Err(error),
     };
     manifest.try_lock()?;
     let manifest_identity = Identity::from_metadata(&manifest.metadata()?);
-    let record = decode_record(&manifest)?;
+    let (record, protection) = Protection::load(&journal, &manifest, protected_publication)?;
+    let migrate_publication = protected_publication && !protection.is_protected();
+    if migrate_publication && !journal::legacy_browser_marker(&journal)? {
+        return Err(invalid(
+            "checkpoint requires authenticated protected publication",
+        ));
+    }
     if journal == record.temporary
         || journal == record.destination
         || record
@@ -138,6 +289,9 @@ fn discard(
         Err(error) => Err(error),
     };
     let published_file = has_publication()?;
+    if protected_publication && !published_file {
+        return Err(invalid("protected checkpoint is not published"));
+    }
     if published_file && empty_only {
         return Ok(false);
     }
@@ -174,34 +328,126 @@ fn discard(
             return Ok(false);
         }
     }
-    if !manifest_identity.matches(&journal)
-        || read_record(&journal)? != record
-        || has_publication()? != published_file
-    {
-        return Err(io::Error::new(
-            ErrorKind::WouldBlock,
-            "checkpoint changed while discarding",
-        ));
-    }
-    let remove_temporary = match fs::symlink_metadata(&record.temporary) {
-        Ok(metadata)
-            if transfer.is_some()
-                && (private_regular(&metadata) || (published_file && metadata.is_file()))
-                && Identity::from_metadata(&metadata) == record.identity =>
+    let validate_manifest = || -> io::Result<()> {
+        let unchanged = if migrate_publication {
+            // Explicit legacy migration is the sole route that may read this
+            // plaintext record. The durable protection marker forbids downgrade.
+            let current = journal::read_bytes(&open_regular(&journal, false)?)?;
+            journal::legacy_browser_marker(&journal)?
+                && !journal::protected_marker(&journal)?
+                && !envelope::is_sealed(&current)
+                && Record::decode(&current)? == record
+        } else {
+            protection.read_current(&journal)? == record
+        };
+        if !manifest_identity.matches(&journal)
+            || !unchanged
+            || has_publication()? != published_file
         {
-            true
+            return Err(io::Error::new(
+                ErrorKind::WouldBlock,
+                "checkpoint changed while discarding",
+            ));
         }
-        Ok(_) => return Err(invalid("partial changed while discarding")),
-        Err(error) if error.kind() == ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
+        Ok(())
     };
-    if published_file && let PublishedRemoval::Confirm(confirmed) = policy {
-        // The two names can be hard links. Verify before removing either one,
-        // since unlinking the temporary name would change the inode's fingerprint.
-        confirmed
-            .ok_or_else(|| io::Error::other("file requires fresh confirmation"))?
-            .verify_for_path(&record.destination)?;
+    validate_manifest()?;
+    let check_temporary = || -> io::Result<bool> {
+        match fs::symlink_metadata(&record.temporary) {
+            Ok(metadata)
+                if transfer.is_some()
+                    && (private_regular(&metadata) || (published_file && metadata.is_file()))
+                    && Identity::from_metadata(&metadata) == record.identity =>
+            {
+                if protected_publication
+                    && parent(&record.temporary)?.canonicalize()? != parent(&record.temporary)?
+                {
+                    return Err(invalid("partial directory changed while discarding"));
+                }
+                Ok(true)
+            }
+            Ok(_) => Err(invalid("partial changed while discarding")),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    };
+    let remove_temporary = check_temporary()?;
+    let _temporary_lock = if protected_publication && remove_temporary && record.stage.is_some() {
+        // A cross-filesystem publication has a separate source inode. Do not
+        // remove its remaining alias while another publisher still owns it.
+        let file = open_publication_inode(&record.temporary, record.identity, record.total)?;
+        file.try_lock()?;
+        Some(file)
+    } else {
+        None
+    };
+    let validate_confirmation = || -> io::Result<()> {
+        if published_file
+            && matches!(
+                policy,
+                PublishedRemoval::Confirm(_) | PublishedRemoval::ProtectedPublication(_)
+            )
+        {
+            // The two names can be hard links. Verify before removing either one,
+            // since unlinking the temporary name would change the inode's fingerprint.
+            let confirmed = match policy {
+                PublishedRemoval::Confirm(confirmed) => confirmed,
+                PublishedRemoval::ProtectedPublication(confirmed) => Some(confirmed),
+                _ => unreachable!("confirmation policy checked"),
+            };
+            confirmed
+                .ok_or_else(|| io::Error::other("file requires fresh confirmation"))?
+                .verify_for_path(&record.destination)?;
+        }
+        Ok(())
+    };
+    validate_confirmation()?;
+    let (migrated_manifest, migrated_protection) = if migrate_publication {
+        // The explicit delete authorizes this migration only after the exact
+        // completed file is verified. Keep the old manifest and data locked
+        // while obtaining the key and publishing the new sealed journal.
+        let sealed = Protection::create(&journal)?;
+        validate_manifest()?;
+        validate_confirmation()?;
+        if check_temporary()? != remove_temporary {
+            return Err(invalid("partial changed while migrating"));
+        }
+        sealed.write(&journal, &record, true)?;
+        sync_parent(&journal)?;
+        // Atomic replacement creates a new inode. Lock and authenticate it
+        // before deletion; a racing opener can only make us stop and retry.
+        let migrated = open_regular(&journal, false)?;
+        migrated.try_lock()?;
+        let identity = Identity::from_metadata(&migrated.metadata()?);
+        if !identity.matches(&journal) || sealed.read_current(&journal)? != record {
+            return Err(invalid("protected checkpoint changed while migrating"));
+        }
+        journal::mark_protected(&journal)?;
+        if !identity.matches(&journal) || sealed.read_current(&journal)? != record {
+            return Err(invalid("protected checkpoint changed while discarding"));
+        }
+        (Some(migrated), Some(sealed))
+    } else {
+        if protected_publication {
+            // Repair the seal-before-marker crash prefix before any unlink.
+            journal::mark_protected(&journal)?;
+            validate_manifest()?;
+        }
+        (None, None)
+    };
+    if protected_publication {
+        if check_temporary()? != remove_temporary || !has_publication()? {
+            return Err(invalid("published checkpoint changed while discarding"));
+        }
+        validate_confirmation()?;
     }
+    // Acquire the authenticated retirement proof without another wallet
+    // request and before unlinking any data. A failed encryption leaves all
+    // existing files intact.
+    let live_protection = migrated_protection.as_ref().unwrap_or(&protection);
+    let live_manifest = migrated_manifest.as_ref().unwrap_or(&manifest);
+    let live_identity = Identity::from_metadata(&live_manifest.metadata()?);
+    let retirement = live_protection.retirement_marker()?;
     if let Some((path, identity)) = &record.stage
         && identity.matches(path)
     {
@@ -220,6 +466,19 @@ fn discard(
     {
         sync_parent(&record.temporary)?;
     }
+    if let Some(retirement) = retirement {
+        // Data deletion is durable. Retire the marker *before* unlinking
+        // the still-authenticated and locked manifest: a new enrollment
+        // cannot race this transition. A crash here still requires
+        // authentication while the sealed manifest exists.
+        if !live_identity.matches(&journal) || live_protection.read_current(&journal)? != record {
+            return Err(invalid("protected checkpoint changed while retiring"));
+        }
+        journal::mark_retired(&journal, &retirement)?;
+        if !live_identity.matches(&journal) {
+            return Err(invalid("protected checkpoint changed while retiring"));
+        }
+    }
     fs::remove_file(&journal)?;
     sync_parent(&journal)?;
     Ok(true)
@@ -229,11 +488,45 @@ impl PartialFile {
     /// Atomically reserve a new journal in an existing private directory.
     /// Enroll before writing the body. The original URL is stored verbatim.
     pub fn enroll(
+        self,
+        journal: &Path,
+        url: &str,
+        etag: &str,
+        total: u64,
+    ) -> io::Result<RecoverablePartial> {
+        self.enroll_mode(journal, url, etag, total, false, None)
+    }
+
+    /// Enroll a browser-originated transfer without writing a plaintext journal.
+    pub fn enroll_protected(
+        self,
+        journal: &Path,
+        url: &str,
+        etag: &str,
+        total: u64,
+    ) -> io::Result<RecoverablePartial> {
+        self.enroll_mode(journal, url, etag, total, true, None)
+    }
+
+    pub fn enroll_prepared(
+        self,
+        journal: &Path,
+        url: &str,
+        etag: &str,
+        total: u64,
+        prepared: PreparedCheckpoint,
+    ) -> io::Result<RecoverablePartial> {
+        self.enroll_mode(journal, url, etag, total, true, Some(prepared))
+    }
+
+    fn enroll_mode(
         mut self,
         journal: &Path,
         url: &str,
         etag: &str,
         total: u64,
+        protected: bool,
+        prepared: Option<PreparedCheckpoint>,
     ) -> io::Result<RecoverablePartial> {
         let journal = journal_path(journal)?;
         if journal == self.temporary || journal == self.destination {
@@ -256,17 +549,41 @@ impl PartialFile {
             stage: None,
         };
         record.validate()?;
+        match fs::symlink_metadata(&journal) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    "checkpoint already exists",
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let protection = if let Some(prepared) = prepared {
+            if prepared.journal != journal {
+                return Err(invalid("prepared checkpoint location changed"));
+            }
+            prepared.protection
+        } else if protected {
+            Protection::create(&journal)?
+        } else {
+            Protection::Plain
+        };
         self.file.sync_all()?;
         sync_parent(&self.temporary)?;
-        write_record(&journal, &record, false)?;
+        protection.write(&journal, &record, false)?;
         // Once the directory entry exists, keep the file even if syncing the
         // directory fails; deleting it would invalidate the visible journal.
         self.keep = true;
         sync_parent(&journal)?;
+        if protection.is_protected() {
+            journal::mark_protected(&journal)?;
+        }
         Ok(RecoverablePartial {
             partial: self,
             journal,
             record: Box::new(record),
+            protection,
             written: 0,
         })
     }
@@ -274,8 +591,30 @@ impl PartialFile {
 
 impl RecoverablePartial {
     pub fn open(journal: &Path) -> io::Result<Recovery> {
+        Self::open_mode(journal, true, false)
+    }
+
+    /// Open only an ordinary unencrypted checkpoint. Never query the keyring,
+    /// even if a protected journal replaces it between discovery and opening.
+    pub fn open_unprotected(journal: &Path) -> io::Result<Recovery> {
+        Self::open_mode(journal, false, false)
+    }
+
+    fn open_mode(
+        journal: &Path,
+        allow_protected: bool,
+        require_protected: bool,
+    ) -> io::Result<Recovery> {
         let journal = journal_path(journal)?;
-        let record = read_record(&journal)?;
+        let manifest = open_regular(&journal, false)?;
+        let (record, protection) = if allow_protected {
+            Protection::load(&journal, &manifest, false)?
+        } else {
+            Protection::load_plain(&journal, &manifest)?
+        };
+        if require_protected && !protection.is_protected() {
+            return Err(invalid("checkpoint requires protected recovery"));
+        }
         if journal == record.destination
             || journal == record.temporary
             || record
@@ -288,6 +627,17 @@ impl RecoverablePartial {
         let destination_parent = parent(&record.destination)?;
         if destination_parent.canonicalize()? != destination_parent {
             return Err(invalid("destination directory changed"));
+        }
+        if protection.is_protected() {
+            // Marker reactivation must serialize with retirement on this
+            // manifest inode. Do not reactivate a journal being discarded.
+            manifest.try_lock()?;
+            let manifest_identity = Identity::from_metadata(&manifest.metadata()?);
+            if !manifest_identity.matches(&journal) || protection.read_current(&journal)? != record
+            {
+                return Err(invalid("protected checkpoint changed while opening"));
+            }
+            journal::mark_protected(&journal)?;
         }
         if let Some(done) = reconcile_published(&record)? {
             return Ok(done);
@@ -305,7 +655,7 @@ impl RecoverablePartial {
             Err(error) => return Err(error),
         };
         file.try_lock()?;
-        if read_record(&journal)? != record {
+        if protection.read_current(&journal)? != record {
             return Err(io::Error::new(
                 ErrorKind::WouldBlock,
                 "checkpoint changed while opening",
@@ -345,8 +695,21 @@ impl RecoverablePartial {
             partial,
             journal,
             record: Box::new(record),
+            protection,
             written,
         }))
+    }
+
+    /// Explicitly migrate an existing plaintext browser checkpoint before
+    /// allowing ordinary authenticated recovery. A missing key never causes
+    /// fallback to a plaintext record.
+    pub fn open_protected(journal: &Path) -> io::Result<Recovery> {
+        let journal = journal_path(journal)?;
+        let bytes = journal::read_bytes(&open_regular(&journal, false)?)?;
+        if !envelope::is_sealed(&bytes) {
+            authenticate_protected_checkpoint(&journal)?;
+        }
+        Self::open_mode(&journal, true, true)
     }
 
     /// Indicates that all bytes were validated before a publication attempt.
@@ -401,12 +764,12 @@ impl RecoverablePartial {
         if self.remote_modified() == modified {
             return Ok(());
         }
-        if read_record(&self.journal)? != *self.record {
+        if self.protection.read_current(&self.journal)? != *self.record {
             return Err(invalid("journal changed while writing"));
         }
         let mut record = self.record.as_ref().clone();
         record.remote_modified = modified;
-        write_record(&self.journal, &record, true)?;
+        self.protection.write(&self.journal, &record, true)?;
         *self.record = record;
         sync_parent(&self.journal)
     }
@@ -436,7 +799,7 @@ impl RecoverablePartial {
             sync_parent(&stage.temporary)?;
             let mut record = self.record.as_ref().clone();
             record.stage = Some((stage.temporary.clone(), stage.identity));
-            write_record(&self.journal, &record, true)?;
+            self.protection.write(&self.journal, &record, true)?;
             *self.record = record;
             stage.keep = true;
             sync_parent(&self.journal)?;
@@ -455,7 +818,7 @@ impl RecoverablePartial {
     }
 
     fn save(&mut self, publishing: bool) -> io::Result<()> {
-        if read_record(&self.journal)? != *self.record {
+        if self.protection.read_current(&self.journal)? != *self.record {
             return Err(invalid("journal changed while writing"));
         }
         let file = &self.partial.file;
@@ -484,7 +847,7 @@ impl RecoverablePartial {
             self.written.min(self.record.total.saturating_sub(1))
         };
         self.record.publishing = publishing;
-        if let Err(error) = write_record(&self.journal, &self.record, true) {
+        if let Err(error) = self.protection.write(&self.journal, &self.record, true) {
             (self.record.committed, self.record.publishing) = previous;
             return Err(error);
         }

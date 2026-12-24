@@ -120,6 +120,9 @@ impl Inner {
     ) -> Option<webkit::WebView> {
         let view = native.widget().clone();
         let config = self.current()?;
+        if !config.catalog_available {
+            return None;
+        }
         let profile = opener.identity.id.and_then(|id| config.profiles.get(id));
         let tab = self.make_tab(
             opener.identity.clone(),
@@ -267,6 +270,10 @@ impl Inner {
                 })
             {
                 decision.ignore();
+                if !panel.catalog_available() {
+                    panel.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
+                    return true;
+                }
                 let source = view.uri().map(|uri| uri.to_string());
                 if source
                     .as_ref()
@@ -381,6 +388,10 @@ impl Inner {
             if !action.is_user_gesture() || !p.enabled() {
                 return None;
             }
+            if !p.catalog_available() {
+                p.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
+                return None;
+            }
             let opener_uri = view.uri();
             if let Some(source) = opener_uri.as_ref()
                 && let Some(request) = action.request()
@@ -454,17 +465,26 @@ impl Inner {
             self.load_address(id, &browser, &url);
             return;
         }
+        if !self.catalog_available() {
+            if self.active.get() == Some(id) {
+                self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
+            }
+            return;
+        }
         if self.active.get() == Some(id) {
             self.pending_notice(|catalog| catalog.browser_ui_preparing_protection.as_ref());
         }
         let weak = Rc::downgrade(self);
         let generation = self.generation.get();
+        let catalog_epoch = self.catalog_epoch.get();
         self.spawn_work(async move {
             let Some(p) = weak.upgrade() else {
                 return;
             };
             let current = || {
                 p.enabled()
+                    && p.catalog_available()
+                    && p.catalog_epoch.get() == catalog_epoch
                     && p.generation.get() == generation
                     && p.tab(id).is_some_and(|t| t.ticket.get() == ticket)
             };

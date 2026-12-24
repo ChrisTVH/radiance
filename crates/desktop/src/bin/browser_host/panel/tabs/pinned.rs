@@ -130,6 +130,10 @@ impl Inner {
         let Some(tab) = self.tab(id) else { return };
         let Some(config) = self.current() else { return };
         tab.dismiss_menu();
+        if !config.catalog_available {
+            self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
+            return;
+        }
         if tab.is_pinned() {
             if !self.forget_pin(&tab) {
                 return;
@@ -166,6 +170,10 @@ impl Inner {
         let Some(pin) = tab.pin.borrow().clone() else {
             return true;
         };
+        if !self.catalog_available() {
+            self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
+            return false;
+        }
         if tab.store().is_none_or(|store| store.remove(&pin).is_err()) {
             self.pin_error();
             return false;
@@ -196,7 +204,7 @@ impl Inner {
     /// Follow completed safe navigation in an explicitly pinned tab.
     /// Title and icon changes alone never write persistent data.
     pub(super) fn refresh_pin(&self, tab: &Tab) {
-        if !tab.is_pinned() {
+        if !tab.is_pinned() || !self.catalog_available() {
             return;
         }
         if let Some(page) = tab.snapshot_page() {
@@ -211,6 +219,10 @@ impl Inner {
 
     pub(super) fn hibernate_pin(self: &Rc<Self>, id: u64) {
         let Some(tab) = self.tab(id) else { return };
+        if !self.catalog_available() {
+            self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
+            return;
+        }
         if !tab.can_hibernate() {
             return;
         }
@@ -275,6 +287,9 @@ impl Inner {
     /// creates a WebView or selects/loads a dormant page.
     pub(in crate::panel) fn restore_pins(self: &Rc<Self>) {
         let Some(config) = self.current() else { return };
+        if !config.catalog_available {
+            return;
+        }
         let Some(root) = config.profile_root.clone() else {
             return;
         };

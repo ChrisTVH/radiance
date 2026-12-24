@@ -74,6 +74,7 @@ pub(crate) struct BrowserEditor {
     pub(crate) pending_delete: Option<u64>,
     pub(crate) feedback: Option<ProfileFeedback>,
     pub(crate) busy: bool,
+    pub(crate) writing: bool,
     #[cfg(all(feature = "browser", target_os = "linux"))]
     pub(crate) security: BrowserSecurityState,
 }
@@ -208,7 +209,22 @@ fn browser_profiles<'a>(
     if state.busy {
         return column![
             heading(catalog.browser_profiles.clone()),
-            message(catalog.browser_profile_deleting.clone())
+            message(if state.writing {
+                catalog.pending.clone()
+            } else {
+                catalog.browser_profile_deleting.clone()
+            })
+        ]
+        .spacing(8)
+        .into();
+    }
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    if state.security.busy {
+        // A retained catalog is not authorization to edit while its refresh
+        // or encrypted-storage check is pending.
+        return column![
+            heading(catalog.browser_profiles.clone()),
+            message(catalog.browser_security_working.clone())
         ]
         .spacing(8)
         .into();
@@ -499,6 +515,35 @@ fn profile_color_style(
 mod tests {
     use super::*;
     use radiance_desktop::theme::Appearance;
+
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    #[test]
+    fn pending_catalog_hides_profile_controls_even_with_cached_data() {
+        use crate::{
+            graphics::Backend,
+            profile::{formats::Category, preferences::Preferences},
+        };
+        use radiance_desktop::i18n::Language;
+
+        let mut editor = Editor::new(Preferences::default(), Backend::Software, Category::Other);
+        editor.browser_profiles.catalog = Some(ProfileCatalog::default());
+        editor.browser_profiles.security.busy = true;
+        let language = Language::English;
+        let catalog = language.catalog();
+        let colors = *Appearance::Dark.colors();
+        let count = |editor: &Editor| {
+            browser_profiles(editor, catalog, colors)
+                .as_widget()
+                .children()
+                .len()
+        };
+        assert_eq!(count(&editor), 2); // heading and noninteractive status
+        editor.browser_profiles.security.busy = false;
+        assert!(count(&editor) > 2); // the actual catalog is now editable
+        editor.browser_profiles.busy = true;
+        editor.browser_profiles.writing = true;
+        assert_eq!(count(&editor), 2); // no conflicting mutation controls
+    }
 
     #[test]
     fn profile_color_samples_share_the_label_center() {

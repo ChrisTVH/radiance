@@ -8,6 +8,8 @@ impl Desktop {
             || self.resume_geometry.is_some()
             || self.presentation.requires_fresh_frame()
             || self.app.replacement_waiting.is_none()
+            || !self.app.browser_catalog_available()
+            || self.temporary_host
             || (self.gpu_active && self.presentation.frame().is_none())
         {
             return Task::none();
@@ -23,7 +25,8 @@ impl Desktop {
     }
 
     pub(super) fn queue_download(&mut self, offer: DownloadOffer) -> Task<Msg> {
-        if self.download_queue.len() >= 16 || offer.context().is_none() {
+        let limit = 16 - usize::from(self.app.browser_offer_pending());
+        if self.download_queue.len() >= limit || offer.context().is_none() {
             return Task::none();
         }
         self.download_queue.push_back(offer);
@@ -31,7 +34,13 @@ impl Desktop {
     }
 
     pub(super) fn maybe_show_download(&mut self) -> Task<Msg> {
-        if self.app.has_modal()
+        if let Some(offer) = self.app.take_unmatched_browser_offer() {
+            // The candidate predates later arrivals; its reserved queue
+            // slot survives even if the replacement was canceled meanwhile.
+            self.download_queue.push_front(offer);
+        }
+        if self.app.browser_offer_checking()
+            || self.app.has_modal()
             || self.app.presentation_window().is_none()
             || self.app.shutdown_requested
         {

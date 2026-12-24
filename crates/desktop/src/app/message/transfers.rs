@@ -117,6 +117,12 @@ impl App {
             Message::Resume if self.can_resume() => {
                 if let Some(id) = self.selected {
                     self.retries.remove(&id);
+                    // An inaccessible protected journal may be retried only
+                    // through the authenticated recovery worker, never by
+                    // rebuilding from a URL or an unauthenticated hint.
+                    if self.protected_checkpoint_unverified(id) && self.recoverable.contains(&id) {
+                        return self.resume(id);
+                    }
                     if self.recoverable.contains(&id)
                         && !self.selected_entry().is_some_and(|entry| {
                             matches!(

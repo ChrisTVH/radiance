@@ -9,6 +9,11 @@ pub(crate) fn discard_data(
     confirmed: Option<ConfirmedFile>,
 ) -> std::io::Result<()> {
     if let Some(journal) = journal {
+        // Explicit removal may migrate a legacy protected journal, but a
+        // missing/wrong credential cannot authorize deletion of its data.
+        if radiance_desktop::resume::Profile::protected_journal(journal)? {
+            radiance_storage::authenticate_protected_checkpoint(journal)?;
+        }
         let discarded = if published {
             discard_confirmed_checkpoint(journal, target, confirmed.as_ref())?
         } else {

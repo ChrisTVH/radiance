@@ -125,15 +125,24 @@ pub enum Message {
     SettingsTheme(Option<ThemeId>),
     RefreshPresentation,
     PresentationLoaded(u64, super::presentation::PresentationResources),
-    BrowserProfileDeleted(
+    BrowserProfileWritten(
         u64,
         Box<Result<radiance_browser::ProfileCatalog, Option<radiance_browser::ProfileCatalog>>>,
     ),
     SettingsBrowserProfile(crate::ui::dialogs::settings::ProfileAction),
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserSecurity(crate::ui::dialogs::settings::BrowserSecurityAction),
-    #[cfg(all(feature = "browser", target_os = "linux"))]
     BrowserSecurityFinished(u64, Box<Result<radiance_browser::ProfileCatalog, ()>>),
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    BrowserReplacementOriginLoaded(
+        u64,
+        Box<Result<Option<radiance_desktop::browser_bridge::BrowserOrigin>, ()>>,
+    ),
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    BrowserReplacementOfferChecked(
+        u64,
+        Box<Result<Option<radiance_desktop::browser_bridge::BrowserOrigin>, ()>>,
+    ),
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserEnabled(bool),
     #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
@@ -293,12 +302,15 @@ impl fmt::Debug for Message {
             Self::SettingsTheme(_) => "SettingsTheme",
             Self::RefreshPresentation => "RefreshPresentation",
             Self::PresentationLoaded(..) => "PresentationLoaded",
-            Self::BrowserProfileDeleted(..) => "BrowserProfileDeleted",
+            Self::BrowserProfileWritten(..) => "BrowserProfileWritten",
             Self::SettingsBrowserProfile(_) => "SettingsBrowserProfile",
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserSecurity(_) => "SettingsBrowserSecurity",
-            #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::BrowserSecurityFinished(..) => "BrowserSecurityFinished",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::BrowserReplacementOriginLoaded(..) => "BrowserReplacementOriginLoaded",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::BrowserReplacementOfferChecked(..) => "BrowserReplacementOfferChecked",
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserEnabled(_) => "SettingsBrowserEnabled",
             #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
@@ -363,7 +375,13 @@ impl fmt::Debug for Message {
 
 impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if self.cancel_browser_read_for_message(&message) {
+            return Task::none();
+        }
         let task = self.dispatch(message);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        self.validate_browser_read_intent();
         self.update_tray_activity();
         task
     }
@@ -373,6 +391,13 @@ impl App {
             Message::RefreshPresentation => return self.refresh_presentation(),
             Message::PresentationLoaded(generation, resources) => {
                 return self.apply_presentation(generation, resources);
+            }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::CloseAdd if self.browser_offer_checking() && !self.has_modal() => {
+                // Escape during offer authentication has the same semantics
+                // as closing the waiting banner: keep the manual replacement
+                // form, revoke the capture, and let the candidate drain.
+                return self.cancel_browser_replacement();
             }
             Message::CloseAdd
                 if self
@@ -444,8 +469,7 @@ impl App {
             | Message::SettingsBrowserMemorySaver(_)
             | Message::SettingsBrowserMemoryMode(_)
             | Message::SettingsBrowserShortcut(_)
-            | Message::SettingsBrowserSecurity(_)
-            | Message::BrowserSecurityFinished(..)) => return self.update_settings(message),
+            | Message::SettingsBrowserSecurity(_)) => return self.update_settings(message),
             #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
             message @ Message::SettingsBrowserGpu(_) => return self.update_settings(message),
             message @ (Message::SettingsMinimizeToTray(..)
@@ -456,7 +480,8 @@ impl App {
             | Message::SettingsAutostart(..)
             | Message::SettingsLanguage(..)
             | Message::SettingsTheme(..)
-            | Message::BrowserProfileDeleted(..)
+            | Message::BrowserProfileWritten(..)
+            | Message::BrowserSecurityFinished(..)
             | Message::SettingsBrowserProfile(..)
             | Message::SettingsTextSize(..)
             | Message::SettingsHistoryColumn(..)
@@ -539,7 +564,15 @@ impl App {
             Message::ThemeFrame(now) => self.appearance.advance(now),
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Message::BrowseReplacement => {
-                let _ = self.begin_browser_replacement();
+                return self.begin_browser_replacement();
+            }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::BrowserReplacementOriginLoaded(serial, result) => {
+                return self.finish_browser_origin_read(serial, *result);
+            }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::BrowserReplacementOfferChecked(serial, result) => {
+                return self.finish_browser_offer_read(serial, *result);
             }
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Message::CancelBrowserReplacement => return self.cancel_browser_replacement(),
@@ -548,18 +581,10 @@ impl App {
                 if !self.browser_enabled() {
                     self.browser_panel = BrowserPanelMode::Hidden;
                 } else if !self.has_modal() {
-                    // A locked or legacy catalog must not silently substitute
-                    // a temporary browser for the user's persistent profile.
                     if matches!(message, Message::ToggleBrowser)
                         && self.browser_panel == BrowserPanelMode::Hidden
                     {
-                        self.request_browser_catalog(
-                            super::browser_profiles::CatalogRequest::Ensure,
-                        );
-                        if self.browser_profiles.is_none() {
-                            return self
-                                .update_settings(Message::PreferencesPage(SettingsPage::Browser));
-                        }
+                        return self.open_browser_catalog();
                     }
                     self.browser_panel = match (message, self.browser_panel) {
                         (Message::ToggleBrowser, BrowserPanelMode::Hidden)

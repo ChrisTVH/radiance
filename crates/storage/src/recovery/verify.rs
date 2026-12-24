@@ -1,6 +1,6 @@
 use super::RecoverablePartial;
 use super::invalid;
-use super::journal::{read_record, sync_parent, write_record};
+use super::journal::sync_parent;
 use radiance_platform::fs::{change_stamp, link_count, modified_stamp};
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
@@ -70,7 +70,7 @@ impl RecoverablePartial {
         next.etag = etag.to_owned();
         next.remote_modified = modified;
         next.validate()?;
-        if read_record(&self.journal)? != *self.record {
+        if self.protection.read_current(&self.journal)? != *self.record {
             return Err(invalid("journal changed while verifying source"));
         }
         let old = self.partial.file.metadata()?;
@@ -105,12 +105,12 @@ impl RecoverablePartial {
                     change_stamp(&current),
                     modified_stamp(&current),
                 )
-            || read_record(&self.journal)? != *self.record
+            || self.protection.read_current(&self.journal)? != *self.record
         {
             return Err(invalid("checkpoint changed while verifying source"));
         }
         check_verification_stop(stop)?;
-        write_record(&self.journal, &next, true)?;
+        self.protection.write(&self.journal, &next, true)?;
         *self.record = next;
         sync_parent(&self.journal)
     }

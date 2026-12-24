@@ -23,6 +23,7 @@ fn address_separator_matches_section_hatch() {
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
+        catalog_available: true,
         profiles: Default::default(),
         enabled: true,
         memory_saver_secs: None,

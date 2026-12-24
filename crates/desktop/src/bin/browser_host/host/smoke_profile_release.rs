@@ -288,6 +288,7 @@ fn native_persistent_upload_chooser_releases_profile() {
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),
+        catalog_available: true,
         profiles,
         enabled: true,
         memory_saver_secs: None,
@@ -326,7 +327,17 @@ fn native_persistent_upload_chooser_releases_profile() {
         files: bridge::UploadFiles(vec![]),
     });
     config.blocked = false;
-    host.command(HostCommand::Configure(Box::new(config.clone())));
+    // A failed catalog refresh is not profile deletion. Keep the mounted
+    // WebView, its real session and the original upload result while stale.
+    let mut stale = config.clone();
+    stale.catalog_available = false;
+    stale.profile_root = None;
+    stale.profiles = ProfileCatalog::default();
+    host.command(HostCommand::Configure(Box::new(stale.clone())));
+    wait_for("existing persistent view survives stale catalog", || {
+        active_web(&host).is_some_and(|active| active == web && active.is_mapped())
+    });
+    assert!(!web.network_session().unwrap().is_ephemeral());
     assert_eq!(
         javascript(
             &web,
@@ -334,7 +345,53 @@ fn native_persistent_upload_chooser_releases_profile() {
         ),
         "0"
     );
-    eprintln!("Profile release: first chooser cancelled without files");
+    let count = named(&host, "radiance-browser-select-tab").len();
+    button(&host, "radiance-browser-add-tab").emit_clicked();
+    assert_eq!(named(&host, "radiance-browser-select-tab").len(), count);
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    button(&host, "radiance-browser-add-tab").emit_clicked();
+    wait_for("new blank tab before stale refresh", || {
+        named(&host, "radiance-browser-select-tab").len() == count + 1
+            && active_web(&host).is_none()
+    });
+    host.command(HostCommand::Configure(Box::new(stale)));
+    let blank = named(&host, "radiance-browser-new-tab-address")
+        .into_iter()
+        .find(WidgetExt::is_mapped)
+        .unwrap()
+        .downcast::<gtk::Entry>()
+        .unwrap();
+    blank.set_text(&fixture.url);
+    blank.emit_activate();
+    let status = named(&host, "radiance-browser-status")[0]
+        .clone()
+        .downcast::<gtk::Label>()
+        .unwrap();
+    wait_for("stale catalog rejects new view", || {
+        status.text().as_str()
+            == config
+                .language
+                .catalog()
+                .browser_ui_profile_unavailable
+                .as_ref()
+    });
+    assert_eq!(named(&host, "radiance-browser-webview").len(), 1);
+    named(&host, "radiance-browser-select-tab")[0]
+        .clone()
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    wait_for("existing named page selectable while stale", || {
+        active_web(&host).is_some_and(|active| active == web)
+    });
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    named(&host, "radiance-browser-close-tab")[1]
+        .clone()
+        .downcast::<gtk::Button>()
+        .unwrap()
+        .emit_clicked();
+    assert_eq!(named(&host, "radiance-browser-select-tab").len(), count);
+    eprintln!("Profile release: stale catalog retained original session and blocked new views");
     let pending = chooser(&host, &sink, &web, first);
     drop(web);
     eprintln!("Profile release: retiring with chooser {pending} pending");
@@ -395,6 +452,7 @@ fn native_reopened_viewport_diagnostic() {
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: None,
+        catalog_available: true,
         profiles: Default::default(),
         enabled: true,
         memory_saver_secs: None,

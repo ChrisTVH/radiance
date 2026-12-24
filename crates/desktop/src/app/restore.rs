@@ -29,6 +29,14 @@ impl App {
             connection.restore_quota(crate::profile::quota::load(profile));
         }
         let mut recoverable = HashSet::new();
+        let mut unverified_checkpoints: HashSet<DownloadId> = profile
+            .as_ref()
+            .and_then(|profile| profile.protected_journals().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(DownloadId)
+            .collect();
+        let mut seen_protected = HashSet::new();
         let mut entries = Vec::new();
         let mut records: HashMap<_, _> = profile
             .as_ref()
@@ -40,6 +48,24 @@ impl App {
             for row in rows {
                 let id = DownloadId(row.id);
                 let record = records.remove(&id);
+                if row.unverified || unverified_checkpoints.contains(&id) {
+                    unverified_checkpoints.insert(id);
+                    if profile
+                        .as_ref()
+                        .is_some_and(|profile| crate::profile::history::is_hidden(profile, id))
+                    {
+                        continue;
+                    }
+                    next_id = next_id.max(id.0.saturating_add(1));
+                    seen_protected.insert(id);
+                    let entry =
+                        Self::restore_unverified_checkpoint(id, record, Some(&row), &preferences);
+                    if entry.transfer.state() != State::Completed {
+                        recoverable.insert(id);
+                    }
+                    entries.push(entry);
+                    continue;
+                }
                 // A fresh request may have allocated its empty checkpoint just
                 // before shutdown. No history record and no durable data means
                 // there is nothing to resume. Do not unlink files here: another
@@ -115,6 +141,26 @@ impl App {
                     description: record.map_or_else(String::new, |record| record.description),
                 });
             }
+        }
+        // A damaged or unavailable public header can omit its discovery
+        // hint. Preserve the locked row (including prior history if any)
+        // instead of treating it as an ordinary/completed download.
+        for &id in &unverified_checkpoints {
+            if seen_protected.contains(&id)
+                || profile
+                    .as_ref()
+                    .is_some_and(|profile| crate::profile::history::is_hidden(profile, id))
+            {
+                records.remove(&id);
+                continue;
+            }
+            next_id = next_id.max(id.0.saturating_add(1));
+            let entry =
+                Self::restore_unverified_checkpoint(id, records.remove(&id), None, &preferences);
+            if entry.transfer.state() != State::Completed {
+                recoverable.insert(id);
+            }
+            entries.push(entry);
         }
         for (id, record) in records {
             if profile
@@ -224,6 +270,12 @@ impl App {
             #[cfg(all(feature = "browser", target_os = "linux"))]
             replacement_waiting: None,
             #[cfg(all(feature = "browser", target_os = "linux"))]
+            replacement_waiting_origin: None,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_offer_pending: None,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_offer_unmatched: None,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
             replacement_context: None,
             #[cfg(all(feature = "browser", target_os = "linux"))]
             replacement_contexts: HashMap::new(),
@@ -241,13 +293,19 @@ impl App {
             #[cfg(all(feature = "browser", target_os = "linux"))]
             browser_gpu_fallback: false,
             browser_deletion: Default::default(),
-            #[cfg(all(feature = "browser", target_os = "linux"))]
             browser_access: Default::default(),
             // The browser catalog may require Secret Service and may replay a
             // pending deletion. Do not access it for ordinary transfers.
             browser_profiles: (profile.is_none() && engine != Engine::Real)
                 .then(radiance_browser::ProfileCatalog::default),
-            browser_catalog_requested: false,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_temporary_session: false,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_has_protected_host: false,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_has_temporary_host: false,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_replacement_navigation: None,
             proxy_credentials: proxy::ProxySession::default(),
             connection,
             notifications: notifications::State::default(),
@@ -265,6 +323,8 @@ impl App {
             descending: true,
             profile,
             recoverable,
+            unverified_checkpoints,
+            authenticated_checkpoint_sources: HashMap::new(),
             retries: HashMap::new(),
             shutdown_requested: false,
             worker: HashMap::new(),
@@ -285,5 +345,137 @@ impl App {
             completed_files: HashMap::new(),
             next_id,
         }
+    }
+}
+
+impl App {
+    fn restore_unverified_checkpoint(
+        id: DownloadId,
+        record: Option<crate::profile::history::Record>,
+        hint: Option<&radiance_desktop::resume::RecoveredRow>,
+        preferences: &Preferences,
+    ) -> Entry {
+        // Public hints are presentation only. A completed ordinary history
+        // record is independently sufficient to retain its completed display;
+        // the unauthenticated journal hint is never a publication decision.
+        let received = record.as_ref().map_or(0, |record| record.received);
+        let completed = record.as_ref().is_some_and(|record| {
+            record.state == State::Completed && record.total == Some(received)
+        });
+        // Unfinished records must accept the first authenticated durable
+        // offset, even if it disagrees with the advisory history.
+        let total = completed.then_some(received);
+        let last_attempt = record
+            .as_ref()
+            .and_then(|record| record.last_attempt)
+            .or_else(|| hint.and_then(|hint| hint.timestamp));
+        let name = record
+            .as_ref()
+            .map(|record| record.name.clone())
+            .or_else(|| hint.map(|hint| filename(&hint.destination)))
+            .unwrap_or_else(|| id.0.to_string());
+        let category_override = record
+            .as_ref()
+            .and_then(|record| record.details.category_override);
+        let transfer = Download::restore_history(
+            id,
+            received,
+            total,
+            last_attempt,
+            if completed {
+                State::Completed
+            } else {
+                State::Paused(PauseReason::Shutdown)
+            },
+        )
+        .expect("bounded unverified display progress");
+        Entry {
+            transfer,
+            name: name.clone(),
+            category: category_override.unwrap_or_else(|| preferences.classify(Path::new(&name))),
+            category_override,
+            telemetry: Telemetry::restored(
+                Some(received),
+                record.as_ref().and_then(|record| record.details.diagnostic),
+            ),
+            // Only a completed history entry may retain its conventional
+            // destination for read-only file actions. Incomplete hints and
+            // unauthenticated journal paths cannot authorize file actions.
+            path: if completed {
+                record
+                    .as_ref()
+                    .and_then(|record| record.destination.clone())
+            } else {
+                None
+            },
+            retained: None,
+            description: record.map_or_else(String::new, |record| record.description),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_recovery_preserves_completed_history_but_never_trusts_hint() {
+        let id = DownloadId(42);
+        let hint = radiance_desktop::resume::RecoveredRow {
+            id: id.0,
+            destination: PathBuf::from("/tmp/untrusted-foreign.bin"),
+            received: 900,
+            total: 900,
+            completed: true,
+            unverified: true,
+            timestamp: None,
+        };
+        let history = |state| crate::profile::history::Record {
+            name: "verified-name.zip".into(),
+            description: "conventional history".into(),
+            received: 100,
+            total: Some(100),
+            last_attempt: None,
+            state,
+            destination: Some(PathBuf::from("/tmp/history-destination.zip")),
+            retained: Some(PathBuf::from("/tmp/old-partial.zip")),
+            details: Default::default(),
+        };
+        let preferences = Preferences::default();
+        let completed = App::restore_unverified_checkpoint(
+            id,
+            Some(history(State::Completed)),
+            Some(&hint),
+            &preferences,
+        );
+        assert_eq!(completed.transfer.state(), State::Completed);
+        assert_eq!(completed.transfer.progress().received(), 100);
+        assert_eq!(
+            completed.path,
+            Some(PathBuf::from("/tmp/history-destination.zip"))
+        );
+        assert!(completed.retained.is_none());
+
+        let partial = App::restore_unverified_checkpoint(
+            id,
+            Some(history(State::Paused(PauseReason::Shutdown))),
+            Some(&hint),
+            &preferences,
+        );
+        assert_eq!(
+            partial.transfer.state(),
+            State::Paused(PauseReason::Shutdown)
+        );
+        assert!(partial.transfer.progress().total().is_none());
+        assert!(partial.path.is_none() && partial.retained.is_none());
+
+        let forged = App::restore_unverified_checkpoint(id, None, Some(&hint), &preferences);
+        assert_eq!(
+            forged.transfer.state(),
+            State::Paused(PauseReason::Shutdown)
+        );
+        assert_eq!(forged.transfer.progress().received(), 0);
+        assert!(forged.transfer.progress().total().is_none());
+        assert!(forged.path.is_none() && forged.retained.is_none());
     }
 }

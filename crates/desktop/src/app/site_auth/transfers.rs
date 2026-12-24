@@ -58,7 +58,23 @@ impl App {
             Request::New { url, .. }
             | Request::Replace { url, .. }
             | Request::Restart { url, .. } => Some(url.clone()),
-            Request::Resume(_) => self.source_for(id),
+            Request::Resume(journal) => {
+                // Only the worker-authenticated URL from this checkpoint may
+                // bind a parked credential. The public source lookup remains
+                // fail closed; the next worker validates this exact binding
+                // against the current journal before making any HTTP request.
+                if (self.site_auth.waiting.contains_key(&id)
+                    || self.site_auth.active.contains_key(&id))
+                    && self
+                        .profile
+                        .as_ref()
+                        .is_some_and(|profile| profile.journal(id.0) == *journal)
+                    && let Some(url) = self.authenticated_checkpoint_sources.get(&id)
+                {
+                    return Some(url.clone());
+                }
+                self.source_for(id)
+            }
         }
     }
 

@@ -239,3 +239,32 @@ fn permanent_failure_does_not_enable_retry() {
         Err(TransitionError::InvalidState)
     );
 }
+
+#[test]
+fn recovery_can_explicitly_retry_storage_failure_without_enabling_ordinary_resume() {
+    let now = std::time::SystemTime::now();
+    let mut transfer = Download::restore_history(
+        DownloadId(99),
+        7,
+        None,
+        None,
+        State::Failed(Failure::Storage),
+    )
+    .unwrap();
+    assert!(transfer.command(Command::Resume, now).is_err());
+    assert!(transfer.command(Command::Restart, now).is_err());
+    transfer.resume_after_storage_failure(now).unwrap();
+    let attempt = transfer.active_attempt().unwrap();
+    assert!(transfer.resume_after_storage_failure(now).is_err());
+    transfer
+        .event(
+            Event::DurableOffset {
+                attempt,
+                received: 3,
+                total: 10,
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(transfer.progress().received(), 3);
+}

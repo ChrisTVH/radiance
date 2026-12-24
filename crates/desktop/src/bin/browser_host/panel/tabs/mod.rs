@@ -153,6 +153,10 @@ impl Inner {
         let Some(config) = self.current() else {
             return;
         };
+        if !config.catalog_available {
+            self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
+            return;
+        }
         if origin.profile_id.is_some_and(|id| {
             config
                 .profiles
@@ -200,6 +204,10 @@ impl Inner {
             return None;
         }
         let config = self.current()?;
+        if !config.catalog_available {
+            self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
+            return None;
+        }
         let profile = profile_id.and_then(|id| config.profiles.get(id));
         if profile_id.is_some() && profile.is_none() {
             return None;
@@ -359,6 +367,11 @@ impl Inner {
             }
         }
         self.sync_tab_separators();
+        if !self.catalog_available() && (tab.hibernated.get() || tab.suspended.borrow().is_some()) {
+            self.update_view(&tab, true);
+            self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
+            return;
+        }
         if tab.hibernated.get() {
             let url = tab.pin.borrow().as_ref().map(|pin| pin.page.url.clone());
             if let Some(url) = url {

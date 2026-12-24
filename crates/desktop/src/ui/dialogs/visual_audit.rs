@@ -458,8 +458,7 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
                 use crate::ui::dialogs::settings::ProfileAction;
                 use radiance_browser::{ProfileCatalog, ProfileColor, ProfileMode};
                 let empty = ProfileCatalog::default();
-                app.browser_profiles = Some(empty.clone());
-                app.settings.as_mut().unwrap().browser_profiles.catalog = Some(empty);
+                app.install_test_browser_catalog(empty);
                 let action = Message::SettingsBrowserProfile;
                 for (name, mode, color) in [
                     (

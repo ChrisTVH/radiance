@@ -59,6 +59,15 @@ impl App {
             Task::none()
         };
         let published = checking && matches!(&notice, Notice::Event(Event::Published(_)));
+        // Do not leave a prior authentication snapshot usable after a worker
+        // has failed. Credential challenge parking is a distinct notice.
+        if matches!(&notice, Notice::Event(Event::Failed { .. }))
+            && self.entries.iter().any(|entry| {
+                entry.transfer.id() == id && entry.transfer.active_attempt() == Some(attempt)
+            })
+        {
+            self.authenticated_checkpoint_sources.remove(&id);
+        }
         let update = self.apply_transfer_notice(id, attempt, notice);
         #[cfg(all(feature = "browser", target_os = "linux"))]
         if current_replacement
@@ -83,6 +92,7 @@ impl App {
             .any(|entry| entry.transfer.id() == id && entry.transfer.state() == State::Completed)
         {
             self.browser_contexts.remove(&id);
+            self.authenticated_checkpoint_sources.remove(&id);
             #[cfg(all(feature = "browser", target_os = "linux"))]
             self.replacement_contexts.remove(&id);
         }
@@ -211,6 +221,19 @@ impl App {
         match notice {
             Notice::SiteCredentialsVerified | Notice::SiteDownloadAccessGranted => {}
             Notice::BasicAuthenticationRequired(_) => unreachable!("challenge handled above"),
+            Notice::AuthenticatedSource(url) => {
+                // This trusted message is produced by the recovery worker only
+                // after authenticating the protected journal. It never changes
+                // source/history metadata or bypasses the worker's URL check.
+                if self.resuming_attempt.contains(&id) && self.worker.contains_key(&id) {
+                    // The request reserved an unknown host before recovery.
+                    // The authenticated source can only narrow that reservation.
+                    if let Some(host) = radiance_http::server_key(&url) {
+                        self.transfer_hosts.insert(id, host);
+                    }
+                    self.authenticated_checkpoint_sources.insert(id, url);
+                }
+            }
             Notice::Destination(path) => {
                 entry.name = filename(&path);
                 entry.category = entry
@@ -248,6 +271,16 @@ impl App {
                             reason: Failure::InvalidResponse,
                         }),
                     );
+                }
+                // This notice is emitted only after the resume worker has
+                // authenticated/opened the durable checkpoint. The matching
+                // attempt and Destination were checked above; never use a
+                // destination notice alone to unlock file/source actions.
+                if self.resuming_attempt.contains(&id)
+                    && self.worker.contains_key(&id)
+                    && entry.path.is_some()
+                {
+                    self.unverified_checkpoints.remove(&id);
                 }
                 entry.telemetry.checkpoint = Some(received);
                 entry.telemetry.sample(Instant::now(), received);

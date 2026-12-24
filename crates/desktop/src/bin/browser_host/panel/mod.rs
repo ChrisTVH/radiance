@@ -44,6 +44,7 @@ pub(crate) struct PanelConfig {
     pub text_scale_millis: u16,
     pub colors: Colors,
     pub profile_root: Option<PathBuf>,
+    pub catalog_available: bool,
     pub profiles: ProfileCatalog,
     pub enabled: bool,
     pub memory_saver: Option<std::time::Duration>,
@@ -80,6 +81,7 @@ struct Inner {
     ready: RefCell<Option<rules::Ready>>,
     filter_cancel: RefCell<Arc<AtomicBool>>,
     generation: Cell<u64>,
+    catalog_epoch: Cell<u64>,
     work: RefCell<Vec<gtk::glib::JoinHandle<()>>>,
     refresh_timer: RefCell<Option<gtk::glib::SourceId>>,
     memory_timer: RefCell<Option<gtk::glib::SourceId>>,
@@ -113,6 +115,7 @@ impl BrowserPanel {
             ready: Default::default(),
             filter_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
             generation: Cell::new(0),
+            catalog_epoch: Cell::new(0),
             work: Default::default(),
             refresh_timer: Default::default(),
             memory_timer: Default::default(),
@@ -246,16 +249,35 @@ impl BrowserPanel {
             }
         }
     }
-    pub(crate) fn sync(&self, config: PanelConfig) {
+    pub(crate) fn sync(&self, mut config: PanelConfig) {
         let panel = &self.0;
         {
             let previous = panel.config.borrow();
+            // A failed refresh is not an authoritative deletion of any profile.
+            // Retain the last validated identity and session lanes.
+            if !config.catalog_available
+                && let Some(old) = previous.as_ref()
+            {
+                config.profile_root = old.profile_root.clone();
+                config.profiles = old.profiles.clone();
+            }
             if previous.as_ref() == Some(&config) {
                 return;
             }
         }
         let previous = panel.config.replace(Some(config.clone()));
         let previous_generation = panel.generation.get();
+        if previous.as_ref().is_none_or(|old| {
+            old.catalog_available != config.catalog_available
+                || old.profile_root != config.profile_root
+                || old.profiles != config.profiles
+        }) {
+            // A stale→ready transition must not revive a pending navigation
+            // which was authorized by a different catalog snapshot.
+            panel
+                .catalog_epoch
+                .set(panel.catalog_epoch.get().wrapping_add(1));
+        }
         // A snapshot may change while its resource ID remains the same.
         let language_changed = previous
             .as_ref()
@@ -268,7 +290,12 @@ impl BrowserPanel {
         }) {
             panel.cancel_filter_work();
         }
-        if !config.enabled || !config.visible || config.blocked || language_changed {
+        if !config.enabled
+            || !config.visible
+            || config.blocked
+            || !config.catalog_available
+            || language_changed
+        {
             panel.ui.hide_status();
         }
         if !config.enabled || !config.visible {
@@ -334,6 +361,7 @@ impl BrowserPanel {
             || config.blocked
             || !config.enabled
             || !config.visible
+            || !config.catalog_available
             || previous
                 .as_ref()
                 .is_none_or(|c| c.profiles != config.profiles || c.language != config.language)
@@ -346,17 +374,18 @@ impl BrowserPanel {
         {
             panel.pins_loaded_root.take();
         }
-        if previous
-            .as_ref()
-            .is_some_and(|c| c.profiles != config.profiles || c.profile_root != config.profile_root)
+        if config.catalog_available
+            && previous.as_ref().is_some_and(|c| {
+                c.profiles != config.profiles || c.profile_root != config.profile_root
+            })
         {
             panel.reconcile_profiles(&config);
         }
         panel.sync_memory_timer();
-        if panel.enabled() {
+        if panel.enabled() && config.catalog_available {
             panel.restore_pins();
         }
-        if panel.enabled() && panel.active.get().is_none() {
+        if panel.enabled() && config.catalog_available && panel.active.get().is_none() {
             panel.add_tab(config.profiles.default_id());
         }
         // Prepare the first filter group as soon as the browser becomes
@@ -467,6 +496,13 @@ impl Inner {
                 .as_ref()
                 .is_some_and(|c| c.enabled && c.visible && !c.blocked)
     }
+    fn catalog_available(&self) -> bool {
+        self.config
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.catalog_available)
+    }
+
     fn pending_notice(&self, text: fn(&Catalog) -> &str) {
         if let Some(c) = self.config.borrow().as_ref() {
             self.ui.show_status(text(c.language.catalog()), false);

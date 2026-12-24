@@ -73,6 +73,17 @@ impl Download {
         (self.state == State::Downloading).then_some(AttemptId(self.attempts))
     }
 
+    /// Begin an explicit checkpoint recovery attempt after storage access
+    /// failed. The caller must already know that a durable checkpoint exists,
+    /// and the recovery worker must authenticate it before touching any data.
+    /// Ordinary Resume and Restart continue rejecting storage failures.
+    pub fn resume_after_storage_failure(&mut self, now: SystemTime) -> Result<(), TransitionError> {
+        if self.state != State::Failed(Failure::Storage) {
+            return Err(TransitionError::InvalidState);
+        }
+        self.begin_attempt(now)
+    }
+
     pub fn command(&mut self, command: Command, now: SystemTime) -> Result<(), TransitionError> {
         match (command, self.state) {
             (Command::Start, State::Pending)

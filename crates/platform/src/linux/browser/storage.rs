@@ -2,8 +2,8 @@
 
 use super::vault::MountedVault;
 pub use super::vault::{
-    OVERHEAD, VaultActivity, begin_vault_operation, drain_pending_vaults, open_record,
-    quiesce_vaults_for_process_exit, read_private_record, reject_legacy, seal_record,
+    OVERHEAD, RecordCipher, VaultActivity, begin_vault_operation, drain_pending_vaults,
+    open_record, quiesce_vaults_for_process_exit, read_private_record, reject_legacy, seal_record,
     vault_operations_idle, vaults_drained,
 };
 use crate::fs as native_fs;

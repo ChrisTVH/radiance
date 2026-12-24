@@ -192,11 +192,98 @@ fn write_source(profile: &Profile, destination: &Path, url: &str, replace: bool)
     result
 }
 
+#[cfg(test)]
 pub fn load(profile: &Profile, id: DownloadId) -> io::Result<Option<String>> {
     let directory = native_fs::open_directory(profile.directory())?;
     directory.lock_shared()?;
     if browser::protected(profile.directory(), id)? {
         return browser::load(profile.directory(), id, false);
+    }
+    read_source(&filename(profile, id))
+}
+
+/// A saved source paired with its transport provenance. New transfers must
+/// keep a decrypted browser URL protected even though they get a fresh ID.
+#[derive(Clone)]
+pub struct RedownloadSource {
+    pub(crate) url: String,
+    pub(crate) protected: bool,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) origin: Option<BrowserOrigin>,
+}
+
+impl RedownloadSource {
+    pub(crate) fn ordinary(url: String) -> Self {
+        Self {
+            url,
+            protected: false,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            origin: None,
+        }
+    }
+}
+
+/// Classify and read the source under the publication lock. Do not use a
+/// cache or legacy plaintext source when browser provenance is protected.
+/// Called only by the explicit source-action worker, not the UI thread.
+pub(crate) fn load_for_redownload(
+    profile: &Profile,
+    id: DownloadId,
+    cached: Option<String>,
+    known_sensitive: bool,
+) -> io::Result<Option<RedownloadSource>> {
+    let directory = native_fs::open_directory(profile.directory())?;
+    directory.lock_shared()?;
+    if browser::protected(profile.directory(), id)? {
+        let Some((url, origin)) = browser::load_for_redownload(profile.directory(), id)? else {
+            return Ok(None);
+        };
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let origin = origin
+            .map(|data| {
+                serde_json::from_str::<BrowserOrigin>(&data)
+                    .ok()
+                    .filter(BrowserOrigin::valid)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid browser origin")
+                    })
+            })
+            .transpose()?;
+        #[cfg(not(all(feature = "browser", target_os = "linux")))]
+        let _ = origin;
+        return Ok(Some(RedownloadSource {
+            url,
+            protected: true,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            origin,
+        }));
+    }
+    if known_sensitive || Profile::protected_journal(&profile.journal(id.0))? {
+        // A missing source marker must not turn a protected checkpoint or
+        // known browser transfer into an ordinary download.
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "protected download source unavailable",
+        ));
+    }
+    Ok(match cached {
+        Some(url) => Some(url),
+        None => read_source(&filename(profile, id))?,
+    }
+    .map(RedownloadSource::ordinary))
+}
+
+/// Read an ordinary source only. Hold the same lock as source publication so
+/// a concurrent conversion to protected storage cannot invoke its keyring on
+/// the caller's thread or keep it waiting behind another process's keyring.
+pub(crate) fn load_unprotected(profile: &Profile, id: DownloadId) -> io::Result<Option<String>> {
+    let directory = native_fs::open_directory(profile.directory())?;
+    directory.try_lock_shared()?;
+    if browser::protected(profile.directory(), id)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "protected download source requires authentication",
+        ));
     }
     read_source(&filename(profile, id))
 }
@@ -330,6 +417,37 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(self.0.directory());
         }
+    }
+
+    #[test]
+    fn ordinary_source_lookup_never_falls_back_through_browser_protection() {
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        save(profile, ID, URL).unwrap();
+        assert_eq!(load_unprotected(profile, ID).unwrap().as_deref(), Some(URL));
+        let marker = browser::marker_path(profile.directory(), ID);
+        native_fs::create_new_private(&marker)
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        assert_eq!(
+            load_unprotected(profile, ID).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read_to_string(filename(profile, ID)).unwrap(), URL);
+    }
+
+    #[test]
+    fn ordinary_source_lookup_does_not_wait_behind_an_exclusive_writer() {
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        save(profile, ID, URL).unwrap();
+        let writer = native_fs::open_directory(profile.directory()).unwrap();
+        writer.lock().unwrap();
+        assert_eq!(
+            load_unprotected(profile, ID).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

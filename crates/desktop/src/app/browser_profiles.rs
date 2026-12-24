@@ -8,92 +8,96 @@ use std::path::PathBuf;
 
 type WriteResult = Result<ProfileCatalog, Option<ProfileCatalog>>;
 
-pub(super) struct DeleteJob {
+enum Mutation {
+    Delete(u64),
+    Replace(ProfileCatalog),
+}
+
+pub(super) struct WriteJob {
     serial: u64,
-    id: u64,
+    mutation: Mutation,
     root: PathBuf,
     previous: ProfileCatalog,
 }
 
-impl DeleteJob {
+impl WriteJob {
     pub(super) fn execute(self) -> Message {
         let store = ProfileStore::new(&self.root);
-        let result = store
-            .delete(&self.previous, self.id)
-            .map_err(|_| store.load().ok());
-        Message::BrowserProfileDeleted(self.serial, Box::new(result))
+        let result = match self.mutation {
+            Mutation::Delete(id) => store.delete(&self.previous, id),
+            Mutation::Replace(next) => store.replace(&self.previous, &next).map(|()| next),
+        }
+        .map_err(|_| store.load().ok());
+        Message::BrowserProfileWritten(self.serial, Box::new(result))
     }
 
     pub(super) async fn run(self) -> Message {
         let serial = self.serial;
         let (send, receive) = oneshot::channel();
-        // Profile data can include a large WebKit cache; never walk it on Iced's thread.
+        // Keyring I/O and recursive profile deletion are both worker-only.
         let _ = std::thread::Builder::new()
-            .name("radiance-profile-delete".into())
+            .name("radiance-profile-write".into())
             .spawn(move || {
                 let _ = send.send(self.execute());
             });
         receive
             .await
-            .unwrap_or_else(|_| Message::BrowserProfileDeleted(serial, Box::new(Err(None))))
+            .unwrap_or_else(|_| Message::BrowserProfileWritten(serial, Box::new(Err(None))))
     }
+}
+
+struct WritePending {
+    serial: u64,
+    finish_edit: bool,
+    writing: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Deletion {
     serial: u64,
-    pending: Option<u64>,
+    pending: Option<WritePending>,
 }
 
 impl Deletion {
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
     }
-}
 
-pub(super) enum CatalogRequest {
-    #[cfg(all(feature = "browser", target_os = "linux"))]
-    Ensure,
-    Refresh,
-    #[cfg(all(feature = "browser", target_os = "linux"))]
-    Retry,
+    pub(super) fn writing(&self) -> bool {
+        self.pending.as_ref().is_some_and(|job| job.writing)
+    }
+
+    fn start(
+        &mut self,
+        root: PathBuf,
+        previous: ProfileCatalog,
+        mutation: Mutation,
+        finish_edit: bool,
+    ) -> WriteJob {
+        self.serial = self.serial.wrapping_add(1);
+        let serial = self.serial;
+        let writing = matches!(&mutation, Mutation::Replace(_));
+        self.pending = Some(WritePending {
+            serial,
+            finish_edit,
+            writing,
+        });
+        WriteJob {
+            serial,
+            mutation,
+            root,
+            previous,
+        }
+    }
 }
 
 impl App {
-    /// Load only for a requested browser operation. A failed access remains
-    /// closed until an explicit retry, rather than prompting twice when the
-    /// browser button opens its security settings.
-    pub(super) fn request_browser_catalog(&mut self, request: CatalogRequest) {
-        if self.browser_deletion.busy()
-            || match request {
-                #[cfg(all(feature = "browser", target_os = "linux"))]
-                CatalogRequest::Ensure => self.browser_catalog_requested,
-                CatalogRequest::Refresh => {
-                    self.browser_catalog_requested && self.browser_profiles.is_none()
-                }
-                #[cfg(all(feature = "browser", target_os = "linux"))]
-                CatalogRequest::Retry => self.browser_profiles.is_some(),
-            }
+    pub(super) fn update_browser_profiles(&mut self, action: ProfileAction) -> Option<WriteJob> {
+        if !self.browser_catalog_available()
+            || self.browser_access.busy()
+            || self.shutdown_requested
+            || !self.preferences.browser_enabled
         {
-            return;
-        }
-        #[cfg(all(feature = "browser", target_os = "linux"))]
-        if self.browser_access.busy() || !self.browser_enabled() {
-            return;
-        }
-        let Some(profile) = &self.profile else {
-            return;
-        };
-        self.browser_catalog_requested = true;
-        self.browser_profiles = ProfileStore::new(profile.directory()).load().ok();
-    }
-
-    pub(super) fn update_browser_profiles(&mut self, action: ProfileAction) -> Option<DeleteJob> {
-        if self.browser_deletion.busy() {
-            return None;
-        }
-        #[cfg(all(feature = "browser", target_os = "linux"))]
-        if self.browser_access.busy() {
             return None;
         }
         let editor = self
@@ -177,43 +181,51 @@ impl App {
                     return None;
                 }
                 if let Some(profile) = &self.profile {
-                    self.browser_deletion.serial = self.browser_deletion.serial.wrapping_add(1);
-                    let serial = self.browser_deletion.serial;
-                    self.browser_deletion.pending = Some(serial);
+                    let job = self.browser_deletion.start(
+                        profile.directory().to_owned(),
+                        previous.clone(),
+                        Mutation::Delete(id),
+                        true,
+                    );
                     state.busy = true;
-                    return Some(DeleteJob {
-                        serial,
-                        id,
-                        root: profile.directory().to_owned(),
-                        previous: previous.clone(),
-                    });
+                    state.writing = false;
+                    return Some(job);
                 }
                 next = previous.clone();
                 next.remove(id);
             }
         }
-        let result = if let Some(profile) = &self.profile {
-            let store = ProfileStore::new(profile.directory());
-            store
-                .replace(previous, &next)
-                .map(|()| next)
-                .map_err(|_| store.load().ok())
-        } else {
-            Ok(next)
-        };
-        self.finish_profile_write(result, finish_edit);
+        if let Some(profile) = &self.profile {
+            let job = self.browser_deletion.start(
+                profile.directory().to_owned(),
+                previous.clone(),
+                Mutation::Replace(next),
+                finish_edit,
+            );
+            state.busy = true;
+            state.writing = true;
+            return Some(job);
+        }
+        self.finish_profile_write(Ok(next), finish_edit);
         None
     }
 
-    pub(super) fn finish_browser_delete(&mut self, serial: u64, result: WriteResult) {
-        if self.browser_deletion.pending != Some(serial) {
+    pub(super) fn finish_browser_write(&mut self, serial: u64, result: WriteResult) {
+        if self
+            .browser_deletion
+            .pending
+            .as_ref()
+            .is_none_or(|job| job.serial != serial)
+        {
             return;
         }
-        self.browser_deletion.pending = None;
-        if let Some(editor) = self.settings.as_mut() {
-            editor.browser_profiles.busy = false;
-        }
-        self.finish_profile_write(result, true);
+        let pending = self
+            .browser_deletion
+            .pending
+            .take()
+            .expect("matching write");
+        self.finish_profile_write(result, pending.finish_edit);
+        self.sync_browser_editor();
     }
 
     fn finish_profile_write(&mut self, result: WriteResult, finish_edit: bool) {
@@ -221,8 +233,14 @@ impl App {
         let latest = match result {
             Ok(catalog) | Err(Some(catalog)) => catalog,
             Err(None) => {
+                self.browser_access.status = super::browser_security::Status::Failed;
                 if let Some(editor) = self.settings.as_mut() {
                     editor.browser_profiles.feedback = Some(ProfileFeedback::WriteFailed);
+                    // A fresh authentication is required before any subsequent
+                    // mutation. Do not carry an old confirmation or draft onto
+                    // an unknown catalog.
+                    editor.browser_profiles.pending_delete = None;
+                    editor.browser_profiles.draft = None;
                 }
                 return;
             }
@@ -273,5 +291,6 @@ impl App {
             state.catalog = Some(latest.clone());
         }
         self.browser_profiles = Some(latest);
+        self.browser_access.status = super::browser_security::Status::Ready;
     }
 }

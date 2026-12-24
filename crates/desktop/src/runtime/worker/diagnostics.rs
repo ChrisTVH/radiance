@@ -4,6 +4,12 @@ use std::io;
 pub(super) fn diagnostic(error: &io::Error, failure: Failure) -> Diagnostic {
     use radiance_http::Error as HttpError;
 
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<radiance_desktop::transfer::CredentialSourceChanged>())
+    {
+        return Diagnostic::Storage;
+    }
     if let Some(source) = error
         .get_ref()
         .and_then(|source| source.downcast_ref::<HttpError>())
@@ -36,6 +42,12 @@ pub(super) fn diagnostic(error: &io::Error, failure: Failure) -> Diagnostic {
 }
 
 pub(super) fn failure(error: &io::Error) -> Failure {
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<radiance_desktop::transfer::CredentialSourceChanged>())
+    {
+        return Failure::SourceUnavailable;
+    }
     if error
         .get_ref()
         .and_then(|source| source.downcast_ref::<radiance_http::Error>())

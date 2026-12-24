@@ -332,6 +332,19 @@ pub(super) fn load(root: &Path, id: DownloadId, original: bool) -> io::Result<Op
     }))
 }
 
+/// Keep URL and origin from the same authenticated bundle snapshot.
+pub(super) fn load_for_redownload(
+    root: &Path,
+    id: DownloadId,
+) -> io::Result<Option<(String, Option<String>)>> {
+    reject_legacy_origin(root, id)?;
+    Ok(read(root)?
+        .0
+        .records
+        .remove(&id.0)
+        .and_then(|source| Some((source.current?, source.origin))))
+}
+
 #[cfg(all(feature = "browser", target_os = "linux"))]
 pub(super) fn load_origin(root: &Path, id: DownloadId) -> io::Result<Option<String>> {
     reject_legacy_origin(root, id)?;

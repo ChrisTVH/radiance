@@ -4,5 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+protected-journals = ["radiance-platform/browser-storage"]
+
 [dependencies]
 radiance-platform = { path = "../platform" }

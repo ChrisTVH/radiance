@@ -77,6 +77,41 @@ pub fn open_record(purpose: &str, record: &[u8]) -> io::Result<Zeroizing<Vec<u8>
     decrypt(&keys::lookup(id)?, purpose, record)
 }
 
+/// A credential held only for the lifetime of an exclusively owned record
+/// writer. Reuse it for repeated checkpoints without querying Secret Service
+/// for every update. The underlying key is zeroized when this value is dropped.
+pub struct RecordCipher {
+    id: KeyId,
+    key: Key,
+    purpose: String,
+}
+
+impl RecordCipher {
+    pub fn create(purpose: String) -> io::Result<Self> {
+        let (id, key) = keys::create()?;
+        Ok(Self { id, key, purpose })
+    }
+
+    pub fn open(purpose: String, record: &[u8]) -> io::Result<(Self, Zeroizing<Vec<u8>>)> {
+        let id = identity(record)?;
+        let key = keys::lookup(id)?;
+        let cipher = Self { id, key, purpose };
+        let data = cipher.decrypt(record)?;
+        Ok((cipher, data))
+    }
+
+    pub fn decrypt(&self, record: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+        if identity(record)? != self.id {
+            return Err(invalid());
+        }
+        decrypt(&self.key, &self.purpose, record)
+    }
+
+    pub fn encrypt(&self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
+        encrypt(self.id, &self.key, &self.purpose, plaintext)
+    }
+}
+
 /// Call under the record's existing exclusive lock. Existing ciphertext must
 /// authenticate before the key is reused; a missing key never creates one.
 pub fn seal_record(

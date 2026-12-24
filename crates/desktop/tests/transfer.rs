@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     net::TcpListener,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread,
@@ -28,7 +28,7 @@ impl Scratch {
         loop {
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!("radiance-transfer-{}-{serial}", std::process::id()));
-            match fs::create_dir(&path) {
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Self(path),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => panic!("create test directory: {error}"),
@@ -229,6 +229,7 @@ fn a_real_transfer_emits_destination_and_positive_progress_before_it_finishes() 
         }
         TransferUpdate::QuotaWarning(_) => panic!("quota was not configured"),
         TransferUpdate::Recoverable
+        | TransferUpdate::AuthenticatedSource(_)
         | TransferUpdate::Restarted
         | TransferUpdate::VerifiedNewLink
         | TransferUpdate::VerifyingPrefix { .. }

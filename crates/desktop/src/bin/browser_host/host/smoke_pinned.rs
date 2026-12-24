@@ -89,6 +89,7 @@ fn pinned_tabs_hibernate_restore_and_open_blank() {
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),
+        catalog_available: true,
         profiles,
         enabled: true,
         memory_saver_secs: None,
@@ -390,6 +391,56 @@ fn pinned_tabs_hibernate_restore_and_open_blank() {
     capture_when(&host, "pinned-tab-dark", |f| pin_pixels(f, false, false));
     check_separator(0, 1);
 
+    // The retained catalog only authorizes existing session use. Closing a
+    // pinned tab normally writes its protected record, which must fail closed;
+    // an ordinary blank tab still closes without consulting storage.
+    config.catalog_available = false;
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    let select_tab = |index: usize| {
+        named(&host, "radiance-browser-select-tab")[index]
+            .clone()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+    };
+    select_tab(0);
+    wait_for("existing pinned view selectable while stale", || {
+        active_web(&host).is_some()
+    });
+    host.command(HostCommand::Shortcut(
+        radiance_browser::ShortcutAction::CloseTab,
+    ));
+    let status = named(&host, "radiance-browser-status")[0]
+        .clone()
+        .downcast::<gtk::Label>()
+        .unwrap();
+    wait_for("stale catalog denies pinned close", || {
+        status.text().as_str()
+            == config
+                .language
+                .catalog()
+                .browser_ui_profile_unavailable
+                .as_ref()
+    });
+    assert_eq!(tabs().len(), 2);
+    assert!(site.has_css_class("pinned-tab"));
+    assert_eq!(PinnedStore::new(&root).load().unwrap(), records);
+    select_tab(1);
+    host.command(HostCommand::Shortcut(
+        radiance_browser::ShortcutAction::CloseTab,
+    ));
+    wait_for("ordinary tab closes while catalog stale", || {
+        tabs().len() == 1
+    });
+    assert_eq!(tabs()[0], site);
+    config.catalog_available = true;
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    button(&host, "radiance-browser-add-tab").emit_clicked();
+    wait_for("ordinary tab recreated after authenticated refresh", || {
+        tabs().len() == 2
+    });
+    let blank = tabs()[1].clone();
+
     // Wake the pin then hibernate via its real menu. A blank is selected and
     // the WebView is destroyed instead of keeping a suspended native session.
     let select = named(&host, "radiance-browser-select-tab")[0]
@@ -414,9 +465,12 @@ fn pinned_tabs_hibernate_restore_and_open_blank() {
 
     // Dispose and reconstruct the browser panel using its actual configuration
     // lifecycle; restored pins must never instantiate or load a WebView.
+    config.catalog_available = false;
     config.enabled = false;
     host.command(HostCommand::Configure(Box::new(config.clone())));
     wait_for("browser closed", || tabs().is_empty());
+    assert_eq!(PinnedStore::new(&root).load().unwrap().len(), 1);
+    config.catalog_available = true;
     config.enabled = true;
     config.size = [520, 700];
     config.text_scale = 1.5;

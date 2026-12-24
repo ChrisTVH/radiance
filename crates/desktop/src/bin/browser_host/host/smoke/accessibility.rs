@@ -24,6 +24,7 @@ fn concealed_pane_hides_semantics_without_unmapping() {
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
+        catalog_available: true,
         profiles: Default::default(),
         enabled: true,
         memory_saver_secs: None,

@@ -30,7 +30,7 @@ radiance-core = { path = "../core" }
 radiance-presentation = { path = "../presentation" }
 radiance-http = { path = "../http" }
 radiance-platform = { path = "../platform", features = ["desktop", "browser-storage"] }
-radiance-storage = { path = "../storage" }
+radiance-storage = { path = "../storage", features = ["protected-journals"] }
 unicode-segmentation = "=1.14.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]

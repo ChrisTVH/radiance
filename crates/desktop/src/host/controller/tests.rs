@@ -81,6 +81,85 @@ fn enabling_browser_does_not_start_a_host() {
 }
 
 #[test]
+fn stale_catalog_keeps_existing_helper_identity_but_cannot_start_a_new_one() {
+    let mut state = open_demo();
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    let mut accepted = state.config();
+    accepted.profile_root = Some(b"/synthetic/profile".to_vec());
+    let id = accepted
+        .profiles
+        .upsert(
+            None,
+            radiance_browser::ProfileDraft {
+                name: "Retained".into(),
+                mode: radiance_browser::ProfileMode::Persistent,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(accepted.profiles.set_default(Some(id)));
+    state.last_config = Some(accepted.clone());
+    state.app.browser_profiles = None;
+    state.phase = Phase::Native;
+    let stale = state.config();
+    assert!(!stale.catalog_available);
+    assert_eq!(stale.profile_root, accepted.profile_root);
+    assert_eq!(stale.profiles, accepted.profiles);
+    state.phase = Phase::Light;
+    state.last_config = None;
+    assert!(!state.can_open());
+    state.app.browser_temporary_session = true;
+    assert!(state.can_open());
+    state.temporary_host = true;
+    let temporary = state.config();
+    assert!(temporary.catalog_available);
+    assert!(temporary.profile_root.is_none());
+    assert!(temporary.profiles.profiles().is_empty());
+}
+
+#[test]
+#[ignore = "requires isolated Secret Service fixture"]
+fn vault_recovery_is_scoped_to_the_retired_helpers_actual_storage() {
+    let folder = std::env::temp_dir().join(format!(
+        "radiance-vault-recovery-scope-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&folder).unwrap();
+    let mut state = open_handoff_fixture(&folder);
+    let root = state
+        .app
+        .browser_profile_root()
+        .expect("real fixture storage root");
+
+    state.app.browser_has_protected_host = true;
+    assert_eq!(state.vault_recovery_root(false).as_ref(), Some(&root));
+    assert_eq!(state.vault_recovery_root(true), None);
+
+    // No protected filesystem recovery after a temporary helper failure,
+    // even if a protected catalog was loaded while it was alive.
+    state.temporary_host = true;
+    state.app.browser_has_temporary_host = true;
+    state.app.browser_has_protected_host = false;
+    assert_eq!(state.vault_recovery_root(false), None);
+
+    // Defensive precedence if an inconsistent host flag were retained.
+    state.app.browser_has_protected_host = true;
+    assert_eq!(state.vault_recovery_root(false), None);
+
+    state.temporary_host = false;
+    state.app.browser_has_temporary_host = false;
+    state.app.browser_has_protected_host = false;
+    assert_eq!(state.vault_recovery_root(false), None);
+    drop(state);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn stale_start_and_frame_do_not_reopen_a_cancelled_session() {
     let mut state = open_demo();
     state.phase = Phase::Booting;

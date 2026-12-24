@@ -116,6 +116,7 @@ impl Host {
             units: c.units,
             text_scale_millis: (self.text_scale.get() * 1000.).round() as u16,
             colors: c.colors,
+            catalog_available: c.catalog_available,
             profiles: c.profiles,
             profile_root: c
                 .profile_root

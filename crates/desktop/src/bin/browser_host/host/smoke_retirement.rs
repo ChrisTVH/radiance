@@ -41,6 +41,7 @@ fn native_retirement_can_exit_without_false_drained() {
                 units: Default::default(),
                 colors: *radiance_desktop::theme::Appearance::Dark.colors(),
                 profile_root: None,
+                catalog_available: true,
                 profiles: Default::default(),
                 enabled: true,
                 memory_saver_secs: None,

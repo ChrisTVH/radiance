@@ -76,6 +76,7 @@ fn tab_hover_card_shows_domain_and_shared_memory_without_restoring_pin() {
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),
+        catalog_available: true,
         profiles: Default::default(),
         enabled: true,
         memory_saver_secs: None,

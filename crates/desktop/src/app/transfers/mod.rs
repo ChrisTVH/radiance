@@ -24,33 +24,41 @@ impl App {
     }
 
     pub(super) fn has_capacity_for(&self, host: Option<&str>) -> bool {
+        self.has_capacity(host, true)
+    }
+
+    fn has_capacity(&self, host: Option<&str>, include_waiting: bool) -> bool {
         if self.shutdown_requested {
             return false;
         }
         let mut active = 0;
         let mut server = 0;
         for entry in &self.entries {
-            if !matches!(
-                entry.transfer.state(),
-                State::Downloading | State::WaitingToRetry
-            ) {
+            let state = entry.transfer.state();
+            if state != State::Downloading && !(include_waiting && state == State::WaitingToRetry) {
                 continue;
             }
             active += 1;
             let id = entry.transfer.id();
-            let reserved = self.transfer_hosts.get(&id);
-            if let Some(host) = host
-                && reserved.map_or_else(
-                    || {
-                        self.replacement_attempt
-                            .get(&id)
-                            .or_else(|| self.sources.get(&id))
-                            .and_then(|source| radiance_http::server_key(source))
-                            .as_deref()
-                            == Some(host)
-                    },
-                    |reserved| reserved == host,
-                )
+            let reserved = self.transfer_hosts.get(&id).cloned().or_else(|| {
+                // A launched request deliberately omits its host if an
+                // encrypted checkpoint has not been authenticated by its worker.
+                // Do not reconstruct this reservation from a stale URL cache.
+                if self.retry_request.contains_key(&id) {
+                    return None;
+                }
+                self.replacement_attempt
+                    .get(&id)
+                    .or_else(|| self.sources.get(&id))
+                    .and_then(|source| radiance_http::server_key(source))
+            });
+            // An unresolved host could be any of the active servers.
+            // Similarly, any unresolved active reservation could belong to
+            // the concrete host being admitted.
+            if host.is_none()
+                || reserved
+                    .as_deref()
+                    .is_none_or(|actual| Some(actual) == host)
             {
                 server += 1;
             }
@@ -91,7 +99,11 @@ impl App {
     }
 
     pub(crate) fn shutdown_ready(&self) -> bool {
-        self.shutdown_requested && !self.active() && self.worker.is_empty()
+        self.shutdown_requested
+            && !self.active()
+            && self.worker.is_empty()
+            && !self.browser_access.busy()
+            && !self.browser_deletion.busy()
     }
 
     pub(super) fn start(&mut self) -> Task<Message> {
@@ -296,6 +308,20 @@ impl App {
             let _cleanup = std::thread::Builder::new()
                 .name("radiance-empty-checkpoint".into())
                 .spawn(move || {
+                    // A protected legacy record may still need migration.
+                    // Never auto-delete anything when authentication fails.
+                    match Profile::protected_journal(&journal) {
+                        Ok(true) => {
+                            if !matches!(
+                                radiance_storage::authenticate_protected_checkpoint(&journal),
+                                Ok(true)
+                            ) {
+                                return;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(_) => return,
+                    }
                     let _ = radiance_storage::discard_empty_checkpoint(&journal, &target);
                 });
         }
@@ -337,11 +363,15 @@ impl App {
     }
 
     pub(super) fn resume(&mut self, id: DownloadId) -> Task<Message> {
-        let url = self
-            .replacement_attempt
-            .get(&id)
-            .cloned()
-            .or_else(|| self.source_for(id));
+        let unverified = self.protected_checkpoint_unverified(id) && self.recoverable.contains(&id);
+        let url = (!unverified)
+            .then(|| {
+                self.replacement_attempt
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| self.source_for(id))
+            })
+            .flatten();
         let host = url.as_deref().and_then(radiance_http::server_key);
         if !self.has_capacity_for(host.as_deref()) {
             return Task::none();
@@ -357,16 +387,21 @@ impl App {
         else {
             return Task::none();
         };
-        if entry
-            .transfer
-            .command(Command::Resume, SystemTime::now())
-            .is_err()
-        {
+        let now = SystemTime::now();
+        let resumed = if unverified && entry.transfer.state() == State::Failed(Failure::Storage) {
+            entry.transfer.resume_after_storage_failure(now)
+        } else {
+            entry.transfer.command(Command::Resume, now)
+        };
+        if resumed.is_err() {
             return Task::none();
         }
         let Some(attempt) = entry.transfer.active_attempt() else {
             return Task::none();
         };
+        if unverified {
+            self.replacement_attempt.remove(&id);
+        }
         let request = self
             .replacement_attempt
             .get(&id)
@@ -389,6 +424,11 @@ impl App {
 
     pub(super) fn next_retry_request(&self, id: DownloadId) -> Option<Request> {
         let original = self.retry_request.get(&id)?;
+        if self.protected_checkpoint_unverified(id) {
+            // Authentication failures do not enter the automatic retry path.
+            // A retained timer must not turn such a row into a new request.
+            return None;
+        }
         if self.replacement_attempt.contains_key(&id) {
             return Some(original.clone());
         }
@@ -429,6 +469,43 @@ impl App {
         let Some(request) = self.next_retry_request(id) else {
             return Task::none();
         };
+        if self.shutdown_requested
+            || !self.entries.iter().any(|entry| {
+                entry.transfer.id() == id && entry.transfer.state() == State::WaitingToRetry
+            })
+        {
+            return Task::none();
+        }
+        let host = match &request {
+            Request::New { url, .. }
+            | Request::Restart { url, .. }
+            | Request::Replace { url, .. } => radiance_http::server_key(url),
+            Request::Resume(_) => self
+                .source_for(id)
+                .as_deref()
+                .and_then(radiance_http::server_key),
+        };
+        // Retry waits may have retained a reservation for a previously
+        // known host. A protected resume cannot assume that old URL; recheck
+        // against running attempts. Waiting rows do not hold one another
+        // indefinitely, and the first admitted retry reserves synchronously.
+        if !self.has_capacity(host.as_deref(), false) {
+            let wait = Duration::from_secs(1);
+            self.retry_at.insert(id, Instant::now() + wait);
+            let (send, recv) = iced::futures::channel::oneshot::channel();
+            let _timer = std::thread::Builder::new()
+                .name("radiance-retry-capacity".into())
+                .spawn(move || {
+                    std::thread::sleep(wait);
+                    let _ = send.send(());
+                });
+            return Task::perform(
+                async move {
+                    let _ = recv.await;
+                },
+                move |_| Message::Retry(id, previous),
+            );
+        }
         let Some(entry) = self
             .entries
             .iter_mut()

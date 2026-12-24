@@ -101,6 +101,8 @@ struct Desktop {
     recovering: bool,
     gpu_active: bool,
     gpu_failed: bool,
+    /// The helper's storage identity is fixed during its lifetime.
+    temporary_host: bool,
     gen_id: u64,
     surface_epoch: u64,
     frame_generation: u64,
@@ -326,6 +328,7 @@ impl Desktop {
             recovering: false,
             gpu_active: false,
             gpu_failed: false,
+            temporary_host: false,
             gen_id: 0,
             surface_epoch: 0,
             frame_generation: 0,
@@ -353,6 +356,11 @@ impl Desktop {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         let was_shutting_down = self.app.shutdown_requested;
         let task = self.update_event(msg);
+        if self.phase != Phase::Native || self.temporary_host {
+            // A candidate from a retired or failed helper cannot authorize
+            // capture in its successor, even if a GPU fallback is pending.
+            self.app.cancel_browser_offer_check();
+        }
         if self.shutdown_ready() {
             return Task::batch([task, iced::exit()]);
         }
@@ -451,9 +459,13 @@ impl Desktop {
                 if g == self.gen_id && self.connection.is_some() =>
             {
                 if self.phase == Phase::Native
+                    && !self.temporary_host
+                    && self.download_queue.len() < 16
                     && let Some(task) = self.app.offer_browser_replacement(&offer)
                 {
-                    self.replacement_navigation = None;
+                    if self.app.replacement_waiting.is_none() {
+                        self.replacement_navigation = None;
+                    }
                     return Task::batch([task.map(Msg::App), self.reconcile()]);
                 }
                 self.queue_download(offer)
@@ -463,7 +475,19 @@ impl Desktop {
             }
             Msg::Reaped(g, outcome) if g == self.gen_id && self.phase == Phase::Reaping => {
                 self.phase = match outcome {
-                    ReapOutcome::Exited => Phase::Light,
+                    ReapOutcome::Exited => {
+                        self.app.browser_has_protected_host = false;
+                        self.app.browser_has_temporary_host = false;
+                        self.temporary_host = false;
+                        if !self.app.browser_catalog_available()
+                            && !self.app.browser_temporary_session
+                        {
+                            // The old protected helper is gone. A visible
+                            // retained pane cannot authorize a fresh host.
+                            self.app.browser_panel = BrowserPanelMode::Hidden;
+                        }
+                        Phase::Light
+                    }
                     ReapOutcome::Unconfirmed => Phase::ExitUnconfirmed,
                     ReapOutcome::CleanupFailed => Phase::CleanupFailed,
                 };
@@ -529,12 +553,10 @@ impl Desktop {
             return Task::none();
         }
         let before = self.app.browser_panel;
-        let task = if matches!(m, Message::BrowseReplacement) {
-            self.replacement_navigation = self.app.begin_browser_replacement();
-            Task::none()
-        } else {
-            self.app.update(m).map(Msg::App)
-        };
+        let task = self.app.update(m).map(Msg::App);
+        if let Some(origin) = self.app.take_replacement_navigation() {
+            self.replacement_navigation = Some(origin);
+        }
         let cancellation = if self.app.replacement_waiting.is_some()
             && (!self.app.browser_enabled() || self.app.browser_panel == BrowserPanelMode::Hidden)
         {

@@ -38,7 +38,10 @@ impl Desktop {
         self.display_mode() != BrowserPanelMode::Hidden && !self.app.has_modal()
     }
     pub(super) fn can_open(&self) -> bool {
-        self.phase == Phase::Light && self.visible() && !self.app.shutdown_requested
+        self.phase == Phase::Light
+            && self.visible()
+            && !self.app.shutdown_requested
+            && (self.app.browser_catalog_available() || self.app.browser_temporary_session)
     }
     pub(super) fn reconcile(&mut self) -> Task<Msg> {
         let wants =
@@ -111,6 +114,22 @@ impl Desktop {
         }
     }
     pub(super) fn config(&self) -> Config {
+        let catalog_available = self.temporary_host || self.app.browser_catalog_available();
+        let (profile_root, profiles) = if self.temporary_host {
+            (None, Default::default())
+        } else if !catalog_available && let Some(old) = &self.last_config {
+            // Keep the helper's last authoritative snapshot on failure or
+            // while a new catalog is loading; never reinterpret identity.
+            (old.profile_root.clone(), old.profiles.clone())
+        } else {
+            (
+                self.app
+                    .browser_profile_root()
+                    .filter(|_| self.app.browser_profiles.is_some())
+                    .map(|p| radiance_platform::process::ipc::path_bytes(&p)),
+                self.app.browser_profiles.clone().unwrap_or_default(),
+            )
+        };
         Config {
             language: self.app.language.clone(),
             filter_region: if radiance_desktop::i18n::Language::system()
@@ -122,12 +141,9 @@ impl Desktop {
             },
             units: self.app.preferences.units,
             colors: self.app.appearance.palette(),
-            profile_root: self
-                .app
-                .browser_profile_root()
-                .filter(|_| self.app.browser_profiles.is_some())
-                .map(|p| radiance_platform::process::ipc::path_bytes(&p)),
-            profiles: self.app.browser_profiles.clone().unwrap_or_default(),
+            profile_root,
+            catalog_available,
+            profiles,
             enabled: self.app.browser_enabled(),
             memory_saver_secs: self.app.browser_memory_saver().map(|d| d.as_secs()),
             expanded: self.app.browser_panel == BrowserPanelMode::Expanded,
@@ -147,11 +163,15 @@ impl Desktop {
         self.surface_epoch = self.surface_epoch.wrapping_add(1);
         self.gpu_active =
             cfg!(feature = "browser-gpu") && self.app.preferences.browser_gpu && !self.gpu_failed;
+        self.temporary_host = self.app.browser_temporary_session;
         self.phase = Phase::Booting;
         let Ok((connection, events)) = Connection::open(self.gpu_active) else {
             return self.restore(true, false);
         };
         self.connection = Some(connection);
+        self.app.browser_has_protected_host =
+            !self.temporary_host && self.app.browser_profile_root().is_some();
+        self.app.browser_has_temporary_host = self.temporary_host;
         self.frame_generation = 0;
         self.last_config = None;
         self.last_viewport = None;
@@ -232,6 +252,9 @@ impl Desktop {
     }
     pub(super) fn wait_for_exit(&mut self, drained: bool) -> Task<Msg> {
         let Some(connection) = self.connection.take() else {
+            self.app.browser_has_protected_host = false;
+            self.app.browser_has_temporary_host = false;
+            self.temporary_host = false;
             self.phase = Phase::Light;
             return Task::none();
         };
@@ -239,9 +262,7 @@ impl Desktop {
         self.phase = Phase::Reaping;
         let generation = self.gen_id;
         let exited = connection.released();
-        let root = (!drained && self.app.engine == Engine::Real)
-            .then(|| self.app.browser_profile_root())
-            .flatten();
+        let root = self.vault_recovery_root(drained);
         Task::future(async move {
             let outcome = if exited.await.is_ok() {
                 recover_vaults(root).await
@@ -252,10 +273,22 @@ impl Desktop {
         })
     }
 
+    /// Recovery belongs to the retired helper's actual storage identity,
+    /// not to the desktop user's profile merely being present. An isolated
+    /// temporary host never mounted or owned that protected root.
+    pub(super) fn vault_recovery_root(&self, drained: bool) -> Option<std::path::PathBuf> {
+        (!drained
+            && !self.temporary_host
+            && self.app.browser_has_protected_host
+            && self.app.engine == Engine::Real)
+            .then(|| self.app.browser_profile_root())
+            .flatten()
+    }
+
     pub(super) fn retry_vault_cleanup(&mut self) -> Task<Msg> {
         self.phase = Phase::Reaping;
         let generation = self.gen_id;
-        let root = self.app.browser_profile_root();
+        let root = self.vault_recovery_root(false);
         Task::future(async move { Msg::Reaped(generation, recover_vaults(root).await) })
     }
     // Latch the fallback for this desktop process, not the stored preference.

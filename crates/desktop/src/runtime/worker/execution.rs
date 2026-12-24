@@ -40,12 +40,27 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     pub fn run(
         self,
         request: Request,
         attempt: AttemptId,
         stop: &AtomicBool,
         options: &TransferOptions,
+        notify: impl FnMut(Notice),
+    ) {
+        self.run_with_restart_preflight(request, attempt, stop, options, || Ok(()), notify);
+    }
+
+    /// The source-store preflight runs on the worker immediately before
+    /// discarding a previous partial, after validating the new response.
+    pub fn run_with_restart_preflight(
+        self,
+        request: Request,
+        attempt: AttemptId,
+        stop: &AtomicBool,
+        options: &TransferOptions,
+        prepare_restart: impl FnOnce() -> io::Result<()>,
         mut notify: impl FnMut(Notice),
     ) {
         // A fresh acceptance tracker is shared by just this attempt's
@@ -85,6 +100,9 @@ impl Engine {
             let update = |update: TransferUpdate<'_>| {
                 notify(match update {
                     TransferUpdate::Destination(path) => Notice::Destination(path.to_owned()),
+                    TransferUpdate::AuthenticatedSource(url) => {
+                        Notice::AuthenticatedSource(url.to_owned())
+                    }
                     TransferUpdate::Recoverable => Notice::Recoverable,
                     TransferUpdate::MissingResumeValidator => {
                         missing_resume_validator = true;
@@ -147,6 +165,15 @@ impl Engine {
                     stop,
                     options,
                     || {
+                        prepare_restart()?;
+                        // Preparation can block on the wallet. A pause while
+                        // it runs must not allow the old data to be discarded.
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "transfer paused",
+                            ));
+                        }
                         crate::runtime::files::discard_data(
                             journal.as_deref(),
                             &path,

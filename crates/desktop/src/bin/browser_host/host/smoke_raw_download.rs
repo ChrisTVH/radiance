@@ -27,6 +27,7 @@ fn raw_octet_stream_link_offers_download_without_attachment_header() {
             units: Default::default(),
             colors: *radiance_desktop::theme::Appearance::Dark.colors(),
             profile_root: None,
+            catalog_available: true,
             profiles: Default::default(),
             enabled: true,
             memory_saver_secs: None,

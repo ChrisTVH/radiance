@@ -412,3 +412,126 @@ fn site_keyring_completion_without_current_prompt_is_ignored() {
     assert!(app.site_auth.waiting.is_empty());
     assert!(app.site_auth.active.is_empty());
 }
+
+#[test]
+fn protected_resume_credentials_require_its_worker_authenticated_source() {
+    let root = std::env::temp_dir().join(format!(
+        "radiance-site-protected-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let id = DownloadId(714);
+    let journal = profile.journal(id.0);
+    // Discovery-only marker and a malformed journal: no actual keyring or
+    // HTTP can be accessed if a real worker ever tries opening this fixture.
+    radiance_platform::fs::create_new_private(&journal)
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    radiance_platform::fs::create_new_private(&journal.with_extension("resume-protected"))
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile));
+    let url = "https://example.test/fixture?token=current";
+    let challenge = BasicChallenge::from_https_request(url, "Fixture").unwrap();
+    let request = Request::Resume(journal.clone());
+    app.sources
+        .insert(id, "https://untrusted.example.test/old".into());
+    app.site_auth.waiting.insert(
+        id,
+        Waiting {
+            request: request.clone(),
+            challenge: challenge.clone(),
+            rejected: false,
+            ready: None,
+        },
+    );
+    assert!(app.source_for(id).is_none());
+    assert!(app.site_request_url(&request, id).is_none());
+
+    // Simulate the actual protected recovery attempt and its worker notices.
+    let entry = app
+        .entries
+        .iter_mut()
+        .find(|entry| entry.transfer.id() == id)
+        .unwrap();
+    entry
+        .transfer
+        .command(Command::Resume, SystemTime::now())
+        .unwrap();
+    let attempt = entry.transfer.active_attempt().unwrap();
+    app.site_auth.waiting.remove(&id);
+    app.retry_request.insert(id, request.clone());
+    app.worker.insert(id, Arc::default());
+    app.resuming_attempt.insert(id);
+    let _ = app.on_transfer(id, attempt, Notice::AuthenticatedSource(url.into()));
+    let _ = app.on_transfer(id, attempt, Notice::BasicAuthenticationRequired(challenge));
+    assert!(app.waiting_site_credentials(id));
+    assert!(app.source_for(id).is_none());
+    assert_eq!(app.site_request_url(&request, id).as_deref(), Some(url));
+    assert!(
+        app.site_request_url(&Request::Resume(root.join("elsewhere.resume")), id)
+            .is_none()
+    );
+
+    let _ = app.update(Message::OpenSiteCredentials(id));
+    let _ = app.update(Message::SiteUsernameChanged("fixture".into()));
+    let _ = app.update(Message::SitePasswordChanged("fixture-password".into()));
+    let _ = app.update(Message::SiteRememberSessionChanged(false));
+    // Prevent a real worker launch in this unit test. The queued candidate is
+    // then promoted using the same exact binding as try_ready_site_credentials;
+    // the separate worker test checks rejection on a changed checkpoint URL.
+    app.preferences.max_active_downloads = 0;
+    let _ = app.update(Message::SubmitSiteCredentials);
+    assert!(app.site_auth.waiting[&id].ready.is_some());
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    {
+        use iced::futures::StreamExt;
+        app.preferences.max_active_downloads = 1;
+        let task = app.try_ready_site_credentials();
+        assert_eq!(app.site_auth.active[&id].bound_url, url);
+        assert!(app.site_transfer_credentials(id, &request).is_some());
+        // The actual worker's malformed journal cannot authorize network or
+        // keyring I/O. Drain the failure so the temporary profile stays alive.
+        let mut stream = iced_runtime::task::into_stream(task).unwrap();
+        crate::host::block_on(async {
+            while let Some(action) = stream.next().await {
+                if let iced_runtime::Action::Output(message) = action {
+                    let _ = app.update(message);
+                }
+            }
+        });
+        assert!(app.protected_checkpoint_unverified(id));
+        assert!(!app.site_auth.active.contains_key(&id));
+    }
+    #[cfg(not(all(feature = "browser", target_os = "linux")))]
+    {
+        // A lite build lacks the Iced runtime test-stream helper. Exercise
+        // exactly the credential binding without starting a background worker.
+        let credential = app.site_auth.waiting.remove(&id).unwrap().ready.unwrap();
+        app.site_auth.active.insert(
+            id,
+            Active {
+                bound_url: url.into(),
+                credential,
+                accepted: false,
+                access_confirmed: false,
+            },
+        );
+        assert!(app.site_transfer_credentials(id, &request).is_some());
+        assert_eq!(app.site_request_url(&request, id).as_deref(), Some(url));
+        assert!(
+            app.site_transfer_credentials(id, &Request::Resume(root.join("elsewhere.resume")))
+                .is_none()
+        );
+        app.authenticated_checkpoint_sources.remove(&id);
+        assert!(app.site_transfer_credentials(id, &request).is_none());
+    }
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
+}

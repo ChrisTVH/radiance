@@ -616,3 +616,211 @@ fn normal_launch_uses_the_real_engine_and_demo_is_explicit() {
     );
     assert_eq!(Engine::parse(Some(OsStr::new("--dem"))), None);
 }
+
+#[test]
+#[ignore = "requires isolated Secret Service fixture"]
+fn protected_restart_preflight_failure_or_pause_preserves_existing_checkpoint() {
+    use std::{
+        fs,
+        io::{Read, Write},
+        net::TcpListener,
+        os::unix::fs::DirBuilderExt,
+    };
+
+    crate::test_keyring::assert_isolated();
+    for pause in [false, true] {
+        let root = std::env::temp_dir().join(format!(
+            "radiance-protected-restart-worker-{}-{pause}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let profile = radiance_desktop::resume::Profile::open(&root.join("state")).unwrap();
+        let journal = profile.journal(1);
+        let target = root.join("result.bin");
+        let mut part = radiance_storage::PartialFile::create(&target)
+            .unwrap()
+            .enroll_protected(&journal, "https://example.test/old", "\"old\"", 6)
+            .unwrap();
+        part.write_all(b"abc").unwrap();
+        part.checkpoint().unwrap();
+        drop(part);
+        let original = fs::read(&journal).unwrap();
+        let partial = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "part"))
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/replacement", listener.local_addr().unwrap());
+        let http = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("protected restart fixture: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                headers.push(byte[0]);
+                assert!(headers.len() <= 8192);
+            }
+            assert!(headers.starts_with(b"GET /replacement "));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nETag: \"new\"\r\nConnection: close\r\n\r\nnew")
+                .unwrap();
+        });
+        let mut transfer = Download::new(DownloadId(1));
+        transfer
+            .command(Command::Start, SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let attempt = transfer.active_attempt().unwrap();
+        let stop = AtomicBool::new(false);
+        let options = TransferOptions {
+            protected_source: true,
+            ..Default::default()
+        };
+        let mut prepared = false;
+        let mut notices = Vec::new();
+        Engine::Real.run_with_restart_preflight(
+            Request::Restart {
+                url,
+                path: target.clone(),
+                retained: None,
+                journal: Some(journal.clone()),
+            },
+            attempt,
+            &stop,
+            &options,
+            || {
+                prepared = true;
+                if pause {
+                    stop.store(true, Ordering::Relaxed);
+                    Ok(())
+                } else {
+                    Err(io::Error::other("simulated source wallet failure"))
+                }
+            },
+            |notice| notices.push(notice),
+        );
+        http.join().unwrap();
+        assert!(
+            prepared,
+            "failed before testing synchronous restart preflight"
+        );
+        assert!(
+            !notices
+                .iter()
+                .any(|notice| matches!(notice, Notice::Restarted))
+        );
+        assert!(if pause {
+            matches!(notices.last(), Some(Notice::Paused))
+        } else {
+            matches!(
+                notices.last(),
+                Some(Notice::Event(Event::Failed {
+                    reason: Failure::Storage,
+                    ..
+                }))
+            )
+        });
+        assert_eq!(fs::read(&journal).unwrap(), original);
+        assert_eq!(fs::read(partial).unwrap(), b"abc");
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+#[ignore = "requires isolated Secret Service fixture"]
+fn protected_resume_rejects_credential_bound_to_a_stale_source_before_http() {
+    use std::{fs, io::Write, net::TcpListener, os::unix::fs::DirBuilderExt};
+
+    crate::test_keyring::assert_isolated();
+    let root = std::env::temp_dir().join(format!(
+        "radiance-protected-stale-credential-{}",
+        std::process::id()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let profile = radiance_desktop::resume::Profile::open(&root.join("state")).unwrap();
+    let journal = profile.journal(1);
+    let target = root.join("result.bin");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let source = format!("http://{}/authenticated", listener.local_addr().unwrap());
+    let mut part = radiance_storage::PartialFile::create(&target)
+        .unwrap()
+        .enroll_protected(&journal, &source, "\"stable\"", 6)
+        .unwrap();
+    part.write_all(b"abc").unwrap();
+    part.checkpoint().unwrap();
+    drop(part);
+    let original = fs::read(&journal).unwrap();
+
+    let mut download = Download::new(DownloadId(1));
+    download
+        .command(Command::Start, SystemTime::UNIX_EPOCH)
+        .unwrap();
+    download
+        .command(Command::Pause, SystemTime::UNIX_EPOCH)
+        .unwrap();
+    download
+        .command(Command::Resume, SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let attempt = download.active_attempt().unwrap();
+    let options = TransferOptions {
+        credential_source: Some(radiance_desktop::transfer::CredentialSource::new(
+            "https://example.test/archive".into(),
+        )),
+        ..test_site_candidate()
+    };
+    let mut notices = Vec::new();
+    Engine::Real.run(
+        Request::Resume(journal.clone()),
+        attempt,
+        &AtomicBool::new(false),
+        &options,
+        |notice| notices.push(notice),
+    );
+    assert!(notices.iter().any(|notice| matches!(
+        notice,
+        Notice::AuthenticatedSource(url) if url == &source
+    )));
+    assert!(matches!(
+        notices.last(),
+        Some(Notice::Event(Event::Failed {
+            reason: Failure::SourceUnavailable,
+            ..
+        }))
+    ));
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+    assert_eq!(fs::read(&journal).unwrap(), original);
+    assert!(!target.exists());
+}

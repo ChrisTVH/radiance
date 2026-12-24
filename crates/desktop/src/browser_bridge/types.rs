@@ -24,6 +24,9 @@ pub struct Config {
     pub colors: Colors,
     /// Native Unix path bytes (not necessarily UTF-8).
     pub profile_root: Option<Vec<u8>>,
+    /// The catalog authorizes new browser sessions. False preserves existing views only.
+    /// An explicitly isolated temporary host has an empty catalog and no profile root.
+    pub catalog_available: bool,
     pub profiles: ProfileCatalog,
     pub enabled: bool,
     pub memory_saver_secs: Option<u64>,

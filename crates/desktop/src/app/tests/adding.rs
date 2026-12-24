@@ -28,6 +28,8 @@ fn add_and_replacement_require_a_persistable_source_before_launching() {
             browser_suggested: None,
             #[cfg(all(feature = "browser", target_os = "linux"))]
             browser_catalog_unavailable: false,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            browser_catalog_loading: false,
         });
         let _ = app.update(Message::SubmitReplacement);
         assert!(app.replacement.take().unwrap().invalid);

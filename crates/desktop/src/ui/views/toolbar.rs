@@ -184,12 +184,56 @@ fn browser_control(
     colors: Colors,
     narrow: bool,
 ) -> Element<'static, Message> {
+    let (label, message, selected) =
+        browser_control_state(catalog, app.browser_catalog_opening(), app.has_modal());
     icon_control(
         Glyph::Browser,
-        catalog.integrated_browser.to_string(),
-        (!app.has_modal()).then_some(Message::ToggleBrowser),
-        false,
+        label,
+        message,
+        selected,
         colors,
         IconPlacement::Toolbar { narrow },
     )
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+fn browser_control_state(
+    catalog: &Catalog,
+    opening: bool,
+    modal: bool,
+) -> (String, Option<Message>, bool) {
+    let label = if opening {
+        catalog.browser_security_working.as_ref()
+    } else {
+        catalog.integrated_browser.as_ref()
+    };
+    // Keep the toggle actionable: a second click cancels the opening intent,
+    // rather than waiting for a possibly locked encrypted catalog.
+    (
+        label.to_owned(),
+        (!modal).then_some(Message::ToggleBrowser),
+        opening,
+    )
+}
+
+#[cfg(all(test, feature = "browser", target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_browser_opening_is_visible_and_can_still_be_cancelled() {
+        for language in [Language::English, Language::Spanish] {
+            let catalog = language.catalog();
+            let (label, message, selected) = browser_control_state(catalog, false, false);
+            assert_eq!(label, catalog.integrated_browser.as_ref());
+            assert!(matches!(message, Some(Message::ToggleBrowser)));
+            assert!(!selected);
+
+            let (label, message, selected) = browser_control_state(catalog, true, false);
+            assert_eq!(label, catalog.browser_security_working.as_ref());
+            assert!(matches!(message, Some(Message::ToggleBrowser)));
+            assert!(selected);
+            assert!(browser_control_state(catalog, true, true).1.is_none());
+        }
+    }
 }

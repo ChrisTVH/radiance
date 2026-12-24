@@ -18,6 +18,11 @@ impl App {
         };
         if let Some(host) = host {
             self.transfer_hosts.insert(id, host);
+        } else {
+            self.transfer_hosts.remove(&id);
+        }
+        if !matches!(&request, Request::Resume(_)) {
+            self.authenticated_checkpoint_sources.remove(&id);
         }
         self.faulted_workers.remove(&id);
         let (send, receive) = mpsc::unbounded();
@@ -36,7 +41,9 @@ impl App {
             user_agent: radiance_http::UserAgent::parse(&self.preferences.user_agent)
                 .unwrap_or_default(),
             credentials: self.site_transfer_credentials(id, &request),
+            credential_source: None,
             browser_context: self.browser_contexts.get(&id).cloned(),
+            protected_source: false,
             proxy: radiance_http::ProxyPolicy::default(),
         };
         #[cfg(all(feature = "browser", target_os = "linux"))]
@@ -49,7 +56,18 @@ impl App {
             options.browser_context = Some(context.clone());
         }
         if options.credentials.is_some() {
+            options.credential_source = self
+                .site_request_url(&request, id)
+                .map(radiance_desktop::transfer::CredentialSource::new);
             self.track_site_attempt(id, attempt);
+        }
+        // A previously authenticated checkpoint may now be locked or changed.
+        // Revoke filesystem authority until the active worker validates it again.
+        if let Request::Resume(journal) | Request::Replace { journal, .. } = &request
+            && (options.browser_context.is_some()
+                || Profile::protected_journal(journal).unwrap_or(true))
+        {
+            self.unverified_checkpoints.insert(id);
         }
         let stop: Arc<AtomicBool> = Arc::default();
         self.requested_stop.remove(&id);
@@ -116,23 +134,60 @@ impl App {
                     })]);
                 };
                 let protected_source = match &profile {
-                    Some(profile) => match crate::profile::sources::prepare_protection(
-                        profile,
-                        id,
-                        browser_derived,
-                    ) {
-                        Ok(protected) => protected,
-                        Err(_) => {
-                            storage_failure();
-                            return;
+                    Some(profile) => {
+                        // The checkpoint or its anti-downgrade marker can be
+                        // durable even if source marker publication was interrupted.
+                        let durable = match Profile::protected_journal(&profile.journal(id.0)) {
+                            Ok(protected) => protected,
+                            Err(_) => {
+                                storage_failure();
+                                return;
+                            }
+                        };
+                        let sensitive = browser_derived || durable;
+                        if sensitive {
+                            let journal = profile.journal(id.0);
+                            if fresh {
+                                // A new attempt must never overwrite an old
+                                // protected checkpoint or its source.
+                                if !matches!(
+                                    journal.symlink_metadata(),
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                                ) {
+                                    storage_failure();
+                                    return;
+                                }
+                            } else {
+                                // Authenticate first, before touching the
+                                // source bundle or sending any HTTP request.
+                                // Legacy protected checkpoints are migrated
+                                // under the recovery lock without truncation.
+                                match radiance_storage::authenticate_protected_checkpoint(&journal)
+                                {
+                                    Ok(true) => {}
+                                    Ok(false) if matches!(&request, Request::Restart { .. }) => {}
+                                    _ => {
+                                        storage_failure();
+                                        return;
+                                    }
+                                }
+                            }
                         }
-                    },
+                        match crate::profile::sources::prepare_protection(profile, id, sensitive) {
+                            Ok(protected) => protected,
+                            Err(_) => {
+                                storage_failure();
+                                return;
+                            }
+                        }
+                    }
                     None if browser_derived => {
                         storage_failure();
                         return;
                     }
                     None => false,
                 };
+                options.protected_source = protected_source;
                 let persist_source = |profile: &_, url: &str| {
                     #[cfg(all(feature = "browser", target_os = "linux"))]
                     if browser_derived {
@@ -145,9 +200,11 @@ impl App {
                     }
                     crate::profile::sources::save(profile, id, url)
                 };
+                let restart_source_prepared = std::cell::Cell::new(false);
                 let write_start = || {
                     if let Some(profile) = &profile {
-                        if (fresh || awaiting_source)
+                        if !restart_source_prepared.get()
+                            && (fresh || awaiting_source)
                             && let Some(url) = &source
                             && persist_source(profile, url).is_err()
                             && protected_source
@@ -169,59 +226,81 @@ impl App {
                 let mut quota = crate::profile::quota::Writer::new(profile.as_ref());
                 let mut sent_terminal = false;
                 let mut source_failed = false;
-                engine.run(request, attempt, &stop, &options, |notice| {
-                    let published = matches!(&notice, Notice::Event(Event::Published(_)));
-                    if !source_failed && awaiting_source && source_accepted(&notice) {
-                        awaiting_source = false;
-                        if !write_start() {
+                let restart_preflight = || {
+                    if protected_source {
+                        let (Some(profile), Some(url)) = (&profile, &source) else {
+                            return Err(std::io::Error::other("missing protected restart source"));
+                        };
+                        persist_source(profile, url).map_err(|_| {
+                            std::io::Error::other("could not protect restart source")
+                        })?;
+                        restart_source_prepared.set(true);
+                    }
+                    Ok(())
+                };
+                engine.run_with_restart_preflight(
+                    request,
+                    attempt,
+                    &stop,
+                    &options,
+                    restart_preflight,
+                    |notice| {
+                        let published = matches!(&notice, Notice::Event(Event::Published(_)));
+                        if !source_failed && awaiting_source && source_accepted(&notice) {
+                            awaiting_source = false;
+                            if !write_start() {
+                                source_failed = true;
+                            }
+                        }
+                        if !source_failed
+                            && (matches!(&notice, Notice::VerifiedNewLink)
+                                || (!protected_source && matches!(&notice, Notice::Restarted)))
+                            && let (Some(profile), Some(url)) = (&profile, &source)
+                            && persist_source(profile, url).is_err()
+                            && protected_source
+                        {
                             source_failed = true;
                         }
-                    }
-                    if !source_failed
-                        && matches!(&notice, Notice::Restarted | Notice::VerifiedNewLink)
-                        && let (Some(profile), Some(url)) = (&profile, &source)
-                        && persist_source(profile, url).is_err()
-                        && protected_source
-                    {
-                        source_failed = true;
-                    }
-                    if source_failed && !published {
-                        stop.store(true, Ordering::Relaxed);
-                    }
-                    if source_failed && !records_file_state(&notice) {
-                        return;
-                    }
-                    if source_failed && published {
-                        // An admitted zero-byte file (or a final publication
-                        // racing cancellation) already exists. Never hide its
-                        // successful publication behind a source-metadata error.
-                        source_failed = false;
-                        if let Some(batch) =
-                            batcher.push(Notice::Diagnostic(Diagnostic::Storage), Instant::now())
-                        {
+                        if source_failed && !published {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                        if source_failed && !records_file_state(&notice) {
+                            return;
+                        }
+                        if source_failed && published {
+                            // An admitted zero-byte file (or a final publication
+                            // racing cancellation) already exists. Never hide its
+                            // successful publication behind a source-metadata error.
+                            source_failed = false;
+                            if let Some(batch) = batcher
+                                .push(Notice::Diagnostic(Diagnostic::Storage), Instant::now())
+                            {
+                                let _ = send.unbounded_send(batch);
+                            }
+                        }
+                        let now = Instant::now();
+                        let terminal = matches!(
+                            notice,
+                            Notice::QuotaReached
+                                | Notice::Paused
+                                | Notice::BasicAuthenticationRequired(_)
+                                | Notice::Event(
+                                    Event::Published(_)
+                                        | Event::Failed { .. }
+                                        | Event::Interrupted(_)
+                                )
+                        );
+                        quota.update(
+                            &options.connection,
+                            now,
+                            terminal || matches!(notice, Notice::QuotaWarning),
+                        );
+                        sent_terminal |= terminal;
+                        if let Some(batch) = batcher.push(notice, now) {
                             let _ = send.unbounded_send(batch);
                         }
-                    }
-                    let now = Instant::now();
-                    let terminal = matches!(
-                        notice,
-                        Notice::QuotaReached
-                            | Notice::Paused
-                            | Notice::BasicAuthenticationRequired(_)
-                            | Notice::Event(
-                                Event::Published(_) | Event::Failed { .. } | Event::Interrupted(_)
-                            )
-                    );
-                    quota.update(
-                        &options.connection,
-                        now,
-                        terminal || matches!(notice, Notice::QuotaWarning),
-                    );
-                    sent_terminal |= terminal;
-                    if let Some(batch) = batcher.push(notice, now) {
-                        let _ = send.unbounded_send(batch);
-                    }
-                });
+                    },
+                );
                 if !sent_terminal {
                     quota.update(&options.connection, Instant::now(), true);
                 }
