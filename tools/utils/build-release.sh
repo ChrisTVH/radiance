@@ -9,14 +9,17 @@ fail() {
 
 usage() {
     cat <<'HELP'
-Usage: build-release.sh [--system linux --arch x86_64|aarch64] [--runner EXECUTABLE]
-       build-release.sh [--target RUST_TARGET] [--runner EXECUTABLE]
+Usage: build-release.sh [--system linux --arch x86_64|aarch64] [--runner EXECUTABLE] [--browser]
+       build-release.sh [--target RUST_TARGET] [--runner EXECUTABLE] [--browser]
 
 Build an immutable release from a clean Git checkout. Native by default,
 unless a supported target is configured in Cargo.
 Supported targets: x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu.
 Architecture aliases: amd64 and arm64. Use --system and --arch together.
-The optional runner receives the artifact path followed by --version.
+Use --browser to build the optional native browser companion next to Radiance.
+Browser builds also require --vault-helper FILE --vault-sha256 SHA256
+and --vault-licenses DIRECTORY from a trusted, target-matching gocryptfs build.
+The optional runner receives each artifact path followed by --version.
 For a foreign target without a runner, build the artifact but skip version verification.
 HELP
 }
@@ -25,6 +28,10 @@ target=
 system=
 arch=
 runner=
+browser=false
+vault_helper=
+vault_sha256=
+vault_licenses=
 while (( $# )); do
     case $1 in
         --system)
@@ -47,8 +54,22 @@ while (( $# )); do
             runner=$2
             shift 2
             ;;
+        --browser)
+            [[ $browser == false ]] || fail 'Use --browser once.'
+            browser=true
+            shift
+            ;;
+        --vault-helper)
+            [[ -z $vault_helper && ${2:-} && $2 != -* ]] || fail 'Expected one --vault-helper FILE.'
+            vault_helper=$2; shift 2 ;;
+        --vault-sha256)
+            [[ -z $vault_sha256 && ${2:-} =~ ^[[:xdigit:]]{64}$ ]] || fail 'Expected one --vault-sha256 SHA256.'
+            vault_sha256=${2,,}; shift 2 ;;
+        --vault-licenses)
+            [[ -z $vault_licenses && ${2:-} && $2 != -* ]] || fail 'Expected one --vault-licenses DIRECTORY.'
+            vault_licenses=$2; shift 2 ;;
         --help|-h)
-            (( $# == 1 )) && [[ -z $target && -z $system && -z $arch && -z $runner ]] || fail 'Use --help on its own.'
+            (( $# == 1 )) && [[ -z $target && -z $system && -z $arch && -z $runner && $browser == false && -z $vault_helper && -z $vault_sha256 && -z $vault_licenses ]] || fail 'Use --help on its own.'
             usage
             exit 0
             ;;
@@ -72,6 +93,13 @@ if [[ -n $system || -n $arch ]]; then
         aarch64|arm64) target=aarch64-unknown-linux-gnu ;;
         *) fail "Unsupported release architecture: $arch (only x86_64 and aarch64)." ;;
     esac
+fi
+if [[ $browser == true ]]; then
+    [[ -f $vault_helper && -x $vault_helper && -d $vault_licenses && -f $vault_licenses/LICENSE && -n $vault_sha256 ]] || fail 'Browser release requires a trusted matching gocryptfs binary, SHA-256 and license directory.'
+    vault_helper=$(realpath -- "$vault_helper")
+    vault_licenses=$(realpath -- "$vault_licenses")
+else
+    [[ -z $vault_helper && -z $vault_sha256 && -z $vault_licenses ]] || fail 'Vault helper options require --browser.'
 fi
 if [[ -n $target ]]; then
     require_supported_target "$target"
@@ -104,6 +132,14 @@ fi
 version=$("$root/tools/utils/release-version.sh" --commit "$commit")
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
+if [[ $browser == true ]]; then
+    # Verify the snapshot that will actually be packaged, not a mutable
+    # input pathname that may change during a long release build.
+    install -m 0755 -- "$vault_helper" "$scratch/radiance-gocryptfs"
+    vault_helper=$scratch/radiance-gocryptfs
+    actual_sha256=$(sha256sum -- "$vault_helper")
+    [[ ${actual_sha256%% *} == "$vault_sha256" ]] || fail 'Vault helper checksum mismatch.'
+fi
 mkdir "$scratch/source"
 git -C "$root" archive "$commit" | tar -x -C "$scratch/source"
 compiler=${RUSTC:-rustc}
@@ -116,8 +152,13 @@ if [[ -z $target ]]; then
     require_supported_target "$host"
 fi
 
-args=(build --locked --release -p radiance-desktop --bin radiance
+args=(build --locked --release -p radiance-desktop
     --target-dir "$root/target" --message-format=json-render-diagnostics)
+if [[ $browser == true ]]; then
+    args+=(--features browser --bins)
+else
+    args+=(--bin radiance)
+fi
 if [[ -n $target ]]; then
     args+=(--target "$target")
 fi
@@ -127,76 +168,125 @@ fi
 ) > "$scratch/build.jsonl"
 # Use Cargo's reported executable, not a guessed binary path. Verify the actual
 # target directory before running the artifact or reporting a release.
-python3 - "$scratch/build.jsonl" "$root/target" "$target" "$host" > "$scratch/artifact" <<'PYJSON'
+python3 - "$scratch/build.jsonl" "$root/target" "$target" "$host" "$browser" > "$scratch/artifact" <<'PYJSON'
 import json
 import os
 from pathlib import Path
 import sys
 
+log, target_dir, target, host, browser = sys.argv[1:]
+names = ["radiance", "radiance-browser-host"] if browser == "true" else ["radiance"]
 try:
-    with open(sys.argv[1], encoding="utf-8") as stream:
-        matches = [
-            m["executable"]
-            for line in stream
-            if line.strip()
-            and (m := json.loads(line)).get("reason") == "compiler-artifact"
-            and m["target"]["name"] == "radiance"
-            and "bin" in m["target"]["kind"]
-            and m.get("executable")
-        ]
+    with open(log, encoding="utf-8") as stream:
+        matches = {name: [] for name in names}
+        for line in stream:
+            if not line.strip():
+                continue
+            message = json.loads(line)
+            if message.get("reason") != "compiler-artifact" or not message.get("executable"):
+                continue
+            item = message["target"]
+            if "bin" in item["kind"] and item["name"] in matches:
+                matches[item["name"]].append(message["executable"])
 except (AttributeError, KeyError, TypeError, ValueError) as error:
     sys.exit(f"Invalid Cargo build output: {error}")
-if len(matches) != 1 or not isinstance(matches[0], str) or not matches[0]:
-    sys.exit("Cannot identify a unique Radiance executable in Cargo's build output.")
-executable = Path(matches[0])
-if not executable.is_absolute() or not executable.is_file():
-    sys.exit("Cargo did not report an absolute Radiance executable path to a file.")
 
-output = Path(sys.argv[2])
-target, host = sys.argv[3:]
-try:
-    components = executable.resolve().relative_to(output.resolve()).parts
-except ValueError:
-    sys.exit("Cannot identify the Radiance executable's target directory.")
-if not components or components[-1] != "radiance":
-    sys.exit("Cargo did not report the expected Radiance executable.")
-if len(components) == 2 and components[0] == "release":
-    built_target = host
-elif len(components) == 3 and components[1] == "release":
-    built_target = components[0]
-else:
-    sys.exit("Cannot identify the Radiance executable's target directory.")
-if target and built_target != target:
-    sys.exit(f"Cargo reported {built_target}, but {target} was requested.")
-# An output directory identifies Cargo's selected target, not the image inside.
-# Even when there is no foreign runner, require a matching 64-bit Linux ELF.
-machine = {"x86_64-unknown-linux-gnu": 62, "aarch64-unknown-linux-gnu": 183}.get(built_target)
-if machine is None:
-    sys.exit(f"Unsupported release target: {built_target}")
-with executable.open("rb") as stream:
-    header = stream.read(64)
-if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
-        or int.from_bytes(header[16:18], "little") not in (2, 3)
-        or int.from_bytes(header[18:20], "little") != machine):
-    sys.exit(f"Executable is not a 64-bit ELF image for {built_target}.")
-sys.stdout.buffer.write(os.fsencode(matches[0]) + b"\0" + os.fsencode(built_target) + b"\0")
+output = Path(target_dir)
+artifacts = []
+built_target = None
+for name in names:
+    candidates = matches[name]
+    if len(candidates) != 1 or not isinstance(candidates[0], str) or not candidates[0]:
+        sys.exit(f"Cannot identify a unique {name} executable in Cargo's build output.")
+    executable = Path(candidates[0])
+    if not executable.is_absolute() or not executable.is_file():
+        sys.exit(f"Cargo did not report an absolute {name} executable path to a file.")
+    try:
+        parts = executable.resolve().relative_to(output.resolve()).parts
+    except ValueError:
+        sys.exit(f"Cannot identify the {name} target directory.")
+    if not parts or parts[-1] != name:
+        sys.exit(f"Cargo did not report the expected {name} executable.")
+    if len(parts) == 2 and parts[0] == "release":
+        actual_target = host
+    elif len(parts) == 3 and parts[1] == "release":
+        actual_target = parts[0]
+    else:
+        sys.exit(f"Cannot identify the {name} target directory.")
+    if target and actual_target != target:
+        sys.exit(f"Cargo reported {actual_target}, but {target} was requested.")
+    if built_target is not None and (actual_target != built_target or executable.parent != artifacts[0].parent):
+        sys.exit("Radiance and its browser host must share a target and directory.")
+    built_target = actual_target
+    machine = {"x86_64-unknown-linux-gnu": 62, "aarch64-unknown-linux-gnu": 183}.get(built_target)
+    if machine is None:
+        sys.exit(f"Unsupported release target: {built_target}")
+    with executable.open("rb") as stream:
+        header = stream.read(64)
+    if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+            or int.from_bytes(header[16:18], "little") not in (2, 3)
+            or int.from_bytes(header[18:20], "little") != machine):
+        sys.exit(f"{name} is not a 64-bit ELF image for {built_target}.")
+    artifacts.append(executable)
+sys.stdout.buffer.write(os.fsencode(artifacts[0]) + b"\0" + os.fsencode(built_target) + b"\0")
+for executable in artifacts[1:]:
+    sys.stdout.buffer.write(os.fsencode(executable) + b"\0")
 PYJSON
 mapfile -d '' -t artifact_info < "$scratch/artifact"
 artifact=${artifact_info[0]}
 built_target=${artifact_info[1]}
 require_supported_target "$built_target"
-if [[ -n $runner ]]; then
-    actual=$("$runner" "$artifact" --version) || fail 'Version check runner failed.'
-elif [[ $built_target == "$host" ]]; then
-    actual=$("$artifact" --version) || fail 'Version check executable failed.'
-else
-    printf 'Version verification skipped for %s (host %s; expected Radiance %s). Use --runner to verify.\n' \
-        "$built_target" "$host" "$version" >&2
-    printf 'Radiance artifact (%s, %s): %s\n' "$commit" "$built_target" "$artifact"
-    exit 0
+if [[ $browser == true ]]; then
+    command -v readelf >/dev/null || fail 'readelf is required to verify optional-browser linkage.'
+    needed=$(LC_ALL=C readelf --dynamic -- "$artifact") || fail 'Cannot inspect Radiance dependencies.'
+    if grep -Eq 'NEEDED.*(libgtk-4|libwebkitgtk|libjavascriptcoregtk|libpixman-1)' <<< "$needed"; then
+        fail 'The lightweight Radiance executable must not link the private GTK/WebKit/Pixman browser libraries.'
+    fi
 fi
-if [[ $actual != "Radiance $version" ]]; then
-    printf 'Version check failed: expected Radiance %s, got %s.\n' "$version" "$actual" >&2
-    exit 1
+
+verify_artifact() {
+    local binary=$1 actual
+    if [[ -n $runner ]]; then
+        actual=$("$runner" "$binary" --version) || fail "Version check runner failed for $binary."
+    elif [[ $built_target == "$host" ]]; then
+        actual=$("$binary" --version) || fail "Version check executable failed for $binary."
+    else
+        printf 'Version verification skipped for %s (host %s; expected Radiance %s). Use --runner to verify.\n' \
+            "$built_target" "$host" "$version" >&2
+        printf 'Radiance artifact (%s, %s): %s\n' "$commit" "$built_target" "$binary"
+        return
+    fi
+    if [[ $actual != "Radiance $version" ]]; then
+        fail "Version check failed for $binary: expected Radiance $version, got $actual."
+    fi
+    printf 'Radiance %s (%s): %s\n' "$version" "$commit" "$binary"
+}
+
+verify_artifact "$artifact"
+if [[ $browser == true ]]; then
+    verify_artifact "${artifact_info[2]}"
+    # The vault helper is a separate distribution component,
+    # not linked into Radiance. Check target architecture and package its
+    # upstream license and dependency notices without downloading anything.
+    python3 - "$vault_helper" "$built_target" <<'PYELF'
+import sys
+from pathlib import Path
+path, target = sys.argv[1:]
+with Path(path).open('rb') as stream:
+    header = stream.read(64)
+machine = {'x86_64-unknown-linux-gnu': 62, 'aarch64-unknown-linux-gnu': 183}[target]
+if (len(header) != 64 or header[:7] != b'\x7fELF\x02\x01\x01'
+        or int.from_bytes(header[16:18], 'little') not in (2, 3)
+        or int.from_bytes(header[18:20], 'little') != machine):
+    sys.exit('Vault helper is not a matching 64-bit Linux ELF image')
+PYELF
+    vault_output=$(dirname -- "$artifact")/radiance-gocryptfs
+    install -m 0755 -- "$vault_helper" "$vault_output"
+    actual_sha256=$(sha256sum -- "$vault_output")
+    [[ ${actual_sha256%% *} == "$vault_sha256" ]] || fail 'Packaged vault helper failed checksum verification.'
+    license_output=$(dirname -- "$artifact")/radiance-gocryptfs-licenses
+    mkdir -p -- "$license_output"
+    cp -a -- "$vault_licenses"/. "$license_output/"
+    printf 'Vault helper (%s): %s (SHA-256 %s)\n' "$built_target" "$vault_output" "$vault_sha256"
+    printf 'Vault helper licenses: %s\n' "$license_output"
 fi
-printf 'Radiance %s (%s): %s\n' "$version" "$commit" "$artifact"

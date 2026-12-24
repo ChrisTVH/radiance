@@ -2,7 +2,7 @@
 
 Use `aarch64-unknown-linux-gnu` for the graphical build. Radiance loads Wayland or X11 libraries at runtime, so a static musl executable or a successful `cargo check` alone does not verify the desktop.
 
-The default desktop executable does not link WebKitGTK. The full verification script also compiles the workspace tests with all features, including the optional browser backend. For that pass, the target needs the development libraries and pkg-config metadata for GTK 4.10 or newer (`gtk4`) and WebKitGTK 2.40 or newer (`webkitgtk-6.0`). The legacy `webkit2gtk-4.1` ABI is not interchangeable. The `--build-only` desktop check does not require these optional browser libraries.
+The default desktop executable does not link WebKitGTK. The full verification script also compiles the workspace tests with all features, including the optional browser backend. For that pass, the target needs the development libraries and pkg-config metadata for GTK 4.10 or newer (`gtk4`) and WebKitGTK 2.40 or newer (`webkitgtk-6.0`), plus Pixman and XKB development libraries (`pixman-1`, `xkbcommon`). The legacy `webkit2gtk-4.1` ABI is not interchangeable. The `--build-only` desktop check does not require these optional browser libraries.
 
 On a native ARM64 GNU/Linux host with Rust, a compiler, binutils, Python 3, the native libraries above, the desktop runtime libraries, and `dbus-run-session`:
 
