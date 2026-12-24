@@ -3,7 +3,7 @@ use super::types::{BrowserFrame, HostCommand, HostEvent};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
-const GREETING: &[u8; 13] = b"RadianceGUI\0\x0a";
+const GREETING: &[u8; 13] = b"RadianceGUI\0\x0b";
 const CONTROL_LIMIT: usize = 2 * 1024 * 1024;
 const PIXEL_LIMIT: usize = 16_777_216;
 

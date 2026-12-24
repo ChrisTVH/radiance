@@ -308,9 +308,8 @@ fn tab_hover_card_shows_domain_and_shared_memory_without_restoring_pin() {
     });
     hover_tab(0);
     wait_for("browser-wide memory sampled on hover", || {
-        hover_text("radiance-browser-tab-hover-memory").is_some_and(|text| {
-            text.starts_with("Memoria total del navegador: ") && text.contains("MiB")
-        })
+        hover_text("radiance-browser-tab-hover-memory")
+            .is_some_and(|text| text.starts_with("Memoria web (total): ") && text.contains("MiB"))
     });
     assert_eq!(
         hover_text("radiance-browser-tab-hover-title").as_deref(),

@@ -5,7 +5,7 @@ use super::*;
 fn rejects_wrong_version_without_accepting_commands() {
     let mut command = Vec::new();
     write_command(&mut command, &HostCommand::Present).unwrap();
-    for greeting in [b"RadianceGUI\0\x08", b"RadianceGUI\0\x09"] {
+    for greeting in [b"RadianceGUI\0\x09", b"RadianceGUI\0\x0a"] {
         let mut buf = greeting.to_vec();
         buf.extend_from_slice(&command);
         let mut stream = buf.as_slice();

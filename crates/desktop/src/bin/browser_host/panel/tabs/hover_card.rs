@@ -27,14 +27,14 @@ fn memory_text(lang: &Language, units: ByteUnits, sample: Option<BrowserMemory>)
         None => {
             return lang
                 .catalog()
-                .browser_ui_memory_unavailable
+                .browser_ui_web_memory_unavailable
                 .as_ref()
                 .to_owned();
         }
     };
     let size = lang.format_byte_size(kib.saturating_mul(1024), units);
     render(
-        lang.catalog().browser_ui_memory_total.as_ref(),
+        lang.catalog().browser_ui_web_memory_total.as_ref(),
         &[("size", size.as_str()), ("metric", metric)],
     )
 }
@@ -232,7 +232,7 @@ impl HoverCard {
             return true;
         }
         self.memory
-            .set_text(lang.catalog().browser_ui_memory_measuring.as_ref());
+            .set_text(lang.catalog().browser_ui_web_memory_measuring.as_ref());
         if self.pending.replace(true) {
             return true;
         }
@@ -681,7 +681,7 @@ mod tests {
                 ByteUnits::Iec,
                 Some(BrowserMemory::PssKiB(1025))
             ),
-            "Total browser memory: 1.0 MiB (PSS)"
+            "Web content (total): 1.0 MiB (PSS)"
         );
         assert_eq!(
             memory_text(
@@ -689,11 +689,11 @@ mod tests {
                 ByteUnits::Si,
                 Some(BrowserMemory::RssKiB(2048))
             ),
-            "Memoria total del navegador: 2,1 MB (RSS)"
+            "Memoria web (total): 2,1 MB (RSS)"
         );
         assert_eq!(
             memory_text(&Language::Spanish, ByteUnits::Iec, None),
-            "Memoria del navegador: no disponible"
+            "Memoria web: no disponible"
         );
     }
 
