@@ -182,7 +182,6 @@ pub enum Message {
     SettingsToolbarAction(usize, bool),
     GraphicsNoticeExpired(Instant),
     EditCategory(Category),
-    CategoryName(String),
     CategoryExtensions(String),
     CategoryFolder(String),
     CategoryDefault,
@@ -346,7 +345,6 @@ impl fmt::Debug for Message {
             Self::SettingsToolbarAction(..) => "SettingsToolbarAction",
             Self::GraphicsNoticeExpired(_) => "GraphicsNoticeExpired",
             Self::EditCategory(_) => "EditCategory",
-            Self::CategoryName(_) => "CategoryName",
             Self::CategoryExtensions(_) => "CategoryExtensions",
             Self::CategoryFolder(_) => "CategoryFolder",
             Self::CategoryDefault => "CategoryDefault",
@@ -473,7 +471,6 @@ impl App {
             | Message::SettingsGraphics(..)
             | Message::GraphicsNoticeExpired(..)
             | Message::EditCategory(..)
-            | Message::CategoryName(..)
             | Message::CategoryExtensions(..)
             | Message::CategoryFolder(..)
             | Message::CategoryDefault

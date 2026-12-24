@@ -9,22 +9,32 @@ use radiance_desktop::theme::Appearance;
 use std::time::SystemTime;
 
 #[test]
-fn compact_and_sidebar_filters_keep_custom_names_and_category_ids() {
+fn compact_and_sidebar_filters_use_catalog_names_and_keep_category_ids() {
     let mut app = App::with_profile(
         crate::runtime::worker::Engine::Demo(crate::runtime::worker::Demo::Complete),
         None,
     );
     app.preferences.rule_mut(Category::Archive).name = "Mis paquetes".to_owned();
-    for language in [Language::Spanish, Language::English] {
-        let catalog = language.catalog();
-        let choices = category_choices(&app, catalog);
+    let localized = Language::custom(
+        radiance_desktop::i18n::LocaleResource::parse_custom(
+            radiance_desktop::i18n::LanguageId::parse("fixture").unwrap(),
+            r#"categories = ["All", "Packages", "Documents", "Music", "Programs", "Video", "Other"]"#,
+        ).unwrap(),
+    );
+    for language in [Language::Spanish, Language::English, localized] {
+        app.language = language.clone();
+        let catalog = app.language.catalog();
+        let choices = category_choices(catalog);
+        assert_eq!(choices.len(), Category::ALL.len() + 1);
+        assert_eq!(choices[0].0, None);
         assert_eq!(choices[0].1, catalog.categories[0].clone());
-        assert!(
-            choices
-                .iter()
-                .any(|c| c.0 == Some(Category::Archive) && c.to_string() == "Mis paquetes")
-        );
+        for (category, choice) in Category::ALL.into_iter().zip(&choices[1..]) {
+            assert_eq!(choice.0, Some(category));
+            assert_eq!(choice.1, catalog.categories[category.index() + 1]);
+            assert_ne!(choice.1, "Mis paquetes");
+        }
     }
+    assert_eq!(app.preferences.rule(Category::Archive).name, "Mis paquetes");
 }
 
 #[test]

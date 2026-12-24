@@ -19,7 +19,10 @@ use iced::{
     Alignment, Element, Length, Pixels,
     widget::{Space, button, column, container, responsive, row, scrollable, text},
 };
-use radiance_desktop::{i18n::Language, theme::Colors};
+use radiance_desktop::{
+    i18n::{Catalog, Language},
+    theme::Colors,
+};
 
 pub const URL_FIELD: &str = "add-download-url";
 pub(crate) const DESTINATION_FIELD: &str = "add-download-destination";
@@ -35,6 +38,19 @@ impl std::fmt::Display for CategoryChoice {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.label)
     }
+}
+
+fn category_choices(catalog: &Catalog, automatic: Category) -> Vec<CategoryChoice> {
+    let title = |category: Category| catalog.categories[category.index() + 1].to_string();
+    std::iter::once(CategoryChoice {
+        category: None,
+        label: format!("{} · {}", catalog.dialog_add_automatic, title(automatic)),
+    })
+    .chain(Category::ALL.into_iter().map(|category| CategoryChoice {
+        category: Some(category),
+        label: title(category),
+    }))
+    .collect()
 }
 
 pub fn add<'a>(
@@ -75,23 +91,7 @@ pub(super) fn add_form<'a>(
     let short = compact && viewport_height < 360.0;
     let preview = draft.preview(preferences, fallback);
     let category = preview.category;
-    let title = |category: Category| {
-        let custom = &preferences.rule(category).name;
-        if custom.is_empty() {
-            catalog.categories[category.index() + 1].to_string()
-        } else {
-            custom.clone()
-        }
-    };
-    let choices = std::iter::once(CategoryChoice {
-        category: None,
-        label: format!("{} · {}", catalog.dialog_add_automatic, title(category)),
-    })
-    .chain(Category::ALL.into_iter().map(|category| CategoryChoice {
-        category: Some(category),
-        label: title(category),
-    }))
-    .collect::<Vec<_>>();
+    let choices = category_choices(catalog, category);
     let selected = choices
         .iter()
         .find(|choice| choice.category == draft.category)
@@ -567,5 +567,50 @@ pub(super) fn form_field<'a>(
             .spacing(9)
             .align_y(Alignment::Center)
             .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use radiance_desktop::i18n::{LanguageId, LocaleResource};
+
+    #[test]
+    fn add_download_uses_localized_categories_without_changing_classification() {
+        let mut preferences = Preferences::default();
+        let rule = preferences.rule_mut(Category::Archive);
+        rule.name = "Legacy category name".into();
+        rule.extensions = "fixturepack".into();
+        let mut draft = Draft::default();
+        draft.url = "https://example.test/sample.fixturepack".into();
+        let automatic = draft.preview(&preferences, None).category;
+        assert_eq!(automatic, Category::Archive);
+
+        let custom = Language::custom(
+            LocaleResource::parse_custom(
+                LanguageId::parse("fixture").unwrap(),
+                r#"categories = ["All", "Packages", "Documents", "Music", "Programs", "Video", "Other"]"#,
+            ).unwrap(),
+        );
+
+        for language in [Language::Spanish, Language::English, custom] {
+            let catalog = language.catalog();
+            let choices = category_choices(catalog, automatic);
+            assert_eq!(choices.len(), Category::ALL.len() + 1);
+            assert_eq!(choices[0].category, None);
+            assert_eq!(
+                choices[0].label,
+                format!(
+                    "{} · {}",
+                    catalog.dialog_add_automatic,
+                    catalog.categories[automatic.index() + 1]
+                ),
+            );
+            for (category, choice) in Category::ALL.into_iter().zip(&choices[1..]) {
+                assert_eq!(choice.category, Some(category));
+                assert_eq!(choice.label, catalog.categories[category.index() + 1]);
+                assert!(!choice.label.contains("Legacy category name"));
+            }
+        }
     }
 }

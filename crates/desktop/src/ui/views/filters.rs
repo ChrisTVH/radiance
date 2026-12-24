@@ -8,20 +8,11 @@ impl<T, L: AsRef<str>> std::fmt::Display for CompactChoice<T, L> {
     }
 }
 
-pub(super) fn category_choices(
-    app: &App,
-    catalog: &Catalog,
-) -> Vec<CompactChoice<Option<Category>, String>> {
+pub(super) fn category_choices(catalog: &Catalog) -> Vec<CompactChoice<Option<Category>, String>> {
     std::iter::once(None)
         .chain(Category::ALL.into_iter().map(Some))
         .enumerate()
-        .map(|(i, category)| {
-            let label = category
-                .map(|category| &app.preferences.rule(category).name)
-                .filter(|name| !name.is_empty())
-                .map_or_else(|| catalog.categories[i].to_string(), Clone::clone);
-            CompactChoice(category, label)
-        })
+        .map(|(i, category)| CompactChoice(category, catalog.categories[i].to_string()))
         .collect()
 }
 
@@ -35,7 +26,7 @@ pub(super) fn compact_filters(
         .zip(catalog.ui_views_compact_statuses.clone())
         .map(|(filter, label)| CompactChoice(filter, label))
         .collect::<Vec<_>>();
-    let categories = category_choices(app, catalog);
+    let categories = category_choices(catalog);
     let status = statuses
         .iter()
         .find(|choice| choice.0 == app.filter)

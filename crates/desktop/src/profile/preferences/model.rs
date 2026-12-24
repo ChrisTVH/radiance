@@ -23,6 +23,8 @@ pub(super) const DEFAULT_MINIMIZE_TO_TRAY: bool = false;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Rule {
+    // Legacy preference field retained for lossless record round-tripping.
+    // Category labels now come exclusively from the presentation catalog.
     pub name: String,
     pub extensions: String,
     pub folder: String,

@@ -41,7 +41,7 @@ pub(super) fn sidebar(app: &App, catalog: &Catalog, colors: Colors) -> Element<'
         .spacing(3)
         .width(Length::Fill)
         .align_x(Alignment::Center);
-    for CompactChoice(category, label) in category_choices(app, catalog) {
+    for CompactChoice(category, label) in category_choices(catalog) {
         categories = categories.push(icon_control(
             category_glyph(category),
             label,

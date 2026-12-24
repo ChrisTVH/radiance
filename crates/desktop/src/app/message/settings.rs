@@ -305,11 +305,6 @@ impl App {
                     );
                 }
             }
-            Message::CategoryName(value) => {
-                self.edit_preferences(|prefs, active| {
-                    prefs.rule_mut(active).name.clone_from(&value)
-                });
-            }
             Message::CategoryExtensions(value) => {
                 self.edit_preferences(|prefs, active| {
                     prefs.rule_mut(active).extensions.clone_from(&value);
