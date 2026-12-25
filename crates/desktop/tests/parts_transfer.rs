@@ -34,11 +34,13 @@ fn bytes() -> Vec<u8> {
         .collect()
 }
 
+type RecordedRanges = Vec<Option<(usize, usize)>>;
+
 struct Fixture {
     root: PathBuf,
     profile: Profile,
     url: String,
-    requests: Arc<Mutex<Vec<Option<(usize, usize)>>>>,
+    requests: Arc<Mutex<RecordedRanges>>,
     done: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
@@ -149,7 +151,7 @@ impl Drop for Fixture {
 fn serve(
     mut stream: TcpStream,
     data: &[u8],
-    requests: &Mutex<Vec<Option<(usize, usize)>>>,
+    requests: &Mutex<RecordedRanges>,
     ranges: bool,
     tag: &str,
     reject: Option<usize>,

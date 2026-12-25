@@ -234,7 +234,9 @@ fn a_real_transfer_emits_destination_and_positive_progress_before_it_finishes() 
         | TransferUpdate::VerifiedNewLink
         | TransferUpdate::VerifyingPrefix { .. }
         | TransferUpdate::DurableOffset { .. }
-        | TransferUpdate::Checkpoint { .. } => {
+        | TransferUpdate::Checkpoint { .. }
+        | TransferUpdate::PhysicalParts
+        | TransferUpdate::Assembling => {
             panic!("no journal was supplied")
         }
         TransferUpdate::Progress { received, total } => {
