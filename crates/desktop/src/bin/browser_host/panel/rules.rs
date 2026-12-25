@@ -40,7 +40,7 @@ pub(super) struct Ready {
 }
 impl Inner {
     pub(super) fn filter_key(&self) -> Option<Key> {
-        if !self.enabled() || self.tabs.borrow().is_empty() {
+        if !self.enabled() || self.tabs.entries().is_empty() {
             return None;
         }
         self.config
@@ -183,7 +183,7 @@ impl Inner {
             next_check: None,
         }));
         if let Some(config) = self.current() {
-            for tab in self.tabs.borrow().iter() {
+            for tab in self.tabs.entries().iter() {
                 tab.labels(&config.language, true);
             }
         }
@@ -202,7 +202,7 @@ impl Inner {
     fn install(&self, filter: &PreparedFilter) {
         let mut installed = std::collections::HashSet::new();
         self.sessions.install(filter, &mut installed);
-        for tab in self.tabs.borrow().iter() {
+        for tab in self.tabs.entries().iter() {
             if let Some(browser) = tab.browser.borrow().as_ref()
                 && browser
                     .widget()

@@ -45,7 +45,7 @@ impl Inner {
         let Some(config) = self.current() else {
             return false;
         };
-        for other in self.tabs.borrow().iter() {
+        for other in self.tabs.entries().iter() {
             other.dismiss_menu();
         }
         let actions = gio::SimpleActionGroup::new();
@@ -144,12 +144,12 @@ impl Inner {
     fn other_tab_ids(&self, target: u64) -> Vec<u64> {
         other_tabs(
             self.tabs
-                .borrow()
+                .entries()
                 .iter()
                 .filter(|tab| !tab.is_pinned())
                 .map(|tab| tab.id),
             target,
-            self.active.get(),
+            self.tabs.active(),
         )
     }
 }

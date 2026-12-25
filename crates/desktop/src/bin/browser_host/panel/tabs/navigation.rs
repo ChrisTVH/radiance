@@ -82,7 +82,7 @@ impl Inner {
                 tab.title.set_text(&title);
             }
         }
-        if self.active.get() != Some(tab.id) {
+        if self.tabs.active() != Some(tab.id) {
             return;
         }
         let view = browser.as_ref().map(|b| b.widget());
@@ -101,7 +101,7 @@ impl Inner {
         }
     }
     pub fn web_action(&self, action: WebAction) {
-        if let Some(tab) = self.active.get().and_then(|id| self.tab(id))
+        if let Some(tab) = self.tabs.active().and_then(|id| self.tab(id))
             && let Some(browser) = tab.browser.borrow().clone()
         {
             match action {
@@ -242,7 +242,7 @@ impl Inner {
                             .tab(id)
                             .is_some_and(|tab| tab.popup_opener.borrow().is_some())
                     {
-                        if panel.active.get() == Some(id) && panel.tab(opener_id).is_some() {
+                        if panel.tabs.active() == Some(id) && panel.tab(opener_id).is_some() {
                             panel.select(opener_id);
                         }
                         panel.close(id, false);
@@ -423,7 +423,7 @@ impl Inner {
             .as_ref()
             .map(|home| (home.widget.clone(), home.search.clone()));
         let transfer_focus = if let Some((home, search)) = existing {
-            let transfer = self.active.get() == Some(id)
+            let transfer = self.tabs.active() == Some(id)
                 && tab
                     .page
                     .root()
@@ -446,7 +446,7 @@ impl Inner {
     }
     fn load_address(&self, id: u64, browser: &Browser, url: &str) {
         let result = browser.navigate(url);
-        if self.active.get() != Some(id) {
+        if self.tabs.active() != Some(id) {
             return;
         }
         if result.is_err() {
@@ -460,7 +460,7 @@ impl Inner {
             return;
         }
         let Some(url) = address(raw) else {
-            if self.active.get() == Some(id) {
+            if self.tabs.active() == Some(id) {
                 self.notice(|catalog| catalog.browser_ui_invalid_query.as_ref());
             }
             return;
@@ -476,12 +476,12 @@ impl Inner {
             return;
         }
         if !self.catalog_available() {
-            if self.active.get() == Some(id) {
+            if self.tabs.active() == Some(id) {
                 self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
             }
             return;
         }
-        if self.active.get() == Some(id) {
+        if self.tabs.active() == Some(id) {
             self.pending_notice(|catalog| catalog.browser_ui_preparing_protection.as_ref());
         }
         let weak = Rc::downgrade(self);
@@ -501,7 +501,7 @@ impl Inner {
             // Navigation is independent across tabs; a background failure
             // must not replace the active tab's status or dismiss its notice.
             let notice = |text: fn(&Catalog) -> &str| {
-                if p.active.get() == Some(id) && current() {
+                if p.tabs.active() == Some(id) && current() {
                     p.notice(text);
                 }
             };
@@ -589,7 +589,7 @@ impl Inner {
                             {
                                 break result;
                             }
-                            if p.active.get() == Some(id) {
+                            if p.tabs.active() == Some(id) {
                                 p.pending_notice(|catalog| {
                                     catalog.browser_ui_profile_waiting.as_ref()
                                 });

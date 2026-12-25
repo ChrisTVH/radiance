@@ -21,6 +21,7 @@ use radiance_browser::{
 };
 use radiance_desktop::{
     browser_bridge::FilterRegion,
+    browser_chrome::tabs::TabInventory,
     i18n::{Catalog, Language},
     theme::Colors,
 };
@@ -68,12 +69,10 @@ pub(crate) struct BrowserPanel(Rc<Inner>);
 struct Inner {
     ui: Chrome,
     config: RefCell<Option<PanelConfig>>,
-    tabs: RefCell<Vec<Rc<Tab>>>,
+    tabs: TabInventory<Tab>,
     sessions: tabs::sessions::NamedSessions,
     hover_session: tabs::hover_card::HoverSession,
-    active: Cell<Option<u64>>,
     pins_loaded_root: RefCell<Option<PathBuf>>,
-    next: Cell<u64>,
     closing_last: Cell<bool>,
     retiring: Cell<bool>,
     search_width: Cell<i32>,
@@ -105,9 +104,7 @@ impl BrowserPanel {
             tabs: Default::default(),
             sessions: Default::default(),
             hover_session: Default::default(),
-            active: Cell::new(None),
             pins_loaded_root: Default::default(),
-            next: Cell::new(1),
             closing_last: Cell::new(false),
             retiring: Cell::new(false),
             search_width: Cell::new(home_layout::DEFAULT_WIDTH),
@@ -153,7 +150,7 @@ impl BrowserPanel {
         let weak = Rc::downgrade(&panel);
         panel.ui.address.entry.connect_activate(move |entry| {
             if let Some(p) = weak.upgrade()
-                && let Some(id) = p.active.get()
+                && let Some(id) = p.tabs.active()
             {
                 p.navigate(id, entry.text().as_str());
             }
@@ -232,7 +229,7 @@ impl BrowserPanel {
     pub(crate) fn set_history_search_geometry(&self, width: i32, compact: bool) {
         let panel = &self.0;
         if width > 0 && panel.search_width.replace(width) != width {
-            for tab in panel.tabs.borrow().iter() {
+            for tab in panel.tabs.entries().iter() {
                 tab.set_home_width(width);
             }
         }
@@ -327,7 +324,7 @@ impl BrowserPanel {
                 / f64::from(old))
             .round() as i32;
             panel.search_width.set(preferred);
-            for tab in panel.tabs.borrow().iter() {
+            for tab in panel.tabs.entries().iter() {
                 tab.set_home_width(preferred);
                 tab.scale_home(config.text_scale_millis);
             }
@@ -335,7 +332,7 @@ impl BrowserPanel {
         }
         if scale_changed || previous.as_ref().is_none_or(|c| c.colors != config.colors) {
             panel.ui.colors(config.colors, config.text_scale_millis);
-            for tab in panel.tabs.borrow().iter() {
+            for tab in panel.tabs.entries().iter() {
                 tab.set_search_color(config.colors.muted);
             }
         }
@@ -343,7 +340,7 @@ impl BrowserPanel {
             // These popovers capture localized labels when opened. Dismiss
             // rather than leaving a mixed-language card or stale menu.
             panel.hover_session.dismiss_visible();
-            for tab in panel.tabs.borrow().iter() {
+            for tab in panel.tabs.entries().iter() {
                 tab.dismiss_menu();
             }
         }
@@ -353,7 +350,7 @@ impl BrowserPanel {
                 .is_none_or(|c| c.expanded != config.expanded)
         {
             panel.ui.labels(&config.language, config.expanded);
-            for tab in panel.tabs.borrow().iter() {
+            for tab in panel.tabs.entries().iter() {
                 tab.labels(&config.language, panel.ready.borrow().is_some());
             }
         }
@@ -385,7 +382,7 @@ impl BrowserPanel {
         if panel.enabled() && config.catalog_available {
             panel.restore_pins();
         }
-        if panel.enabled() && config.catalog_available && panel.active.get().is_none() {
+        if panel.enabled() && config.catalog_available && panel.tabs.active().is_none() {
             panel.add_tab(config.profiles.default_id());
         }
         // Prepare the first filter group as soon as the browser becomes

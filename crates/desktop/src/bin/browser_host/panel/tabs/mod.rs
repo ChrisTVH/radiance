@@ -23,7 +23,10 @@ use radiance_browser::{
     open_prepared_profile,
     webkit::{self, prelude::*},
 };
-use radiance_desktop::i18n::Language;
+use radiance_desktop::{
+    browser_chrome::tabs::{RestoreDemand, TabEntry, restore_demand},
+    i18n::Language,
+};
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -70,6 +73,20 @@ pub(super) struct Tab {
     pin_committed_safe: Cell<bool>,
     popup_opener: RefCell<Option<(u64, String)>>,
 }
+impl TabEntry for Tab {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn pin_id(&self) -> Option<u64> {
+        self.pin.borrow().as_ref().map(|pin| pin.id)
+    }
+
+    fn dormant(&self) -> bool {
+        self.hibernated.get()
+    }
+}
+
 impl Tab {
     fn set_profile_accent(&self, _name: &str, color: ProfileColor) {
         for choice in ProfileColor::ALL {
@@ -154,7 +171,7 @@ impl Inner {
         if page == target {
             return None;
         }
-        let tabs = self.tabs.borrow();
+        let tabs = self.tabs.entries();
         let tab = tabs.iter().find(|tab| {
             tab.browser
                 .borrow()
@@ -196,7 +213,7 @@ impl Inner {
         // Reuse a live matching tab, preserving even an ephemeral session.
         let existing =
             self.tabs
-                .borrow()
+                .entries()
                 .iter()
                 .find(|tab| {
                     tab.identity.id == origin.profile_id
@@ -224,7 +241,7 @@ impl Inner {
     }
 
     fn tab(&self, id: u64) -> Option<Rc<Tab>> {
-        self.tabs.borrow().iter().find(|t| t.id == id).cloned()
+        self.tabs.get(id)
     }
     pub fn add_tab(self: &Rc<Self>, profile_id: Option<u64>) -> Option<Rc<Tab>> {
         if !self.enabled() {
@@ -259,8 +276,8 @@ impl Inner {
         select: bool,
     ) -> Rc<Tab> {
         self.sessions.reuse_for_blank(&identity);
-        let id = self.next.get();
-        self.next.set(id.checked_add(1).expect("tab ID overflow"));
+        let reservation = self.tabs.reserve();
+        let id = reservation.id();
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         // Clip old WebKit buffers during allocation changes to preserve the
         // shared browser gutters while the replacement frame arrives.
@@ -355,7 +372,7 @@ impl Inner {
         let page = self.ui.content.add_named(&tab.page, Some(&id.to_string()));
         tab.activate
             .update_relation(&[gtk::accessible::Relation::Controls(&[page.upcast_ref()])]);
-        self.tabs.borrow_mut().push(Rc::clone(&tab));
+        reservation.insert(Rc::clone(&tab));
         if select {
             self.select(id);
         }
@@ -405,12 +422,12 @@ impl Inner {
         let Some(tab) = self.tab(id) else {
             return;
         };
-        if self.active.get() != Some(id) {
+        if self.tabs.active() != Some(id) {
             self.ui.hide_status();
             self.cancel_upload(None);
         }
         let now = Instant::now();
-        if let Some(previous) = self.active.get().and_then(|id| self.tab(id)) {
+        if let Some(previous) = self.tabs.active().and_then(|id| self.tab(id)) {
             previous.last_activity.set(now);
             if previous.id != id {
                 previous
@@ -419,7 +436,10 @@ impl Inner {
             }
         }
         tab.last_activity.set(now);
-        if self.active.replace(Some(id)) != Some(id) {
+        let Some(changed) = self.tabs.activate(id) else {
+            return;
+        };
+        if changed {
             tab.activate
                 .update_state(&[gtk::accessible::State::Selected(Some(true))]);
         }
@@ -429,7 +449,7 @@ impl Inner {
             let _ = self.ensure_home(&tab);
         }
         self.ui.content.set_visible_child(&tab.page);
-        for t in self.tabs.borrow().iter() {
+        for t in self.tabs.entries().iter() {
             if t.id == id {
                 t.strip.add_css_class("active-tab");
             } else {
@@ -437,33 +457,45 @@ impl Inner {
             }
         }
         self.sync_tab_separators();
-        if !self.catalog_available() && (tab.hibernated.get() || tab.suspended.borrow().is_some()) {
-            self.update_view(&tab, true);
-            self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
-            return;
-        }
-        if tab.hibernated.get() {
-            let url = tab.pin.borrow().as_ref().map(|pin| pin.page.url.clone());
-            if let Some(url) = url {
+        let demand = restore_demand(
+            tab.hibernated.get(),
+            tab.pin.borrow().is_some(),
+            tab.suspended.borrow().is_some(),
+            self.catalog_available(),
+        );
+        match demand {
+            RestoreDemand::CatalogUnavailable => {
                 self.update_view(&tab, true);
-                self.navigate(id, &url);
+                self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
                 return;
             }
-        }
-        // Restore a discarded tab before offering address input. Its session
-        // survives, but WebKit reloads the current history item if needed.
-        let restored = tab.suspended.borrow().as_ref().map(SuspendedTab::restore);
-        if let Some(restored) = restored {
-            if let Some(browser) = restored {
-                tab.suspended.take();
-                self.attach(&tab, browser);
-                if let Some(browser) = tab.browser.borrow().as_ref() {
-                    browser.load_restored_page();
+            RestoreDemand::PinnedPage => {
+                let url = tab.pin.borrow().as_ref().map(|pin| pin.page.url.clone());
+                if let Some(url) = url {
+                    self.update_view(&tab, true);
+                    self.navigate(id, &url);
                 }
-            } else {
-                self.notice(|catalog| catalog.browser_ui_restore_tab_failed.as_ref());
+                return;
             }
-            return;
+            RestoreDemand::SuspendedPage => {
+                // Restore the retained native history only on selection.
+                let restored = tab
+                    .suspended
+                    .borrow()
+                    .as_ref()
+                    .and_then(SuspendedTab::restore);
+                if let Some(browser) = restored {
+                    tab.suspended.take();
+                    self.attach(&tab, browser);
+                    if let Some(browser) = tab.browser.borrow().as_ref() {
+                        browser.load_restored_page();
+                    }
+                } else {
+                    self.notice(|catalog| catalog.browser_ui_restore_tab_failed.as_ref());
+                }
+                return;
+            }
+            RestoreDemand::None => {}
         }
         self.update_view(&tab, true);
         if tab.browser.borrow().is_none()
@@ -474,7 +506,7 @@ impl Inner {
     }
     pub(super) fn reconcile_profiles(self: &Rc<Self>, config: &super::PanelConfig) {
         self.sessions.reconcile(config);
-        let tabs = self.tabs.borrow().clone();
+        let tabs = self.tabs.entries().clone();
         for tab in tabs {
             if tab.identity.root != config.profile_root {
                 self.close_internal(tab.id, false);
@@ -509,9 +541,8 @@ impl Inner {
 
     pub(super) fn close_all(&self) {
         self.cancel_upload(None);
-        self.active.set(None);
         self.pins_loaded_root.take();
-        let tabs = self.tabs.take();
+        let tabs = self.tabs.drain();
         for tab in tabs {
             self.detach_tab(&tab);
         }
@@ -529,39 +560,24 @@ impl Inner {
     }
 
     fn close_internal(self: &Rc<Self>, id: u64, hide_if_last: bool) {
-        let (tab, neighbor) = {
-            let mut tabs = self.tabs.borrow_mut();
-            let Some(index) = tabs.iter().position(|t| t.id == id) else {
-                return;
-            };
-            let tab = tabs.remove(index);
-            let neighbor = tabs
-                .get(index..)
-                .into_iter()
-                .flatten()
-                .chain(tabs[..index].iter().rev())
-                .find(|t| !t.hibernated.get())
-                .map(|t| t.id);
-            (tab, neighbor)
+        let Some(removed) = self.tabs.remove(id) else {
+            return;
         };
+        let tab = removed.entry;
+        let neighbor = removed.neighbor;
         self.detach_tab(&tab);
         self.park_idle_session(&tab.identity, true);
         self.sync_tab_separators();
-        if neighbor.is_none() && self.tabs.borrow().is_empty() {
+        if neighbor.is_none() && self.tabs.entries().is_empty() {
             self.release_resources();
         }
-        let another_active = self
-            .active
-            .get()
-            .is_some_and(|active| active != id && self.tab(active).is_some());
+        let another_active = self.tabs.active().is_some();
         if hide_if_last && neighbor.is_none() && !another_active {
-            self.active.set(None);
             self.closing_last.set(true);
             (self.on_event)(super::PanelEvent::LastTabClosed);
             return;
         }
-        if self.active.get() == Some(id) {
-            self.active.set(None);
+        if removed.was_active && !another_active {
             if let Some(next) = neighbor {
                 self.select(next);
             } else if hide_if_last {

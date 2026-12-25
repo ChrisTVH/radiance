@@ -123,7 +123,7 @@ impl NamedSessions {
 impl Inner {
     pub(super) fn park_idle_session(&self, identity: &Identity, keep_blank: bool) {
         let Some(id) = identity.id else { return };
-        if !self.tabs.borrow().iter().any(|t| {
+        if !self.tabs.entries().iter().any(|t| {
             t.identity == *identity
                 && !t.hibernated.get()
                 && (keep_blank || t.browser.borrow().is_some() || t.suspended.borrow().is_some())

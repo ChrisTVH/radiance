@@ -7,7 +7,7 @@ impl Inner {
             .is_some_and(|c| c.enabled && c.catalog_available && c.memory_saver.is_some())
             && self
                 .tabs
-                .borrow()
+                .entries()
                 .iter()
                 .any(|tab| tab.browser.borrow().is_some());
         if !should_run {
@@ -25,7 +25,7 @@ impl Inner {
                 panel.sweep_memory(Instant::now());
                 if !panel
                     .tabs
-                    .borrow()
+                    .entries()
                     .iter()
                     .any(|tab| tab.browser.borrow().is_some())
                 {
@@ -47,9 +47,9 @@ impl Inner {
             return 0;
         };
         let mut count = 0;
-        for tab in self.tabs.borrow().clone() {
+        for tab in self.tabs.entries().clone() {
             if !idle_eligible(
-                self.active.get() == Some(tab.id),
+                self.tabs.active() == Some(tab.id),
                 tab.interacted.get() || tab.non_get_navigation.get(),
                 now.saturating_duration_since(tab.last_activity.get()),
                 timeout,

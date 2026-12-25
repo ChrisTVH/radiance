@@ -92,13 +92,7 @@ impl Tab {
 
 impl Inner {
     pub(super) fn reorder_tabs(&self) {
-        let tabs = {
-            let mut tabs = self.tabs.borrow_mut();
-            // Pin ids encode insertion order. A stable sort preserves the ordinary
-            // tab strip order and moves an unpinned tab to its ordinary group.
-            tabs.sort_by_key(|tab| tab.pin.borrow().as_ref().map_or(u64::MAX, |pin| pin.id));
-            tabs.clone()
-        };
+        let tabs = self.tabs.reorder_pins();
         let mut previous: Option<&gtk::Box> = None;
         for tab in tabs.iter() {
             self.ui.tabs.reorder_child_after(&tab.segment, previous);
@@ -108,13 +102,13 @@ impl Inner {
     }
 
     pub(super) fn sync_tab_separators(&self) {
-        let tabs = self.tabs.borrow();
+        let tabs = self.tabs.entries();
         for (index, tab) in tabs.iter().enumerate() {
             let between_pins =
                 tab.is_pinned() && tabs.get(index + 1).is_some_and(|next| next.is_pinned());
             tab.separator.set_visible(!between_pins);
             tab.separator
-                .set_opacity(if self.active.get() == Some(tab.id) {
+                .set_opacity(if self.tabs.active() == Some(tab.id) {
                     0.0
                 } else {
                     1.0
@@ -249,11 +243,11 @@ impl Inner {
         let Some(pin) = tab.pin.borrow().clone() else {
             return;
         };
-        let active = self.active.get() == Some(id);
+        let active = self.tabs.active() == Some(id);
         if active {
             let ordinary = self
                 .tabs
-                .borrow()
+                .entries()
                 .iter()
                 .find(|other| other.id != id && !other.is_pinned())
                 .map(|other| other.id);

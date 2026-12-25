@@ -41,7 +41,7 @@ impl Inner {
         // blocked. That is not an invalid session. Navigation or retirement is.
         let current = !self.retiring.get()
             && !self.owner_gone.get()
-            && self.active.get() == Some(pending.tab)
+            && self.tabs.active() == Some(pending.tab)
             && self
                 .current()
                 .is_some_and(|c| c.enabled && (c.visible || c.blocked))
@@ -70,7 +70,7 @@ pub(super) fn install(view: &WebView, panel: &Rc<Inner>, id: u64) {
     view.connect_run_file_chooser(move |source, request| {
         let Some(panel) = owner
             .upgrade()
-            .filter(|p| p.enabled() && p.active.get() == Some(id) && p.owns_view(id, source))
+            .filter(|p| p.enabled() && p.tabs.active() == Some(id) && p.owns_view(id, source))
         else {
             request.cancel();
             return true;
@@ -132,7 +132,7 @@ pub(super) fn install(view: &WebView, panel: &Rc<Inner>, id: u64) {
     view.connect_print(move |source, op| {
         if let Some(panel) = weak.upgrade()
             && panel.enabled()
-            && panel.active.get() == Some(id)
+            && panel.tabs.active() == Some(id)
             && panel.owns_view(id, source)
             && !panel.page_dialog.replace(true)
         {

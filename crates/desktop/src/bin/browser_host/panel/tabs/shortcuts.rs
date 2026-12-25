@@ -26,12 +26,12 @@ impl Inner {
                 }
             }
             ShortcutAction::CloseTab => {
-                if let Some(id) = self.active.get() {
+                if let Some(id) = self.tabs.active() {
                     self.close(id, true);
                 }
             }
             ShortcutAction::FocusAddress => {
-                if let Some(tab) = self.active.get().and_then(|id| self.tab(id)) {
+                if let Some(tab) = self.tabs.active().and_then(|id| self.tab(id)) {
                     let entry = if tab.browser.borrow().is_some() {
                         Some(self.ui.address.entry.clone())
                     } else if tab.suspended.borrow().is_none() {
@@ -56,8 +56,8 @@ impl Inner {
                     // The vector follows the visual strip order, including
                     // pinned tabs. Selecting a dormant tab restores it via
                     // the normal path, and missing positions do nothing.
-                    let tabs = self.tabs.borrow();
-                    let current = tabs.iter().position(|t| Some(t.id) == self.active.get());
+                    let tabs = self.tabs.entries();
+                    let current = tabs.iter().position(|t| Some(t.id) == self.tabs.active());
                     let index = tab_index(other, current, tabs.len());
                     index.and_then(|i| tabs.get(i)).map(|tab| tab.id)
                 };
