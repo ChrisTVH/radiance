@@ -40,6 +40,22 @@ fn concealed_pane_hides_semantics_without_unmapping() {
     host.command(HostCommand::Present);
     wait_for("mapped browser pane", || root.is_mapped());
 
+    let list = &named(&host, "radiance-browser-tab-list")[0];
+    assert!(gtk::test_accessible_has_role(
+        list,
+        gtk::AccessibleRole::TabList
+    ));
+    let tab = &named(&host, "radiance-browser-select-tab")[0];
+    assert!(gtk::test_accessible_has_role(tab, gtk::AccessibleRole::Tab));
+    assert!(gtk::test_accessible_has_relation(
+        tab,
+        gtk::AccessibleRelation::Controls
+    ));
+    assert!(gtk::test_accessible_has_state(
+        tab,
+        gtk::AccessibleState::Selected
+    ));
+
     // The root remains mapped even when the compositor stops painting,
     // but its explicit Hidden state must follow the presentation lifecycle.
     for _ in 0..2 {

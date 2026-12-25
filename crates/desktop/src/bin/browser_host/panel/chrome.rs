@@ -157,6 +157,8 @@ impl Chrome {
         header.add_css_class("browser-header");
         header.set_widget_name("radiance-browser-header");
         let tabs = gtk::Box::new(gtk::Orientation::Horizontal, TAB_GAP);
+        tabs.set_accessible_role(gtk::AccessibleRole::TabList);
+        tabs.set_widget_name("radiance-browser-tab-list");
         let scroller = gtk::ScrolledWindow::builder()
             .propagate_natural_width(true)
             .hscrollbar_policy(gtk::PolicyType::Automatic)

@@ -269,6 +269,8 @@ impl Inner {
         strip.add_css_class("browser-tab");
         strip.set_widget_name("radiance-browser-tab");
         let activate = gtk::Button::new();
+        activate.set_accessible_role(gtk::AccessibleRole::Tab);
+        activate.update_state(&[gtk::accessible::State::Selected(Some(false))]);
         activate.set_widget_name("radiance-browser-select-tab");
         activate.set_has_frame(false);
         activate.add_css_class("tab-select");
@@ -350,7 +352,9 @@ impl Inner {
             }
         });
         self.ui.tabs.append(&tab.segment);
-        self.ui.content.add_named(&tab.page, Some(&id.to_string()));
+        let page = self.ui.content.add_named(&tab.page, Some(&id.to_string()));
+        tab.activate
+            .update_relation(&[gtk::accessible::Relation::Controls(&[page.upcast_ref()])]);
         self.tabs.borrow_mut().push(Rc::clone(&tab));
         if select {
             self.select(id);
@@ -408,9 +412,17 @@ impl Inner {
         let now = Instant::now();
         if let Some(previous) = self.active.get().and_then(|id| self.tab(id)) {
             previous.last_activity.set(now);
+            if previous.id != id {
+                previous
+                    .activate
+                    .update_state(&[gtk::accessible::State::Selected(Some(false))]);
+            }
         }
         tab.last_activity.set(now);
-        self.active.set(Some(id));
+        if self.active.replace(Some(id)) != Some(id) {
+            tab.activate
+                .update_state(&[gtk::accessible::State::Selected(Some(true))]);
+        }
         if tab.browser.borrow().is_none() && tab.suspended.borrow().is_none() {
             // A dormant pin may be selected even while the profile catalog
             // is unavailable. Show its saved draft without starting a view.
