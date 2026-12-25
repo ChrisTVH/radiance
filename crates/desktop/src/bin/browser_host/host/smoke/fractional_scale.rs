@@ -52,7 +52,24 @@ fn live_scale_factor_bucket_change_from_150_to_100() {
     );
 }
 
+#[test]
+#[ignore = "requires private GTK WebKit and a loopback server"]
+fn fractional_scale_preserves_scroll_with_double_text() {
+    if isolated("fractional_scale::fractional_scale_preserves_scroll_with_double_text") {
+        return;
+    }
+    exercise_page(
+        "scrolled",
+        &[(BASE, 1.25, 2.), (RESIZED, 1.5, 2.), (BASE, 1.25, 2.)],
+        true,
+    );
+}
+
 fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
+    exercise_page(name, steps, false);
+}
+
+fn exercise_page(name: &str, steps: &[([u32; 2], f32, f32)], scrolled: bool) {
     use radiance_desktop::{i18n::Language, theme::Appearance};
 
     let (size, initial_scale, initial_text) = steps[0];
@@ -134,6 +151,9 @@ fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
             r#"(() => {
                 const marker = document.querySelector('.marker');
                 marker.id = 'scale-probe';
+                // Leave the native scrollbar visible while sampling an
+                // unobstructed part of the page, even with enlarged chrome.
+                marker.style.right = '40px';
                 window.scaleClicks = 0;
                 const input = document.createElement('input');
                 input.id = 'scale-form-state';
@@ -156,6 +176,24 @@ fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
         ),
         "ready"
     );
+
+    // Keep the original fixed marker and exercise a second marker attached
+    // to the document. Set scroll only once, before any scale transitions.
+    if scrolled {
+        assert_eq!(
+            javascript(
+                &web,
+                r#"(() => {
+                    const anchor = document.createElement('div');
+                    anchor.style.cssText = 'position:absolute;top:928px;left:256px;width:36px;height:28px;background:#7342bf';
+                    document.body.appendChild(anchor);
+                    window.scrollTo(0, 800);
+                    return String(window.scrollY);
+                })()"#
+            ),
+            "800"
+        );
+    }
 
     let document_nonce = javascript(&web, "String(window.scaleDocument)");
     let initial_dpr: f64 = javascript(&web, "String(window.devicePixelRatio)")
@@ -182,7 +220,7 @@ fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
         assert_eq!(expected, size.map(|n| (n as f32 * scale).floor() as u32));
         let ratio = f64::from(scale.ceil()) / f64::from(initial_scale.ceil());
         let expected_dpr = initial_dpr * ratio;
-        wait_for("GTK and WebKit adopt actual integer scale", || {
+        let check_state = || {
             assert_eq!(active_web(&host).as_ref(), Some(&web));
             assert_eq!(web.uri(), original_uri);
             assert_eq!(web.zoom_level(), initial_zoom);
@@ -194,6 +232,13 @@ fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
                 javascript(&web, "document.getElementById('scale-form-state').value"),
                 "unsaved synthetic field"
             );
+            assert_eq!(
+                javascript(&web, "JSON.stringify([scrollX,scrollY])"),
+                if scrolled { "[0,800]" } else { "[0,0]" }
+            );
+        };
+        wait_for("GTK and WebKit adopt actual integer scale", || {
+            check_state();
             let dpr: f64 = javascript(&web, "String(window.devicePixelRatio)")
                 .parse()
                 .unwrap();
@@ -235,31 +280,18 @@ fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
                 // Inspect the actual marker pixels and their extent, not a
                 // particular card gutter (which varies with text size).
                 // Require both logical position and physical size to agree.
-                let w = candidate.width as usize;
-                let h = candidate.height as usize;
-                let mut extent = [w, h, 0, 0];
-                for (offset, pixel) in candidate.rgba.as_chunks::<4>().0.iter().enumerate() {
-                    if pixel[..3] == color && pixel[3] == 255 {
-                        let (x, y) = (offset % w, offset / w);
-                        extent[0] = extent[0].min(x);
-                        extent[1] = extent[1].min(y);
-                        extent[2] = extent[2].max(x + 1);
-                        extent[3] = extent[3].max(y + 1);
-                    }
-                }
-                let center = [
-                    (extent[2] + extent[0]) as f32 / 2.,
-                    (extent[3] + extent[1]) as f32 / 2.,
-                ];
-                if extent[2] <= extent[0]
-                    || extent[3] <= extent[1]
-                    || ((extent[2] - extent[0]) as f32 - 36. * scale).abs() > 3.
-                    || ((extent[3] - extent[1]) as f32 - 28. * scale).abs() > 3.
-                    || (center[0] - expected_center[0]).abs() > 3.
-                    || (center[1] - expected_center[1]).abs() > 3.
-                {
+                let Some(center) = marker_center(&candidate, color, expected_center, scale) else {
                     host.panel.widget().queue_draw();
                     return false;
+                };
+                if scrolled {
+                    let bounds = web.compute_bounds(&host.window).unwrap();
+                    // The center is at (256 + 18, 928 - 800 + 14) CSS px.
+                    let anchor = [(bounds.x() + 274.) * scale, (bounds.y() + 142.) * scale];
+                    if marker_center(&candidate, [115, 66, 191], anchor, scale).is_none() {
+                        host.panel.widget().queue_draw();
+                        return false;
+                    }
                 }
                 // Click the visible point rather than replaying JavaScript's
                 // coordinates; the native input path must agree with it.
@@ -296,6 +328,7 @@ fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
             before,
             &format!("radiance-fractional-{name}-{index}-before.png"),
         );
+        check_state();
         // Hit the same spot through real private Wayland pointer events, not
         // a JavaScript click; the physical buffer is scaled only for display.
         host.command(HostCommand::Input(BrowserInput::Focus(true)));
@@ -314,7 +347,45 @@ fn exercise(name: &str, steps: &[([u32; 2], f32, f32)]) {
             after,
             &format!("radiance-fractional-{name}-{index}-after.png"),
         );
-        assert_eq!(active_web(&host).as_ref(), Some(&web));
+        check_state();
+        assert_eq!(
+            javascript(&web, "String(window.scaleClicks)"),
+            (index + 1).to_string()
+        );
     }
     host.retire();
+}
+
+fn marker_center(
+    candidate: &BrowserFrame,
+    color: [u8; 3],
+    expected_center: [f32; 2],
+    scale: f32,
+) -> Option<[f32; 2]> {
+    let w = candidate.width as usize;
+    let h = candidate.height as usize;
+    let mut extent = [w, h, 0, 0];
+    for (offset, pixel) in candidate.rgba.as_chunks::<4>().0.iter().enumerate() {
+        if pixel[..3] == color && pixel[3] == 255 {
+            let (x, y) = (offset % w, offset / w);
+            extent[0] = extent[0].min(x);
+            extent[1] = extent[1].min(y);
+            extent[2] = extent[2].max(x + 1);
+            extent[3] = extent[3].max(y + 1);
+        }
+    }
+    let center = [
+        (extent[2] + extent[0]) as f32 / 2.,
+        (extent[3] + extent[1]) as f32 / 2.,
+    ];
+    if extent[2] <= extent[0]
+        || extent[3] <= extent[1]
+        || ((extent[2] - extent[0]) as f32 - 36. * scale).abs() > 3.
+        || ((extent[3] - extent[1]) as f32 - 28. * scale).abs() > 3.
+        || (center[0] - expected_center[0]).abs() > 3.
+        || (center[1] - expected_center[1]).abs() > 3.
+    {
+        return None;
+    }
+    Some(center)
 }
