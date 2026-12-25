@@ -42,6 +42,7 @@ pub(crate) struct Snapshot<'a> {
     pub lanes: Option<[Option<LaneSample>; MAX_CONNECTIONS]>,
     pub total: Option<u64>,
     pub checkpoint: Option<u64>,
+    pub segmented: bool,
     pub speed: Option<u64>,
     pub remaining: Option<Duration>,
     pub diagnostic: Option<String>,
@@ -247,7 +248,14 @@ fn progress_dialog<'a>(
             text(details).size(13).color(color(colors.muted)),
         ]
         .spacing(8);
-        if amounts.has_checkpoint() {
+        if snapshot.segmented {
+            detail_content = detail_content.push(
+                text(catalog.ui_transfer_parts.clone())
+                    .size(12)
+                    .color(color(colors.muted)),
+            );
+        }
+        if amounts.has_checkpoint() && !snapshot.segmented {
             let cadence = language.format_byte_size(CHECKPOINT_BYTES, snapshot.units);
             detail_content = detail_content.push(
                 text(radiance_desktop::i18n::render(
@@ -471,6 +479,7 @@ mod tests {
                 .then_some([None; MAX_CONNECTIONS]),
             total: Some(2_000_000),
             checkpoint: None,
+            segmented: false,
             speed: Some(500_000),
             remaining: Some(Duration::from_secs(2)),
             diagnostic: None,

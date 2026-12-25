@@ -55,6 +55,7 @@ impl App {
             single_attempt,
             connection: self.connection.clone(),
             partial_directory: self.preferences.partial_directory.clone(),
+            storage_mode: self.preferences.storage_mode,
             preserve_remote_modified: self.preferences.preserve_remote_modified,
             user_agent: radiance_http::UserAgent::parse(&self.preferences.user_agent)
                 .unwrap_or_default(),

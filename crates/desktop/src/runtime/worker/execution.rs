@@ -104,6 +104,8 @@ impl Engine {
                         Notice::AuthenticatedSource(url.to_owned())
                     }
                     TransferUpdate::Recoverable => Notice::Recoverable,
+                    TransferUpdate::PhysicalParts => Notice::PhysicalParts,
+                    TransferUpdate::Assembling => Notice::Assembling,
                     TransferUpdate::MissingResumeValidator => {
                         missing_resume_validator = true;
                         return;

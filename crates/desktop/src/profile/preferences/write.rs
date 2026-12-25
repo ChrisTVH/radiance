@@ -33,7 +33,9 @@ impl Preferences {
         let mut temp = native_fs::create_new_private(&path)?;
         let result = (|| {
             // Keep the older record layouts when the new setting is at its default.
-            let version = if !self.browser_gpu {
+            let version = if self.storage_mode == radiance_storage::StorageMode::Parts {
+                23
+            } else if !self.browser_gpu {
                 22
             } else if !self.browser_shortcuts.is_default() {
                 21
@@ -86,6 +88,13 @@ impl Preferences {
             }
             if version >= 22 {
                 writeln!(temp, "{}", u8::from(self.browser_gpu))?;
+            }
+            if version >= 23 {
+                let storage_mode = match self.storage_mode {
+                    radiance_storage::StorageMode::Continuous => "continuous",
+                    radiance_storage::StorageMode::Parts => "parts",
+                };
+                writeln!(temp, "{storage_mode}")?;
             }
             writeln!(
                 temp,

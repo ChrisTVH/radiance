@@ -1,7 +1,9 @@
 mod control;
 mod parallel;
+mod parts;
 mod profile;
 pub mod resume;
+pub use radiance_storage::StorageMode;
 
 use control::MeteredResponse;
 pub use control::{ConnectionControl, ConnectionLimits, QuotaEvent, QuotaSnapshot, is_quota_error};
@@ -276,6 +278,8 @@ pub struct TransferOptions {
     pub connection: ConnectionControl,
     /// Storage for newly allocated partial files; current checkpoints never move.
     pub partial_directory: Option<PathBuf>,
+    /// Physical layout of new resumable checkpoints. Existing layouts come from storage.
+    pub storage_mode: StorageMode,
     pub preserve_remote_modified: bool,
 }
 
@@ -292,6 +296,7 @@ struct JournalTarget<'a> {
     protected: bool,
     prepared: Option<radiance_storage::PreparedCheckpoint>,
     restarting: bool,
+    storage_mode: StorageMode,
 }
 
 impl<'a> JournalTarget<'a> {
@@ -302,6 +307,7 @@ impl<'a> JournalTarget<'a> {
                 protected: options.protected_journal(path)?,
                 prepared: None,
                 restarting: false,
+                storage_mode: options.storage_mode,
             })
         })
         .transpose()
@@ -341,6 +347,10 @@ pub enum TransferUpdate<'a> {
     /// An authenticated protected checkpoint's URL, for ephemeral credential binding.
     AuthenticatedSource(&'a str),
     Recoverable,
+    /// The live journal stores independent physical parts.
+    PhysicalParts,
+    /// All data has been admitted; local file publication is underway.
+    Assembling,
     /// The next retained partial has no usable strong validator for the requested URL.
     MissingResumeValidator,
     Connections(u8),
@@ -358,7 +368,7 @@ pub enum TransferUpdate<'a> {
         received: u64,
         total: u64,
     },
-    /// Offset that can be recovered after a successful checkpoint.
+    /// Aggregate durable bytes (a contiguous offset for continuous checkpoints).
     Checkpoint {
         received: u64,
     },
@@ -628,6 +638,12 @@ pub fn restart_with_options(
         .map(|mut target| {
             target.protected |= options.protected_journal(target.path)?;
             target.authenticate_previous()?;
+            // A restart of an existing job retains its recorded physical mode.
+            if let Some(mode) =
+                radiance_storage::inspect_storage_mode(target.path, path, target.protected)?
+            {
+                target.storage_mode = mode;
+            }
             target.restarting = true;
             if target.protected && response.strong_etag().is_some() && response.total().is_some() {
                 // Obtain the replacement cipher while the previous partial
@@ -669,7 +685,14 @@ fn copy_response(
         let persisted = options.protected_journal(journal.path)?;
         let mut part = if let Some(prepared) = journal.prepared.take() {
             partial
-                .enroll_prepared(journal.path, url, etag, total, prepared)
+                .enroll_prepared_with_mode(
+                    journal.path,
+                    url,
+                    etag,
+                    total,
+                    prepared,
+                    journal.storage_mode,
+                )
                 .map_err(protection_failure)?
         } else if journal.protected || persisted {
             // A protected restart must never query a fresh key after discard.
@@ -680,13 +703,19 @@ fn copy_response(
                 ));
             }
             partial
-                .enroll_protected(journal.path, url, etag, total)
+                .enroll_protected_with_mode(journal.path, url, etag, total, journal.storage_mode)
                 .map_err(protection_failure)?
         } else {
-            partial.enroll(journal.path, url, etag, total)?
+            partial.enroll_with_mode(journal.path, url, etag, total, journal.storage_mode)?
         };
+        if part.is_segmented() {
+            notify(TransferUpdate::PhysicalParts);
+        }
         notify(TransferUpdate::Recoverable);
         part.remember_remote_modified(modified)?;
+        if part.is_segmented() {
+            return parts::start(response, part, stop, options, notify);
+        }
         return parallel::copy_eligible(response, part, stop, options, notify);
     }
     notify(TransferUpdate::Connections(1));

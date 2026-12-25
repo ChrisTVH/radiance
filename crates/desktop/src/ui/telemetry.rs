@@ -24,6 +24,8 @@ pub struct Telemetry {
     pub restarted: bool,
     pub started: Option<Instant>,
     pub verification: Option<(u64, u64)>,
+    pub segmented: bool,
+    pub assembling: bool,
     pub connections: u8,
     previous_connections: u8,
     lanes: Vec<ConnectionProgress>,
@@ -43,6 +45,8 @@ impl Telemetry {
 
     pub fn restart(&mut self) {
         self.checkpoint = None;
+        self.segmented = false;
+        self.assembling = false;
         self.verification = None;
         self.samples.clear();
         self.network_received = None;
@@ -55,6 +59,7 @@ impl Telemetry {
 
     pub fn start_attempt(&mut self) {
         self.started = Some(Instant::now());
+        self.assembling = false;
         self.verification = None;
         self.previous_connections = self.display_connections();
         self.connections = 0;
@@ -120,7 +125,12 @@ impl Telemetry {
         {
             Ok(index) => {
                 let previous = self.lanes[index];
-                if next.start < previous.start
+                if (next.start < previous.start
+                    && !(self.segmented
+                        && matches!(
+                            previous.phase,
+                            ConnectionPhase::Saved | ConnectionPhase::Failed
+                        )))
                     || (next.start == previous.start
                         && (next.end != previous.end
                             || next.received < previous.received

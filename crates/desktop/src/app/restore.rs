@@ -135,10 +135,14 @@ impl App {
                     category_override: record
                         .as_ref()
                         .and_then(|record| record.details.category_override),
-                    telemetry: Telemetry::restored(
-                        Some(row.received),
-                        record.as_ref().and_then(|record| record.details.diagnostic),
-                    ),
+                    telemetry: {
+                        let mut telemetry = Telemetry::restored(
+                            Some(row.received),
+                            record.as_ref().and_then(|record| record.details.diagnostic),
+                        );
+                        telemetry.segmented = row.segmented;
+                        telemetry
+                    },
                     path: Some(row.destination),
                     retained: record.as_ref().and_then(|record| record.retained.clone()),
                     description: record.map_or_else(String::new, |record| record.description),
@@ -440,6 +444,7 @@ mod tests {
             received: 900,
             total: 900,
             completed: true,
+            segmented: false,
             unverified: true,
             timestamp: None,
         };

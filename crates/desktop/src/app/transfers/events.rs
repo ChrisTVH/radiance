@@ -357,6 +357,8 @@ impl App {
                 self.recoverable.insert(id);
                 entry.telemetry.checkpoint.get_or_insert(0);
             }
+            Notice::PhysicalParts => entry.telemetry.segmented = true,
+            Notice::Assembling => entry.telemetry.assembling = true,
             Notice::Connections(active) => entry.telemetry.set_connections(active),
             Notice::ConnectionProgress(lane) => {
                 if entry
@@ -428,6 +430,7 @@ impl App {
                 }
             }
             Notice::Paused | Notice::QuotaReached => {
+                entry.telemetry.assembling = false;
                 if matches!(notice, Notice::QuotaReached) && !self.requested_stop.contains_key(&id)
                 {
                     entry.telemetry.diagnostic = Some(Diagnostic::QuotaReached);
@@ -449,6 +452,7 @@ impl App {
                 }
             }
             Notice::Event(Event::Interrupted(_)) => {
+                entry.telemetry.assembling = false;
                 self.worker.remove(&id);
                 if let Some(reason) = self.requested_stop.remove(&id) {
                     self.transfer_hosts.remove(&id);

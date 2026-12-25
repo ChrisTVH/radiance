@@ -63,7 +63,7 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
     let id = entry.transfer.id();
     let progress = entry.transfer.progress();
     let received = if matches!(state, State::Paused(_)) && app.has_checkpoint(id) {
-        // A paused, resumable transfer shows its verified on-disk prefix.
+        // A paused, resumable transfer shows its verified on-disk byte count.
         entry.telemetry.checkpoint.unwrap_or(progress.received())
     } else {
         entry
@@ -75,6 +75,7 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
     let mode = match state {
         _ if credentials == Some(crate::app::SiteCredentialStatus::Checking) => Mode::Waiting,
         _ if credentials.is_some() => Mode::Stopped,
+        State::Downloading if entry.telemetry.assembling => Mode::Waiting,
         State::Downloading if !checking && entry.telemetry.connections > 0 => Mode::Receiving,
         State::Downloading | State::WaitingToRetry | State::Pending => Mode::Waiting,
         State::Completed => Mode::Completed,
@@ -90,6 +91,8 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
         catalog.ui_transfer_stopping_to_delete.as_ref()
     } else if let Some(credentials) = credentials {
         credentials.label(&app.language)
+    } else if state == State::Downloading && entry.telemetry.assembling {
+        catalog.ui_transfer_assembling.as_ref()
     } else if checking {
         catalog.ui_transfer_checking_source.as_ref()
     } else if state == State::Downloading && entry.telemetry.connections == 0 {
@@ -158,6 +161,7 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
         },
         diagnostic_is_warning: quota_notice.is_some(),
         show_details: app.show_progress_details,
+        segmented: entry.telemetry.segmented,
         connections,
         lanes: (app.show_progress_details && connections > 1)
             .then(|| entry.telemetry.display_lanes()),
@@ -188,6 +192,7 @@ fn transfer_feedback(app: &App, entry: &Entry, checking: bool) -> Option<String>
     }
     if entry.transfer.state() != State::Downloading
         || app.cancel_in_progress(entry.transfer.id())
+        || entry.telemetry.assembling
         || (!checking && entry.telemetry.connections > 0)
     {
         return None;
@@ -218,6 +223,7 @@ pub(in crate::ui) fn transfer_estimates(
     if entry.transfer.state() != State::Downloading
         || app.cancel_in_progress(id)
         || app.verifying_replacement(id)
+        || entry.telemetry.assembling
     {
         return (None, None);
     }

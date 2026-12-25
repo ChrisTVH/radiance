@@ -169,6 +169,7 @@ fn a_settings_write_failure_does_not_apply_the_change() {
 }
 #[test]
 fn download_file_settings_save_selected_folder_and_support_reset() {
+    use radiance_storage::StorageMode;
     let suffix = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -181,9 +182,12 @@ fn download_file_settings_save_selected_folder_and_support_reset() {
     let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
     assert!(!app.preferences.preserve_remote_modified);
     let _ = app.update(Message::Preferences);
+    let _ = app.update(Message::SettingsStorageMode(StorageMode::Parts));
+    assert_eq!(app.preferences.storage_mode, StorageMode::Continuous);
     let _ = app.update(Message::BrowsePartialDirectory);
     assert!(app.picker.is_none());
     let _ = app.update(Message::SettingsPage(SettingsPage::Downloads));
+    let _ = app.update(Message::SettingsStorageMode(StorageMode::Parts));
     let _ = app.update(Message::SettingsPreserveRemoteModified(true));
     let _ = app.update(Message::BrowsePartialDirectory);
     assert_eq!(
@@ -195,12 +199,19 @@ fn download_file_settings_save_selected_folder_and_support_reset() {
     let _ = app.update(Message::Picker(PickerAction::Confirm));
     assert!(app.picker.is_none());
     let saved = Preferences::load(&profile).unwrap();
+    assert_eq!(saved.storage_mode, StorageMode::Parts);
     assert!(saved.preserve_remote_modified);
     assert_eq!(saved.partial_directory.as_deref(), Some(path.as_path()));
     let _ = app.update(Message::SettingsResetPartialDirectory);
     let saved = Preferences::load(&profile).unwrap();
+    assert_eq!(saved.storage_mode, StorageMode::Parts);
     assert!(saved.preserve_remote_modified);
     assert!(saved.partial_directory.is_none());
+    let _ = app.update(Message::SettingsStorageMode(StorageMode::Continuous));
+    assert_eq!(
+        Preferences::load(&profile).unwrap().storage_mode,
+        StorageMode::Continuous
+    );
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }

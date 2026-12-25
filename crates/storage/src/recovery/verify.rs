@@ -144,7 +144,7 @@ impl RecoverablePartial {
         modified: Option<std::time::SystemTime>,
     ) -> io::Result<Verification<'_>> {
         let offset = self.offset();
-        if self.record.publishing || self.written != offset {
+        if self.is_segmented() || self.record.publishing || self.written != offset {
             return Err(invalid(
                 "source replacement requires an opened, incomplete checkpoint",
             ));

@@ -1,6 +1,6 @@
 use super::{
     Editor,
-    controls::{heading, item},
+    controls::{focusable_button, heading, item},
 };
 use crate::{
     app::Message,
@@ -18,6 +18,7 @@ use radiance_desktop::{
     i18n::{ByteUnits, Catalog},
     theme::Colors,
 };
+use radiance_storage::StorageMode;
 
 pub(super) fn downloads<'a>(
     editor: &'a Editor,
@@ -25,6 +26,18 @@ pub(super) fn downloads<'a>(
     colors: Colors,
 ) -> Element<'a, Message> {
     let mut form = column![
+        heading(catalog.download_storage_mode.clone()),
+        row![
+            storage_choice(editor, StorageMode::Continuous, catalog, colors),
+            storage_choice(editor, StorageMode::Parts, catalog, colors),
+        ]
+        .spacing(5)
+        .wrap(),
+        text(catalog.download_storage_hint.clone())
+            .size(13)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .color(color(colors.muted)),
+        hatched_rule(colors),
         heading(catalog.units.clone()),
         row![
             item(
@@ -117,4 +130,27 @@ pub(super) fn downloads<'a>(
                 .color(color(colors.muted)),
         );
     form.into()
+}
+
+fn storage_choice(
+    editor: &Editor,
+    mode: StorageMode,
+    catalog: &Catalog,
+    colors: Colors,
+) -> Element<'static, Message> {
+    let label = match mode {
+        StorageMode::Continuous => &catalog.download_storage_continuous,
+        StorageMode::Parts => &catalog.download_storage_parts,
+    };
+    let action = Message::SettingsStorageMode(mode);
+    focusable_button(
+        item(
+            label.clone(),
+            editor.values.storage_mode == mode,
+            action.clone(),
+            colors,
+        ),
+        Some(action),
+        colors,
+    )
 }

@@ -131,9 +131,12 @@ fn continue_from(
     let offset = part.offset();
     let total = part.total();
     notify(TransferUpdate::Destination(part.destination()));
+    if part.is_segmented() {
+        notify(TransferUpdate::PhysicalParts);
+    }
     notify(TransferUpdate::Recoverable);
     notify(TransferUpdate::DurableOffset {
-        received: offset,
+        received: part.durable_bytes(),
         total,
     });
     if protected && replacement.is_none() {
@@ -142,7 +145,10 @@ fn continue_from(
     check_stop(stop)?;
     if part.ready_to_publish() {
         apply_remote_modified(&part, options)?;
-        part.publish()?;
+        if part.is_segmented() {
+            notify(TransferUpdate::Assembling);
+        }
+        part.publish_cancellable(stop)?;
         return Ok(total);
     }
     // A credential candidate parked on an earlier URL must not follow a
@@ -159,6 +165,9 @@ fn continue_from(
         return Err(io::Error::other(super::CredentialSourceChanged));
     }
     options.connection.check_quota()?;
+    if part.is_segmented() {
+        return super::parts::resume(part, replacement, stop, options, &mut notify);
+    }
     // An explicitly re-entered identical URL can use the same strong validator
     // as an ordinary resume. Never apply that shortcut to any other URL.
     if let Some(url) = replacement {
@@ -464,7 +473,10 @@ pub(super) fn copy_checkpointed(
     result?;
     check_stop(stop)?;
     apply_remote_modified(&part, options)?;
-    part.publish()?;
+    if part.is_segmented() {
+        notify(TransferUpdate::Assembling);
+    }
+    part.publish_cancellable(stop)?;
     Ok(total)
 }
 

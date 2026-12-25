@@ -166,6 +166,7 @@ pub enum Message {
     SettingsUnits(ByteUnits),
     SettingsUserAgent(String),
     SettingsClipboardAutofill(bool),
+    SettingsStorageMode(radiance_storage::StorageMode),
     SettingsPreserveRemoteModified(bool),
     SettingsResetPartialDirectory,
     SettingsNotification(NotificationKind, bool),
@@ -335,6 +336,7 @@ impl fmt::Debug for Message {
             Self::SettingsUnits(_) => "SettingsUnits",
             Self::SettingsUserAgent(_) => "SettingsUserAgent",
             Self::SettingsClipboardAutofill(_) => "SettingsClipboardAutofill",
+            Self::SettingsStorageMode(_) => "SettingsStorageMode",
             Self::SettingsPreserveRemoteModified(_) => "SettingsPreserveRemoteModified",
             Self::SettingsResetPartialDirectory => "SettingsResetPartialDirectory",
             Self::SettingsNotification(..) => "SettingsNotification",
@@ -498,6 +500,7 @@ impl App {
             | Message::SettingsQuotaWarning(..)
             | Message::SettingsUnits(..)
             | Message::SettingsClipboardAutofill(..)
+            | Message::SettingsStorageMode(..)
             | Message::SettingsPreserveRemoteModified(..)
             | Message::SettingsResetPartialDirectory
             | Message::SettingsNotification(..)

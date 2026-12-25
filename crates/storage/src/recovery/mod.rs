@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 mod envelope;
 pub(super) mod journal;
+mod parts;
 mod record;
+pub use parts::{PartsVerification, StorageMode};
 mod verify;
 
 #[cfg(test)]
@@ -41,6 +43,8 @@ pub struct RecoverablePartial {
     record: Box<Record>,
     protection: Protection,
     written: u64,
+    // Preserve remote mtime only when the caller requested it for assembly.
+    publish_modified: std::cell::Cell<Option<std::time::SystemTime>>,
 }
 
 /// A fresh checkpoint credential reserved before a previous checkpoint may
@@ -154,12 +158,7 @@ pub fn authenticate_protected_checkpoint(journal: &Path) -> io::Result<bool> {
     // Plaintext is permitted here only for explicit migration and never
     // after a durable protected marker. Validate the same path and ownership
     // constraints as regular recovery before replacing the journal.
-    if journal == record.temporary
-        || journal == record.destination
-        || record
-            .stage
-            .as_ref()
-            .is_some_and(|(path, _)| *path == journal)
+    if record.overlaps(&journal)
         || parent(&record.destination)?.canonicalize()? != parent(&record.destination)?
     {
         return Err(invalid("checkpoint path changed while migrating"));
@@ -171,7 +170,7 @@ pub fn authenticate_protected_checkpoint(journal: &Path) -> io::Result<bool> {
                 if parent(&record.temporary)?.canonicalize()? != parent(&record.temporary)? {
                     return Err(invalid("partial directory changed while migrating"));
                 }
-                open_publication_inode(&record.temporary, record.identity, record.total)?
+                open_publication_inode(&record.temporary, record.identity, record.anchor_len())?
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 open_published_file(&record.destination, &record)?
@@ -188,7 +187,12 @@ pub fn authenticate_protected_checkpoint(journal: &Path) -> io::Result<bool> {
     let metadata = transfer.metadata()?;
     if completed {
         let identity = Identity::from_metadata(&metadata);
-        if metadata.len() != record.total
+        if metadata.len()
+            != if identity == record.identity {
+                record.anchor_len()
+            } else {
+                record.total
+            }
             || (identity != record.identity
                 && identity != record.stage.as_ref().map_or(record.identity, |(_, id)| *id))
         {
@@ -197,9 +201,12 @@ pub fn authenticate_protected_checkpoint(journal: &Path) -> io::Result<bool> {
     } else if !record.identity.matches(&record.temporary)
         || Identity::from_metadata(&metadata) != record.identity
         || link_count(&metadata) != 1
-        || metadata.len() < record.committed
+        || metadata.len() < record.anchor_len()
     {
         return Err(invalid("partial checkpoint changed while migrating"));
+    }
+    if !completed {
+        parts::validate_parts(&record, false)?;
     }
     let unchanged = || -> io::Result<bool> {
         if !manifest_identity.matches(&journal) || journal::protected_marker(&journal)? {
@@ -257,12 +264,7 @@ fn discard(
             "checkpoint requires authenticated protected publication",
         ));
     }
-    if journal == record.temporary
-        || journal == record.destination
-        || record
-            .stage
-            .as_ref()
-            .is_some_and(|(path, _)| *path == journal)
+    if record.overlaps(&journal)
         || canonical_file_path(expected_destination)? != record.destination
         || canonical_file_path(&record.destination)? != record.destination
     {
@@ -270,7 +272,7 @@ fn discard(
     }
 
     let empty_only = matches!(policy, PublishedRemoval::EmptyOnly);
-    if empty_only && (record.committed != 0 || record.publishing) {
+    if empty_only && (record.durable() != 0 || record.publishing) {
         return Ok(false);
     }
     let has_publication = || match published(&record) {
@@ -352,6 +354,9 @@ fn discard(
         Ok(())
     };
     validate_manifest()?;
+    if empty_only && parts::has_physical_bytes(&record)? {
+        return Ok(false);
+    }
     let check_temporary = || -> io::Result<bool> {
         match fs::symlink_metadata(&record.temporary) {
             Ok(metadata)
@@ -375,7 +380,7 @@ fn discard(
     let _temporary_lock = if protected_publication && remove_temporary && record.stage.is_some() {
         // A cross-filesystem publication has a separate source inode. Do not
         // remove its remaining alias while another publisher still owns it.
-        let file = open_publication_inode(&record.temporary, record.identity, record.total)?;
+        let file = open_publication_inode(&record.temporary, record.identity, record.anchor_len())?;
         file.try_lock()?;
         Some(file)
     } else {
@@ -448,6 +453,8 @@ fn discard(
     let live_manifest = migrated_manifest.as_ref().unwrap_or(&manifest);
     let live_identity = Identity::from_metadata(&live_manifest.metadata()?);
     let retirement = live_protection.retirement_marker()?;
+    parts::cleanup_parts(&record, true)?;
+    parts::cleanup_parts(&record, false)?;
     if let Some((path, identity)) = &record.stage
         && identity.matches(path)
     {
@@ -484,6 +491,56 @@ fn discard(
     Ok(true)
 }
 
+enum EnrollmentProtection {
+    Plain,
+    Protected,
+    Prepared(PreparedCheckpoint),
+}
+
+/// Read only the enrolled storage policy. This does not open, truncate, or
+/// recover transfer data, so an explicit restart may discard an incomplete or
+/// damaged previous transfer under the usual independent discard policy.
+/// The journal lock and identity guard the metadata snapshot; discard still
+/// acquires the transfer lock before removing any owned files.
+pub fn inspect_storage_mode(
+    journal: &Path,
+    expected_destination: &Path,
+    require_protected: bool,
+) -> io::Result<Option<StorageMode>> {
+    let journal = journal_path(journal)?;
+    let manifest = match open_regular(&journal, false) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            envelope::check_absent_checkpoint(&journal)?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    manifest.try_lock()?;
+    let identity = Identity::from_metadata(&manifest.metadata()?);
+    let (record, protection) = if require_protected {
+        let (record, protection) = Protection::load(&journal, &manifest, false)?;
+        if !protection.is_protected() {
+            return Err(invalid("checkpoint requires protected recovery"));
+        }
+        (record, protection)
+    } else {
+        Protection::load_plain(&journal, &manifest)?
+    };
+    if record.overlaps(&journal)
+        || canonical_file_path(expected_destination)? != record.destination
+        || !identity.matches(&journal)
+        || protection.read_current(&journal)? != record
+    {
+        return Err(invalid("checkpoint changed while inspecting storage mode"));
+    }
+    Ok(Some(if record.parts.is_some() {
+        StorageMode::Parts
+    } else {
+        StorageMode::Continuous
+    }))
+}
+
 impl PartialFile {
     /// Atomically reserve a new journal in an existing private directory.
     /// Enroll before writing the body. The original URL is stored verbatim.
@@ -494,7 +551,18 @@ impl PartialFile {
         etag: &str,
         total: u64,
     ) -> io::Result<RecoverablePartial> {
-        self.enroll_mode(journal, url, etag, total, false, None)
+        self.enroll_with_mode(journal, url, etag, total, StorageMode::Continuous)
+    }
+
+    pub fn enroll_with_mode(
+        self,
+        journal: &Path,
+        url: &str,
+        etag: &str,
+        total: u64,
+        mode: StorageMode,
+    ) -> io::Result<RecoverablePartial> {
+        self.enroll_mode(journal, url, etag, total, mode, EnrollmentProtection::Plain)
     }
 
     /// Enroll a browser-originated transfer without writing a plaintext journal.
@@ -505,7 +573,25 @@ impl PartialFile {
         etag: &str,
         total: u64,
     ) -> io::Result<RecoverablePartial> {
-        self.enroll_mode(journal, url, etag, total, true, None)
+        self.enroll_protected_with_mode(journal, url, etag, total, StorageMode::Continuous)
+    }
+
+    pub fn enroll_protected_with_mode(
+        self,
+        journal: &Path,
+        url: &str,
+        etag: &str,
+        total: u64,
+        mode: StorageMode,
+    ) -> io::Result<RecoverablePartial> {
+        self.enroll_mode(
+            journal,
+            url,
+            etag,
+            total,
+            mode,
+            EnrollmentProtection::Protected,
+        )
     }
 
     pub fn enroll_prepared(
@@ -516,7 +602,26 @@ impl PartialFile {
         total: u64,
         prepared: PreparedCheckpoint,
     ) -> io::Result<RecoverablePartial> {
-        self.enroll_mode(journal, url, etag, total, true, Some(prepared))
+        self.enroll_prepared_with_mode(journal, url, etag, total, prepared, StorageMode::Continuous)
+    }
+
+    pub fn enroll_prepared_with_mode(
+        self,
+        journal: &Path,
+        url: &str,
+        etag: &str,
+        total: u64,
+        prepared: PreparedCheckpoint,
+        mode: StorageMode,
+    ) -> io::Result<RecoverablePartial> {
+        self.enroll_mode(
+            journal,
+            url,
+            etag,
+            total,
+            mode,
+            EnrollmentProtection::Prepared(prepared),
+        )
     }
 
     fn enroll_mode(
@@ -525,8 +630,8 @@ impl PartialFile {
         url: &str,
         etag: &str,
         total: u64,
-        protected: bool,
-        prepared: Option<PreparedCheckpoint>,
+        mode: StorageMode,
+        requested: EnrollmentProtection,
     ) -> io::Result<RecoverablePartial> {
         let journal = journal_path(journal)?;
         if journal == self.temporary || journal == self.destination {
@@ -536,7 +641,7 @@ impl PartialFile {
             return Err(invalid("enrollment requires an empty partial"));
         }
         self.file.try_lock()?;
-        let record = Record {
+        let mut record = Record {
             temporary: self.temporary.clone(),
             destination: self.destination.clone(),
             url: url.to_owned(),
@@ -547,7 +652,11 @@ impl PartialFile {
             publishing: false,
             remote_modified: None,
             stage: None,
+            parts: None,
         };
+        if mode == StorageMode::Parts {
+            record.parts = Some(parts::plan_parts(&record)?);
+        }
         record.validate()?;
         match fs::symlink_metadata(&journal) {
             Ok(_) => {
@@ -559,15 +668,15 @@ impl PartialFile {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let protection = if let Some(prepared) = prepared {
-            if prepared.journal != journal {
-                return Err(invalid("prepared checkpoint location changed"));
+        let protection = match requested {
+            EnrollmentProtection::Prepared(prepared) => {
+                if prepared.journal != journal {
+                    return Err(invalid("prepared checkpoint location changed"));
+                }
+                prepared.protection
             }
-            prepared.protection
-        } else if protected {
-            Protection::create(&journal)?
-        } else {
-            Protection::Plain
+            EnrollmentProtection::Protected => Protection::create(&journal)?,
+            EnrollmentProtection::Plain => Protection::Plain,
         };
         self.file.sync_all()?;
         sync_parent(&self.temporary)?;
@@ -585,6 +694,7 @@ impl PartialFile {
             record: Box::new(record),
             protection,
             written: 0,
+            publish_modified: Default::default(),
         })
     }
 }
@@ -615,13 +725,7 @@ impl RecoverablePartial {
         if require_protected && !protection.is_protected() {
             return Err(invalid("checkpoint requires protected recovery"));
         }
-        if journal == record.destination
-            || journal == record.temporary
-            || record
-                .stage
-                .as_ref()
-                .is_some_and(|(path, _)| *path == journal)
-        {
+        if record.overlaps(&journal) {
             return Err(invalid("journal overlaps a transfer path"));
         }
         let destination_parent = parent(&record.destination)?;
@@ -668,22 +772,24 @@ impl RecoverablePartial {
         if Identity::from_metadata(&metadata) != record.identity || link_count(&metadata) != 1 {
             return Err(invalid("partial identity changed"));
         }
-        if metadata.len() < record.committed {
+        if metadata.len() < record.anchor_len() {
             return Err(invalid("partial is shorter than its checkpoint"));
         }
-        if metadata.len() > record.committed {
+        if record.parts.is_some() {
+            parts::validate_parts(&record, true)?;
+        } else if metadata.len() > record.committed {
             file.set_len(record.committed)?;
             file.sync_all()?;
         }
         // Older versions could persist a complete body before validating EOF.
         // Revalidate its last byte, but do not modify the file until it arrives.
-        let written = if record.publishing {
+        let written = if record.publishing || record.parts.is_some() {
             record.committed
         } else {
             record.committed.min(record.total.saturating_sub(1))
         };
         let mut file = file;
-        file.seek(SeekFrom::Start(written))?;
+        file.seek(SeekFrom::Start(written.min(record.anchor_len())))?;
         let partial = PartialFile {
             file,
             temporary: record.temporary.clone(),
@@ -697,6 +803,7 @@ impl RecoverablePartial {
             record: Box::new(record),
             protection,
             written,
+            publish_modified: Default::default(),
         }))
     }
 
@@ -718,7 +825,7 @@ impl RecoverablePartial {
     }
 
     pub fn offset(&self) -> u64 {
-        if self.record.publishing {
+        if self.record.publishing || self.is_segmented() {
             self.record.committed
         } else {
             self.record
@@ -746,10 +853,14 @@ impl RecoverablePartial {
     /// Persist written bytes first, then replace the journal atomically.
     pub fn checkpoint(&mut self) -> io::Result<u64> {
         self.save(self.record.publishing)?;
-        Ok(self.offset())
+        Ok(self.durable_bytes())
     }
 
     pub fn set_modified(&self, modified: std::time::SystemTime) -> io::Result<()> {
+        if self.is_segmented() {
+            self.publish_modified.set(Some(modified));
+            return Ok(());
+        }
         self.partial.set_modified(modified)
     }
 
@@ -774,8 +885,26 @@ impl RecoverablePartial {
         sync_parent(&self.journal)
     }
 
+    /// Stop long physical assembly without discarding validated pieces.
+    /// Cancellation after the final link cannot revoke publication.
+    pub fn publish_cancellable(self, stop: &std::sync::atomic::AtomicBool) -> io::Result<()> {
+        if self.is_segmented() {
+            return self.publish_parts(Some(stop));
+        }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "transfer paused",
+            ));
+        }
+        self.publish()
+    }
+
     /// Publish only a complete partial and leave the journal for reconciliation.
     pub fn publish(mut self) -> io::Result<()> {
+        if self.is_segmented() {
+            return self.publish_parts(None);
+        }
         if self.written != self.record.total {
             return Err(invalid("cannot publish an incomplete partial"));
         }
@@ -818,6 +947,9 @@ impl RecoverablePartial {
     }
 
     fn save(&mut self, publishing: bool) -> io::Result<()> {
+        if self.is_segmented() {
+            return self.save_parts(publishing);
+        }
         if self.protection.read_current(&self.journal)? != *self.record {
             return Err(invalid("journal changed while writing"));
         }
@@ -857,6 +989,9 @@ impl RecoverablePartial {
 
 impl Write for RecoverablePartial {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.is_segmented() {
+            return self.write_parts(bytes);
+        }
         if self.record.publishing || bytes.len() as u64 > self.record.total - self.written {
             return Err(invalid("partial write exceeds its expected length"));
         }
@@ -874,6 +1009,7 @@ fn published(record: &Record) -> io::Result<Option<Recovery>> {
     match fs::symlink_metadata(&record.destination) {
         Ok(metadata)
             if record.publishing
+                && (record.parts.is_none() || record.stage.is_some())
                 && metadata.is_file()
                 && Identity::from_metadata(&metadata)
                     == record.stage.as_ref().map_or(record.identity, |(_, id)| *id)
@@ -928,7 +1064,12 @@ fn open_published_file(path: &Path, record: &Record) -> io::Result<fs::File> {
     } else {
         record.identity
     };
-    open_publication_inode(path, identity, record.total)
+    let total = if path == record.temporary {
+        record.anchor_len()
+    } else {
+        record.total
+    };
+    open_publication_inode(path, identity, total)
 }
 
 fn open_publication_inode(path: &Path, identity: Identity, total: u64) -> io::Result<fs::File> {
@@ -957,8 +1098,10 @@ fn cleanup_published_partial(record: &Record) {
             .metadata()
             .is_ok_and(|meta| Identity::from_metadata(&meta) == record.identity)
         && record.identity.matches(&record.temporary)
+        && parts::cleanup_parts(record, false).is_ok()
     {
         let _ = fs::remove_file(&record.temporary);
+        let _ = sync_parent(&record.temporary);
     }
 }
 

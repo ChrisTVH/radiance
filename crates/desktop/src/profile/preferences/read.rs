@@ -60,16 +60,16 @@ impl Preferences {
         let record = v.next()?;
         // Browser preferences precede the version 17 fields in newer layouts.
         let browser_enabled = match record {
-            "18" | "19" | "20" | "21" | "22" => parse_flag(v.next()?)?,
+            "18" | "19" | "20" | "21" | "22" | "23" => parse_flag(v.next()?)?,
             _ => true,
         };
         let (browser_memory_saver, browser_memory_mode) =
-            if matches!(record, "19" | "20" | "21" | "22") {
+            if matches!(record, "19" | "20" | "21" | "22" | "23") {
                 (parse_flag(v.next()?)?, BrowserMemoryMode::parse(v.next()?)?)
             } else {
                 (true, BrowserMemoryMode::Balanced)
             };
-        let browser_shortcuts = if matches!(record, "21" | "22") {
+        let browser_shortcuts = if matches!(record, "21" | "22" | "23") {
             // A malformed optional binding must not reset unrelated settings
             // or change the saved routing policy.
             ShortcutSet::from_draft(v.next()?.split('|')).unwrap_or_default()
@@ -79,13 +79,21 @@ impl Preferences {
         // Legacy records have no explicit choice and use the current default.
         // A malformed explicit choice falls back to software without resetting
         // unrelated preferences (including routing).
-        let browser_gpu = if record == "22" {
+        let browser_gpu = if matches!(record, "22" | "23") {
             parse_flag(v.next()?).unwrap_or(false)
         } else {
             true
         };
+        let storage_mode = if record == "23" {
+            match v.next()? {
+                "parts" => radiance_storage::StorageMode::Parts,
+                _ => radiance_storage::StorageMode::Continuous,
+            }
+        } else {
+            radiance_storage::StorageMode::Continuous
+        };
         let version = match record {
-            "18" | "19" | "20" | "21" | "22" => "17",
+            "18" | "19" | "20" | "21" | "22" | "23" => "17",
             legacy => legacy,
         };
         let (theme, language, max_connections, units) = match version {
@@ -95,15 +103,19 @@ impl Preferences {
                 let theme = match v.next()? {
                     "dark" => Some(ThemeId::dark()),
                     "light" => Some(ThemeId::light()),
-                    "system" if matches!(record, "20" | "21" | "22") => None,
-                    id if matches!(record, "20" | "21" | "22") => Some(ThemeId::parse(id).ok()?),
+                    "system" if matches!(record, "20" | "21" | "22" | "23") => None,
+                    id if matches!(record, "20" | "21" | "22" | "23") => {
+                        Some(ThemeId::parse(id).ok()?)
+                    }
                     _ => return None,
                 };
                 let language = match v.next()? {
                     "system" => None,
                     "es" => Some(LanguageId::spanish()),
                     "en" => Some(LanguageId::english()),
-                    id if matches!(record, "20" | "21" | "22") => Some(LanguageId::parse(id).ok()?),
+                    id if matches!(record, "20" | "21" | "22" | "23") => {
+                        Some(LanguageId::parse(id).ok()?)
+                    }
                     _ => return None,
                 };
                 let max_connections = ConnectionLimit::new(v.next()?.parse().ok()?)?;
@@ -341,6 +353,7 @@ impl Preferences {
             graphics,
             text_size,
             history_layout,
+            storage_mode,
             partial_directory,
             preserve_remote_modified,
             clock_format,

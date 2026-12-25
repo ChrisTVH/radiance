@@ -53,11 +53,7 @@ impl RecoveryHint {
     fn from_record(record: &Record) -> Self {
         Self {
             destination: record.destination.clone(),
-            received: if record.publishing {
-                record.committed
-            } else {
-                record.committed.min(record.total.saturating_sub(1))
-            },
+            received: record.durable(),
             total: record.total,
             publishing: record.publishing,
         }

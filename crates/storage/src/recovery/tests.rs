@@ -1281,3 +1281,420 @@ fn query_renewal_checks_the_tail_and_restores_write_cursor_past_four_gib() {
     part.partial.file.read_exact(&mut end).unwrap();
     assert_eq!(&end, b"x!");
 }
+
+const PART_QUANTUM: u64 = 2 * 1024 * 1024;
+
+fn enroll_parts(scratch: &Scratch, total: u64) -> RecoverablePartial {
+    PartialFile::create(&scratch.destination())
+        .unwrap()
+        .enroll_with_mode(&scratch.journal(), URL, ETAG, total, StorageMode::Parts)
+        .unwrap()
+}
+
+#[test]
+fn physical_parts_recover_noncontiguous_data_and_assemble_in_order() {
+    let scratch = Scratch::new();
+    let total = PART_QUANTUM + 3;
+    let mut part = enroll_parts(&scratch, total);
+    assert_eq!(part.storage_mode(), StorageMode::Parts);
+    assert_eq!(
+        part.missing_ranges(),
+        vec![0..PART_QUANTUM, PART_QUANTUM..total]
+    );
+    assert_eq!(part.write_verified_span(PART_QUANTUM, b"end").unwrap(), 3);
+    let record = read_record(&scratch.journal()).unwrap();
+    let entries = record.parts.as_ref().unwrap();
+    let name = &entries[1].file.as_ref().unwrap().0;
+    let path = record.temporary.with_file_name(name);
+    assert_eq!(fs::read(&path).unwrap(), b"end");
+    assert_eq!(fs::metadata(&record.temporary).unwrap().len(), 0);
+    drop(part);
+    assert!(!discard_empty_checkpoint(&scratch.journal(), &scratch.destination()).unwrap());
+
+    let mut part = partial(&scratch.journal());
+    assert_eq!(part.durable_bytes(), 3);
+    assert_eq!(part.offset(), 0);
+    assert_eq!(part.retained_ranges(), vec![PART_QUANTUM..total]);
+    assert_eq!(part.missing_ranges(), vec![0..PART_QUANTUM]);
+    let mut bytes = [0; 3];
+    part.read_retained_at(PART_QUANTUM, &mut bytes).unwrap();
+    assert_eq!(&bytes, b"end");
+    assert!(part.read_retained_at(PART_QUANTUM - 1, &mut bytes).is_err());
+    assert!(part.write_verified_span(PART_QUANTUM + 1, b"X").is_err());
+    let prefix = vec![b'a'; PART_QUANTUM as usize];
+    part.write_verified_span(0, &prefix).unwrap();
+    assert!(part.ready_to_publish());
+    // A fully framed transfer can recover locally without another GET.
+    drop(part);
+    let part = partial(&scratch.journal());
+    assert!(part.ready_to_publish());
+    part.publish().unwrap();
+    let mut expected = prefix;
+    expected.extend_from_slice(b"end");
+    assert_eq!(fs::read(scratch.destination()).unwrap(), expected);
+    assert!(!path.exists());
+    assert!(!record.temporary.exists());
+    assert!(
+        matches!(RecoverablePartial::open(&scratch.journal()).unwrap(), Recovery::Published { total: n, .. } if n == total)
+    );
+}
+
+#[test]
+fn physical_parts_sequential_checkpoint_does_not_commit_unframed_final_byte() {
+    let scratch = Scratch::new();
+    let total = PART_QUANTUM + 1;
+    let mut part = enroll_parts(&scratch, total);
+    part.write_all(&vec![b'x'; total as usize]).unwrap();
+    assert_eq!(part.checkpoint().unwrap(), total - 1);
+    assert!(!part.ready_to_publish());
+    drop(part);
+    let mut part = partial(&scratch.journal());
+    assert_eq!(part.offset(), total - 1);
+    part.write_all(b"z").unwrap();
+    part.publish().unwrap();
+    let data = fs::read(scratch.destination()).unwrap();
+    assert_eq!(data.len() as u64, total);
+    assert_eq!(data.last(), Some(&b'z'));
+}
+
+#[test]
+fn physical_parts_source_witness_rejects_same_inode_mutation() {
+    let scratch = Scratch::new();
+    let mut part = enroll_parts(&scratch, PART_QUANTUM + 3);
+    part.write_verified_span(PART_QUANTUM, b"ab").unwrap();
+    let witness = part.begin_parts_verification().unwrap();
+    let extent = &part.record.parts.as_ref().unwrap()[1];
+    let path = part
+        .record
+        .temporary
+        .with_file_name(&extent.file.as_ref().unwrap().0);
+    fs::write(&path, b"zz").unwrap();
+    assert!(
+        part.replace_verified_source("https://example.test/new", "\"two\"", None, witness)
+            .is_err()
+    );
+    assert_eq!(part.url(), URL);
+    assert_eq!(part.etag(), ETAG);
+    drop(part);
+    let mut part = partial(&scratch.journal());
+    let witness = part.begin_parts_verification().unwrap();
+    let mut data = [0; 2];
+    part.read_retained_at(PART_QUANTUM, &mut data).unwrap();
+    assert_eq!(&data, b"zz");
+    part.replace_verified_source("https://example.test/new", "\"two\"", None, witness)
+        .unwrap();
+    assert_eq!(part.etag(), "\"two\"");
+}
+
+#[test]
+fn physical_parts_failed_publication_preserves_parts_and_occupied_destination() {
+    let scratch = Scratch::new();
+    let mut part = enroll_parts(&scratch, PART_QUANTUM + 1);
+    part.write_verified_span(PART_QUANTUM, b"b").unwrap();
+    part.write_verified_span(0, &vec![b'a'; PART_QUANTUM as usize])
+        .unwrap();
+    fs::write(scratch.destination(), b"unrelated").unwrap();
+    assert!(part.publish().is_err());
+    assert_eq!(fs::read(scratch.destination()).unwrap(), b"unrelated");
+    // The unrelated destination must remain intact on failed publication.
+    fs::remove_file(scratch.destination()).unwrap();
+    let part = partial(&scratch.journal());
+    assert!(part.ready_to_publish());
+    part.publish().unwrap();
+    assert_eq!(fs::read(scratch.destination()).unwrap().last(), Some(&b'b'));
+}
+
+#[test]
+fn physical_parts_reject_truncated_or_replaced_part_without_removing_it() {
+    for replace in [false, true] {
+        let scratch = Scratch::new();
+        let mut part = enroll_parts(&scratch, PART_QUANTUM + 3);
+        part.write_verified_span(PART_QUANTUM, b"ab").unwrap();
+        let path = part.record.temporary.with_file_name(
+            &part.record.parts.as_ref().unwrap()[1]
+                .file
+                .as_ref()
+                .unwrap()
+                .0,
+        );
+        drop(part);
+        if replace {
+            let replacement = scratch.0.join("unrelated");
+            fs::write(&replacement, b"keep").unwrap();
+            fs::set_permissions(&replacement, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(replacement, &path).unwrap();
+        } else {
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(1)
+                .unwrap();
+        }
+        assert!(RecoverablePartial::open(&scratch.journal()).is_err());
+        if replace {
+            assert!(discard_checkpoint(&scratch.journal(), &scratch.destination(), false).is_err());
+            assert_eq!(fs::read(path).unwrap(), b"keep");
+        }
+    }
+}
+
+#[cfg(feature = "protected-journals")]
+#[test]
+#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+fn protected_physical_parts_restore_only_from_authenticated_checkpoint() {
+    assert_isolated_keyring();
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("52.resume");
+    let mut part = PartialFile::create(&scratch.destination())
+        .unwrap()
+        .enroll_protected_with_mode(&journal, URL, ETAG, PART_QUANTUM + 3, StorageMode::Parts)
+        .unwrap();
+    part.write_verified_span(PART_QUANTUM, b"end").unwrap();
+    let record = (*part.record).clone();
+    let path = record
+        .temporary
+        .with_file_name(&record.parts.as_ref().unwrap()[1].file.as_ref().unwrap().0);
+    drop(part);
+    assert!(checkpoint_is_protected(&journal).unwrap());
+    assert_eq!(
+        inspect_protected_checkpoint(&journal, false)
+            .unwrap()
+            .unwrap()
+            .received,
+        3
+    );
+    assert!(RecoverablePartial::open_unprotected(&journal).is_err());
+    let sealed = fs::read(&journal).unwrap();
+    // A plaintext replacement cannot downgrade a prior protected journal.
+    journal::write_private(&journal, &record.encode().unwrap(), true).unwrap();
+    assert!(RecoverablePartial::open(&journal).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"end");
+    journal::write_private(&journal, &sealed, true).unwrap();
+    let Recovery::Partial(mut part) = RecoverablePartial::open_protected(&journal).unwrap() else {
+        panic!("expected partial")
+    };
+    assert_eq!(part.durable_bytes(), 3);
+    part.write_verified_span(0, &vec![b'a'; PART_QUANTUM as usize])
+        .unwrap();
+    assert!(part.ready_to_publish());
+    part.publish().unwrap();
+    assert!(!path.exists());
+    assert!(matches!(
+        RecoverablePartial::open_protected(&journal).unwrap(),
+        Recovery::Published { .. }
+    ));
+}
+
+#[test]
+fn physical_parts_retry_abandoned_assembly_and_preserve_requested_timestamp() {
+    let scratch = Scratch::new();
+    let mut part = enroll_parts(&scratch, PART_QUANTUM + 1);
+    part.write_verified_span(0, &vec![b'a'; PART_QUANTUM as usize])
+        .unwrap();
+    part.write_verified_span(PART_QUANTUM, b"z").unwrap();
+    let mut stage = PartialFile::create(&scratch.destination()).unwrap();
+    stage.write_all(b"incomplete").unwrap();
+    stage.file.sync_all().unwrap();
+    let stage_path = stage.temporary.clone();
+    let mut record = (*part.record).clone();
+    record.stage = Some((stage.temporary.clone(), stage.identity));
+    write_record(&scratch.journal(), &record, true).unwrap();
+    stage.keep = true;
+    drop(stage);
+    drop(part);
+    let part = partial(&scratch.journal());
+    assert!(part.ready_to_publish());
+    let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    part.set_modified(timestamp).unwrap();
+    part.publish().unwrap();
+    assert!(!stage_path.exists());
+    let meta = fs::metadata(scratch.destination()).unwrap();
+    assert_eq!(meta.modified().unwrap(), timestamp);
+    assert_eq!(meta.len(), PART_QUANTUM + 1);
+}
+
+#[test]
+fn physical_parts_plaintext_record_cannot_claim_another_jobs_piece() {
+    let left = Scratch::new();
+    let right = Scratch::new();
+    // Both jobs use a common partial parent, to exercise the ownership name
+    // check rather than merely being rejected because directories differ.
+    let total = PART_QUANTUM + 2;
+    let mut owner = PartialFile::create(&left.destination())
+        .unwrap()
+        .enroll_with_mode(&left.journal(), URL, ETAG, total, StorageMode::Parts)
+        .unwrap();
+    owner.write_verified_span(PART_QUANTUM, b"ab").unwrap();
+    let other = PartialFile::create_in(&right.destination(), Some(&left.0))
+        .unwrap()
+        .enroll_with_mode(&right.journal(), URL, ETAG, total, StorageMode::Parts)
+        .unwrap();
+    let owned = owner.record.parts.as_ref().unwrap()[1]
+        .file
+        .clone()
+        .unwrap();
+    let owner_path = owner.record.temporary.with_file_name(&owned.0);
+    let mut forged = (*other.record).clone();
+    forged.parts.as_mut().unwrap()[1].file = Some(owned);
+    forged.parts.as_mut().unwrap()[1].committed = 2;
+    assert!(forged.validate().is_err());
+    // Raw record encoding is used deliberately to simulate damaged storage.
+    journal::write_private(&right.journal(), &forged.encode().unwrap(), true).unwrap();
+    drop(other);
+    drop(owner);
+    assert!(RecoverablePartial::open(&right.journal()).is_err());
+    assert!(discard_checkpoint(&right.journal(), &right.destination(), false).is_err());
+    assert_eq!(fs::read(owner_path).unwrap(), b"ab");
+    let owner = partial(&left.journal());
+    assert_eq!(owner.durable_bytes(), 2);
+}
+
+#[test]
+fn cancellable_physical_assembly_keeps_full_checkpoint_and_can_retry() {
+    let scratch = Scratch::new();
+    let mut part = enroll_parts(&scratch, PART_QUANTUM + 1);
+    part.write_verified_span(PART_QUANTUM, b"z").unwrap();
+    part.write_verified_span(0, &vec![b'a'; PART_QUANTUM as usize])
+        .unwrap();
+    let stop = AtomicBool::new(true);
+    assert_eq!(
+        part.publish_cancellable(&stop).unwrap_err().kind(),
+        ErrorKind::ConnectionAborted
+    );
+    assert!(!scratch.destination().exists());
+    let part = partial(&scratch.journal());
+    assert!(part.ready_to_publish());
+    assert_eq!(part.durable_bytes(), PART_QUANTUM + 1);
+    stop.store(false, Ordering::Relaxed);
+    part.publish_cancellable(&stop).unwrap();
+    assert_eq!(fs::read(scratch.destination()).unwrap().last(), Some(&b'z'));
+}
+
+#[test]
+fn storage_mode_enrollment_is_atomic_and_inspection_never_repairs_data() {
+    let scratch = Scratch::new();
+    assert_eq!(
+        inspect_storage_mode(&scratch.journal(), &scratch.destination(), false).unwrap(),
+        None
+    );
+    let mut part = enroll_parts(&scratch, PART_QUANTUM + 3);
+    // The first durable record alone carries mode and complete lazy plan.
+    let record = read_record(&scratch.journal()).unwrap();
+    assert_eq!(record.parts.as_ref().unwrap().len(), 2);
+    assert!(record.parts.as_ref().unwrap()[1].file.is_none());
+    assert_eq!(
+        inspect_storage_mode(&scratch.journal(), &scratch.destination(), false).unwrap(),
+        Some(StorageMode::Parts)
+    );
+    assert!(inspect_storage_mode(&scratch.journal(), &scratch.0.join("other"), false).is_err());
+    let manifest = open_regular(&scratch.journal(), false).unwrap();
+    manifest.try_lock().unwrap();
+    assert_eq!(
+        inspect_storage_mode(&scratch.journal(), &scratch.destination(), false)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WouldBlock
+    );
+    drop(manifest);
+    part.write_verified_span(PART_QUANTUM, b"ab").unwrap();
+    let file = part.record.temporary.with_file_name(
+        &part.record.parts.as_ref().unwrap()[1]
+            .file
+            .as_ref()
+            .unwrap()
+            .0,
+    );
+    drop(part);
+    let f = OpenOptions::new().write(true).open(&file).unwrap();
+    f.set_len(3).unwrap();
+    assert_eq!(
+        inspect_storage_mode(&scratch.journal(), &scratch.destination(), false).unwrap(),
+        Some(StorageMode::Parts)
+    );
+    assert_eq!(fs::metadata(&file).unwrap().len(), 3);
+    f.set_len(1).unwrap();
+    assert_eq!(
+        inspect_storage_mode(&scratch.journal(), &scratch.destination(), false).unwrap(),
+        Some(StorageMode::Parts)
+    );
+    assert_eq!(fs::metadata(&file).unwrap().len(), 1);
+    drop(f);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(
+        inspect_storage_mode(&scratch.journal(), &scratch.destination(), false).unwrap(),
+        Some(StorageMode::Parts)
+    );
+    assert!(discard_checkpoint(&scratch.journal(), &scratch.destination(), false).unwrap());
+    let continuous = scratch.enroll(4);
+    assert_eq!(
+        inspect_storage_mode(&scratch.journal(), &scratch.destination(), false).unwrap(),
+        Some(StorageMode::Continuous)
+    );
+    drop(continuous);
+}
+
+#[test]
+fn physical_provisional_stage_is_unlinked_and_does_not_change_checkpoint() {
+    use std::io::Read;
+    let scratch = Scratch::new();
+    let mut part = enroll_parts(&scratch, PART_QUANTUM + 3);
+    part.write_verified_span(PART_QUANTUM, b"ab").unwrap();
+    let before = fs::read(scratch.journal()).unwrap();
+    let directory_entries = fs::read_dir(&scratch.0).unwrap().count();
+    let mut stage = part.create_verification_stage().unwrap();
+    assert_eq!(link_count(&stage.metadata().unwrap()), 0);
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), directory_entries);
+    stage.write_all(b"temporary-hole").unwrap();
+    stage.seek(SeekFrom::Start(0)).unwrap();
+    let mut data = Vec::new();
+    stage.read_to_end(&mut data).unwrap();
+    assert_eq!(&data, b"temporary-hole");
+    assert_eq!(fs::read(scratch.journal()).unwrap(), before);
+    assert_eq!(part.durable_bytes(), 2);
+}
+
+#[cfg(feature = "protected-journals")]
+#[test]
+#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+fn prepared_protected_mode_is_persistent_before_body_and_inspect_ignores_missing_piece() {
+    assert_isolated_keyring();
+    let scratch = Scratch::new();
+    let journal = scratch.0.join("53.resume");
+    let prepared = PreparedCheckpoint::new(&journal).unwrap();
+    let mut part = PartialFile::create(&scratch.destination())
+        .unwrap()
+        .enroll_prepared_with_mode(
+            &journal,
+            URL,
+            ETAG,
+            PART_QUANTUM + 3,
+            prepared,
+            StorageMode::Parts,
+        )
+        .unwrap();
+    assert_eq!(
+        inspect_storage_mode(&journal, &scratch.destination(), true).unwrap(),
+        Some(StorageMode::Parts)
+    );
+    assert!(inspect_storage_mode(&journal, &scratch.destination(), false).is_err());
+    part.write_verified_span(PART_QUANTUM, b"ab").unwrap();
+    let path = part.record.temporary.with_file_name(
+        &part.record.parts.as_ref().unwrap()[1]
+            .file
+            .as_ref()
+            .unwrap()
+            .0,
+    );
+    drop(part);
+    fs::remove_file(path).unwrap();
+    assert_eq!(
+        inspect_storage_mode(&journal, &scratch.destination(), true).unwrap(),
+        Some(StorageMode::Parts)
+    );
+    assert!(discard_checkpoint(&journal, &scratch.destination(), false).unwrap());
+    assert_eq!(
+        inspect_storage_mode(&journal, &scratch.destination(), true).unwrap(),
+        None
+    );
+}

@@ -60,6 +60,8 @@ pub enum Notice {
     /// Authenticated protected checkpoint URL, never persisted or displayed.
     AuthenticatedSource(String),
     Recoverable,
+    PhysicalParts,
+    Assembling,
     Connections(u8),
     ConnectionProgress(ConnectionProgress),
     NetworkProgress {

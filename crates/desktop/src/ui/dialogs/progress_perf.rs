@@ -61,6 +61,7 @@ fn progress_dialog_cpu() {
             })),
             total: Some(total),
             checkpoint: Some(total * 55 / 100),
+            segmented: false,
             speed: Some(18_000_000),
             remaining: Some(Duration::from_secs(91)),
             diagnostic: None,

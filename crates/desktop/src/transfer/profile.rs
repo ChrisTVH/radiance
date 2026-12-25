@@ -20,6 +20,7 @@ pub struct RecoveredRow {
     pub received: u64,
     pub total: u64,
     pub completed: bool,
+    pub segmented: bool,
     pub timestamp: Option<SystemTime>,
     /// Metadata from an encrypted or legacy browser checkpoint is discovery
     /// only until the worker authenticates it. Startup never opens the keyring.
@@ -138,22 +139,24 @@ impl Profile {
                         received: hint.received,
                         total: hint.total,
                         completed: false,
+                        segmented: false,
                         timestamp,
                         unverified: true,
                     });
                 }
                 continue;
             }
-            let (destination, received, total, completed) =
+            let (destination, received, total, completed, segmented) =
                 match RecoverablePartial::open_unprotected(&path) {
                     Ok(StorageRecovery::Partial(part)) => (
                         part.destination().to_owned(),
-                        part.offset(),
+                        part.durable_bytes(),
                         part.total(),
                         false,
+                        part.is_segmented(),
                     ),
                     Ok(StorageRecovery::Published { destination, total }) => {
-                        (destination, total, total, true)
+                        (destination, total, total, true, false)
                     }
                     // Leave invalid, missing, or actively locked files in place.
                     Err(_) => continue,
@@ -164,6 +167,7 @@ impl Profile {
                 received,
                 total,
                 completed,
+                segmented,
                 timestamp,
                 unverified: false,
             });

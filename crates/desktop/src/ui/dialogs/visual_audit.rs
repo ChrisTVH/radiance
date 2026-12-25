@@ -280,6 +280,55 @@ fn entry() -> Entry {
 }
 
 #[test]
+fn capture_download_storage_modes_with_synthetic_data() {
+    use radiance_storage::StorageMode;
+
+    let Some(output) = std::env::var_os("RADIANCE_VISUAL_AUDIT_DIR").map(PathBuf::from) else {
+        return;
+    };
+    assert!(
+        output.is_absolute() && output.is_dir(),
+        "supply an existing absolute output directory"
+    );
+    let mut renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("software renderer");
+
+    for fixture in [
+        Fixture {
+            appearance: Appearance::Dark,
+            language: Language::Spanish,
+            scale: 1.0,
+            pixels: Size::new(1110, 720),
+            label: "desktop-dark-es",
+        },
+        Fixture {
+            appearance: Appearance::Light,
+            language: Language::English,
+            scale: 2.0,
+            pixels: Size::new(660, 440),
+            label: "compact-light-en",
+        },
+    ] {
+        let mut app = fixture.app();
+        let _ = app.update(Message::Preferences);
+        let _ = app.update(Message::SettingsPage(Page::Downloads));
+        for (mode, name) in [
+            (StorageMode::Continuous, "settings-downloads"),
+            (StorageMode::Parts, "settings-downloads-parts"),
+        ] {
+            let _ = app.update(Message::SettingsStorageMode(mode));
+            assert_eq!(app.preferences.storage_mode, mode);
+            assert_eq!(app.settings.as_ref().unwrap().values.storage_mode, mode);
+            fixture.capture(&output, &mut renderer, name, &app, false);
+        }
+        let _ = app.update(Message::SettingsStorageMode(StorageMode::Continuous));
+        assert_eq!(app.preferences.storage_mode, StorageMode::Continuous);
+    }
+}
+
+#[test]
 fn capture_dialogs_and_settings_with_synthetic_data() {
     let Some(output) = std::env::var_os("RADIANCE_VISUAL_AUDIT_DIR").map(PathBuf::from) else {
         return;
@@ -374,6 +423,7 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
         capture("replace-url", &app, false);
         #[cfg(all(feature = "browser", target_os = "linux"))]
         {
+            app.install_test_browser_catalog(Default::default());
             let _ = app.update(Message::BrowseReplacement);
             capture("replacement-waiting", &app, false);
             let captured = radiance_desktop::browser_bridge::DownloadOffer {

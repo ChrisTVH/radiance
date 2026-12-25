@@ -875,3 +875,51 @@ fn browser_gpu_defaults_on_and_preserves_explicit_disable() {
     assert!(disabled == expected);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn parts_storage_mode_round_trips_without_changing_previous_preferences() {
+    use crate::profile::proxy::ProxySettings;
+    use radiance_storage::StorageMode;
+    let root = std::env::temp_dir().join(format!(
+        "radiance-storage-mode-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let mut bindings = ShortcutSet::default().draft();
+    bindings.swap(0, 1);
+    let mut settings = Preferences {
+        browser_enabled: false,
+        browser_memory_saver: false,
+        browser_memory_mode: super::BrowserMemoryMode::Maximum,
+        browser_shortcuts: ShortcutSet::from_draft(&bindings).unwrap(),
+        browser_gpu: false,
+        theme: Some(ThemeId::parse("ocean").unwrap()),
+        language: Some(LanguageId::parse("fr-ca").unwrap()),
+        proxy: ProxySettings::System,
+        ..Preferences::default()
+    };
+
+    assert_eq!(settings.storage_mode, StorageMode::Continuous);
+    settings.save(&profile).unwrap();
+    let old = fs::read_to_string(&path).unwrap();
+    assert!(old.starts_with("22\n"));
+    assert!(Preferences::load(&profile).unwrap() == settings);
+    settings.storage_mode = StorageMode::Parts;
+    settings.save(&profile).unwrap();
+    let parts = fs::read_to_string(&path).unwrap();
+    assert!(parts.starts_with("23\n"));
+    assert!(Preferences::load(&profile).unwrap() == settings);
+
+    // An unknown choice must not reset proxy routing or other valid settings.
+    settings.storage_mode = StorageMode::Continuous;
+    fs::write(&path, parts.replacen("\nparts\n", "\nunknown\n", 1)).unwrap();
+    assert!(Preferences::load_for_transfers(&profile) == settings);
+    settings.save(&profile).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), old);
+    fs::remove_dir_all(root).unwrap();
+}

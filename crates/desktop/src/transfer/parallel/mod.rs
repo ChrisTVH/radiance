@@ -57,9 +57,9 @@ impl Window {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Span {
-    start: u64,
-    end: u64,
+pub(super) struct Span {
+    pub(super) start: u64,
+    pub(super) end: u64,
 }
 
 impl Span {
@@ -70,7 +70,7 @@ impl Span {
         }
     }
 
-    fn len(self) -> u64 {
+    pub(super) fn len(self) -> u64 {
         self.end - self.start
     }
 }
@@ -424,23 +424,23 @@ pub(super) fn fallback_error(
     }
 }
 
-fn admission_can_fall_back(error: &io::Error, stop: &AtomicBool) -> bool {
+pub(super) fn admission_can_fall_back(error: &io::Error, stop: &AtomicBool) -> bool {
     check_stop(stop).is_ok()
         && !is_quota_error(error)
         && (matches!(http_error(error), Some(HttpError::RetryLater(429)))
             || probe_can_fall_back(error, stop))
 }
 
-struct RangeContext<'a> {
-    url: &'a str,
-    etag: &'a str,
-    total: u64,
-    stop: &'a AtomicBool,
-    control: &'a ConnectionControl,
+pub(super) struct RangeContext<'a> {
+    pub(super) url: &'a str,
+    pub(super) etag: &'a str,
+    pub(super) total: u64,
+    pub(super) stop: &'a AtomicBool,
+    pub(super) control: &'a ConnectionControl,
 }
 
 impl RangeContext<'_> {
-    fn fetch(
+    pub(super) fn fetch(
         &self,
         client: &RangeClient,
         span: Span,
@@ -522,7 +522,7 @@ fn probe_can_fall_back(error: &io::Error, stop: &AtomicBool) -> bool {
                 )))
 }
 
-fn priority(error: &io::Error) -> u8 {
+pub(super) fn priority(error: &io::Error) -> u8 {
     if is_quota_error(error) {
         // This is a user constraint, not a remote failure eligible for retry.
         return 5;

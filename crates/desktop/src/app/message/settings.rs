@@ -263,6 +263,9 @@ impl App {
             Message::SettingsClipboardAutofill(value) => {
                 self.edit_preferences(|prefs, _| prefs.clipboard_autofill = value);
             }
+            Message::SettingsStorageMode(mode) if self.download_settings_open() => {
+                self.edit_preferences(|prefs, _| prefs.storage_mode = mode);
+            }
             Message::SettingsPreserveRemoteModified(enabled) if self.download_settings_open() => {
                 self.edit_preferences(|prefs, _| prefs.preserve_remote_modified = enabled);
             }
@@ -328,8 +331,9 @@ impl App {
                 self.edit_preferences(|prefs, _| prefs.set_remember(remember));
             }
             Message::Preferences | Message::PreferencesPage(_) => {}
-            Message::SettingsPreserveRemoteModified(_) | Message::SettingsResetPartialDirectory => {
-            }
+            Message::SettingsStorageMode(_)
+            | Message::SettingsPreserveRemoteModified(_)
+            | Message::SettingsResetPartialDirectory => {}
             _ => unreachable!("router only passes settings messages"),
         }
         Task::none()

@@ -50,6 +50,19 @@ impl RenewedQuery {
         self.fetch(client, 0, Some(end), Some(etag), total)
     }
 
+    /// Sample an exact retained extent, optionally pinned to the new
+    /// validator learned from an earlier sample. Retain an admitted full 200.
+    pub fn sample(
+        &self,
+        client: &RangeClient,
+        range: std::ops::Range<u64>,
+        expected: Option<&str>,
+        total: u64,
+    ) -> Result<RenewalBody, Error> {
+        let end = range.end.checked_sub(1).ok_or(Error::InvalidFraming)?;
+        self.fetch(client, range.start, Some(end), expected, total)
+    }
+
     fn fetch(
         &self,
         client: &RangeClient,
@@ -58,29 +71,62 @@ impl RenewedQuery {
         expected: Option<&str>,
         total: u64,
     ) -> Result<RenewalBody, Error> {
-        if start >= total
-            || end.is_some_and(|e| e < start || e >= total)
-            || expected.is_some_and(|tag| !is_strong_etag(tag))
-        {
-            return Err(Error::InvalidFraming);
-        }
-        let (inner, authenticated) = client.request(self.0.clone(), start, end, expected)?;
-        if inner.status() == StatusCode::OK {
-            return full_response(inner, false, client.credentials.as_ref(), authenticated)
-                .map(RenewalBody::Full);
-        }
-        if inner.status() != StatusCode::PARTIAL_CONTENT {
-            return Err(super::response_status(&inner));
-        }
-        let tag = match expected {
-            Some(value) => value,
-            None => read_strong_etag(inner.headers())?,
-        }
-        .to_owned();
-        client
-            .partial_response(inner, authenticated, start, end, &tag, total)
-            .map(RenewalBody::Range)
+        request_body(client, self.0.clone(), start, end, expected, total)
     }
+}
+
+impl RangeClient {
+    /// Bounded request for an exact recorded URL. Return an admitted full body
+    /// instead of throwing it away on servers without range support.
+    pub fn get_bounded_or_full(
+        &self,
+        url: &str,
+        range: std::ops::Range<u64>,
+        etag: &str,
+        total: u64,
+    ) -> Result<RenewalBody, Error> {
+        let end = range.end.checked_sub(1).ok_or(Error::InvalidFraming)?;
+        request_body(
+            self,
+            parse_url(url)?,
+            range.start,
+            Some(end),
+            Some(etag),
+            total,
+        )
+    }
+}
+
+fn request_body(
+    client: &RangeClient,
+    url: Url,
+    start: u64,
+    end: Option<u64>,
+    expected: Option<&str>,
+    total: u64,
+) -> Result<RenewalBody, Error> {
+    if start >= total
+        || end.is_some_and(|e| e < start || e >= total)
+        || expected.is_some_and(|tag| !is_strong_etag(tag))
+    {
+        return Err(Error::InvalidFraming);
+    }
+    let (inner, authenticated) = client.request(url, start, end, expected)?;
+    if inner.status() == StatusCode::OK {
+        return full_response(inner, false, client.credentials.as_ref(), authenticated)
+            .map(RenewalBody::Full);
+    }
+    if inner.status() != StatusCode::PARTIAL_CONTENT {
+        return Err(super::response_status(&inner));
+    }
+    let tag = match expected {
+        Some(value) => value,
+        None => read_strong_etag(inner.headers())?,
+    }
+    .to_owned();
+    client
+        .partial_response(inner, authenticated, start, end, &tag, total)
+        .map(RenewalBody::Range)
 }
 
 #[cfg(test)]
