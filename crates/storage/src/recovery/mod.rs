@@ -22,7 +22,7 @@ pub use envelope::{
 };
 use journal::{journal_path, open_regular, parent, private_regular, sync_parent};
 use record::Record;
-pub use verify::SourceMismatch;
+pub use verify::{RenewalSample, SampledRenewal, SourceMismatch};
 
 /// A completed journal or an exclusively locked partial positioned at its checkpoint.
 #[derive(Debug)]

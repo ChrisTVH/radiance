@@ -12,9 +12,10 @@ mod tests;
 pub use confirmed::ConfirmedFile;
 pub use partial::PartialFile;
 pub use recovery::{
-    PreparedCheckpoint, RecoverablePartial, Recovery, RecoveryHint, SourceMismatch,
-    authenticate_protected_checkpoint, checkpoint_is_protected, checkpoint_requires_authentication,
-    discard_checkpoint, discard_confirmed_checkpoint, discard_confirmed_protected_publication,
-    discard_empty_checkpoint, inspect_protected_checkpoint,
+    PreparedCheckpoint, RecoverablePartial, Recovery, RecoveryHint, RenewalSample, SampledRenewal,
+    SourceMismatch, authenticate_protected_checkpoint, checkpoint_is_protected,
+    checkpoint_requires_authentication, discard_checkpoint, discard_confirmed_checkpoint,
+    discard_confirmed_protected_publication, discard_empty_checkpoint,
+    inspect_protected_checkpoint,
 };
 pub use unverified::discard_recorded_partial;

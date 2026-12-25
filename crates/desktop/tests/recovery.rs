@@ -558,6 +558,17 @@ fn a_new_url_only_replaces_the_journal_after_the_durable_prefix_matches() {
 
 #[test]
 fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
+    verify_replacement_ranges(false);
+}
+
+#[test]
+#[ignore = "requires isolated Secret Service fixture"]
+fn browser_replacement_preserves_parallel_verification_and_throttle_fallback() {
+    keyring::assert_isolated();
+    verify_replacement_ranges(true);
+}
+
+fn verify_replacement_ranges(browser: bool) {
     use radiance_desktop::{
         TransferOptions,
         resume::{CHECKPOINT_BYTES, continue_link_with_options},
@@ -575,7 +586,8 @@ fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
         "throttled-prefix",
         "throttled-suffix",
     ] {
-        let root = std::env::temp_dir().join(format!("rd-link-{mode}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("rd-link-{mode}-{browser}-{}", std::process::id()));
         let profile = Profile::open(&root.join("state")).unwrap();
         let journal = profile.journal(ID);
         let target = root.join("file.bin");
@@ -588,10 +600,13 @@ fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
         } else {
             format!("{base}/new")
         };
-        let mut partial = radiance_storage::PartialFile::create(&target)
-            .unwrap()
-            .enroll(&journal, &original_url, "\"shared\"", body.len() as u64)
-            .unwrap();
+        let partial = radiance_storage::PartialFile::create(&target).unwrap();
+        let mut partial = if browser {
+            partial.enroll_protected(&journal, &original_url, "\"shared\"", body.len() as u64)
+        } else {
+            partial.enroll(&journal, &original_url, "\"shared\"", body.len() as u64)
+        }
+        .unwrap();
         partial.write_all(&body[..offset]).unwrap();
         partial.checkpoint().unwrap();
         drop(partial);
@@ -617,6 +632,10 @@ fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
                                 requests.spawn(move || {
                                     let headers = read_headers(&mut socket);
                                     assert!(headers.contains("\r\nuser-agent: radiance recovery fixture/1.0\r\n"));
+                                    assert_eq!(
+                                        headers.contains("\r\ncookie: fixture=browser\r\n"),
+                                        browser,
+                                    );
                                     let Some((start, end)) = headers.lines().find_map(|line| {
                                         line.strip_prefix("range: bytes=")?.split_once('-')
                                     }) else {
@@ -664,6 +683,15 @@ fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
                 &TransferOptions {
                     user_agent: radiance_http::UserAgent::parse("Radiance Recovery Fixture/1.0")
                         .unwrap(),
+                    browser_context: browser.then(|| {
+                        radiance_http::BrowserRequestContext::new(
+                            &candidate,
+                            None,
+                            None,
+                            Some("fixture=browser"),
+                        )
+                        .unwrap()
+                    }),
                     ..TransferOptions::default()
                 },
                 |event| {
@@ -702,7 +730,17 @@ fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
             );
             assert!(!verified);
             assert_eq!(fs::read(&journal).unwrap(), saved);
-            assert_eq!(checkpoint_offset(&journal), offset as u64);
+            if browser {
+                let radiance_storage::Recovery::Partial(part) =
+                    radiance_storage::RecoverablePartial::open_protected(&journal).unwrap()
+                else {
+                    panic!("expected protected checkpoint");
+                };
+                assert_eq!(part.url(), original_url);
+                assert_eq!(part.offset(), offset as u64);
+            } else {
+                assert_eq!(checkpoint_offset(&journal), offset as u64);
+            }
             assert!(!target.exists());
         } else {
             assert_eq!(result.unwrap(), body.len() as u64);
@@ -710,6 +748,303 @@ fn replacement_verifies_parallel_ranges_without_trusting_a_matching_etag() {
             assert_eq!(fs::read(&target).unwrap(), body);
         }
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn query_renewal_compares_only_the_required_windows_and_retains_the_response() {
+    verify_query_renewal(false);
+}
+
+#[test]
+#[ignore = "requires isolated Secret Service fixture"]
+fn browser_query_renewal_preserves_the_protected_checkpoint() {
+    keyring::assert_isolated();
+    verify_query_renewal(true);
+}
+
+fn verify_query_renewal(browser: bool) {
+    use radiance_desktop::{ConnectionLimit, TransferOptions, resume::continue_link_with_options};
+    use radiance_storage::{PartialFile, RecoverablePartial, Recovery};
+
+    let _fixture = FIXTURES.lock().unwrap_or_else(|poison| poison.into_inner());
+    const OVERLAP: usize = 64 * 1024;
+    const LARGE_OFFSET: usize = 1_000_007;
+    for mode in [
+        "unchanged-tag",
+        "changed-tag",
+        "short-prefix",
+        "tail-mismatch",
+        "head-mismatch",
+        "cancel",
+        "different-path",
+        "different-origin",
+        "ignored-range",
+        "ignored-range-mismatch",
+        "head-ignored-range",
+        "tail-ignored-range",
+        "tail-ignored-range-mismatch",
+    ] {
+        let root = std::env::temp_dir().join(format!(
+            "rd-query-renewal-{browser}-{mode}-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let profile = Profile::open(&root.join("state")).unwrap();
+        let journal = profile.journal(ID);
+        let target = root.join("file.bin");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let unused_origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let old_address = if mode == "different-origin" {
+            unused_origin.local_addr().unwrap()
+        } else {
+            address
+        };
+        let original = format!("http://{old_address}/file?token=old");
+        let new_path = if mode == "different-path" {
+            "/other"
+        } else {
+            "/file"
+        };
+        let candidate = format!("http://{address}{new_path}?token=new");
+        let offset = if mode == "short-prefix" {
+            113
+        } else {
+            LARGE_OFFSET
+        };
+        let tail_start = offset.saturating_sub(OVERLAP);
+        // This nonintegral percentage detects truncation rather than rounding up.
+        let head_size = (offset * 3).div_ceil(100).min(tail_start);
+        let body: Vec<_> = (0..offset + 8192).map(|n| (n % 251) as u8).collect();
+        let mut remote = body.clone();
+        match mode {
+            "tail-mismatch" => remote[offset - 1] ^= 1,
+            "head-mismatch" => remote[head_size - 1] ^= 1,
+            "ignored-range-mismatch" | "tail-ignored-range-mismatch" => {
+                remote[offset / 2] ^= 1;
+            }
+            _ => {}
+        }
+        let new_tag = if matches!(mode, "unchanged-tag" | "tail-mismatch") {
+            "\"old\""
+        } else {
+            "\"new\""
+        };
+        let eligible = !matches!(mode, "different-path" | "different-origin");
+        let full = !eligible || mode.starts_with("ignored-range");
+        let mismatch = mode.ends_with("mismatch");
+        let cancel = mode == "cancel";
+
+        let partial = PartialFile::create(&target).unwrap();
+        let mut part = if browser {
+            partial.enroll_protected(&journal, &original, "\"old\"", body.len() as u64)
+        } else {
+            partial.enroll(&journal, &original, "\"old\"", body.len() as u64)
+        }
+        .unwrap();
+        part.write_all(&body[..offset]).unwrap();
+        assert_eq!(part.checkpoint().unwrap(), offset as u64);
+        drop(part);
+        let partial_path = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "part"))
+            .unwrap();
+        let original_journal = fs::read(&journal).unwrap();
+
+        let stop = AtomicBool::new(false);
+        let stop_server = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let mut verified = false;
+        let (result, requests) = thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let mut requests = Vec::new();
+                while !stop_server.load(Ordering::Relaxed) {
+                    let mut socket = match listener.accept() {
+                        Ok((socket, _)) => socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        Err(error) => panic!("accept renewal: {error}"),
+                    };
+                    socket.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
+                    let headers = read_headers(&mut socket);
+                    assert!(headers.starts_with(&format!("get {new_path}?token=new ")));
+                    assert_eq!(
+                        headers.contains("\r\ncookie: fixture=query-renewal\r\n"),
+                        browser,
+                    );
+                    let range = headers.lines().find_map(|line| line.strip_prefix("range: bytes="));
+                    let validator = headers.lines().find_map(|line| line.strip_prefix("if-range: "));
+                    requests.push((range.map(str::to_owned), validator.map(str::to_owned)));
+
+                    // Serve only well-formed fixture requests. Unexpected requests
+                    // fail the exact request sequence assertion below.
+                    let (start, end) = if let Some((start, end)) = range.and_then(|r| r.split_once('-')) {
+                        (
+                            start.parse::<usize>().unwrap(),
+                            end.parse::<usize>().unwrap_or(remote.len() - 1),
+                        )
+                    } else {
+                        (0, remote.len() - 1)
+                    };
+                    let ignored = (mode == "head-ignored-range" && requests.len() == 2)
+                        || (mode.starts_with("tail-ignored-range") && requests.len() == 3);
+                    if full || ignored || range.is_none() {
+                        write!(
+                            socket,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {new_tag}\r\nConnection: close\r\n\r\n",
+                            remote.len(),
+                        )
+                        .unwrap();
+                        let _ = socket.write_all(&remote);
+                    } else {
+                        write!(
+                            socket,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {new_tag}\r\nConnection: close\r\n\r\n",
+                            end - start + 1,
+                            remote.len(),
+                        )
+                        .unwrap();
+                        // The UI throttles verification notices. Slow the head
+                        // sample just enough to exercise cancellation after a
+                        // positive progress update, before the tail request.
+                        if cancel && start == 0 && end < offset {
+                            thread::sleep(Duration::from_millis(350));
+                        }
+                        // An intentional mismatch or cancellation may close the body early.
+                        let _ = socket.write_all(&remote[start..=end]);
+                    }
+                }
+                requests
+            });
+
+            struct StopServer<'a>(&'a AtomicBool);
+            impl Drop for StopServer<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let stop_guard = StopServer(&stop_server);
+            let result = continue_link_with_options(
+                &journal,
+                &candidate,
+                &stop,
+                &TransferOptions {
+                    limit: ConnectionLimit::SINGLE,
+                    browser_context: browser.then(|| {
+                        radiance_http::BrowserRequestContext::new(
+                            &candidate,
+                            None,
+                            None,
+                            Some("fixture=query-renewal"),
+                        )
+                        .unwrap()
+                    }),
+                    ..Default::default()
+                },
+                |notice| match notice {
+                    TransferUpdate::VerifyingPrefix { matched, total } => {
+                        assert!(!verified);
+                        assert!(matched <= total);
+                        assert!(progress.last().is_none_or(|p: &(u64, u64)| {
+                            if p.1 == total {
+                                p.0 <= matched
+                            } else {
+                                matched == 0 && p.1 < total
+                            }
+                        }));
+                        progress.push((matched, total));
+                        if cancel && matched > 0 {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    TransferUpdate::VerifiedNewLink => {
+                        assert!(!verified);
+                        verified = true;
+                    }
+                    _ => {}
+                },
+            );
+            drop(stop_guard);
+            (result, server.join().unwrap())
+        });
+
+        let mut expected = vec![(eligible.then(|| format!("{tail_start}-")), None)];
+        if !full && new_tag != "\"old\"" && head_size != 0 {
+            expected.push((
+                Some(format!("0-{}", head_size - 1)),
+                Some(new_tag.to_owned()),
+            ));
+            if !matches!(mode, "head-mismatch" | "head-ignored-range") && !cancel {
+                expected.push((Some(format!("{tail_start}-")), Some(new_tag.to_owned())));
+            }
+        }
+        assert_eq!(requests, expected, "{mode} (browser={browser})");
+
+        if mismatch || cancel {
+            let error = result.unwrap_err();
+            if mismatch {
+                assert_eq!(
+                    error
+                        .get_ref()
+                        .and_then(|source| source.downcast_ref::<radiance_http::Error>()),
+                    Some(&radiance_http::Error::RepresentationChanged),
+                    "{mode}",
+                );
+            } else {
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+            }
+            assert!(!verified);
+            assert_eq!(fs::read(&journal).unwrap(), original_journal);
+            assert_eq!(fs::read(&partial_path).unwrap(), body[..offset]);
+            let recovery = if browser {
+                RecoverablePartial::open_protected(&journal)
+            } else {
+                RecoverablePartial::open(&journal)
+            }
+            .unwrap();
+            let Recovery::Partial(part) = recovery else {
+                panic!("expected original partial");
+            };
+            assert_eq!(part.url(), original);
+            assert_eq!(part.etag(), "\"old\"");
+            assert_eq!(part.offset(), offset as u64);
+            assert!(!target.exists());
+        } else {
+            assert_eq!(result.unwrap(), body.len() as u64, "{mode}");
+            assert!(verified);
+            assert_eq!(fs::read(&target).unwrap(), body);
+            let sample_size =
+                (offset - tail_start + if new_tag == "\"old\"" { 0 } else { head_size }) as u64;
+            let verified_size = if full || mode.contains("ignored-range") {
+                offset as u64
+            } else {
+                sample_size
+            };
+            let initial_total = if full || mode == "head-ignored-range" {
+                offset as u64
+            } else {
+                sample_size
+            };
+            assert_eq!(progress.first(), Some(&(0, initial_total)), "{mode}");
+            assert_eq!(
+                progress.last(),
+                Some(&(verified_size, verified_size)),
+                "{mode}"
+            );
+        }
     }
 }
 

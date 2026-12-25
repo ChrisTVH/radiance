@@ -1230,3 +1230,54 @@ fn retirement_prefix_with_existing_sealed_record_still_requires_authentication()
     assert!(!checkpoint_requires_authentication(&journal).unwrap());
     assert!(!authenticate_protected_checkpoint(&journal).unwrap());
 }
+
+#[test]
+fn query_renewal_checks_the_tail_and_restores_write_cursor_past_four_gib() {
+    use std::io::Read;
+    let scratch = Scratch::new();
+    let offset = 4_700_000_000;
+    let mut part = scratch.enroll(offset + 1);
+    // A real high file offset, without transferring or allocating 4.7 GB.
+    part.partial.file.set_len(offset).unwrap();
+    part.partial.file.seek(SeekFrom::Start(offset - 1)).unwrap();
+    part.partial.file.write_all(b"x").unwrap();
+    part.written = offset;
+    part.checkpoint().unwrap();
+    // Reopen the checkpoint as resume does: the enrollment handle is write-only.
+    drop(part);
+    let mut part = partial(&scratch.journal());
+    let stop = AtomicBool::new(false);
+    let next = "https://example.test/archive?renewed";
+    let mut bytes = vec![0; 65536];
+    let mut matched = 0;
+    for correct in [false, true] {
+        if correct {
+            *bytes.last_mut().unwrap() = b'x';
+        }
+        let attempt = part
+            .begin_sampled_renewal(next, ETAG, None, &stop, |_| {})
+            .unwrap()
+            .finish(&mut bytes.as_slice(), None, &stop, |n| matched = n);
+        if correct {
+            attempt.unwrap();
+        } else {
+            assert!(
+                attempt
+                    .unwrap_err()
+                    .get_ref()
+                    .unwrap()
+                    .is::<SourceMismatch>()
+            );
+            assert_eq!(part.url(), URL);
+            assert_eq!(read_record(&scratch.journal()).unwrap().url, URL);
+        }
+        assert_eq!(part.partial.file.stream_position().unwrap(), offset);
+    }
+    assert_eq!(matched, 65536);
+    assert_eq!(part.url(), next);
+    part.write_all(b"!").unwrap();
+    part.partial.file.seek(SeekFrom::Start(offset - 1)).unwrap();
+    let mut end = [0; 2];
+    part.partial.file.read_exact(&mut end).unwrap();
+    assert_eq!(&end, b"x!");
+}

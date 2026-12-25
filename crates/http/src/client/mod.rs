@@ -25,7 +25,9 @@ use crate::{
 };
 
 mod browser_context;
+mod renewal;
 pub use browser_context::BrowserRequestContext;
+pub use renewal::{RenewalBody, RenewedQuery};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -332,6 +334,15 @@ fn get_using(
 ) -> Result<Response, Error> {
     let (inner, redirected, authenticated) =
         request_following(Method::GET, url, builder, credentials, proxy, None, browser)?;
+    full_response(inner, redirected, credentials, authenticated)
+}
+
+fn full_response(
+    inner: HttpResponse,
+    redirected: bool,
+    credentials: Option<&SiteCredentials>,
+    authenticated: bool,
+) -> Result<Response, Error> {
     if inner.status() != StatusCode::OK {
         return Err(response_status(&inner));
     }
@@ -523,6 +534,17 @@ impl RangeClient {
         etag: &str,
         total: u64,
     ) -> Result<Response, Error> {
+        let (inner, authenticated) = self.request(url, start, end, Some(etag))?;
+        self.partial_response(inner, authenticated, start, end, etag, total)
+    }
+
+    fn request(
+        &self,
+        url: Url,
+        start: u64,
+        end: Option<u64>,
+        etag: Option<&str>,
+    ) -> Result<(HttpResponse, bool), Error> {
         self.proxy.check(&url)?;
         let resolved;
         let client = match &self.transport {
@@ -539,14 +561,17 @@ impl RangeClient {
             Some(end) => format!("bytes={start}-{end}"),
             None => format!("bytes={start}-"),
         };
-        let (inner, authenticated) = send_with_basic(
+        send_with_basic(
             url,
             |url| {
                 let request = client
                     .get(url.clone())
                     .header(header::ACCEPT_ENCODING, "identity")
-                    .header(header::RANGE, &range)
-                    .header(header::IF_RANGE, etag);
+                    .header(header::RANGE, &range);
+                let request = match etag {
+                    Some(value) => request.header(header::IF_RANGE, value),
+                    None => request,
+                };
                 if let Some(browser) = &self.browser {
                     browser.apply(&url, request)
                 } else {
@@ -555,8 +580,18 @@ impl RangeClient {
             },
             self.credentials.as_ref(),
             None,
-        )?;
+        )
+    }
 
+    fn partial_response(
+        &self,
+        inner: HttpResponse,
+        authenticated: bool,
+        start: u64,
+        end: Option<u64>,
+        etag: &str,
+        total: u64,
+    ) -> Result<Response, Error> {
         if inner.status() != StatusCode::PARTIAL_CONTENT {
             return Err(response_status(&inner));
         }

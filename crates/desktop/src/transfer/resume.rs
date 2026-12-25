@@ -1,5 +1,7 @@
 //! Single-stream recovery for a verified HTTP representation.
 
+mod renewal;
+
 use radiance_storage::{RecoverablePartial, Recovery as StorageRecovery};
 use std::{
     cell::Cell,
@@ -54,9 +56,9 @@ pub fn continue_with_options(
     continue_from(journal, None, stop, options, notify)
 }
 
-/// Verify a newly supplied URL against the entire durable prefix, then stream
-/// the remainder of that same response. Unverified responses never replace
-/// journal identity, even if the remote servers choose the same ETag.
+/// Compare a newly approved URL with the checkpoint before resuming. Query-only
+/// renewals can use bounded samples. A different origin or resource path
+/// requires verifying the complete durable prefix, even with the same ETag.
 pub fn continue_with_link(
     journal: &Path,
     url: &str,
@@ -192,6 +194,21 @@ fn continue_from(
                 Err(error) if super::parallel::can_fall_back(&error) => {}
                 Err(error) => return Err(error),
             }
+        }
+        if offset != 0
+            && let Some(query) = radiance_http::RenewedQuery::between(part.url(), url)
+            && let Some(response) =
+                renewal::try_query(&mut part, url, query, stop, options, &mut notify)?
+        {
+            notify(TransferUpdate::VerifiedNewLink);
+            return match response {
+                renewal::Suffix::Ranged(stream) => {
+                    super::parallel::copy_eligible(stream, part, stop, options, &mut notify)
+                }
+                renewal::Suffix::Sequential(stream) => {
+                    copy_checkpointed(stream, part, stop, options, &mut notify)
+                }
+            };
         }
         options.connection.check_quota()?;
         let response = checked_response(
@@ -353,7 +370,6 @@ fn verify_replacement(
         matched: 0,
         total: offset,
     });
-    let mut last = Instant::now();
     let result = part.verify_and_replace_source_with_modified(
         url,
         etag,
@@ -363,28 +379,36 @@ fn verify_replacement(
             stop,
         },
         stop,
-        |matched| {
-            emit_quota_warning(options, notify);
-            if matched == offset || last.elapsed() >= Duration::from_millis(150) {
-                notify(TransferUpdate::VerifyingPrefix {
-                    matched,
-                    total: offset,
-                });
-                last = Instant::now();
-            }
-        },
+        verification_progress(offset, options, notify),
     );
     emit_quota_warning(options, notify);
-    result.map_err(|error| {
-        if error
-            .get_ref()
-            .is_some_and(|source| source.is::<radiance_storage::SourceMismatch>())
-        {
-            source_error(radiance_http::Error::RepresentationChanged)
-        } else {
-            error
+    result.map_err(verification_error)
+}
+
+fn verification_progress<'a>(
+    total: u64,
+    options: &'a TransferOptions,
+    notify: &'a mut impl FnMut(TransferUpdate<'_>),
+) -> impl FnMut(u64) + 'a {
+    let mut last = Instant::now();
+    move |matched| {
+        emit_quota_warning(options, notify);
+        if matched == total || last.elapsed() >= Duration::from_millis(150) {
+            notify(TransferUpdate::VerifyingPrefix { matched, total });
+            last = Instant::now();
         }
-    })
+    }
+}
+
+fn verification_error(error: io::Error) -> io::Error {
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<radiance_storage::SourceMismatch>())
+    {
+        source_error(radiance_http::Error::RepresentationChanged)
+    } else {
+        error
+    }
 }
 
 pub(super) fn copy_checkpointed(
