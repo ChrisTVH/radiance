@@ -98,7 +98,7 @@ impl App {
         } else {
             Task::none()
         };
-        let presentation = self.refresh_presentation();
+        let presentation = self.load_initial_presentation();
         (self, Task::batch([window, tray, presentation]))
     }
 

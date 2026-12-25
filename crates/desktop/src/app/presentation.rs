@@ -20,11 +20,37 @@ use std::{
 
 const MAX_RESOURCE_FILES: usize = 128;
 
+enum Discovery {
+    Startup {
+        language: Option<LanguageId>,
+        theme: Option<ThemeId>,
+    },
+    All,
+}
+
+fn system_languages(locale: Option<&str>) -> Vec<LanguageId> {
+    let Some(locale) = locale else {
+        return Vec::new();
+    };
+    let code = locale
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .replace('_', "-")
+        .to_ascii_lowercase();
+    let underscore = code.replace('-', "_");
+    let base = code.split('-').next().unwrap_or("");
+    [code.as_str(), underscore.as_str(), base]
+        .into_iter()
+        .filter_map(|candidate| LanguageId::parse(candidate).ok())
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct PresentationResources {
     pub languages: Vec<Language>,
     pub themes: Vec<ThemeResource>,
-    system_locale: Option<String>,
+    system_languages: Vec<LanguageId>,
     pub system_base: Appearance,
 }
 
@@ -40,12 +66,17 @@ impl PresentationResources {
                 ThemeResource::builtin(Appearance::Dark),
                 ThemeResource::builtin(Appearance::Light),
             ],
-            system_locale,
+            system_languages: system_languages(system_locale.as_deref()),
             system_base,
         }
     }
 
-    fn load(root: Option<&Path>, system_locale: Option<String>, system_base: Appearance) -> Self {
+    fn load(
+        root: Option<&Path>,
+        system_locale: Option<String>,
+        system_base: Appearance,
+        discovery: Discovery,
+    ) -> Self {
         let mut resources = Self::with_system(system_locale, system_base);
         let Some(root) = root else {
             return resources;
@@ -59,6 +90,8 @@ impl PresentationResources {
         if !fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
             return resources;
         }
+        // Keep the same sorted, bounded directory subset in both passes. Only
+        // Settings needs the contents of files unrelated to the active choices.
         let mut invalid = 0usize;
         for path in resource_paths(&root.join("locales"), &mut invalid) {
             let Some(id) = path
@@ -71,6 +104,15 @@ impl PresentationResources {
             };
             if id.is_builtin() {
                 invalid += 1;
+                continue;
+            }
+            // System mode is immediately selectable in Settings, even while the
+            // complete refresh is pending. Keep its (possibly regional) fallback
+            // alongside the explicit language instead of briefly showing English.
+            if let Discovery::Startup { language, .. } = &discovery
+                && language.as_ref() != Some(&id)
+                && !resources.system_languages.contains(&id)
+            {
                 continue;
             }
             match read_text(&path, MAX_LOCALE_BYTES)
@@ -94,6 +136,11 @@ impl PresentationResources {
                 invalid += 1;
                 continue;
             }
+            if let Discovery::Startup { theme, .. } = &discovery
+                && theme.as_ref() != Some(&id)
+            {
+                continue;
+            }
             match read_text(&path, MAX_THEME_BYTES)
                 .ok()
                 .and_then(|text| ThemeResource::parse_custom_with_base(id, &text, system_base).ok())
@@ -108,37 +155,16 @@ impl PresentationResources {
         resources
     }
 
+    fn language_candidates<'a>(&'a self, selected: Option<&'a LanguageId>) -> &'a [LanguageId] {
+        selected.map_or(self.system_languages.as_slice(), std::slice::from_ref)
+    }
+
     pub(super) fn language(&self, selected: Option<&LanguageId>) -> Language {
-        if let Some(selected) = selected {
-            return self
-                .languages
-                .iter()
-                .find(|language| &language.id() == selected)
-                .cloned()
-                .unwrap_or(Language::English);
-        }
-        if let Some(locale) = &self.system_locale {
-            let code = locale
-                .split(['.', '@'])
-                .next()
-                .unwrap_or("")
-                .replace('_', "-")
-                .to_ascii_lowercase();
-            let underscore = code.replace('-', "_");
-            for candidate in [
-                code.as_str(),
-                underscore.as_str(),
-                code.split('-').next().unwrap_or(""),
-            ] {
-                if let Ok(id) = LanguageId::parse(candidate)
-                    && let Some(language) =
-                        self.languages.iter().find(|language| language.id() == id)
-                {
-                    return language.clone();
-                }
-            }
-        }
-        Language::English
+        self.language_candidates(selected)
+            .iter()
+            .find_map(|id| self.languages.iter().find(|language| &language.id() == id))
+            .cloned()
+            .unwrap_or(Language::English)
     }
 
     pub(super) fn theme(&self, selected: Option<&ThemeId>) -> ThemeResource {
@@ -209,7 +235,18 @@ pub(super) enum RefreshState {
 }
 
 impl App {
+    pub(super) fn load_initial_presentation(&mut self) -> Task<Message> {
+        self.load_presentation(Discovery::Startup {
+            language: self.preferences.language.clone(),
+            theme: self.preferences.theme.clone(),
+        })
+    }
+
     pub(super) fn refresh_presentation(&mut self) -> Task<Message> {
+        self.load_presentation(Discovery::All)
+    }
+
+    fn load_presentation(&mut self, discovery: Discovery) -> Task<Message> {
         if self.engine != Engine::Real || self.shutdown_requested {
             return Task::none();
         }
@@ -236,6 +273,7 @@ impl App {
                         root.as_deref(),
                         system_locale,
                         base,
+                        discovery,
                     ));
                 });
             let resources = recv

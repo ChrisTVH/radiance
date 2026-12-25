@@ -51,7 +51,7 @@ pub(crate) fn export_to(root: &Path) -> io::Result<Vec<PathBuf>> {
     }
     let mut generated = Vec::new();
     let mut first_error = None;
-    for (relative, source) in radiance_presentation::examples::files() {
+    for (relative, source) in radiance_presentation::examples::TEMPLATES {
         let path = root.join(relative);
         let parent = path
             .parent()
@@ -64,7 +64,7 @@ pub(crate) fn export_to(root: &Path) -> io::Result<Vec<PathBuf>> {
                     "presentation directory is not a directory",
                 ));
             }
-            publish_new(&path, &source)
+            publish_new(&path, source)
         })();
         match result {
             Ok(true) => generated.push(path),
@@ -78,7 +78,7 @@ pub(crate) fn export_to(root: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 // Stage beside the target, then publish a complete file without replacement.
-fn publish_new(path: &Path, source: &str) -> io::Result<bool> {
+fn publish_new(path: &Path, source: fn() -> String) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => return Ok(false),
         Ok(_) => {
@@ -105,7 +105,7 @@ fn publish_new(path: &Path, source: &str) -> io::Result<bool> {
     };
     let identity = native_fs::FileIdentity::from_metadata(&file.metadata()?);
     let result = (|| {
-        file.write_all(source.as_bytes())?;
+        file.write_all(source().as_bytes())?;
         file.sync_all()?;
         match fs::hard_link(&temp, path) {
             Ok(()) => Ok(true),
@@ -156,6 +156,7 @@ mod tests {
         }
         let selection = fixture.0.join("locales/custom-en.toml");
         fs::write(&selection, "user edited").unwrap();
+        assert!(!publish_new(&selection, || panic!("existing files need no template")).unwrap());
         assert!(export_to(&fixture.0).unwrap().is_empty());
         assert_eq!(fs::read_to_string(&selection).unwrap(), "user edited");
         fs::remove_file(&selection).unwrap();
