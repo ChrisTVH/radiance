@@ -1,5 +1,6 @@
 //! Browser tabs, including their native widgets, profile selection and lifetime.
 mod context_menu;
+mod direct_download;
 pub(super) mod hover_card;
 mod icon;
 mod labels;

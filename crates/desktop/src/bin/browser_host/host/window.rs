@@ -59,6 +59,9 @@ impl Host {
                     PanelEvent::ExpandToggle => HostEvent::ExpandToggle,
                     PanelEvent::ManageProfiles => HostEvent::ManageProfiles,
                     PanelEvent::DownloadOffer(offer) => HostEvent::DownloadOffer(offer),
+                    PanelEvent::DirectDownloadIntent(intent) => {
+                        HostEvent::DirectDownloadIntent(intent)
+                    }
                     PanelEvent::ChooseUpload { id, multiple } => {
                         HostEvent::ChooseUpload { id, multiple }
                     }
@@ -162,11 +165,13 @@ impl Host {
             .set_regular_layout(self.panel.widget().width() as f32 / self.text_scale.get() >= 640.);
     }
     fn clear_focus(&self) {
+        self.panel.direct_menu_focused(false);
         gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
     }
 
     fn sync_visibility(self: &Rc<Self>) {
         let shown = self.presented.get() && self.enabled_visible.get() && !self.retired.get();
+        self.panel.direct_menu_presented(shown);
         if !shown && self.window.is_visible() {
             self.clear_focus();
         }
@@ -301,6 +306,11 @@ impl Host {
                 self.compositor.frame_release(generation, seq)
             }
             HostCommand::Input(ev) => {
+                // Focus loss revokes a previously selected menu even when GTK
+                // remains mapped underneath a concealed or covered pane.
+                if matches!(&ev, BrowserInput::Focus(false)) {
+                    self.panel.direct_menu_focused(false);
+                }
                 // Install the system keymap even before the first frame or while hidden.
                 if !(self.presented.get() && self.enabled_visible.get())
                     && !matches!(
@@ -309,6 +319,9 @@ impl Host {
                     )
                 {
                     return;
+                }
+                if matches!(&ev, BrowserInput::Focus(true)) {
+                    self.panel.direct_menu_focused(true);
                 }
                 self.compositor.input(match ev {
                     BrowserInput::Ime { generation, input } => Input::Ime {

@@ -377,6 +377,7 @@ mod tests {
             path: Some("/tmp/renamed.zip".into()),
             retained: None,
             telemetry: Telemetry::default(),
+            single_attempt: false,
             category_override: None,
         });
         app.browser_origins.insert(id, origin());

@@ -555,3 +555,29 @@ fn browser_headers_apply_to_full_and_range_requests_but_not_redirects() {
     .unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn single_attempt_uses_the_first_response_and_never_follows_redirects() {
+    use radiance_http::{ProxyPolicy, UserAgent, get_once};
+
+    let (url, server) = origin(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nETag: \"fresh\"\r\nContent-Disposition: attachment; filename=one.bin\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+    );
+    let mut response = get_once(&url, &UserAgent::default(), &ProxyPolicy::default()).unwrap();
+    assert_eq!(response.filename(), Some("one.bin"));
+    assert_eq!(response.total(), None);
+    assert_eq!(response.strong_etag(), None);
+    let mut data = Vec::new();
+    response.read_to_end(&mut data).unwrap();
+    assert_eq!(data, b"abc");
+    server.join().unwrap();
+
+    let (url, server) = origin(
+        b"HTTP/1.1 302 Found\r\nLocation: /fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(
+        get_once(&url, &UserAgent::default(), &ProxyPolicy::default()).unwrap_err(),
+        Error::UnexpectedStatus(302)
+    );
+    server.join().unwrap();
+}

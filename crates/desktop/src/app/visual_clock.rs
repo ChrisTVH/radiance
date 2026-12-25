@@ -122,6 +122,7 @@ mod tests {
             path: None,
             retained: None,
             telemetry,
+            single_attempt: false,
             category_override: None,
         });
         assert_eq!(app.visual_progress_deadline(now), None);
@@ -161,6 +162,7 @@ mod tests {
             path: None,
             retained: None,
             telemetry,
+            single_attempt: false,
             category_override: None,
         });
         let expiry = now + Duration::from_secs(2);

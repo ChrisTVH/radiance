@@ -59,6 +59,7 @@ pub(crate) enum PanelEvent {
     Hide,
     LastTabClosed,
     DownloadOffer(radiance_desktop::browser_bridge::DownloadOffer),
+    DirectDownloadIntent(radiance_desktop::browser_bridge::DirectDownloadIntent),
     ChooseUpload { id: u64, multiple: bool },
     CancelUpload(u64),
     ExpandToggle,
@@ -81,6 +82,10 @@ struct Inner {
     filter_cancel: RefCell<Arc<AtomicBool>>,
     generation: Cell<u64>,
     catalog_epoch: Cell<u64>,
+    direct_menu_epoch: Cell<u64>,
+    direct_menu_presented: Cell<bool>,
+    direct_menu_focused: Cell<bool>,
+    next_direct_intent: Cell<u64>,
     work: RefCell<Vec<gtk::glib::JoinHandle<()>>>,
     refresh_timer: RefCell<Option<gtk::glib::SourceId>>,
     memory_timer: RefCell<Option<gtk::glib::SourceId>>,
@@ -113,6 +118,10 @@ impl BrowserPanel {
             filter_cancel: RefCell::new(Arc::new(AtomicBool::new(false))),
             generation: Cell::new(0),
             catalog_epoch: Cell::new(0),
+            direct_menu_epoch: Cell::new(0),
+            direct_menu_presented: Cell::new(false),
+            direct_menu_focused: Cell::new(false),
+            next_direct_intent: Cell::new(1),
             work: Default::default(),
             refresh_timer: Default::default(),
             memory_timer: Default::default(),
@@ -157,6 +166,21 @@ impl BrowserPanel {
         });
         Self(panel)
     }
+    pub(crate) fn direct_menu_presented(&self, presented: bool) {
+        if self.0.direct_menu_presented.replace(presented) != presented {
+            self.0.invalidate_direct_menu();
+        }
+        if !presented {
+            self.direct_menu_focused(false);
+        }
+    }
+
+    pub(crate) fn direct_menu_focused(&self, focused: bool) {
+        if self.0.direct_menu_focused.replace(focused) != focused || !focused {
+            self.0.invalidate_direct_menu();
+        }
+    }
+
     pub(crate) fn shortcut(&self, action: radiance_browser::ShortcutAction) {
         self.0.shortcut(action);
     }
@@ -263,6 +287,16 @@ impl BrowserPanel {
             }
         }
         let previous = panel.config.replace(Some(config.clone()));
+        // A concealed or newly blocked pane cannot retain a frozen menu
+        // action and later revive it when the same WebView becomes interactive.
+        if previous.as_ref().is_none_or(|old| {
+            old.enabled != config.enabled
+                || old.visible != config.visible
+                || old.blocked != config.blocked
+                || old.catalog_available != config.catalog_available
+        }) {
+            panel.invalidate_direct_menu();
+        }
         let previous_generation = panel.generation.get();
         if previous.as_ref().is_none_or(|old| {
             old.catalog_available != config.catalog_available
@@ -480,6 +514,11 @@ impl Inner {
         self.ui.set_web_view_visible(false);
         self.ui.hide_status();
         self.ui.address.set_uri(None, "");
+    }
+
+    fn invalidate_direct_menu(&self) {
+        self.direct_menu_epoch
+            .set(self.direct_menu_epoch.get().saturating_add(1));
     }
 
     fn current(&self) -> Option<PanelConfig> {

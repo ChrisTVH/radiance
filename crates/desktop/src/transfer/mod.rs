@@ -261,6 +261,8 @@ impl std::error::Error for CredentialSourceChanged {}
 #[derive(Clone, Debug, Default)]
 pub struct TransferOptions {
     pub limit: ConnectionLimit,
+    /// A fresh independent GET; never enroll its URL as a resumable source.
+    pub single_attempt: bool,
     pub user_agent: radiance_http::UserAgent,
     /// Validated routing policy shared by every request in this attempt.
     pub proxy: radiance_http::ProxyPolicy,
@@ -453,18 +455,7 @@ pub fn download_with_options(
     };
     let (path, source, _name_reservation) = match destination.0 {
         DestinationKind::File(path) => {
-            let get = || {
-                resume::checked_response(
-                    radiance_http::get_with_browser_context(
-                        url,
-                        &options.user_agent,
-                        options.credentials.as_ref(),
-                        &options.proxy,
-                        options.browser_context.as_ref(),
-                    ),
-                    stop,
-                )
-            };
+            let get = || open_response(url, stop, options);
             let create = || {
                 radiance_storage::PartialFile::create_in(
                     &path,
@@ -473,7 +464,7 @@ pub fn download_with_options(
             };
             // A credential retry must establish access before creating any
             // partial, not just before publishing the final file.
-            let source = if options.credentials.is_some() {
+            let source = if !options.single_attempt && options.credentials.is_some() {
                 get().and_then(|response| {
                     resume::check_stop(stop)?;
                     options.connection.check_quota()?;
@@ -489,16 +480,7 @@ pub fn download_with_options(
             fallback,
             unique_name,
         } => {
-            let response = match resume::checked_response(
-                radiance_http::get_with_browser_context(
-                    url,
-                    &options.user_agent,
-                    options.credentials.as_ref(),
-                    &options.proxy,
-                    options.browser_context.as_ref(),
-                ),
-                stop,
-            ) {
+            let response = match open_response(url, stop, options) {
                 Ok(response) => response,
                 Err(error) => return (path.join(fallback), Err(error)),
             };
@@ -526,6 +508,27 @@ pub fn download_with_options(
         copy_response(url, response, partial, journal, stop, options, &mut notify)
     });
     (path, result)
+}
+
+fn open_response(
+    url: &str,
+    stop: &AtomicBool,
+    options: &TransferOptions,
+) -> io::Result<radiance_http::Response> {
+    resume::check_stop(stop)?;
+    options.connection.check_quota()?;
+    let result = if options.single_attempt {
+        radiance_http::get_once(url, &options.user_agent, &options.proxy)
+    } else {
+        radiance_http::get_with_browser_context(
+            url,
+            &options.user_agent,
+            options.credentials.as_ref(),
+            &options.proxy,
+            options.browser_context.as_ref(),
+        )
+    };
+    resume::checked_response(result, stop)
 }
 
 /// Verify that a full response is readable before replacing any existing
@@ -581,6 +584,9 @@ pub fn restart_with_options(
     discard_previous: impl FnOnce() -> io::Result<()>,
     mut notify: impl FnMut(TransferUpdate<'_>),
 ) -> io::Result<u64> {
+    if options.single_attempt {
+        return Err(io::Error::other("single-attempt transfer cannot restart"));
+    }
     resume::check_stop(stop)?;
     options.connection.check_quota()?;
     let journal = JournalTarget::select(journal, options)?;
@@ -655,7 +661,9 @@ fn copy_response(
     let modified = response.last_modified();
     let strong_etag = response.strong_etag();
     let missing_resume_validator = strong_etag.is_none();
-    if let (Some(journal), Some(etag), Some(total)) = (journal.as_mut(), strong_etag, total) {
+    if !options.single_attempt
+        && let (Some(journal), Some(etag), Some(total)) = (journal.as_mut(), strong_etag, total)
+    {
         // A replacement can acquire browser provenance between request
         // admission and enrollment. Never downgrade a captured protected mode.
         let persisted = options.protected_journal(journal.path)?;

@@ -29,6 +29,7 @@ fn cost(event: &HostEvent) -> usize {
             s.len()
         }
         HostEvent::DownloadOffer(offer) => offer.byte_cost(),
+        HostEvent::DirectDownloadIntent(intent) => intent.byte_cost(),
         _ => 0,
     }
 }
@@ -209,6 +210,22 @@ impl EventSink {
                 _ => None,
             })
             .flatten()
+    }
+
+    #[cfg(test)]
+    pub(super) fn direct_download_intents(
+        &self,
+    ) -> Vec<radiance_desktop::browser_bridge::DirectDownloadIntent> {
+        let (lock, _) = &*self.0;
+        lock.lock()
+            .expect("browser events")
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                HostEvent::DirectDownloadIntent(intent) => Some(intent.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[cfg(test)]

@@ -117,6 +117,16 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
         remaining,
         diagnostic: if let Some(warning) = app.completed_file_warning(entry) {
             Some(warning.into())
+        } else if entry.single_attempt && mode == Mode::Stopped {
+            let hint = if entry.path.is_none() {
+                catalog.ui_transfer_single_attempt_uncertain.as_ref()
+            } else {
+                catalog.ui_transfer_single_attempt_ended.as_ref()
+            };
+            Some(transfer_diagnostic.map_or_else(
+                || hint.to_owned(),
+                |reason| format!("{}\n{hint}", diagnostic_text(reason, &app.language)),
+            ))
         } else if let Some(quota) = quota_notice {
             Some(quota.into())
         } else if let Some(feedback) = transfer_feedback(app, entry, checking) {

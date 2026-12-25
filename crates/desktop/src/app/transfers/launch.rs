@@ -7,6 +7,23 @@ impl App {
         attempt: AttemptId,
         request: Request,
     ) -> Task<Message> {
+        let single_attempt = self
+            .entries
+            .iter()
+            .any(|entry| entry.transfer.id() == id && entry.single_attempt);
+        if single_attempt && self.worker.contains_key(&id) {
+            return Task::none();
+        }
+        if single_attempt && !matches!(&request, Request::New { .. }) {
+            return Task::done(Message::Transfer(
+                id,
+                attempt,
+                Notice::Event(Event::Failed {
+                    attempt,
+                    reason: Failure::SourceUnavailable,
+                }),
+            ));
+        }
         let host = match &request {
             Request::New { url, .. }
             | Request::Replace { url, .. }
@@ -35,14 +52,23 @@ impl App {
         let proxy_credentials = self.proxy_credentials.clone();
         let mut options = radiance_desktop::TransferOptions {
             limit,
+            single_attempt,
             connection: self.connection.clone(),
             partial_directory: self.preferences.partial_directory.clone(),
             preserve_remote_modified: self.preferences.preserve_remote_modified,
             user_agent: radiance_http::UserAgent::parse(&self.preferences.user_agent)
                 .unwrap_or_default(),
-            credentials: self.site_transfer_credentials(id, &request),
+            credentials: if single_attempt {
+                None
+            } else {
+                self.site_transfer_credentials(id, &request)
+            },
             credential_source: None,
-            browser_context: self.browser_contexts.get(&id).cloned(),
+            browser_context: if single_attempt {
+                None
+            } else {
+                self.browser_contexts.get(&id).cloned()
+            },
             protected_source: false,
             proxy: radiance_http::ProxyPolicy::default(),
         };
@@ -77,7 +103,9 @@ impl App {
             self.resuming_attempt.remove(&id);
         }
         self.retry_at.remove(&id);
-        self.retry_request.insert(id, request.clone());
+        if !single_attempt {
+            self.retry_request.insert(id, request.clone());
+        }
         let history = self
             .entries
             .iter_mut()
@@ -93,17 +121,22 @@ impl App {
                     crate::profile::history::Details {
                         category_override: entry.category_override,
                         diagnostic: entry.telemetry.diagnostic,
+                        single_attempt,
                     },
                 )
             });
-        let source = match &request {
-            Request::New { url, .. }
-            | Request::Restart { url, .. }
-            | Request::Replace { url, .. } => Some(url.trim().to_owned()),
-            Request::Resume(_) => self
-                .pending_source
-                .get(&id)
-                .map(|pending| pending.draft.url.trim().to_owned()),
+        let source = if single_attempt {
+            None
+        } else {
+            match &request {
+                Request::New { url, .. }
+                | Request::Restart { url, .. }
+                | Request::Replace { url, .. } => Some(url.trim().to_owned()),
+                Request::Resume(_) => self
+                    .pending_source
+                    .get(&id)
+                    .map(|pending| pending.draft.url.trim().to_owned()),
+            }
         };
         let fresh = matches!(&request, Request::New { .. });
         let awaiting_source = self.awaiting_source(id);
@@ -121,6 +154,8 @@ impl App {
             .get(&id)
             .and_then(|pending| pending.draft.browser_origin.clone());
         self.worker.insert(id, stop.clone());
+        let direct_admitted = Arc::new(AtomicBool::new(false));
+        let worker_admitted = direct_admitted.clone();
         let _worker = std::thread::Builder::new()
             .name("radiance-download".into())
             .spawn(move || {
@@ -133,59 +168,89 @@ impl App {
                         reason: Failure::Storage,
                     })]);
                 };
-                let protected_source = match &profile {
-                    Some(profile) => {
-                        // The checkpoint or its anti-downgrade marker can be
-                        // durable even if source marker publication was interrupted.
-                        let durable = match Profile::protected_journal(&profile.journal(id.0)) {
-                            Ok(protected) => protected,
-                            Err(_) => {
+                let protected_source = if single_attempt {
+                    let admit = || -> std::io::Result<()> {
+                        let profile = profile
+                            .as_ref()
+                            .ok_or_else(|| std::io::Error::other("missing profile"))?;
+                        let record = history
+                            .as_ref()
+                            .ok_or_else(|| std::io::Error::other("missing history"))?;
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(std::io::Error::other("stopped before admission"));
+                        }
+                        crate::profile::sources::claim_single_attempt(profile, id, record)
+                    };
+                    if admit().is_err() {
+                        let _ = send.unbounded_send(vec![Notice::SingleAttemptAdmissionFailed]);
+                        return;
+                    }
+                    worker_admitted.store(true, Ordering::Release);
+                    true
+                } else {
+                    match &profile {
+                        Some(profile) => {
+                            if crate::profile::sources::verify_replay_allowed(profile, id).is_err()
+                            {
                                 storage_failure();
                                 return;
                             }
-                        };
-                        let sensitive = browser_derived || durable;
-                        if sensitive {
-                            let journal = profile.journal(id.0);
-                            if fresh {
-                                // A new attempt must never overwrite an old
-                                // protected checkpoint or its source.
-                                if !matches!(
-                                    journal.symlink_metadata(),
-                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                                ) {
+                            // The checkpoint or its anti-downgrade marker can be
+                            // durable even if source marker publication was interrupted.
+                            let durable = match Profile::protected_journal(&profile.journal(id.0)) {
+                                Ok(protected) => protected,
+                                Err(_) => {
                                     storage_failure();
                                     return;
                                 }
-                            } else {
-                                // Authenticate first, before touching the
-                                // source bundle or sending any HTTP request.
-                                // Legacy protected checkpoints are migrated
-                                // under the recovery lock without truncation.
-                                match radiance_storage::authenticate_protected_checkpoint(&journal)
-                                {
-                                    Ok(true) => {}
-                                    Ok(false) if matches!(&request, Request::Restart { .. }) => {}
-                                    _ => {
+                            };
+                            let sensitive = browser_derived || durable;
+                            if sensitive {
+                                let journal = profile.journal(id.0);
+                                if fresh {
+                                    // A new attempt must never overwrite an old
+                                    // protected checkpoint or its source.
+                                    if !matches!(
+                                        journal.symlink_metadata(),
+                                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                                    ) {
                                         storage_failure();
                                         return;
                                     }
+                                } else {
+                                    // Authenticate first, before touching the
+                                    // source bundle or sending any HTTP request.
+                                    // Legacy protected checkpoints are migrated
+                                    // under the recovery lock without truncation.
+                                    match radiance_storage::authenticate_protected_checkpoint(
+                                        &journal,
+                                    ) {
+                                        Ok(true) => {}
+                                        Ok(false)
+                                            if matches!(&request, Request::Restart { .. }) => {}
+                                        _ => {
+                                            storage_failure();
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            match crate::profile::sources::prepare_protection(
+                                profile, id, sensitive,
+                            ) {
+                                Ok(protected) => protected,
+                                Err(_) => {
+                                    storage_failure();
+                                    return;
                                 }
                             }
                         }
-                        match crate::profile::sources::prepare_protection(profile, id, sensitive) {
-                            Ok(protected) => protected,
-                            Err(_) => {
-                                storage_failure();
-                                return;
-                            }
+                        None if browser_derived => {
+                            storage_failure();
+                            return;
                         }
+                        None => false,
                     }
-                    None if browser_derived => {
-                        storage_failure();
-                        return;
-                    }
-                    None => false,
                 };
                 options.protected_source = protected_source;
                 let persist_source = |profile: &_, url: &str| {
@@ -217,7 +282,7 @@ impl App {
                     }
                     true
                 };
-                if !awaiting_source && !write_start() {
+                if !single_attempt && !awaiting_source && !write_start() {
                     storage_failure();
                     return;
                 }
@@ -314,10 +379,14 @@ impl App {
         // If a worker stops without a terminal event, do not leave the row active.
         // A normal terminal event clears the attempt before the fallback arrives.
         let fallback = stream::once(async move {
-            vec![Notice::Event(Event::Failed {
-                attempt,
-                reason: Failure::Storage,
-            })]
+            if single_attempt && !direct_admitted.load(Ordering::Acquire) {
+                vec![Notice::SingleAttemptAdmissionFailed]
+            } else {
+                vec![Notice::Event(Event::Failed {
+                    attempt,
+                    reason: Failure::Storage,
+                })]
+            }
         });
         Task::run(receive.chain(fallback).ready_chunks(16), move |batches| {
             let mut notices: Vec<_> = batches.into_iter().flatten().collect();

@@ -102,6 +102,9 @@ fn continue_from(
     options: &TransferOptions,
     mut notify: impl FnMut(TransferUpdate<'_>),
 ) -> io::Result<u64> {
+    if options.single_attempt {
+        return Err(io::Error::other("single-attempt transfer cannot resume"));
+    }
     check_stop(stop)?;
     // Opening authenticates the whole checkpoint before touching its partial
     // or accepting a replacement URL. The protected mode also migrates

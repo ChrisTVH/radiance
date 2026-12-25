@@ -128,6 +128,12 @@ impl App {
             return Task::none();
         };
         if !self.has_transfer_slot(draft.url.trim()) || self.has_waiting_downloads() {
+            if draft.single_attempt {
+                if let Some(draft) = &mut self.draft {
+                    draft.direct_busy = true;
+                }
+                return Task::none();
+            }
             return self.queue_draft();
         }
         let Some(draft) = self.draft.take() else {
@@ -158,6 +164,16 @@ impl App {
         if !self.has_transfer_slot(draft.url.trim()) {
             return Task::none();
         }
+        if draft.single_attempt
+            && (!draft.direct_available
+                || draft.is_browser_offer()
+                || draft.schedule.is_some()
+                || draft.batch.is_some()
+                || draft.browser_context.is_some()
+                || self.profile.is_none())
+        {
+            return Task::none();
+        }
         let mut transfer = Download::new(id);
         if transfer.command(Command::Start, SystemTime::now()).is_err() {
             return Task::none();
@@ -169,9 +185,12 @@ impl App {
         let category = draft
             .category
             .unwrap_or_else(|| self.preferences.classify(&preview));
-        let provisional = self.engine == Engine::Real;
+        // A claimed one-shot source cannot return to an editable/retry draft.
+        let single_attempt = draft.single_attempt;
+        let provisional = self.engine == Engine::Real && !single_attempt;
         if remember_folder
             && !provisional
+            && !draft.single_attempt
             && let Some(folder) = preview.parent().filter(|candidate| candidate.is_dir())
         {
             self.note_folder(folder.to_owned());
@@ -190,6 +209,7 @@ impl App {
             retained: None,
             telemetry: Telemetry::default(),
             category_override: draft.category,
+            single_attempt: draft.single_attempt,
         });
         if !provisional {
             self.filter = StatusFilter::All;
@@ -200,9 +220,11 @@ impl App {
             self.selected_by_click = false;
         }
         let journal = self.profile.as_ref().map(|profile| profile.journal(id.0));
-        self.remember_source(id, &draft.url);
-        self.original_sources
-            .insert(id, draft.url.trim().to_owned());
+        if !draft.single_attempt {
+            self.remember_source(id, &draft.url);
+            self.original_sources
+                .insert(id, draft.url.trim().to_owned());
+        }
         let url = draft.url.trim().to_owned();
         if let Some(context) = &draft.browser_context {
             self.browser_contexts.insert(id, context.clone());
@@ -220,6 +242,10 @@ impl App {
                 self.showing_progress = Some(id);
                 self.show_progress_details = false;
             }
+        }
+        if single_attempt && show_progress {
+            self.showing_progress = Some(id);
+            self.show_progress_details = false;
         }
         self.launch(
             id,
@@ -363,6 +389,13 @@ impl App {
     }
 
     pub(super) fn resume(&mut self, id: DownloadId) -> Task<Message> {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.transfer.id() == id && entry.single_attempt)
+        {
+            return Task::none();
+        }
         let unverified = self.protected_checkpoint_unverified(id) && self.recoverable.contains(&id);
         let url = (!unverified)
             .then(|| {
@@ -423,6 +456,13 @@ impl App {
     }
 
     pub(super) fn next_retry_request(&self, id: DownloadId) -> Option<Request> {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.transfer.id() == id && entry.single_attempt)
+        {
+            return None;
+        }
         let original = self.retry_request.get(&id)?;
         if self.protected_checkpoint_unverified(id) {
             // Authentication failures do not enter the automatic retry path.

@@ -53,6 +53,7 @@ fn scheduled_auth_parks_only_its_job_and_rejected_credentials_never_rearm_it() {
             path: None,
             retained: None,
             telemetry: Telemetry::default(),
+            single_attempt: false,
             category_override: None,
         });
     }
@@ -248,6 +249,7 @@ fn password_visibility_and_session_remember_are_prompt_scoped() {
         path: None,
         retained: None,
         telemetry: Telemetry::default(),
+        single_attempt: false,
         category_override: None,
     });
     for remember in [true, false] {

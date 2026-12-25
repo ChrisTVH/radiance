@@ -51,6 +51,7 @@ fn scheduled_row_stays_visible_until_the_normal_history_row_is_admitted() {
         path: None,
         retained: None,
         telemetry: Telemetry::default(),
+        single_attempt: false,
         category_override: Some(Category::Document),
     });
     assert_eq!(app.scheduled_rows().len(), 1);

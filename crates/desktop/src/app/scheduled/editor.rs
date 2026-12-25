@@ -5,7 +5,11 @@ impl App {
         if self.picker.is_some() || self.schedule_editor.is_some() {
             return Task::none();
         }
-        let Some(draft) = self.draft.as_mut().filter(|draft| draft.schedule_available) else {
+        let Some(draft) = self
+            .draft
+            .as_mut()
+            .filter(|draft| draft.schedule_available && !draft.single_attempt)
+        else {
             return Task::none();
         };
         if draft.schedule.take().is_some() {
@@ -20,7 +24,11 @@ impl App {
         if self.picker.is_some() || self.schedule_editor.is_some() {
             return Task::none();
         }
-        let Some(draft) = self.draft.as_mut().filter(|draft| draft.schedule_available) else {
+        let Some(draft) = self
+            .draft
+            .as_mut()
+            .filter(|draft| draft.schedule_available && !draft.single_attempt)
+        else {
             return Task::none();
         };
         draft.clipboard_request = None;

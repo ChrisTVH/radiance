@@ -187,6 +187,7 @@ fn history_view_cpu() {
                 path: None,
                 retained: None,
                 telemetry: Telemetry::default(),
+                single_attempt: false,
                 category_override: None,
             }
         }));

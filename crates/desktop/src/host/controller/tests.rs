@@ -439,6 +439,7 @@ fn shutdown_waits_for_transfer_when_browser_exits_first() {
         path: None,
         retained: None,
         telemetry: Default::default(),
+        single_attempt: false,
         category_override: None,
     });
     // The app has requested that a worker stop but has not received its final notice.
@@ -1891,4 +1892,101 @@ fn settings_preserves_the_native_pane_and_commits_only_the_restored_geometry() {
         let _ = state.surface(SurfaceEvent::Input(BrowserInput::Focus(true)));
         assert!(state.browser_focused);
     }
+}
+
+#[test]
+#[ignore = "requires isolated Secret Service fixture"]
+fn direct_link_event_only_opens_a_current_focused_download_form() {
+    use radiance_desktop::browser_bridge::DirectDownloadIntent;
+    use std::net::TcpListener;
+
+    let folder = std::env::temp_dir().join(format!(
+        "radiance-direct-intent-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&folder).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!(
+        "http://{}/download?token=fixture",
+        listener.local_addr().unwrap()
+    );
+    let mut state = open_handoff_fixture(&folder);
+    state.app.install_test_browser_catalog(Default::default());
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    state.phase = Phase::Native;
+    state.browser_focused = true;
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    let generation = state.gen_id;
+    let event = |g, serial, url: &str| {
+        Msg::Input(
+            g,
+            Incoming::Event(HostEvent::DirectDownloadIntent(DirectDownloadIntent {
+                serial,
+                url: url.into(),
+            })),
+        )
+    };
+
+    let _ = state.update(event(generation.wrapping_add(1), u64::MAX, &url));
+    let _ = state.update(event(generation, u64::MAX, "javascript:alert(1)"));
+    assert!(state.app.draft.is_none());
+    state.browser_focused = false;
+    let _ = state.update(event(generation, 1, &url));
+    assert!(state.app.draft.is_none());
+    state.browser_focused = true;
+    state.temporary_host = true;
+    let _ = state.update(event(generation, 2, &url));
+    assert!(state.app.draft.is_none());
+    state.temporary_host = false;
+    state.phase = Phase::Retiring;
+    let _ = state.update(event(generation, 3, &url));
+    assert!(state.app.draft.is_none());
+    state.phase = Phase::Native;
+    let _ = state.update(event(generation, 3, &url));
+    assert!(
+        state.app.draft.is_none(),
+        "rejected serial cannot be replayed"
+    );
+    let _ = state.update(event(generation, 4, &url));
+    let draft = state.app.draft.as_ref().expect("direct download form");
+    assert_eq!(draft.url, url);
+    assert!(draft.single_attempt && draft.direct_locked);
+    assert!(!draft.is_browser_offer());
+    let _ = state.update(event(generation, 5, "https://example.test/replacement"));
+    assert_eq!(state.app.draft.as_ref().unwrap().url, url);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let _ = state.message(Message::CloseAdd);
+    assert!(state.app.draft.is_none());
+    // Simulate the completed geometry/focus transition after the modal.
+    state.browser_focused = true;
+    state.resume_geometry = None;
+    state.transition = None;
+    assert!(state.visible() && state.native_input_ready());
+    for serial in [4, 5] {
+        let _ = state.update(event(generation, serial, &url));
+        assert!(
+            state.app.draft.is_none(),
+            "closed or rejected intent was replayed"
+        );
+    }
+    let _ = state.update(event(generation, 6, &url));
+    assert_eq!(state.app.draft.as_ref().unwrap().url, url);
+    let _ = state.message(Message::CloseAdd);
+    assert!(state.app.draft.is_none());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(state);
+    std::fs::remove_dir_all(folder).unwrap();
 }

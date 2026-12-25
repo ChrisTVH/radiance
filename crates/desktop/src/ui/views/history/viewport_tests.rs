@@ -221,6 +221,7 @@ fn history_labels_keep_stable_cells_when_visible_progress_changes() {
         name: "file\nname.zip".into(),
         description: "example".into(),
         category: Category::Archive,
+        single_attempt: false,
         category_override: None,
         path: None,
         retained: None,
@@ -325,6 +326,7 @@ fn switching_history_filters_between_rows_and_empty_reuses_a_safe_widget_tree() 
                 path: None,
                 retained: None,
                 telemetry: Telemetry::default(),
+                single_attempt: false,
                 category_override: None,
             }
         }));
@@ -418,6 +420,7 @@ fn wheel_scroll_keeps_the_full_extent_of_a_virtualized_history() {
             path: None,
             retained: None,
             telemetry: Telemetry::default(),
+            single_attempt: false,
             category_override: None,
         }
     }));

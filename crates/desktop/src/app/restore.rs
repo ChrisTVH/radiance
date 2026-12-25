@@ -129,6 +129,9 @@ impl App {
                         .as_ref()
                         .and_then(|record| record.details.category_override)
                         .unwrap_or_else(|| preferences.classify(&row.destination)),
+                    single_attempt: record
+                        .as_ref()
+                        .is_some_and(|record| record.details.single_attempt),
                     category_override: record
                         .as_ref()
                         .and_then(|record| record.details.category_override),
@@ -169,7 +172,13 @@ impl App {
             {
                 continue;
             }
-            let state = if record.state == State::Pending {
+            let uncertain = record.details.single_attempt && record.state == State::Pending;
+            let state = if uncertain {
+                // The final rename may have succeeded just before the crash.
+                // Without a publication receipt, never invent ownership or
+                // authorize deleting a guessed destination.
+                State::Failed(Failure::Storage)
+            } else if record.state == State::Pending {
                 State::Paused(PauseReason::Shutdown)
             } else {
                 record.state
@@ -194,6 +203,7 @@ impl App {
                             .unwrap_or_else(|| Path::new(&record.name)),
                     )
                 }),
+                single_attempt: record.details.single_attempt,
                 category_override: record.details.category_override,
                 telemetry: Telemetry::restored(
                     (state == State::Completed).then_some(record.received),
@@ -201,8 +211,8 @@ impl App {
                 ),
                 name: record.name,
                 description: record.description,
-                path: record.destination,
-                retained: record.retained,
+                path: if uncertain { None } else { record.destination },
+                retained: if uncertain { None } else { record.retained },
             });
         }
         entries.sort_unstable_by_key(|entry| entry.transfer.id().0);
@@ -394,6 +404,9 @@ impl App {
             name: name.clone(),
             category: category_override.unwrap_or_else(|| preferences.classify(Path::new(&name))),
             category_override,
+            single_attempt: record
+                .as_ref()
+                .is_some_and(|record| record.details.single_attempt),
             telemetry: Telemetry::restored(
                 Some(received),
                 record.as_ref().and_then(|record| record.details.diagnostic),

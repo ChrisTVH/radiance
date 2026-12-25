@@ -11,10 +11,10 @@ mod response;
 pub use auth::{BasicChallenge, SiteCredentials};
 pub use client::{
     BUILD_VERSION, BrowserRequestContext, DEFAULT_USER_AGENT, MAX_USER_AGENT_BYTES, RangeClient,
-    UserAgent, get, get_range, get_range_with_browser_context, get_range_with_credentials,
-    get_range_with_proxy, get_range_with_user_agent, get_with_browser_context,
-    get_with_credentials, get_with_proxy, get_with_user_agent, probe_filename,
-    probe_filename_with_credentials, probe_filename_with_proxy,
+    UserAgent, get, get_once, get_range, get_range_with_browser_context,
+    get_range_with_credentials, get_range_with_proxy, get_range_with_user_agent,
+    get_with_browser_context, get_with_credentials, get_with_proxy, get_with_user_agent,
+    probe_filename, probe_filename_with_credentials, probe_filename_with_proxy,
 };
 pub use error::Error;
 pub use pac::{fetch_pac_script, validate_pac_url};

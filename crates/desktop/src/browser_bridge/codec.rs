@@ -3,7 +3,7 @@ use super::types::{BrowserFrame, HostCommand, HostEvent};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
-const GREETING: &[u8; 13] = b"RadianceGUI\0\x0d";
+const GREETING: &[u8; 13] = b"RadianceGUI\0\x0e";
 const CONTROL_LIMIT: usize = 2 * 1024 * 1024;
 const PIXEL_LIMIT: usize = 16_777_216;
 
@@ -89,6 +89,11 @@ pub fn write_command(mut writer: impl Write, command: &HostCommand) -> io::Resul
 
 pub fn read_event(mut reader: impl Read) -> io::Result<HostEvent> {
     let mut event: HostEvent = read_header(&mut reader)?;
+    if let HostEvent::DirectDownloadIntent(intent) = &event
+        && !intent.valid()
+    {
+        return Err(invalid());
+    }
     if let HostEvent::BrowserFrame(frame) = &mut event {
         frame.rgba.resize(frame_length(frame)?, 0);
         reader.read_exact(&mut frame.rgba)?;
@@ -97,6 +102,11 @@ pub fn read_event(mut reader: impl Read) -> io::Result<HostEvent> {
 }
 
 pub fn write_event(mut writer: impl Write, event: &HostEvent) -> io::Result<()> {
+    if let HostEvent::DirectDownloadIntent(intent) = event
+        && !intent.valid()
+    {
+        return Err(invalid());
+    }
     if let HostEvent::BrowserFrame(frame) = event
         && frame_length(frame)? != frame.rgba.len()
     {

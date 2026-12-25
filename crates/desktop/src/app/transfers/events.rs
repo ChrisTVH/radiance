@@ -8,6 +8,47 @@ impl App {
         attempt: AttemptId,
         notice: Notice,
     ) -> Task<Message> {
+        if matches!(notice, Notice::SingleAttemptAdmissionFailed) {
+            if !self.entries.iter().any(|entry| {
+                entry.transfer.id() == id
+                    && entry.single_attempt
+                    && entry.transfer.active_attempt() == Some(attempt)
+            }) {
+                return Task::none();
+            }
+            // The ID may belong to another instance. Never persist this
+            // provisional row, delete the other source, or reopen its URL.
+            self.entries.retain(|entry| entry.transfer.id() != id);
+            *self.history_projection.borrow_mut() = Default::default();
+            self.worker.remove(&id);
+            self.transfer_hosts.remove(&id);
+            self.requested_stop.remove(&id);
+            self.faulted_workers.remove(&id);
+            if self
+                .delete_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.id == id)
+            {
+                self.delete_prompt = None;
+            }
+            if self.selected == Some(id) {
+                self.selected = None;
+            }
+            if self.showing_progress == Some(id) {
+                self.showing_progress = None;
+                if !self.shutdown_requested && !self.has_modal() {
+                    self.draft = Some(Draft {
+                        direct_available: self.profile.is_some(),
+                        single_attempt: true,
+                        initial_issue: Some((Failure::Storage, Some(Diagnostic::Storage))),
+                        ..Draft::default()
+                    });
+                    return iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD);
+                }
+            }
+            self.notify_background(NotificationKind::ActionRequired);
+            return Task::none();
+        }
         #[cfg(all(feature = "browser", target_os = "linux"))]
         let current_replacement = self.replacement_contexts.contains_key(&id)
             && self.entries.iter().any(|entry| {
@@ -144,6 +185,25 @@ impl App {
         } else {
             notice
         };
+        let single_attempt = self
+            .entries
+            .iter()
+            .any(|entry| entry.transfer.id() == id && entry.single_attempt);
+        let notice = if single_attempt {
+            match notice {
+                Notice::BasicAuthenticationRequired(_) => Notice::Event(Event::Failed {
+                    attempt,
+                    reason: Failure::SourceUnavailable,
+                }),
+                Notice::Event(Event::Interrupted(_)) => Notice::Event(Event::Failed {
+                    attempt,
+                    reason: Failure::TransientNetwork,
+                }),
+                other => other,
+            }
+        } else {
+            notice
+        };
         let notice = match notice {
             Notice::BasicAuthenticationRequired(challenge) => {
                 return self.park_site_credentials(id, attempt, challenge);
@@ -219,6 +279,9 @@ impl App {
         }
         let now = SystemTime::now();
         match notice {
+            Notice::SingleAttemptAdmissionFailed => {
+                unreachable!("handled at the admission boundary")
+            }
             Notice::SiteCredentialsVerified | Notice::SiteDownloadAccessGranted => {}
             Notice::BasicAuthenticationRequired(_) => unreachable!("challenge handled above"),
             Notice::AuthenticatedSource(url) => {
@@ -375,6 +438,11 @@ impl App {
                 self.retry_request.remove(&id);
                 self.replacement_attempt.remove(&id);
                 let reason = self.requested_stop.remove(&id).unwrap_or(PauseReason::User);
+                let reason = if entry.single_attempt {
+                    PauseReason::Cancelled
+                } else {
+                    reason
+                };
                 if entry.transfer.command(stop_command(reason), now).is_ok() {
                     persist_entry(self.profile.as_ref(), entry);
                     self.finish_scheduled(id, true);
@@ -455,6 +523,11 @@ impl App {
                 self.retry_request.remove(&id);
                 self.replacement_attempt.remove(&id);
                 if let Some(reason) = self.requested_stop.remove(&id) {
+                    let reason = if entry.single_attempt {
+                        PauseReason::Cancelled
+                    } else {
+                        reason
+                    };
                     let _ = entry.transfer.command(stop_command(reason), now);
                     persist_entry(self.profile.as_ref(), entry);
                     self.finish_scheduled(id, true);

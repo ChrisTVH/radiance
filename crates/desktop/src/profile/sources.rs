@@ -28,6 +28,27 @@ pub(crate) fn prepare_protection(
     browser::prepare(profile.directory(), &directory, id, browser_offer)
 }
 
+/// Record the consumed authorization without storing a reusable source.
+pub(crate) fn claim_single_attempt(
+    profile: &Profile,
+    id: DownloadId,
+    history: &str,
+) -> io::Result<()> {
+    let directory = native_fs::open_directory(profile.directory())?;
+    directory.lock()?;
+    browser::claim_single(profile.directory(), &directory, id)?;
+    super::history::write_claimed(profile, id, history)
+}
+
+/// The bounded ready index is redundant routing evidence for single-use IDs;
+/// ordinary downloads need no wallet access to establish that they are
+/// not marked. It is not an authenticated grant to replay anything.
+pub(crate) fn verify_replay_allowed(profile: &Profile, id: DownloadId) -> io::Result<()> {
+    let directory = native_fs::open_directory(profile.directory())?;
+    directory.lock_shared()?;
+    browser::reject_claim(profile.directory(), id)
+}
+
 #[cfg(all(feature = "browser", target_os = "linux"))]
 pub(crate) fn save_browser(
     profile: &Profile,
@@ -234,6 +255,7 @@ pub(crate) fn load_for_redownload(
 ) -> io::Result<Option<RedownloadSource>> {
     let directory = native_fs::open_directory(profile.directory())?;
     directory.lock_shared()?;
+    browser::reject_claim(profile.directory(), id)?;
     if browser::protected(profile.directory(), id)? {
         let Some((url, origin)) = browser::load_for_redownload(profile.directory(), id)? else {
             return Ok(None);
@@ -294,6 +316,7 @@ pub fn load_original(profile: &Profile, id: DownloadId) -> io::Result<Option<Str
     if browser::protected(profile.directory(), id)? {
         return browser::load(profile.directory(), id, true);
     }
+    browser::reject_claim(profile.directory(), id)?;
     match read_source(&original_filename(profile, id))? {
         Some(original) => Ok(Some(original)),
         None => read_source(&filename(profile, id)),
@@ -546,6 +569,127 @@ mod tests {
             output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("boolean true")
         );
+    }
+
+    #[test]
+    #[ignore = "requires isolated locked Secret Service fixture"]
+    fn claim_locked_wallet_does_not_poison_ready_marker() {
+        assert_test_keyring();
+        // Refuse to run without the dedicated synthetic locked collection.
+        let output = std::process::Command::new("/usr/bin/dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--dest=org.freedesktop.secrets",
+                "/org/freedesktop/secrets/collection/test",
+                "org.freedesktop.DBus.Properties.Get",
+                "string:org.freedesktop.Secret.Collection",
+                "string:Locked",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("boolean true")
+        );
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        let transfer = radiance_core::download::Download::new(ID);
+        let record = super::super::history::encode_for_save(
+            &transfer,
+            "one.bin",
+            "",
+            None,
+            None,
+            super::super::history::Details {
+                single_attempt: true,
+                ..Default::default()
+            },
+        );
+        assert!(claim_single_attempt(profile, ID, &record).is_err());
+        assert!(
+            !profile
+                .directory()
+                .join(".browser-download-sources.ready")
+                .exists()
+        );
+        assert!(
+            !profile
+                .directory()
+                .join("browser-download-sources.sealed")
+                .exists()
+        );
+        assert!(!browser::marker_path(profile.directory(), ID).exists());
+        assert!(
+            !profile
+                .directory()
+                .join(format!("{}.history", ID.0))
+                .exists()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture"]
+    fn single_attempt_claim_survives_reopen_and_cannot_become_a_source() {
+        assert_test_keyring();
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        let transfer = radiance_core::download::Download::new(ID);
+        let history = super::super::history::encode_for_save(
+            &transfer,
+            "one.bin",
+            "",
+            None,
+            None,
+            super::super::history::Details {
+                single_attempt: true,
+                ..Default::default()
+            },
+        );
+        claim_single_attempt(profile, ID, &history).unwrap();
+        let reopened = Profile::open(profile.directory()).unwrap();
+        assert!(claim_single_attempt(&reopened, ID, &history).is_err());
+        assert!(prepare_protection(&reopened, ID, true).is_err());
+        assert!(save(&reopened, ID, URL).is_err());
+        assert_eq!(load(&reopened, ID).unwrap(), None);
+        assert_eq!(load_original(&reopened, ID).unwrap(), None);
+        assert!(load_for_redownload(&reopened, ID, Some(URL.into()), true).is_err());
+        assert!(!filename(&reopened, ID).exists());
+        assert!(!original_filename(&reopened, ID).exists());
+        let before = fs::read(reopened.directory().join(format!("{}.history", ID.0))).unwrap();
+        assert!(claim_single_attempt(&reopened, ID, &history).is_err());
+        assert_eq!(
+            fs::read(reopened.directory().join(format!("{}.history", ID.0))).unwrap(),
+            before
+        );
+
+        // A deleted marker and forged ordinary source still cannot authorize
+        // replay through a restored history or missing-file redownload.
+        fs::remove_file(browser::marker_path(reopened.directory(), ID)).unwrap();
+        let mut injected = native_fs::create_new_private(&filename(&reopened, ID)).unwrap();
+        injected.write_all(URL.as_bytes()).unwrap();
+        injected.sync_all().unwrap();
+        let ordinary_history = super::super::history::encode_for_save(
+            &transfer,
+            "one.bin",
+            "",
+            None,
+            None,
+            Default::default(),
+        );
+        assert!(ordinary_history.starts_with("4\n"));
+        super::super::history::write_encoded(&reopened, ID, &ordinary_history).unwrap();
+        assert!(verify_replay_allowed(&reopened, ID).is_err());
+        assert!(load_for_redownload(&reopened, ID, None, false).is_err());
+
+        let collided = DownloadId(ID.0 + 1);
+        let existing = reopened.directory().join(format!("{}.history", collided.0));
+        let mut file = native_fs::create_new_private(&existing).unwrap();
+        file.write_all(b"existing row").unwrap();
+        file.sync_all().unwrap();
+        assert!(claim_single_attempt(&reopened, collided, &history).is_err());
+        assert_eq!(fs::read(existing).unwrap(), b"existing row");
+        assert!(!browser::marker_path(reopened.directory(), collided).exists());
     }
 
     #[test]

@@ -152,6 +152,7 @@ impl Inner {
         view.set_vexpand(true);
         let id = tab.id;
         crate::panel::page_dialogs::install(view, self, id);
+        super::direct_download::install(view, self, id);
         let weak = Rc::downgrade(self);
         let input = gtk::EventControllerLegacy::new();
         input.set_propagation_phase(gtk::PropagationPhase::Capture);

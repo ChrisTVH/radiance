@@ -169,6 +169,36 @@ impl std::fmt::Debug for DownloadOffer {
     }
 }
 
+/// An explicitly selected link for the independent HTTP download form.
+/// The native browser has not initiated any request as part of this action.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectDownloadIntent {
+    /// Monotonic once per native host, never reused after form dismissal.
+    pub serial: u64,
+    pub url: String,
+}
+
+impl DirectDownloadIntent {
+    pub fn valid(&self) -> bool {
+        self.serial != 0
+            && !self.url.contains('#')
+            && !self.url.chars().any(char::is_whitespace)
+            && radiance_http::server_key(&self.url).is_some()
+            && radiance_http::suggested_filename(&self.url).is_ok()
+    }
+
+    pub fn byte_cost(&self) -> usize {
+        self.url.len() + std::mem::size_of::<u64>()
+    }
+}
+
+impl std::fmt::Debug for DirectDownloadIntent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectDownloadIntent([redacted])")
+    }
+}
+
 pub use crate::upload::UploadFiles;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -207,6 +237,7 @@ pub enum HostEvent {
     BrowserIme(Option<ImeSpec>),
     BrowserClipboard(String),
     DownloadOffer(DownloadOffer),
+    DirectDownloadIntent(DirectDownloadIntent),
     ChooseUpload { id: u64, multiple: bool },
     CancelUpload(u64),
     Hide,
@@ -293,6 +324,7 @@ impl std::fmt::Debug for HostEvent {
             Self::BrowserIme(spec) => return f.debug_tuple("BrowserIme").field(spec).finish(),
             Self::BrowserClipboard(_) => "BrowserClipboard([redacted])",
             Self::DownloadOffer(offer) => return offer.fmt(f),
+            Self::DirectDownloadIntent(intent) => return intent.fmt(f),
             Self::ChooseUpload { id, multiple } => {
                 return f
                     .debug_struct("ChooseUpload")

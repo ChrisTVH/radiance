@@ -8,7 +8,12 @@ impl App {
     }
 
     pub(super) fn source_for(&self, id: DownloadId) -> Option<String> {
-        if self.protected_checkpoint_unverified(id) {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.transfer.id() == id && entry.single_attempt)
+            || self.protected_checkpoint_unverified(id)
+        {
             return None;
         }
         let Some(profile) = self.profile.as_ref() else {
@@ -41,7 +46,12 @@ impl App {
     }
 
     pub(super) fn open_replacement(&mut self, id: DownloadId) -> Task<Message> {
-        if self.protected_checkpoint_unverified(id) {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.transfer.id() == id && entry.single_attempt)
+            || self.protected_checkpoint_unverified(id)
+        {
             return Task::none();
         }
         if let Some(entry) = self.entries.iter().find(|entry| entry.transfer.id() == id) {
@@ -101,7 +111,12 @@ impl App {
         let Some(prompt) = &self.replacement else {
             return Task::none();
         };
-        if self.protected_checkpoint_unverified(prompt.id) {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.transfer.id() == prompt.id && entry.single_attempt)
+            || self.protected_checkpoint_unverified(prompt.id)
+        {
             return Task::none();
         }
         if !crate::profile::sources::valid_url(prompt.url.trim()) {
@@ -146,6 +161,14 @@ impl App {
         id: DownloadId,
         url: String,
     ) -> Task<Message> {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.transfer.id() == id && entry.single_attempt)
+        {
+            return Task::none();
+        }
+
         if self.protected_checkpoint_unverified(id) {
             return Task::none();
         }
@@ -195,6 +218,14 @@ impl App {
     }
 
     pub(super) fn restart_from_zero(&mut self, id: DownloadId, url: String) -> Task<Message> {
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.transfer.id() == id && entry.single_attempt)
+        {
+            return Task::none();
+        }
+
         if self.protected_checkpoint_unverified(id) || !self.has_transfer_slot(&url) {
             return Task::none();
         }
@@ -528,6 +559,7 @@ mod tests {
             path: Some(target.to_owned()),
             retained: None,
             telemetry: Telemetry::default(),
+            single_attempt: false,
             category_override: None,
         };
         persist_entry(Some(profile), &entry);

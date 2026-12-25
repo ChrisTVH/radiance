@@ -10,6 +10,7 @@ fn rejects_wrong_version_without_accepting_commands() {
         b"RadianceGUI\0\x0a",
         b"RadianceGUI\0\x0b",
         b"RadianceGUI\0\x0c",
+        b"RadianceGUI\0\x0d",
     ] {
         let mut buf = greeting.to_vec();
         buf.extend_from_slice(&command);
@@ -281,4 +282,51 @@ fn keymap_handshake_is_versioned_ordered_and_redacted() {
             success: false
         }
     ));
+}
+
+#[test]
+fn direct_intent_contains_only_a_validated_private_url() {
+    let intent = DirectDownloadIntent {
+        serial: 1,
+        url: "https://example.test/file?signature=private-canary".into(),
+    };
+    assert!(intent.valid());
+    assert!(!format!("{intent:?}").contains("private-canary"));
+    let mut wire = Vec::new();
+    write_event(&mut wire, &HostEvent::DirectDownloadIntent(intent.clone())).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&wire[4..]).unwrap();
+    assert_eq!(json["DirectDownloadIntent"].as_object().unwrap().len(), 2);
+    let HostEvent::DirectDownloadIntent(decoded) = read_event(&wire[..]).unwrap() else {
+        panic!("expected direct intent");
+    };
+    assert_eq!(decoded, intent);
+    assert!(
+        !DirectDownloadIntent {
+            serial: 0,
+            url: intent.url.clone()
+        }
+        .valid()
+    );
+    for url in [
+        "javascript:alert(1)".into(),
+        "https://user:pass@example.test/file".into(),
+        "https://example.test/file#fragment".into(),
+        "https://example.test/file\n".into(),
+        "https://example.test/a b".into(),
+        format!("https://example.test/{}", "a".repeat(64 * 1024)),
+    ] {
+        let event = HostEvent::DirectDownloadIntent(DirectDownloadIntent { serial: 1, url });
+        let mut rejected = Vec::new();
+        assert!(write_event(&mut rejected, &event).is_err());
+        assert!(rejected.is_empty());
+        let json = serde_json::to_vec(&event).unwrap();
+        let mut rejected = (json.len() as u32).to_be_bytes().to_vec();
+        rejected.extend(json);
+        assert!(read_event(&rejected[..]).is_err());
+    }
+    let forged =
+        br#"{"DirectDownloadIntent":{"serial":1,"url":"https://example.test/file","cookie":"secret"}}"#;
+    let mut packet = (forged.len() as u32).to_be_bytes().to_vec();
+    packet.extend(forged);
+    assert!(read_event(&packet[..]).is_err());
 }

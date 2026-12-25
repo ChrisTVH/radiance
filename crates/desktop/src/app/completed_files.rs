@@ -157,6 +157,7 @@ mod tests {
             path: Some(target.clone()),
             retained: None,
             telemetry: Telemetry::default(),
+            single_attempt: false,
             category_override: None,
         });
 

@@ -183,6 +183,7 @@ mod tests {
             name: name.into(),
             category: Category::Archive,
             description: String::new(),
+            single_attempt: false,
             category_override: None,
             retained: None,
             path: None,

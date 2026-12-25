@@ -55,6 +55,8 @@ pub struct RetainedPartial {
 #[derive(Clone)]
 pub enum Notice {
     Destination(PathBuf),
+    /// The single-use authorization could not be claimed. No HTTP I/O occurred.
+    SingleAttemptAdmissionFailed,
     /// Authenticated protected checkpoint URL, never persisted or displayed.
     AuthenticatedSource(String),
     Recoverable,

@@ -68,7 +68,7 @@ impl Engine {
         let attempt_options = options
             .credentials
             .as_ref()
-            .filter(|_| self == Self::Real)
+            .filter(|_| self == Self::Real && !options.single_attempt)
             .map(|credentials| TransferOptions {
                 credentials: Some(credentials.for_attempt()),
                 ..options.clone()
@@ -211,9 +211,11 @@ impl Engine {
                     notify(Notice::QuotaReached);
                     return;
                 }
-                if let Some(radiance_http::Error::BasicAuthenticationRequired(challenge)) = error
-                    .get_ref()
-                    .and_then(|source| source.downcast_ref::<radiance_http::Error>())
+                if !options.single_attempt
+                    && let Some(radiance_http::Error::BasicAuthenticationRequired(challenge)) =
+                        error
+                            .get_ref()
+                            .and_then(|source| source.downcast_ref::<radiance_http::Error>())
                 {
                     if stop.load(Ordering::Relaxed) {
                         notify(Notice::Paused);
@@ -226,7 +228,7 @@ impl Engine {
                 notify(Notice::Diagnostic(diagnostic(&error, reason)));
                 // All transient failures share the same bounded retry budget.
                 // The app retains the exact pending request until it is verified.
-                if reason == Failure::TransientNetwork {
+                if reason == Failure::TransientNetwork && !options.single_attempt {
                     notify(Notice::Event(Event::Interrupted(attempt)));
                 } else {
                     finish(attempt, Err(reason), notify);

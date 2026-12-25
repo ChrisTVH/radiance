@@ -706,6 +706,7 @@ fn completed_history_row_opens_and_reopens_final_progress_on_one_click() {
         path: None,
         retained: None,
         telemetry: crate::ui::telemetry::Telemetry::default(),
+        single_attempt: false,
         category_override: None,
     });
     let _ = app.update(Message::Select(id));
@@ -749,6 +750,7 @@ fn the_total_includes_live_ranges_but_pausing_uses_the_contiguous_prefix() {
         path: None,
         retained: None,
         telemetry: crate::ui::telemetry::Telemetry::restored(Some(12), None),
+        single_attempt: false,
         category_override: None,
     });
     let _ = app.update(Message::Transfer(
@@ -850,6 +852,7 @@ fn live_history_shares_the_modal_estimate_and_keeps_the_date_on_one_line() {
         path: None,
         retained: None,
         telemetry,
+        single_attempt: false,
         category_override: None,
     });
     let entry = &app.entries[0];
@@ -1094,6 +1097,7 @@ fn switching_language_localizes_history_without_changing_user_text() {
         path: None,
         retained: None,
         telemetry: crate::ui::telemetry::Telemetry::default(),
+        single_attempt: false,
         category_override: None,
     });
 

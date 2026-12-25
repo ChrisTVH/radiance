@@ -11,7 +11,7 @@ use radiance_platform::{
     fs as native_fs,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -24,6 +24,7 @@ const READY: &str = ".browser-download-sources.ready";
 const MARKER: &str = ".browser-source";
 const LEGACY: &str = ".browser-origin";
 const MAGIC: &[u8; 8] = b"RADBSRC1";
+const MAGIC_CLAIMS: &[u8; 8] = b"RADBSRC2";
 const MAX_RECORD: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 
@@ -33,6 +34,7 @@ struct Sources {
 }
 
 struct Source {
+    single_claim: bool,
     current: Option<String>,
     original: Option<String>,
     // Kept opaque in lightweight builds, where browser_bridge is not compiled.
@@ -81,8 +83,84 @@ fn durable_marker(root: &Path, path: &Path, directory: &File) -> io::Result<()> 
     Ok(())
 }
 
+const READY_CLAIMS: &[u8; 8] = b"RADBCLM1";
+const MAX_READY: u64 = 8 + MAX_ENTRIES as u64 * 8;
+
+/// The ready marker is also a bounded routing index. It is not a grant:
+/// an indexed ID must never be used without authenticating the bundle.
+fn ready_ids(root: &Path) -> io::Result<Option<BTreeSet<u64>>> {
+    let Some(data) = read_private_record(&root.join(READY), MAX_READY)? else {
+        return Ok(None);
+    };
+    if data.is_empty() {
+        return Ok(Some(BTreeSet::new()));
+    }
+    let Some(data) = data.strip_prefix(READY_CLAIMS) else {
+        return Err(invalid());
+    };
+    let (chunks, tail) = data.as_chunks::<8>();
+    if !tail.is_empty() || chunks.len() > MAX_ENTRIES {
+        return Err(invalid());
+    }
+    let mut ids = BTreeSet::new();
+    for value in chunks {
+        let id = u64::from_le_bytes(*value);
+        if id == 0 || !ids.insert(id) {
+            return Err(invalid());
+        }
+    }
+    Ok(Some(ids))
+}
+
+fn ensure_ready(root: &Path, directory: &File) -> io::Result<()> {
+    if ready_ids(root)?.is_none() {
+        durable_marker(root, &root.join(READY), directory)?;
+    }
+    Ok(())
+}
+
+/// Reuse the existing ready record, publishing the no-secret index before
+/// its authenticated claim. A crash in between must still forbid reuse.
+fn write_ready(root: &Path, directory: &File, ids: &BTreeSet<u64>) -> io::Result<()> {
+    if ids.len() > MAX_ENTRIES || ids.contains(&0) {
+        return Err(invalid());
+    }
+    let mut data = Vec::new();
+    if !ids.is_empty() {
+        data.extend_from_slice(READY_CLAIMS);
+        for id in ids {
+            data.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+    let (mut file, temp) = loop {
+        let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!(".browser-ready-{}-{seq}", std::process::id()));
+        match native_fs::create_new_private(&path) {
+            Ok(file) => break (file, path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = (|| {
+        file.write_all(&data)?;
+        file.sync_all()?;
+        fs::rename(&temp, root.join(READY))?;
+        native_fs::sync_directory_handle(directory)?;
+        if ready_ids(root)?.as_ref() != Some(ids) {
+            return Err(invalid());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
 pub(super) fn protected(root: &Path, id: DownloadId) -> io::Result<bool> {
-    Ok(marker_exists(&marker_path(root, id))? || entry(&legacy_path(root, id))?.is_some())
+    Ok(marker_exists(&marker_path(root, id))?
+        || entry(&legacy_path(root, id))?.is_some()
+        || ready_ids(root)?.is_some_and(|ids| ids.contains(&id.0)))
 }
 
 fn reject_legacy_origin(root: &Path, id: DownloadId) -> io::Result<()> {
@@ -90,6 +168,13 @@ fn reject_legacy_origin(root: &Path, id: DownloadId) -> io::Result<()> {
 }
 
 fn validate_source(source: &Source) -> io::Result<()> {
+    if source.single_claim {
+        return if source.current.is_none() && source.original.is_none() && source.origin.is_none() {
+            Ok(())
+        } else {
+            Err(invalid())
+        };
+    }
     if source.current.as_ref().is_some_and(|url| !valid_url(url))
         || source.original.as_ref().is_some_and(|url| !valid_url(url))
         || source
@@ -127,9 +212,14 @@ fn read_field(input: &mut &[u8]) -> io::Result<Option<String>> {
 }
 
 fn decode(mut data: &[u8]) -> io::Result<Sources> {
-    if data.len() > MAX_RECORD || take(&mut data, MAGIC.len())? != MAGIC {
+    if data.len() > MAX_RECORD {
         return Err(invalid());
     }
+    let with_claims = match take(&mut data, MAGIC.len())? {
+        magic if magic == MAGIC => false,
+        magic if magic == MAGIC_CLAIMS => true,
+        _ => return Err(invalid()),
+    };
     let count = read_u32(&mut data)?;
     if count > MAX_ENTRIES {
         return Err(invalid());
@@ -137,7 +227,17 @@ fn decode(mut data: &[u8]) -> io::Result<Sources> {
     let mut sources = Sources::default();
     for _ in 0..count {
         let id = u64::from_le_bytes(take(&mut data, 8)?.try_into().map_err(|_| invalid())?);
+        let single_claim = if with_claims {
+            match take(&mut data, 1)?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid()),
+            }
+        } else {
+            false
+        };
         let source = Source {
+            single_claim,
             current: read_field(&mut data)?,
             original: read_field(&mut data)?,
             origin: read_field(&mut data)?,
@@ -167,7 +267,8 @@ fn encode(sources: &Sources) -> io::Result<Vec<u8>> {
     if sources.records.len() > MAX_ENTRIES {
         return Err(invalid());
     }
-    let mut out = MAGIC.to_vec();
+    let with_claims = sources.records.values().any(|source| source.single_claim);
+    let mut out = if with_claims { MAGIC_CLAIMS } else { MAGIC }.to_vec();
     out.extend_from_slice(&(sources.records.len() as u32).to_le_bytes());
     for (id, source) in &sources.records {
         validate_source(source)?;
@@ -175,6 +276,9 @@ fn encode(sources: &Sources) -> io::Result<Vec<u8>> {
             return Err(invalid());
         }
         out.extend_from_slice(&id.to_le_bytes());
+        if with_claims {
+            out.push(u8::from(source.single_claim));
+        }
         write_field(&mut out, &source.current)?;
         write_field(&mut out, &source.original)?;
         write_field(&mut out, &source.origin)?;
@@ -183,17 +287,24 @@ fn encode(sources: &Sources) -> io::Result<Vec<u8>> {
 }
 
 fn read(root: &Path) -> io::Result<(Sources, Option<Vec<u8>>)> {
-    let ready = marker_exists(&root.join(READY))?;
+    let ready = ready_ids(root)?;
     let Some(ciphertext) = read_private_record(&root.join(FILE), MAX_RECORD as u64 + OVERHEAD)?
     else {
         // Once a bundle has existed, missing ciphertext is not permission to
         // create a fresh key, even when every download has been removed.
-        if ready {
+        if ready.is_some() {
             return Err(invalid());
         }
         return Ok((Sources::default(), None));
     };
     let decoded = decode(&open_record(PURPOSE, &ciphertext)?)?;
+    // An interrupted claim may leave an indexed ID without a record. The
+    // reverse is not valid: publication always indexes claims first.
+    if decoded.records.iter().any(|(id, record)| {
+        record.single_claim && ready.as_ref().is_none_or(|ids| !ids.contains(id))
+    }) {
+        return Err(invalid());
+    }
     Ok((decoded, Some(ciphertext.to_vec())))
 }
 
@@ -226,7 +337,7 @@ fn publish(
         if open_record(PURPOSE, &result)?.as_slice() != plaintext {
             return Err(invalid());
         }
-        durable_marker(root, &root.join(READY), directory)
+        ensure_ready(root, directory)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -238,6 +349,7 @@ fn ordinary_source(root: &Path, id: DownloadId) -> io::Result<Source> {
     let current = read_source(&named(root, id, ".source"))?;
     let original = read_source(&named(root, id, ".original-source"))?.or_else(|| current.clone());
     Ok(Source {
+        single_claim: false,
         current,
         original,
         origin: None,
@@ -252,6 +364,7 @@ pub(super) fn prepare(
     id: DownloadId,
     browser: bool,
 ) -> io::Result<bool> {
+    reject_claim(root, id)?;
     if !browser && !protected(root, id)? {
         return Ok(false);
     }
@@ -266,6 +379,13 @@ pub(super) fn prepare(
         if legacy.current.is_some() || legacy.original.is_some() {
             validate_source(&legacy)?;
             let (mut sources, previous) = read(root)?;
+            if sources
+                .records
+                .get(&id.0)
+                .is_some_and(|source| source.single_claim)
+            {
+                return Err(invalid());
+            }
             sources.records.insert(id.0, legacy);
             publish(root, directory, &sources, previous.as_deref())?;
             durable_marker(root, &marker, directory)?;
@@ -276,6 +396,13 @@ pub(super) fn prepare(
     // before admission so no subsequent write can expose its sensitive URL.
     durable_marker(root, &marker, directory)?;
     let (mut sources, previous) = read(root)?;
+    if sources
+        .records
+        .get(&id.0)
+        .is_some_and(|source| source.single_claim)
+    {
+        return Err(invalid());
+    }
     let mut changed = previous.is_none();
     if browser && !sources.records.contains_key(&id.0) {
         let legacy = ordinary_source(root, id)?;
@@ -288,9 +415,69 @@ pub(super) fn prepare(
     if changed {
         publish(root, directory, &sources, previous.as_deref())?;
     } else {
-        durable_marker(root, &root.join(READY), directory)?;
+        ensure_ready(root, directory)?;
     }
     Ok(true)
+}
+
+/// Block indexed claims even if a per-ID routing marker is missing.
+/// Unindexed ordinary transfers need not open the browser's wallet.
+pub(super) fn reject_claim(root: &Path, id: DownloadId) -> io::Result<()> {
+    if ready_ids(root)?.is_some_and(|ids| ids.contains(&id.0)) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Claim a fresh transfer ID before any HTTP I/O. An old marker, even
+/// without a record, is ambiguous and cannot be reused. No URL is retained.
+pub(super) fn claim_single(root: &Path, directory: &File, id: DownloadId) -> io::Result<()> {
+    reject_legacy_origin(root, id)?;
+    let marker = marker_path(root, id);
+    let (mut sources, mut previous) = read(root)?;
+    let mut claims = ready_ids(root)?.unwrap_or_default();
+    if id.0 == 0
+        || claims.contains(&id.0)
+        || marker_exists(&marker)?
+        || entry(&named(root, id, ".source"))?.is_some()
+        || entry(&named(root, id, ".original-source"))?.is_some()
+        || sources.records.contains_key(&id.0)
+    {
+        return Err(invalid());
+    }
+    for suffix in [
+        ".history",
+        ".resume",
+        ".resume-protected",
+        ".retained",
+        ".unverified",
+        ".hidden",
+    ] {
+        if !matches!(fs::symlink_metadata(named(root, id, suffix)), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(invalid());
+        }
+    }
+    // Establish the encrypted bundle before writing any ready/index marker.
+    // If wallet initialization is unavailable, no ready marker is published
+    // that could permanently prevent a subsequent authorized initialization.
+    if previous.is_none() {
+        publish(root, directory, &sources, None)?;
+        previous = read(root)?.1;
+    }
+    claims.insert(id.0);
+    write_ready(root, directory, &claims)?;
+    durable_marker(root, &marker, directory)?;
+    sources.records.insert(
+        id.0,
+        Source {
+            single_claim: true,
+            current: None,
+            original: None,
+            origin: None,
+        },
+    );
+    publish(root, directory, &sources, previous.as_deref())
 }
 
 pub(super) fn save(
@@ -300,16 +487,21 @@ pub(super) fn save(
     url: &str,
     origin: Option<String>,
 ) -> io::Result<()> {
+    reject_claim(root, id)?;
     reject_legacy_origin(root, id)?;
     if !marker_exists(&marker_path(root, id))? {
         return Err(invalid());
     }
     let (mut sources, previous) = read(root)?;
     let entry = sources.records.entry(id.0).or_insert_with(|| Source {
+        single_claim: false,
         current: None,
         original: None,
         origin: None,
     });
+    if entry.single_claim {
+        return Err(invalid());
+    }
     if entry.original.is_none() {
         entry.original = Some(url.to_owned());
     }
@@ -367,5 +559,93 @@ pub(super) fn remove(root: &Path, directory: &File, id: DownloadId) -> io::Resul
     if sources.records.remove(&id.0).is_some() {
         publish(root, directory, &sources, previous.as_deref())?;
     }
+    if let Some(mut claims) = ready_ids(root)?
+        && claims.remove(&id.0)
+    {
+        write_ready(root, directory, &claims)?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_codec_preserves_legacy_reusable_sources_and_rejects_claim_with_url() {
+        let mut sources = Sources::default();
+        sources.records.insert(
+            1,
+            Source {
+                single_claim: false,
+                current: Some("https://example.test/download".into()),
+                original: Some("https://example.test/download".into()),
+                origin: None,
+            },
+        );
+        let old = encode(&sources).unwrap();
+        assert!(old.starts_with(MAGIC));
+        assert!(!decode(&old).unwrap().records[&1].single_claim);
+        sources.records.insert(
+            2,
+            Source {
+                single_claim: true,
+                current: None,
+                original: None,
+                origin: None,
+            },
+        );
+        let new = encode(&sources).unwrap();
+        assert!(new.starts_with(MAGIC_CLAIMS));
+        let mut restored = decode(&new).unwrap();
+        assert!(!restored.records[&1].single_claim);
+        assert!(restored.records[&2].single_claim);
+        restored.records.get_mut(&2).unwrap().current = Some("https://example.test/one".into());
+        assert!(encode(&restored).is_err());
+    }
+
+    #[test]
+    fn ready_index_routes_only_claimed_ids_without_opening_a_wallet() {
+        let root =
+            std::env::temp_dir().join(format!("radiance-ready-index-{}", std::process::id()));
+        native_fs::create_private_directories(&root).unwrap();
+        let directory = native_fs::open_directory(&root).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(root);
+        let root = fixture.0.as_path();
+        // An unreadable bundle proves that ordinary operations do not attempt
+        // to authenticate a different download's browser sources.
+        let mut ciphertext = native_fs::create_new_private(&root.join(FILE)).unwrap();
+        ciphertext.write_all(b"not a valid envelope").unwrap();
+        ensure_ready(root, &directory).unwrap();
+        assert!(!prepare(root, &directory, DownloadId(1), false).unwrap());
+        assert!(reject_claim(root, DownloadId(1)).is_ok());
+        let claims = BTreeSet::from([2]);
+        write_ready(root, &directory, &claims).unwrap();
+        assert!(protected(root, DownloadId(2)).unwrap());
+        assert!(reject_claim(root, DownloadId(2)).is_err());
+        assert!(prepare(root, &directory, DownloadId(2), false).is_err());
+        assert!(!prepare(root, &directory, DownloadId(1), false).unwrap());
+        assert!(reject_claim(root, DownloadId(1)).is_ok());
+        // Unknown schema, duplicate IDs and oversized records fail closed.
+        for invalid_record in [
+            b"unsupported".to_vec(),
+            [
+                READY_CLAIMS.as_slice(),
+                &2u64.to_le_bytes(),
+                &2u64.to_le_bytes(),
+            ]
+            .concat(),
+            vec![0; MAX_READY as usize + 1],
+        ] {
+            fs::write(root.join(READY), invalid_record).unwrap();
+            assert!(ready_ids(root).is_err());
+            assert!(reject_claim(root, DownloadId(1)).is_err());
+        }
+    }
 }

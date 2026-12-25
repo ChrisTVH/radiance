@@ -22,7 +22,7 @@ impl App {
         let Some(draft) = &self.draft else {
             return Task::none();
         };
-        if (when != 0 && when <= now) || !draft.valid_description() {
+        if draft.single_attempt || (when != 0 && when <= now) || !draft.valid_description() {
             return Task::none();
         }
         let urls: Vec<&str> = if draft.batch.is_some() {

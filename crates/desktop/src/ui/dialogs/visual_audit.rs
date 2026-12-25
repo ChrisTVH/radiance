@@ -125,7 +125,7 @@ impl Fixture {
                 ),
             );
         }
-        if name.starts_with("browser-download") {
+        if name.starts_with("browser-download") || name == "direct-download" {
             let mut url = FindBounds {
                 id: Id::new(super::URL_FIELD),
                 bounds: None,
@@ -141,8 +141,8 @@ impl Fixture {
             widget.operate(&mut tree, Layout::new(&node), renderer, &mut url);
             widget.operate(&mut tree, Layout::new(&node), renderer, &mut destination);
             widget.operate(&mut tree, Layout::new(&node), renderer, &mut batch);
-            assert!(url.bounds.is_none() && batch.bounds.is_none());
-            assert!(destination.bounds.is_some());
+            assert_eq!(url.bounds.is_some(), name == "direct-download");
+            assert!(batch.bounds.is_none() && destination.bounds.is_some());
         }
         let pointer = if name == "add-url-context-menu" {
             let mut input = FindBounds {
@@ -274,6 +274,7 @@ fn entry() -> Entry {
         path: Some(PathBuf::from(PATH)),
         retained: None,
         telemetry: Telemetry::default(),
+        single_attempt: false,
         category_override: None,
     }
 }
@@ -595,6 +596,64 @@ fn capture_browser_download_form() {
             &app,
             false,
         );
+    }
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[test]
+fn capture_direct_download_form() {
+    let Some(output) = std::env::var_os("RADIANCE_DIRECT_DIALOG_AUDIT_DIR").map(PathBuf::from)
+    else {
+        return;
+    };
+    assert!(output.is_absolute() && output.is_dir());
+    let root = std::env::temp_dir().join(format!("radiance-direct-render-{}", std::process::id()));
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let profile = radiance_desktop::resume::Profile::open(&root).unwrap();
+    let _root = Scratch(root);
+    iced::advanced::graphics::text::font_system()
+        .write()
+        .unwrap()
+        .load_font(std::borrow::Cow::Borrowed(super::picker_icons::BYTES));
+    let mut renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("software renderer");
+    for fixture in [
+        Fixture {
+            appearance: Appearance::Dark,
+            language: Language::Spanish,
+            scale: 1.0,
+            pixels: Size::new(1110, 720),
+            label: "direct-dark-es-100",
+        },
+        Fixture {
+            appearance: Appearance::Dark,
+            language: Language::Spanish,
+            scale: 2.0,
+            pixels: Size::new(1440, 1200),
+            label: "direct-dark-es-200",
+        },
+    ] {
+        let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+        app.language = fixture.language.clone();
+        app.appearance = AppearanceState::new(fixture.appearance);
+        app.preferences.browser_enabled = true;
+        let _ = app.open_direct_download("https://example.test/releases/archive.zip".into());
+        let draft = app.draft.as_ref().expect("direct form");
+        assert!(draft.single_attempt && draft.direct_locked && !draft.batch_available());
+        assert!(app.entries.is_empty());
+        let _ = app.update(Message::DestinationChanged(
+            "/fixture/Downloads/archive.zip".into(),
+        ));
+        fixture.capture(&output, &mut renderer, "direct-download", &app, false);
+        assert!(app.entries.is_empty());
+        let _ = app.update(Message::CloseAdd);
     }
 }
 

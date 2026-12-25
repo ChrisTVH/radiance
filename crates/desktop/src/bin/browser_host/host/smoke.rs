@@ -204,6 +204,7 @@ fn active_web(host: &Host) -> Option<WebView> {
 struct Fixture {
     url: String,
     file_url: String,
+    file_requests: Arc<AtomicUsize>,
     startup_requests: Arc<AtomicUsize>,
     popup_requests: Arc<AtomicUsize>,
     raw_subframe_requests: Arc<AtomicUsize>,
@@ -228,6 +229,8 @@ impl Fixture {
             files.local_addr().unwrap()
         );
         let file_stop = stopped.clone();
+        let file_requests = Arc::new(AtomicUsize::new(0));
+        let requests = file_requests.clone();
         let file_server = thread::spawn(move || {
             while !file_stop.load(Ordering::Acquire) {
                 match files.accept() {
@@ -243,10 +246,20 @@ impl Fixture {
                             request.push(byte[0]);
                         }
                         let headers = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                        if headers
+                            .lines()
+                            .next()
+                            .is_some_and(|line| line.contains("/session-download"))
+                        {
+                            requests.fetch_add(1, Ordering::SeqCst);
+                        }
+                        // The direct-menu control is a public, signed synthetic
+                        // fixture; it must not depend on the legacy cookie handoff.
                         let response: &[u8] = if headers
-                            .starts_with("get /session-download?signature=fixture ")
-                            && headers.contains("cookie: radiance_fixture=authenticated")
-                            && headers.contains("referer: http://")
+                            .starts_with("get /session-download?signature=direct-fixture ")
+                            || (headers.starts_with("get /session-download?signature=fixture ")
+                                && headers.contains("cookie: radiance_fixture=authenticated")
+                                && headers.contains("referer: http://"))
                         {
                             b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=fixture.bin\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
                         } else {
@@ -503,6 +516,7 @@ button{padding:8px 12px;background:#176e8b;color:white;border:0;border-radius:4p
         Self {
             url,
             file_url,
+            file_requests,
             startup_requests,
             popup_requests,
             raw_subframe_requests,
@@ -4252,6 +4266,9 @@ mod profile_release;
 
 #[path = "smoke_raw_download.rs"]
 mod raw_download;
+
+#[path = "smoke/direct_download.rs"]
+mod direct_download;
 
 #[path = "smoke_retirement.rs"]
 mod retirement;

@@ -435,6 +435,7 @@ fn resumed_worker_can_rebase_to_the_durable_offset() {
         path: None,
         retained: None,
         telemetry: Telemetry::default(),
+        single_attempt: false,
         category_override: None,
     });
 
@@ -481,6 +482,7 @@ fn manual_pause_rejects_a_previously_scheduled_retry() {
         path: None,
         retained: None,
         telemetry: Telemetry::default(),
+        single_attempt: false,
         category_override: None,
     });
     app.selected = Some(id);

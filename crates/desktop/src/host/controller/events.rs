@@ -28,6 +28,28 @@ impl Desktop {
                 self.transport_failure()
             }
             HostEvent::KeymapReady { token, success } => self.acknowledge_keymap(token, success),
+            HostEvent::DirectDownloadIntent(intent) => {
+                // Consume before checking presentation state: a rejected
+                // command must not be replayable after the next dialog closes.
+                if !intent.valid()
+                    || !self
+                        .connection
+                        .as_mut()
+                        .is_some_and(|connection| connection.accept_direct_intent(intent.serial))
+                    || self.phase != Phase::Native
+                    || !self.visible()
+                    || !self.browser_focused
+                    || !self.native_input_ready()
+                    || self.resume_geometry.is_some()
+                    || self.transition.is_some()
+                    || self.temporary_host
+                    || !self.app.browser_catalog_available()
+                {
+                    return Task::none();
+                }
+                let task = self.app.open_direct_download(intent.url).map(Msg::App);
+                Task::batch([task, self.reconcile()])
+            }
             _ if self.phase != Phase::Native => Task::none(),
             HostEvent::LastTabClosed => self.retire(),
             HostEvent::Hide => self.message(Message::HideBrowser),

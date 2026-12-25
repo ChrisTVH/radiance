@@ -299,6 +299,7 @@ fn search_and_sort_compose_with_category_and_state_filters() {
             path: None,
             retained: None,
             telemetry: Telemetry::default(),
+            single_attempt: false,
             category_override: None,
         });
     }

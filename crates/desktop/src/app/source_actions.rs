@@ -56,7 +56,8 @@ impl App {
     }
 
     pub(crate) fn can_redownload_completed(&self, entry: &Entry) -> bool {
-        self.is_missing_completed(entry)
+        !entry.single_attempt
+            && self.is_missing_completed(entry)
             && !self.shutdown_requested
             && (!self.active() || self.schedule_owner.is_some())
             && !self.source_action_pending()
@@ -271,6 +272,7 @@ mod tests {
             name: "fixture.zip".into(),
             description: "test".into(),
             category: Category::Archive,
+            single_attempt: false,
             category_override: None,
             path: Some(path.clone()),
             retained: None,
@@ -341,6 +343,7 @@ mod tests {
             name: "other".into(),
             description: String::new(),
             category: Category::Archive,
+            single_attempt: false,
             category_override: None,
             path: None,
             retained: None,

@@ -110,6 +110,40 @@ pub fn get_with_browser_context(
     )
 }
 
+/// Issue one independent GET. No redirects, authentication challenge retry,
+/// browser credentials, automatic protocol retry or metadata request.
+pub fn get_once(url: &str, user_agent: &UserAgent, proxy: &ProxyPolicy) -> Result<Response, Error> {
+    let url = parse_url(url)?;
+    proxy.check(&url)?;
+    let client = proxy
+        .apply_for(
+            client_builder()
+                .user_agent(user_agent.0.clone())
+                .retry(reqwest::retry::never())
+                .redirect(Policy::none()),
+            &url,
+        )?
+        .build()
+        .map_err(|_| Error::ClientSetup)?;
+    let inner = client
+        .get(url)
+        .header(header::ACCEPT_ENCODING, "identity")
+        .send()
+        .map_err(request_error)?;
+    if inner.status() != StatusCode::OK {
+        // A one-shot request cannot enter the credential challenge flow.
+        return Err(if inner.status() == StatusCode::UNAUTHORIZED {
+            Error::UnexpectedStatus(401)
+        } else {
+            response_status(&inner)
+        });
+    }
+    let total = body_length(inner.headers())?;
+    let filename = response_filename(inner.headers());
+    // A validator describes bytes, not permission to request them again.
+    Ok(Response::full(inner, total, filename, None))
+}
+
 /// Read a server-supplied filename using HEAD only. Background calls use
 /// this anonymous entry point and never request credentials.
 pub fn probe_filename(url: &str, user_agent: &UserAgent) -> Result<Option<String>, Error> {

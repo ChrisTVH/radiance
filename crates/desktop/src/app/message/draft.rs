@@ -19,6 +19,33 @@ fn clipboard_url(value: &str) -> Option<&str> {
 }
 
 impl App {
+    /// Open a new explicitly authorized direct-download form. No remote
+    /// request is made by opening or editing this draft.
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) fn open_direct_download(&mut self, url: String) -> Task<Message> {
+        if self.shutdown_requested
+            || self.has_modal()
+            || self.profile.is_none()
+            || !self.browser_enabled()
+            || !crate::profile::sources::valid_url(&url)
+        {
+            return Task::none();
+        }
+        let mut draft = Draft {
+            url,
+            single_attempt: true,
+            direct_locked: true,
+            direct_available: true,
+            ..Draft::default()
+        };
+        refresh_draft_folder(&mut draft, &self.preferences, self.category);
+        self.draft = Some(draft);
+        Task::batch([
+            self.refresh_draft_destination_preview(),
+            iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD),
+        ])
+    }
+
     fn set_draft_url(&mut self, value: String) -> Task<Message> {
         let Some(draft) = &mut self.draft else {
             return Task::none();
@@ -36,6 +63,7 @@ impl App {
         }
         draft.url = value;
         draft.initial_issue = None;
+        draft.direct_busy = false;
         refresh_draft_folder(draft, &self.preferences, self.category);
         self.refresh_draft_destination_preview()
     }
@@ -53,6 +81,7 @@ impl App {
                     destination,
                     clipboard_request,
                     schedule_available: self.schedule_owner.is_some(),
+                    direct_available: self.profile.is_some(),
                     ..Draft::default()
                 });
                 let focus = iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD);
@@ -181,6 +210,20 @@ impl App {
                 }
             }
             Message::DraftCategory(_) | Message::RememberDraftCategoryFolder => {}
+            Message::ToggleSingleAttempt => {
+                if self.picker.is_none()
+                    && self.schedule_editor.is_none()
+                    && let Some(draft) = &mut self.draft
+                    && draft.direct_available
+                    && !draft.direct_locked
+                    && !draft.is_browser_offer()
+                    && draft.batch.is_none()
+                    && draft.schedule.is_none()
+                {
+                    draft.single_attempt = !draft.single_attempt;
+                    draft.direct_busy = false;
+                }
+            }
             Message::Start
                 if self.picker.is_none()
                     && self.schedule_editor.is_none()

@@ -824,3 +824,57 @@ fn protected_resume_rejects_credential_bound_to_a_stale_source_before_http() {
     assert_eq!(fs::read(&journal).unwrap(), original);
     assert!(!target.exists());
 }
+
+#[test]
+fn single_attempt_worker_errors_are_terminal_without_authentication_or_retry() {
+    for (index, response) in [
+        (351, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()),
+        (352, b"HTTP/1.1 302 Found\r\nLocation: /fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()),
+        (353, b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"fixture\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()),
+    ] {
+        let notices = observe_http_attempt(
+            index,
+            response,
+            &TransferOptions { single_attempt: true, ..Default::default() },
+            |url, destination| Request::New {
+                destination: radiance_desktop::resolve_destination(&url, destination.to_str().unwrap()).unwrap(),
+                url,
+                journal: None,
+            },
+            |destination| assert!(!destination.exists()),
+        );
+        assert!(notices.iter().any(|notice| matches!(notice, Notice::Event(Event::Failed {..}))));
+        assert!(!notices.iter().any(|notice| matches!(notice, Notice::Event(Event::Interrupted(_)) | Notice::BasicAuthenticationRequired(_))));
+    }
+}
+
+#[test]
+fn single_attempt_keeps_incomplete_bytes_without_resumable_source() {
+    let notices = observe_http_attempt(
+        354,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nETag: \"fresh\"\r\nConnection: close\r\n\r\nabc",
+        &TransferOptions {
+            single_attempt: true,
+            ..Default::default()
+        },
+        |url, destination| Request::New {
+            destination: radiance_desktop::resolve_destination(&url, destination.to_str().unwrap())
+                .unwrap(),
+            url,
+            journal: Some(destination.with_extension("journal")),
+        },
+        |destination| {
+            assert!(!destination.exists());
+            assert!(!destination.with_extension("journal").exists());
+        },
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| matches!(notice, Notice::RetainedPartial(_)))
+    );
+    assert!(!notices.iter().any(|notice| matches!(
+        notice,
+        Notice::Recoverable | Notice::Event(Event::Interrupted(_))
+    )));
+}

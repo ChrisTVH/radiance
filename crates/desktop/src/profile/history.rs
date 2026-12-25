@@ -22,6 +22,7 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 pub struct Details {
     pub category_override: Option<Category>,
     pub diagnostic: Option<Diagnostic>,
+    pub single_attempt: bool,
 }
 
 pub struct Record {
@@ -125,11 +126,19 @@ pub fn encode_for_save(
     // Store a length prefix so newlines and arbitrary user text round-trip.
     // Keep v4 for UTF-8 paths. Version 5 records byte-exact paths when
     // canonicalization or recovery yields a name not representable as UTF-8.
-    let encoded_paths = [retained, destination]
-        .into_iter()
-        .flatten()
-        .any(|path| path.to_str().is_none());
-    let version = if encoded_paths { 5 } else { 4 };
+    // Version 6 retains those byte-exact paths and identifies one-shot rows.
+    let encoded_paths = details.single_attempt
+        || [retained, destination]
+            .into_iter()
+            .flatten()
+            .any(|path| path.to_str().is_none());
+    let version = if details.single_attempt {
+        6
+    } else if encoded_paths {
+        5
+    } else {
+        4
+    };
     let retained = encode_path(retained, encoded_paths);
     let destination = encode_path(destination, encoded_paths);
     let category = details
@@ -181,6 +190,22 @@ pub fn write_encoded(profile: &Profile, id: DownloadId, data: &str) -> io::Resul
     result
 }
 
+/// A newly claimed one-shot ID may never overwrite another row. A
+/// partial initial write is unreadable and cannot authorize another attempt.
+pub(super) fn write_claimed(profile: &Profile, id: DownloadId, data: &str) -> io::Result<()> {
+    if data.len() as u64 > MAX_RECORD || !decode(data).is_some_and(|row| row.details.single_attempt)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid one-shot history",
+        ));
+    }
+    let mut file = native_fs::create_new_private(&filename(profile, id))?;
+    file.write_all(data.as_bytes())?;
+    file.sync_all()?;
+    native_fs::sync_directory(profile.directory())
+}
+
 fn filename(profile: &Profile, id: DownloadId) -> std::path::PathBuf {
     profile.directory().join(format!("{}.history", id.0))
 }
@@ -192,6 +217,7 @@ fn decode(raw: &str) -> Option<Record> {
         "3" => 3,
         "4" => 4,
         "5" => 5,
+        "6" => 6,
         _ => return None,
     };
     let mut parts = raw.splitn(if version >= 4 { 11 } else { version + 6 }, '\n');
@@ -236,6 +262,7 @@ fn decode(raw: &str) -> Option<Record> {
         Details {
             category_override,
             diagnostic,
+            single_attempt: version == 6,
         }
     } else {
         Details::default()
@@ -384,6 +411,7 @@ mod tests {
             Details {
                 category_override: Some(Category::Archive),
                 diagnostic: Some(Diagnostic::HttpStatus(503)),
+                single_attempt: false,
             },
         )
         .unwrap();
@@ -394,6 +422,7 @@ mod tests {
             Details {
                 category_override: Some(Category::Archive),
                 diagnostic: Some(Diagnostic::HttpStatus(503)),
+                single_attempt: false,
             }
         );
         assert_eq!(records[0].1.destination.as_deref(), Some(file.as_path()));

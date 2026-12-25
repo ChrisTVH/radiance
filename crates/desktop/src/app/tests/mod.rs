@@ -10,6 +10,7 @@ fn test_entry(transfer: Download, path: Option<PathBuf>) -> Entry {
         path,
         retained: None,
         telemetry: Telemetry::default(),
+        single_attempt: false,
         category_override: None,
     }
 }

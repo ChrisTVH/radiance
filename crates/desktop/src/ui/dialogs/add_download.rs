@@ -324,10 +324,14 @@ pub(super) fn add_form<'a>(
     };
     let status_message = if checking {
         catalog.dialog_add_checking_the_download.to_string()
+    } else if draft.direct_busy {
+        catalog.dialog_add_single_attempt_busy.to_string()
+    } else if draft.single_attempt && initial_error.is_none() {
+        catalog.dialog_add_single_attempt_hint.to_string()
     } else {
         initial_error.clone().unwrap_or_default()
     };
-    let status_color = if !checking && initial_error.is_some() {
+    let status_color = if !checking && (initial_error.is_some() || draft.direct_busy) {
         colors.error
     } else {
         colors.muted
@@ -370,6 +374,29 @@ pub(super) fn add_form<'a>(
             colors,
             compact
         )),
+        if draft.direct_locked {
+            Some(Element::from(
+                text(catalog.dialog_add_single_attempt.clone())
+                    .size(13)
+                    .color(color(colors.muted)),
+            ))
+        } else if draft.direct_available
+            && !draft.is_browser_offer()
+            && draft.batch.is_none()
+            && draft.schedule.is_none()
+        {
+            Some(
+                checkbox(
+                    catalog.dialog_add_single_attempt.clone(),
+                    draft.single_attempt,
+                    Message::ToggleSingleAttempt,
+                    colors,
+                )
+                .into(),
+            )
+        } else {
+            None
+        },
         batch.is_none().then_some(status_slot),
         form_field(
             catalog.dialog_add_category.clone(),
@@ -426,7 +453,7 @@ pub(super) fn add_form<'a>(
         ]
         .spacing(8)
         .align_y(Alignment::Center)),
-        if draft.schedule_available {
+        if draft.schedule_available && !draft.single_attempt {
             Some(checkbox(
                 catalog.dialog_add_schedule_download.clone(),
                 draft.schedule.is_some(),

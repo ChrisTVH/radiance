@@ -127,6 +127,7 @@ pub(super) struct Connection {
     /// A validated shell may own an accepted native download. EOF retires it
     /// without a two-second kill deadline; still reap it when it finishes.
     pub(super) accepted: bool,
+    last_direct_intent: u64,
     child: Option<Child>,
     control: Endpoint,
     outbox: Arc<Outbox>,
@@ -140,6 +141,7 @@ impl Connection {
         Ok((
             Self {
                 accepted: true,
+                last_direct_intent: 0,
                 child: None,
                 control,
                 outbox: Arc::new(Outbox::default()),
@@ -148,6 +150,16 @@ impl Connection {
             },
             peer,
         ))
+    }
+
+    /// Consume valid intents once, even when the form is currently blocked.
+    /// The watermark follows this private connection, not a reusable tab ID.
+    pub(super) fn accept_direct_intent(&mut self, serial: u64) -> bool {
+        if serial <= self.last_direct_intent {
+            return false;
+        }
+        self.last_direct_intent = serial;
+        true
     }
 
     #[cfg(test)]
@@ -182,6 +194,7 @@ impl Connection {
         let frame_outbox = outbox.clone();
         let this = Self {
             accepted: false,
+            last_direct_intent: 0,
             child: Some(child),
             control,
             outbox: Arc::clone(&outbox),

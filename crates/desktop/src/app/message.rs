@@ -53,6 +53,7 @@ pub enum Message {
     HideBrowser,
     #[cfg(all(feature = "browser", target_os = "linux"))]
     ExpandBrowser,
+    ToggleSingleAttempt,
     ToggleSchedule,
     ToggleBatch,
     BatchChanged(String),
@@ -230,6 +231,7 @@ impl fmt::Debug for Message {
             Self::HideBrowser => "HideBrowser",
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::ExpandBrowser => "ExpandBrowser",
+            Self::ToggleSingleAttempt => "ToggleSingleAttempt",
             Self::ToggleSchedule => "ToggleSchedule",
             Self::ToggleBatch => "ToggleBatch",
             Self::BatchChanged(_) => "BatchChanged",
@@ -451,6 +453,7 @@ impl App {
             | Message::CloseAdd
             | Message::MoveFormFocus(..)
             | Message::UrlChanged(..)
+            | Message::ToggleSingleAttempt
             | Message::ClipboardUrlRead(..)
             | Message::DestinationChanged(..)
             | Message::DraftDestinationProbed(..)

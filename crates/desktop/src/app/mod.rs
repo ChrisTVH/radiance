@@ -137,6 +137,7 @@ pub struct Entry {
     pub retained: Option<std::path::PathBuf>,
     pub telemetry: Telemetry,
     pub category_override: Option<Category>,
+    pub single_attempt: bool,
 }
 
 struct PendingSource {
@@ -153,6 +154,10 @@ pub struct Draft {
     pub initial_issue: Option<(Failure, Option<Diagnostic>)>,
     pub(crate) schedule: Option<schedule_time::ScheduleForm>,
     pub(crate) schedule_available: bool,
+    pub(crate) direct_available: bool,
+    pub(crate) direct_locked: bool,
+    pub(crate) single_attempt: bool,
+    pub(crate) direct_busy: bool,
     pub(crate) schedule_issue: Option<ScheduledIssue>,
     pub destination: String,
     pub description: String,
@@ -174,7 +179,7 @@ impl Draft {
     }
 
     pub(crate) fn batch_available(&self) -> bool {
-        self.schedule_available && !self.is_browser_offer()
+        self.schedule_available && !self.single_attempt && !self.is_browser_offer()
     }
 
     pub(crate) fn focus_field(&self) -> &'static str {
@@ -206,6 +211,8 @@ impl Draft {
 
     pub fn can_submit(&self) -> bool {
         self.valid_description()
+            && (!self.single_attempt
+                || (self.direct_available && self.batch.is_none() && self.schedule.is_none()))
             && self
                 .schedule
                 .as_ref()
@@ -567,6 +574,9 @@ impl App {
         !self.other_modal()
             && (self.showing_progress.is_none() || self.showing_progress == self.selected)
             && self.selected_entry().is_some_and(|entry| {
+                if entry.single_attempt {
+                    return false;
+                }
                 let id = entry.transfer.id();
                 let protected = self.protected_checkpoint_unverified(id);
                 let host = (!protected)
@@ -604,6 +614,9 @@ fn stop_command(reason: PauseReason) -> Command {
 }
 
 fn should_offer_replacement(entry: &Entry) -> bool {
+    if entry.single_attempt {
+        return false;
+    }
     match entry.transfer.state() {
         State::Failed(Failure::TransientNetwork) => true,
         State::Failed(Failure::SourceUnavailable) => match entry.telemetry.diagnostic {
@@ -640,6 +653,7 @@ fn persist_entry(profile: Option<&Profile>, entry: &Entry) {
             crate::profile::history::Details {
                 category_override: entry.category_override,
                 diagnostic: entry.telemetry.diagnostic,
+                single_attempt: entry.single_attempt,
             },
         );
     }
