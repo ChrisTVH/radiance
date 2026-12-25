@@ -204,6 +204,7 @@ fn active_web(host: &Host) -> Option<WebView> {
 struct Fixture {
     url: String,
     file_url: String,
+    startup_requests: Arc<AtomicUsize>,
     popup_requests: Arc<AtomicUsize>,
     raw_subframe_requests: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
@@ -261,6 +262,8 @@ impl Fixture {
             }
         });
         let destination = file_url.clone();
+        let startup_requests = Arc::new(AtomicUsize::new(0));
+        let startup_count = startup_requests.clone();
         let popup_requests = Arc::new(AtomicUsize::new(0));
         let popup_count = popup_requests.clone();
         let raw_subframe_requests = Arc::new(AtomicUsize::new(0));
@@ -294,6 +297,23 @@ button{padding:8px 12px;background:#176e8b;color:white;border:0;border-radius:4p
                         let _ = socket.set_write_timeout(Some(Duration::from_secs(1)));
                         let mut request = [0; 4096];
                         if socket.read(&mut request).is_ok_and(|size| size > 0) {
+                            if request.starts_with(b"GET /first-document ") {
+                                let body = r#"<!doctype html><title>pending</title><script>
+                                const probe = path => fetch(path).then(
+                                    r => r.ok ? 'allowed' : 'error', () => 'blocked');
+                                Promise.all([probe('/filter-coherence-token'), probe('/control')])
+                                    .then(results => document.title = results.join(','));
+                                </script>"#;
+                                let _ = write!(
+                                    socket,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                continue;
+                            }
+                            if request.starts_with(b"GET /filter-coherence-token ") {
+                                startup_count.fetch_add(1, Ordering::SeqCst);
+                            }
                             if request.starts_with(b"GET /profile-upload ") {
                                 let body = r#"<!doctype html><html><head><title>Profile upload fixture</title>
                                 <style>html,body{background:#edf3f6}input{display:block;width:300px;height:36px;margin:20px}</style>
@@ -483,6 +503,7 @@ button{padding:8px 12px;background:#176e8b;color:white;border:0;border-radius:4p
         Self {
             url,
             file_url,
+            startup_requests,
             popup_requests,
             raw_subframe_requests,
             stopped,
@@ -857,9 +878,20 @@ fn verify_wire(config: &Config, close: [f32; 2]) {
 #[test]
 #[ignore = "requires private GTK WebKit and a loopback server"]
 fn live_panel_adopts_another_instances_filter_snapshot() {
-    if isolated("live_panel_adopts_another_instances_filter_snapshot") {
-        return;
+    if !isolated("live_panel_adopts_another_instances_filter_snapshot") {
+        exercise_filter_snapshot(false);
     }
+}
+
+#[test]
+#[ignore = "requires private GTK WebKit and a loopback server"]
+fn navigation_during_preload_protects_the_first_document() {
+    if !isolated("navigation_during_preload_protects_the_first_document") {
+        exercise_filter_snapshot(true);
+    }
+}
+
+fn exercise_filter_snapshot(navigate_immediately: bool) {
     use radiance_browser::{FilterCatalog, FilterLanguage};
     use radiance_desktop::{
         i18n::{Language, LanguageId, LocaleResource},
@@ -916,7 +948,7 @@ fn live_panel_adopts_another_instances_filter_snapshot() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    publish(false, now);
+    publish(navigate_immediately, now);
     let initial = FilterCatalog::load(&cache, FilterLanguage::Spanish);
     assert!(initial.has_snapshot());
     let first_key = initial.content_key();
@@ -938,6 +970,32 @@ fn live_panel_adopts_another_instances_filter_snapshot() {
         size: [1110, 720],
     };
     let host = Host::new(&application, sink, config.clone(), compositor);
+    if navigate_immediately {
+        // Submit before yielding to the GLib task that prepares protection.
+        assert!(host.panel.installed_content_for_test().is_none());
+        let entry = named(&host, "radiance-browser-new-tab-address")[0]
+            .clone()
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        entry.set_text(&format!("{}first-document", fixture.url));
+        entry.emit_activate();
+        assert!(named(&host, "radiance-browser-webview").is_empty());
+        host.command(HostCommand::Present);
+        wait_for("initial document finished both probes", || {
+            active_web(&host)
+                .is_some_and(|web| web.title().is_some_and(|title| title.contains(',')))
+        });
+        let web = active_web(&host).unwrap();
+        assert_eq!(host.panel.installed_content_for_test(), Some(first_key));
+        assert_eq!(web.title().as_deref(), Some("blocked,allowed"));
+        assert_eq!(fixture.startup_requests.load(Ordering::SeqCst), 0);
+        host.retire();
+        host.window.destroy();
+        drop(web);
+        drop(host);
+        let _ = std::fs::remove_dir_all(root);
+        return;
+    }
     host.command(HostCommand::Present);
     wait_for("native protection preloaded on blank tab", || {
         host.panel.installed_content_for_test() == Some(first_key)
