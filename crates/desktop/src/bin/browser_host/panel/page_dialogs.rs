@@ -79,6 +79,7 @@ pub(super) fn install(view: &WebView, panel: &Rc<Inner>, id: u64) {
             request.cancel();
             return true;
         }
+        panel.invalidate_selection();
         let request_id = panel.next_upload.get();
         // Exhaustion must not alias an outstanding or previous request.
         let Some(next) = request_id.checked_add(1) else {
@@ -136,6 +137,7 @@ pub(super) fn install(view: &WebView, panel: &Rc<Inner>, id: u64) {
             && panel.owns_view(id, source)
             && !panel.page_dialog.replace(true)
         {
+            panel.invalidate_selection();
             // run_dialog only starts a print job when the user confirms.
             op.run_dialog(None::<&gtk::Window>);
             panel.page_dialog.set(false);

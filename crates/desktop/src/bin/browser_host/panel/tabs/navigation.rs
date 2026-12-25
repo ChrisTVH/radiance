@@ -301,11 +301,23 @@ impl Inner {
             false
         });
         let weak = Rc::downgrade(self);
-        view.connect_uri_notify(move |_| {
+        view.connect_uri_notify(move |view| {
             if let Some(p) = weak.upgrade()
                 && let Some(t) = p.tab(id)
             {
+                if p.tabs.active() == Some(id) && p.owns_view(id, view) {
+                    p.invalidate_selection();
+                }
                 p.update_view(&t, true);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_unmap(move |view| {
+            if let Some(p) = weak.upgrade()
+                && p.tabs.active() == Some(id)
+                && p.owns_view(id, view)
+            {
+                p.invalidate_selection();
             }
         });
         let weak = Rc::downgrade(self);
@@ -354,6 +366,9 @@ impl Inner {
                     return;
                 }
                 if event == webkit::LoadEvent::Started {
+                    if p.tabs.active() == Some(id) {
+                        p.invalidate_selection();
+                    }
                     t.pin_main_response.set(None);
                     t.pin_committed_safe.set(false);
                 }

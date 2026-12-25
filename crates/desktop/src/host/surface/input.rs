@@ -1,5 +1,6 @@
 use super::{selection::ClipboardGesture, *};
 use iced::touch;
+use iced_runtime::core::clipboard::PressKind;
 
 fn send(shell: &mut Shell<'_, SurfaceEvent>, event: BrowserInput) {
     shell.publish(SurfaceEvent::Input(event));
@@ -48,14 +49,19 @@ impl State {
         }
         if !self.focused {
             self.ime.select(None, shell);
-            for code in self.keys.drain(..) {
-                send(
-                    shell,
-                    BrowserInput::Key {
-                        code,
-                        pressed: false,
-                    },
-                );
+            if self.raw_keyboard {
+                self.keys.clear();
+                self.raw_installed = None;
+            } else {
+                for code in self.keys.drain(..) {
+                    send(
+                        shell,
+                        BrowserInput::Key {
+                            code,
+                            pressed: false,
+                        },
+                    );
+                }
             }
             self.alt_graph_keys.clear();
             for button in self.buttons.drain(..) {
@@ -70,9 +76,12 @@ impl State {
             self.finger = None;
         }
         shell.request_redraw();
+        if self.focused && self.raw_keyboard && !self.raw_install(shell) {
+            return;
+        }
         self.reported_focus = self.focused;
         send(shell, BrowserInput::Focus(self.focused));
-        if self.focused {
+        if self.focused && !self.raw_keyboard {
             self.modifiers(self.outer_modifiers, true, shell);
         }
     }
@@ -129,6 +138,7 @@ impl State {
         match event {
             Event::Window(window::Event::Unfocused) => {
                 self.outer_modifiers = keyboard::Modifiers::empty();
+                self.raw_snapshot = None;
                 self.set_focus(false, shell);
                 self.pointer(None, shell);
             }
@@ -149,23 +159,48 @@ impl State {
             Event::Mouse(mouse::Event::ButtonPressed(b)) => {
                 let newly_focused = at.is_some() && !self.focused;
                 self.set_focus(at.is_some(), shell);
-                if let Some(p) = at {
+                if let Some(p) = at.filter(|_| self.focused) {
                     if newly_focused {
                         // A cancelled focus barrier may have discarded the
                         // previous pointer coordinate along with its click.
                         self.pointer = None;
                     }
                     self.pointer(Some(p), shell);
-                    if *b == mouse::Button::Right {
-                        ClipboardGesture::ContextMenu.prepare(clipboard, shell);
+                    let candidate = (*b == mouse::Button::Middle)
+                        .then(|| {
+                            self.selection_candidate(
+                                clipboard,
+                                clipboard::Kind::Primary,
+                                PressKind::Pointer(0x112),
+                            )
+                        })
+                        .flatten();
+                    let button = button_id(*b);
+                    if let Some(candidate) = candidate {
+                        if !self.buttons.contains(&button) {
+                            self.buttons.push(button);
+                            shell.publish(SurfaceEvent::SelectionInput {
+                                input: BrowserInput::Button {
+                                    button,
+                                    pressed: true,
+                                },
+                                candidate,
+                            });
+                        }
+                    } else {
+                        self.button(button, true, shell);
                     }
-                    self.button(button_id(*b), true, shell);
                     shell.capture_event();
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(b))
                 if self.buttons.contains(&button_id(*b)) =>
             {
+                // A release may be batched with the last drag motion. Deliver
+                // its own position before lifting the native implicit grab.
+                if let Some(p) = cursor.position() {
+                    self.pointer(Some(point(p, bounds, scale)), shell);
+                }
                 self.button(button_id(*b), false, shell);
                 self.pointer(at, shell);
                 shell.capture_event();
@@ -217,12 +252,15 @@ impl State {
                     key: keyboard::Key::Named(keyboard::key::Named::Process),
                     ..
                 },
-            ) if self.focused && self.ime.selected() => shell.capture_event(),
+            ) if self.focused && self.ime.selected() => {
+                shell.capture_event();
+            }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 modified_key,
                 physical_key,
                 modifiers,
                 repeat,
+                wayland_keyboard,
                 ..
             }) if self.focused => {
                 self.outer_modifiers = *modifiers;
@@ -238,30 +276,48 @@ impl State {
                     {
                         self.alt_graph_keys.push(code);
                     }
-                    if ![29, 97, 42, 54, 56, 100, 125, 126].contains(&code) {
+                    if !self.raw_keyboard && ![29, 97, 42, 54, 56, 100, 125, 126].contains(&code) {
                         self.modifiers(*modifiers, true, shell);
                     }
+                    let mut candidate = None;
                     if self.alt_graph_keys.is_empty()
                         && let Some(gesture) = ClipboardGesture::from_key(modified_key, *modifiers)
-                        && !gesture.prepare(clipboard, shell)
                     {
-                        shell.capture_event();
-                        return;
+                        if !gesture.legacy_prepare(clipboard, shell) {
+                            shell.capture_event();
+                            return;
+                        }
+                        if gesture == ClipboardGesture::Paste {
+                            candidate = self.selection_candidate(
+                                clipboard,
+                                clipboard::Kind::Standard,
+                                PressKind::Key(code),
+                            );
+                        }
                     }
-                    self.key(code, true, shell);
+                    if !self.raw_key_with_selection(code, true, wayland_keyboard, candidate, shell)
+                    {
+                        self.key(code, true, shell);
+                    }
                 }
                 shell.capture_event();
             }
-            Event::Keyboard(keyboard::Event::KeyReleased { physical_key, .. }) if self.focused => {
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                physical_key,
+                wayland_keyboard,
+                ..
+            }) if self.focused => {
                 if let Some(code) = keymap::evdev(*physical_key) {
-                    self.key(code, false, shell);
+                    if !self.raw_key(code, false, wayland_keyboard, shell) {
+                        self.key(code, false, shell);
+                    }
                     self.alt_graph_keys.retain(|key| *key != code);
                     shell.capture_event();
                 }
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 self.outer_modifiers = *mods;
-                if self.focused {
+                if self.focused && !self.raw_keyboard {
                     self.modifiers(*mods, false, shell);
                 }
             }
@@ -326,6 +382,7 @@ mod tests {
         state.set_focus(true, &mut shell);
         let press = |key, modified_key, physical_key| {
             Event::Keyboard(keyboard::Event::KeyPressed {
+                wayland_keyboard: None,
                 key,
                 modified_key,
                 physical_key,
@@ -349,6 +406,7 @@ mod tests {
                 two,
             ),
             Event::Keyboard(keyboard::Event::KeyReleased {
+                wayland_keyboard: None,
                 key: keyboard::Key::Character("2".into()),
                 modified_key: keyboard::Key::Character("@".into()),
                 physical_key: two,
@@ -356,6 +414,7 @@ mod tests {
                 modifiers: keyboard::Modifiers::empty(),
             }),
             Event::Keyboard(keyboard::Event::KeyReleased {
+                wayland_keyboard: None,
                 key: graph.clone(),
                 modified_key: graph,
                 physical_key: physical_graph,
@@ -402,6 +461,7 @@ mod tests {
         let insert = keyboard::Key::Named(keyboard::key::Named::Insert);
         state.input(
             &Event::Keyboard(keyboard::Event::KeyPressed {
+                wayland_keyboard: None,
                 key: insert.clone(),
                 modified_key: insert,
                 physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Numpad0),
@@ -442,6 +502,7 @@ mod tests {
         let bounds = Rectangle::with_size(Size::new(400., 300.));
         state.input(
             &Event::Keyboard(keyboard::Event::KeyPressed {
+                wayland_keyboard: None,
                 // Winit's key_without_modifiers is the first XKB level. The
                 // event's effective key can be a digit on this same key.
                 key: keyboard::Key::Named(keyboard::key::Named::Insert),
@@ -469,11 +530,11 @@ mod tests {
     }
 
     #[test]
-    fn context_menu_receives_current_clipboard_before_the_click() {
+    fn context_menu_does_not_read_clipboard_before_the_click() {
         struct TestClipboard;
         impl Clipboard for TestClipboard {
             fn read(&self, _: clipboard::Kind) -> Option<String> {
-                Some("current desktop selection".into())
+                panic!("context-menu opening must not read the clipboard")
             }
             fn write(&mut self, _: clipboard::Kind, _: String) {}
         }
@@ -502,7 +563,6 @@ mod tests {
             [
                 BrowserInput::Focus(true),
                 BrowserInput::Pointer(Some([10., 10.])),
-                BrowserInput::Clipboard("current desktop selection".into()),
                 BrowserInput::Button {
                     button: 3,
                     pressed: true
@@ -563,3 +623,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "input/batched_pointer.rs"]
+mod batched_pointer;

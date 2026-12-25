@@ -1,4 +1,5 @@
 //! Private GTK surface for the browser pane. The shared desktop never maps this window.
+mod selection;
 use super::EventSink;
 use crate::panel::{BrowserPanel, PanelConfig, PanelEvent};
 use radiance_browser::gtk::{self, gio, glib, prelude::*};
@@ -18,6 +19,8 @@ pub(super) struct Host {
     panel: BrowserPanel,
     compositor: Compositor,
     sink: EventSink,
+    selection_last: Cell<u64>,
+    selection_ticket: Cell<Option<radiance_desktop::browser_bridge::SelectionTicket>>,
     presented: Cell<bool>,
     enabled_visible: Cell<bool>,
     text_scale: Cell<f32>,
@@ -38,10 +41,12 @@ impl Host {
         // This helper alone uses a synthetic monitor whose mode follows the
         // pane. Keep WebKit font DPI independent of that changing geometry.
         // Preserve a valid desktop-provided font DPI.
-        if let Some(settings) = gtk::Settings::default()
-            && settings.gtk_xft_dpi() <= 0
-        {
-            settings.set_gtk_xft_dpi(96 * 1024);
+        if let Some(settings) = gtk::Settings::default() {
+            if settings.gtk_xft_dpi() <= 0 {
+                settings.set_gtk_xft_dpi(96 * 1024);
+            }
+            // Private GTK seat supports PRIMARY; do not alter desktop settings.
+            settings.set_gtk_enable_primary_paste(true);
         }
         let window = gtk::ApplicationWindow::builder()
             .application(application)
@@ -90,6 +95,8 @@ impl Host {
             panel,
             compositor,
             sink,
+            selection_last: Cell::new(0),
+            selection_ticket: Cell::new(None),
             presented: Cell::new(false),
             enabled_visible: Cell::new(false),
             text_scale: Cell::new(1.),
@@ -99,6 +106,12 @@ impl Host {
             paint_generation: Cell::new(None),
             paint_reported: Cell::new(false),
             paint_handler: RefCell::new(None),
+        });
+        let weak = Rc::downgrade(&host);
+        host.panel.connect_selection_scope(move || {
+            if let Some(host) = weak.upgrade() {
+                host.revoke_selection(None);
+            }
         });
         let weak = Rc::downgrade(&host);
         host.panel.connect_geometry(move || {
@@ -306,9 +319,16 @@ impl Host {
                 self.compositor.frame_release(generation, seq)
             }
             HostCommand::Input(ev) => {
+                if let BrowserInput::SelectionCancel { nonce } = &ev {
+                    self.revoke_selection(Some(*nonce));
+                    return;
+                }
                 // Focus loss revokes a previously selected menu even when GTK
                 // remains mapped underneath a concealed or covered pane.
-                if matches!(&ev, BrowserInput::Focus(false)) {
+                if matches!(
+                    &ev,
+                    BrowserInput::Focus(false) | BrowserInput::RawKeyboardRevoked
+                ) {
                     self.panel.direct_menu_focused(false);
                 }
                 // Install the system keymap even before the first frame or while hidden.
@@ -323,10 +343,46 @@ impl Host {
                 if matches!(&ev, BrowserInput::Focus(true)) {
                     self.panel.direct_menu_focused(true);
                 }
+                if matches!(
+                    &ev,
+                    BrowserInput::RawKey { pressed: true, .. }
+                        | BrowserInput::Button { pressed: true, .. }
+                        | BrowserInput::Key { pressed: true, .. }
+                        | BrowserInput::InstallRawKeymap { .. }
+                        | BrowserInput::RawKeyboardRevoked
+                        | BrowserInput::Focus(false)
+                ) {
+                    self.revoke_selection(None);
+                }
                 self.compositor.input(match ev {
+                    BrowserInput::SelectionPress {
+                        nonce,
+                        scope,
+                        kind,
+                        input,
+                    } => {
+                        self.selection_press(nonce, scope, kind, input);
+                        return;
+                    }
+                    BrowserInput::SelectionReply { ticket, text } => {
+                        self.selection_reply(ticket, text);
+                        return;
+                    }
+                    BrowserInput::SelectionCancel { .. } => return,
                     BrowserInput::Ime { generation, input } => Input::Ime {
                         generation,
                         input: match input {
+                            ImeInput::Batch {
+                                authority,
+                                preedit,
+                                selection,
+                                commit,
+                            } => NativeIme::Batch {
+                                authority: Some(authority),
+                                preedit,
+                                selection,
+                                commit,
+                            },
                             ImeInput::Preedit(text, selection) => {
                                 NativeIme::Preedit(text, selection)
                             }
@@ -342,11 +398,54 @@ impl Host {
                     BrowserInput::Button { button, pressed } => Input::Button { button, pressed },
                     BrowserInput::Scroll { x, y, lines } => Input::Scroll { x, y, lines },
                     BrowserInput::Key { code, pressed } => Input::Key { code, pressed },
+                    BrowserInput::InstallRawKeymap {
+                        token,
+                        identity,
+                        sequence,
+                        map,
+                        masks,
+                        repeat,
+                    } => Input::InstallRawKeymap {
+                        token,
+                        map,
+                        state: radiance_platform::offscreen::RawKeyboardState {
+                            identity,
+                            sequence,
+                            masks,
+                            repeat,
+                        },
+                    },
+                    BrowserInput::RawKeyboardState {
+                        identity,
+                        sequence,
+                        masks,
+                        repeat,
+                    } => Input::RawKeyboardState(radiance_platform::offscreen::RawKeyboardState {
+                        identity,
+                        sequence,
+                        masks,
+                        repeat,
+                    }),
+                    BrowserInput::RawKey {
+                        code,
+                        pressed,
+                        identity,
+                        sequence,
+                        masks,
+                    } => Input::RawKey(radiance_platform::offscreen::RawKey {
+                        code,
+                        pressed,
+                        identity,
+                        sequence,
+                        masks,
+                    }),
+                    BrowserInput::RawKeyboardRevoked => Input::RawKeyboardRevoked,
                     BrowserInput::Focus(value) => Input::Focus(value),
                     BrowserInput::Clipboard(s) => Input::Clipboard(s),
                 });
             }
             HostCommand::Shortcut(action) => {
+                self.revoke_selection(None);
                 if self.presented.get() && self.enabled_visible.get() {
                     self.panel.shortcut(action);
                 }

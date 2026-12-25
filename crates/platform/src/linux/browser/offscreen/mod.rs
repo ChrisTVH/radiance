@@ -6,6 +6,7 @@ mod paint_barrier;
 pub use ime::{ImeInput, ImeSpec};
 mod input;
 mod keymap;
+mod raw_keyboard;
 pub use keymap::{KeymapBackend, system_keymap};
 mod render;
 
@@ -53,20 +54,152 @@ impl DisplaySocket {
     }
 }
 
+/// Selection targets on the private compositor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionKind {
+    Standard,
+    Primary,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionTicket {
+    pub nonce: u64,
+    pub scope: u64,
+    pub kind: SelectionKind,
+}
+#[derive(Clone)]
+pub enum SelectionPressInput {
+    RawKey(RawKey),
+    MiddleButton { supersedes: Option<u64> },
+}
+
 /// Coordinates are relative to the browser in logical pixels. Keys are Linux
 /// evdev codes, not XKB keycodes. Scroll deltas follow Iced's positive-up sign.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Input {
     Pointer(Option<[f32; 2]>),
-    Button { button: u16, pressed: bool },
-    Scroll { x: f32, y: f32, lines: bool },
-    Key { code: u32, pressed: bool },
+    Button {
+        button: u16,
+        pressed: bool,
+    },
+    Scroll {
+        x: f32,
+        y: f32,
+        lines: bool,
+    },
+    Key {
+        code: u32,
+        pressed: bool,
+    },
+    RawKey(RawKey),
+    InstallRawKeymap {
+        token: u64,
+        state: RawKeyboardState,
+        map: String,
+    },
+    RawKeyboardState(RawKeyboardState),
+    RawKeyboardRevoked,
+    /// Isolated prototype test fixture only; not transmitted by browser IPC.
+    #[doc(hidden)]
+    #[cfg(feature = "input-fixture")]
+    TestSecondKeyboard(bool),
     Focus(bool),
     Keymap(String),
-    InstallKeymap { token: u64, map: String },
-    Ime { generation: u64, input: ImeInput },
+    InstallKeymap {
+        token: u64,
+        map: String,
+    },
+    Ime {
+        generation: u64,
+        input: ImeInput,
+    },
+    #[cfg(feature = "ime-fixture")]
+    FixtureIme(FixtureIme),
     Clipboard(String),
+    SelectionPress {
+        ticket: SelectionTicket,
+        input: SelectionPressInput,
+    },
+    SelectionReply {
+        ticket: SelectionTicket,
+        text: Option<String>,
+    },
+    SelectionCancel {
+        nonce: u64,
+    },
+    /// Test-only synthetic outer selection source; no corresponding host IPC.
+    #[cfg(feature = "clipboard-fixture")]
+    FixtureSelection {
+        kind: SelectionKind,
+        text: String,
+        withhold: bool,
+    },
+    /// Release an intentionally delayed synthetic source, never accessible via IPC.
+    #[cfg(feature = "clipboard-fixture")]
+    FixtureReleaseSelection,
 }
+impl std::fmt::Debug for Input {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pointer(_) => "Pointer",
+            Self::Button { .. } => "Button",
+            Self::Scroll { .. } => "Scroll",
+            Self::Key { .. } => "Key",
+            Self::RawKey(_) => "RawKey([redacted])",
+            Self::InstallRawKeymap { .. } => "InstallRawKeymap([redacted])",
+            Self::RawKeyboardState(_) => "RawKeyboardState",
+            Self::RawKeyboardRevoked => "RawKeyboardRevoked",
+            #[cfg(feature = "input-fixture")]
+            Self::TestSecondKeyboard(_) => "TestSecondKeyboard",
+            Self::Focus(_) => "Focus",
+            Self::Keymap(_) => "Keymap",
+            Self::InstallKeymap { .. } => "InstallKeymap",
+            Self::Ime { .. } => "Ime",
+            #[cfg(feature = "ime-fixture")]
+            Self::FixtureIme(_) => "FixtureIme",
+            Self::Clipboard(_) => "Clipboard",
+            Self::SelectionPress { .. } => "SelectionPress",
+            Self::SelectionReply { .. } => "SelectionReply([redacted])",
+            Self::SelectionCancel { .. } => "SelectionCancel",
+            #[cfg(feature = "clipboard-fixture")]
+            Self::FixtureSelection { .. } => "FixtureSelection([redacted])",
+            #[cfg(feature = "clipboard-fixture")]
+            Self::FixtureReleaseSelection => "FixtureReleaseSelection",
+        })
+    }
+}
+
+/// Explicit private-prototype-only fault injection (synthetic fixed markers).
+#[cfg(feature = "ime-fixture")]
+#[derive(Clone, Copy, Debug)]
+pub enum FixtureIme {
+    Remember,
+    ReplayOldDone,
+    DeleteAndCommit,
+}
+/// Focused Wayland key plus authoritative pre-transition XKB state.
+#[derive(Clone)]
+pub struct RawKey {
+    pub code: u32,
+    pub pressed: bool,
+    pub identity: [u64; 3],
+    pub sequence: u64,
+    pub masks: [u32; 4],
+}
+impl std::fmt::Debug for RawKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RawKey([redacted])")
+    }
+}
+
+/// State of the authoritative keyboard grant; no map bytes or text.
+#[derive(Clone, Copy, Debug)]
+pub struct RawKeyboardState {
+    pub identity: [u64; 3],
+    pub sequence: u64,
+    pub masks: [u32; 4],
+    pub repeat: [i32; 2],
+}
+
 #[derive(Debug)]
 pub enum Event {
     Frame {
@@ -83,6 +216,15 @@ pub enum Event {
         success: bool,
     },
     Clipboard(String),
+    PrimaryOwner {
+        revision: u64,
+    },
+    SelectionDemand(SelectionTicket),
+    SelectionFinished {
+        nonce: u64,
+    },
+    #[cfg(feature = "clipboard-fixture")]
+    FixtureSelectionRead(SelectionKind),
     Failed(String),
 }
 
@@ -95,10 +237,94 @@ enum Command {
     FramePainted(u64),
     FrameRelease { generation: u64, seq: u64 },
 }
+// The item count alone cannot bound repeated large keymap/clipboard packets.
+fn command_bytes(command: &Command) -> usize {
+    match command {
+        Command::Input(
+            Input::InstallRawKeymap { map, .. }
+            | Input::InstallKeymap { map, .. }
+            | Input::Keymap(map)
+            | Input::Clipboard(map),
+        ) => map.len(),
+        Command::Input(Input::SelectionReply {
+            text: Some(text), ..
+        }) => text.len(),
+        #[cfg(feature = "clipboard-fixture")]
+        Command::Input(Input::FixtureSelection { text, .. }) => text.len(),
+        Command::Input(Input::Ime {
+            input: ImeInput::Preedit(text, _) | ImeInput::Commit(text),
+            ..
+        }) => text.len(),
+        Command::Input(Input::Ime {
+            input: ImeInput::Batch {
+                preedit, commit, ..
+            },
+            ..
+        }) => preedit
+            .len()
+            .saturating_add(commit.as_ref().map_or(0, String::len)),
+        _ => 0,
+    }
+}
+
+#[derive(Default)]
 struct Queue {
     items: VecDeque<Command>,
+    bytes: usize,
     stopped: bool,
     overflow: bool,
+}
+impl Queue {
+    /// Return true when the worker must be woken (including on overflow).
+    fn enqueue(&mut self, command: Command) -> bool {
+        if self.stopped || self.overflow {
+            return false;
+        }
+        let newer_generation = matches!(
+            (self.items.back(), &command),
+            (
+                Some(Command::FrameGeneration(previous) | Command::FramePaintGeneration(previous)),
+                Command::FrameGeneration(next) | Command::FramePaintGeneration(next)
+            ) if next > previous
+        );
+        let replace = newer_generation
+            || matches!(
+                (self.items.back(), &command),
+                (
+                    Some(Command::Input(Input::Pointer(Some(_)))),
+                    Command::Input(Input::Pointer(Some(_)))
+                ) | (Some(Command::Resize(..)), Command::Resize(..))
+                    | (
+                        Some(Command::Input(Input::Clipboard(_))),
+                        Command::Input(Input::Clipboard(_))
+                    )
+            );
+        // Count only the payload that survives coalescing. No scans or
+        // allocations on the high-frequency pointer, key and frame paths.
+        let replaced_bytes = if replace {
+            command_bytes(self.items.back().expect("queued sample"))
+        } else {
+            0
+        };
+        let bytes = (self.bytes - replaced_bytes).saturating_add(command_bytes(&command));
+        if bytes > 1024 * 1024 || (!replace && self.items.len() >= 256) {
+            self.overflow = true;
+            return true;
+        }
+        self.bytes = bytes;
+        if replace {
+            *self.items.back_mut().expect("queued sample") = command;
+            false // Its original wake is still pending.
+        } else {
+            self.items.push_back(command);
+            true
+        }
+    }
+
+    fn take(&mut self) -> VecDeque<Command> {
+        self.bytes = 0;
+        std::mem::take(&mut self.items)
+    }
 }
 pub struct Compositor {
     queue: Arc<Mutex<Queue>>,
@@ -134,11 +360,7 @@ impl Compositor {
         let (wake, receiver) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         receiver.set_nonblocking(true)?;
-        let queue = Arc::new(Mutex::new(Queue {
-            items: VecDeque::new(),
-            stopped: false,
-            overflow: false,
-        }));
+        let queue = Arc::new(Mutex::new(Queue::default()));
         let commands = queue.clone();
         let path = path.to_owned();
         let (send, ready) = mpsc::sync_channel(1);
@@ -185,44 +407,15 @@ impl Compositor {
     }
     fn push(&self, command: Command) {
         let mut queue = self.queue.lock().expect("display commands");
-        if queue.stopped || queue.overflow {
-            return;
+        if queue.enqueue(command) {
+            let _ = (&self.wake).write(&[1]);
         }
-        let newer_generation = matches!(
-            (queue.items.back(), &command),
-            (
-                Some(Command::FrameGeneration(previous) | Command::FramePaintGeneration(previous)),
-                Command::FrameGeneration(next) | Command::FramePaintGeneration(next)
-            ) if next > previous
-        );
-        if newer_generation
-            || matches!(
-                (queue.items.back(), &command),
-                (
-                    Some(Command::Input(Input::Pointer(Some(_)))),
-                    Command::Input(Input::Pointer(Some(_)))
-                ) | (Some(Command::Resize(..)), Command::Resize(..))
-                    | (
-                        Some(Command::Input(Input::Clipboard(_))),
-                        Command::Input(Input::Clipboard(_))
-                    )
-            )
-        {
-            *queue.items.back_mut().expect("queued sample") = command;
-            return;
-        }
-        if queue.items.len() >= 256 {
-            queue.overflow = true;
-        } else {
-            queue.items.push_back(command);
-        }
-        let _ = (&self.wake).write(&[1]);
     }
     pub fn resize(&self, size: [u32; 2], scale: f32) {
         self.push(Command::Resize(size, scale));
     }
     pub fn input(&self, mut input: Input) {
-        if let Input::InstallKeymap { map, .. } = &mut input
+        if let Input::InstallKeymap { map, .. } | Input::InstallRawKeymap { map, .. } = &mut input
             && (map.len() > 512 * 1024 || map.contains('\0'))
         {
             // Keep the token so the worker can acknowledge rejection.
@@ -230,7 +423,13 @@ impl Compositor {
         }
         if matches!(&input,Input::Ime{input:e,..} if !e.valid())
             || matches!(&input,Input::Clipboard(text) if text.len()>256*1024)
+            || matches!(&input,Input::SelectionReply { text: Some(text), .. } if text.len()>256*1024 || text.contains('\0'))
             || matches!(&input,Input::Keymap(keymap) if keymap.is_empty() || keymap.len()>512*1024 || keymap.contains('\0'))
+        {
+            return;
+        }
+        #[cfg(feature = "clipboard-fixture")]
+        if matches!(&input, Input::FixtureSelection { text, .. } if text.len() > 256*1024 || text.contains('\0'))
         {
             return;
         }
@@ -261,5 +460,49 @@ impl Drop for Compositor {
         {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn clipboard(size: usize) -> Command {
+        Command::Input(Input::Clipboard("x".repeat(size)))
+    }
+
+    #[test]
+    fn replacement_is_charged_once_and_drain_resets_the_budget() {
+        let mut queue = Queue::default();
+        for _ in 0..3 {
+            assert!(queue.enqueue(clipboard(256 * 1024)));
+            assert!(queue.enqueue(Command::Visible(true)));
+        }
+        assert!(queue.enqueue(clipboard(256 * 1024)));
+        assert!(!queue.enqueue(clipboard(256 * 1024)));
+        assert!(!queue.overflow);
+        assert_eq!(queue.bytes, 1024 * 1024);
+        assert_eq!(queue.take().len(), 7);
+        assert!(queue.enqueue(clipboard(256 * 1024)));
+        assert_eq!(queue.bytes, 256 * 1024);
+    }
+
+    #[test]
+    fn batch_preedit_and_commit_both_count_toward_the_queue_budget() {
+        let mut queue = Queue::default();
+        for _ in 0..132 {
+            queue.enqueue(Command::Input(Input::Ime {
+                generation: 7,
+                input: ImeInput::Batch {
+                    authority: Some([1, 2, 3]),
+                    preedit: "x".repeat(4000),
+                    selection: None,
+                    commit: Some("y".repeat(4000)),
+                },
+            }));
+        }
+        assert!(queue.overflow);
+        assert_eq!(queue.items.len(), 131);
+        assert_eq!(queue.bytes, 131 * 8000);
     }
 }

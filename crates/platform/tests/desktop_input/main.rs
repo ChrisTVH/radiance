@@ -5,6 +5,11 @@
 mod frame;
 mod memory;
 mod page;
+mod parity;
+#[cfg(feature = "clipboard-fixture")]
+mod pointer;
+#[cfg(feature = "input-fixture")]
+mod real_engine;
 mod renderer;
 mod seat;
 mod session;
@@ -74,4 +79,104 @@ fn actual_iced_and_browser_input_clipboard() {
 #[ignore = "requires built radiance and browser helper; private outer Wayland display"]
 fn actual_browser_shortcuts() {
     shortcuts::exercise();
+}
+
+#[cfg(feature = "clipboard-fixture")]
+#[test]
+#[ignore = "actual Iced→bounded Wayland broker→host IPC→GTK/WebKit; synthetic outer seat"]
+fn actual_browser_lazy_selection_primary_and_standard() {
+    use radiance_platform::offscreen::SelectionKind::{Primary, Standard};
+    let session = Session::start();
+    let seat = &session.seat;
+    let (_, toolbar_y) = seat.wait("original Iced history search", history_field);
+    // The opening click establishes pointer focus before the on-demand native
+    // broker creates its own wl_pointer. Keep the cursor inside this same
+    // outer surface: a synthetic leave/reenter would hide a missing initial
+    // enter on the late-bound pointer and make the PRIMARY check misleading.
+    let home = open_browser(seat, toolbar_y);
+    let address_generation = seat.focus_field(home);
+    let (url, page) = page::serve_selection();
+    seat.seed_selection(Standard, &url);
+    let initial = seat.reads();
+    seat.button_at(3, home);
+    let popup_generation = seat.await_new_ime_generation(address_generation);
+    assert_eq!(seat.reads(), initial, "opening menu read outer clipboard");
+    // GTK reports a nonsecure text-input while its menu owns the keyboard.
+    // A physical paste in that popup must not authorize external data.
+    seat.shortcut(47);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        seat.reads(),
+        initial,
+        "popup gesture imported external text"
+    );
+    seat.key(1); // Escape, dismiss context menu.
+    seat.click(home);
+    let restored = seat.await_new_ime_spec(popup_generation);
+    assert_ne!(restored.generation, address_generation);
+    // A new physical key must revoke an old receipt even if its actual source
+    // already accepted Receive. Hold synthetic bytes until after the next
+    // key visibly moved the caret, then release them and verify no stale paste.
+    seat.key(30); // a
+    let a = seat.caret_change(&restored);
+    seat.seed_held_selection(Standard, "stale fixture");
+    seat.shortcut(47);
+    seat.wait_reads([initial[0] + 1, initial[1]]);
+    let cancelled_at = std::time::Instant::now();
+    seat.key(48); // b; revokes the outstanding receipt.
+    let b = seat.caret_change(&a);
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(3),
+        "must revoke before source timeout"
+    );
+    seat.release_held_selection();
+    seat.copy("ab");
+    // A separate explicit shortcut after the new field generation and new
+    // exterior offer. This is not retry/replay of the denied popup or stale input.
+    seat.seed_selection(Standard, &url);
+    let before = seat.latest_field(b);
+    let fresh = seat.reads();
+    seat.shortcut(47);
+    seat.wait_reads([fresh[0] + 1, fresh[1]]);
+    seat.caret_change(&before);
+    // Read back through existing native copy; this also guards against sending
+    // a stale/private URL into a public search.
+    seat.copy(&url);
+    seat.key(28);
+    let field = seat.wait("selection field", |frame| frame.marker([255, 0, 255]));
+    page.join().unwrap();
+    let link = seat.wait("selection link", |frame| frame.marker([0, 188, 204]));
+    seat.seed_selection(Standard, "standard ñ");
+    seat.seed_selection(Primary, "primary 東京");
+    let before_link = seat.reads();
+    // Wait until the real native cursor has acknowledged link hover before
+    // pressing, rather than compressing motion+button into one synthetic batch.
+    seat.wait_link_cursor(link);
+    seat.button_at(2, link);
+    seat.wait("trusted middle auxclick", |frame| {
+        frame.marker([8, 225, 85])
+    });
+    std::thread::sleep(Duration::from_millis(3200));
+    assert_eq!(
+        seat.reads(),
+        before_link,
+        "middle link fetched outer selection"
+    );
+    seat.wait_text_cursor(field);
+    seat.focus_field(field);
+    seat.button_at(2, field);
+    seat.wait_reads([before_link[0], before_link[1] + 1]);
+    seat.wait("exact primary text applied in WebKit", |frame| {
+        frame.marker([35, 223, 113])
+    });
+    seat.copy("primary 東京"); // existing legacy browser copy must remain available.
+    seat.seed_selection(Standard, "standard ñ");
+    let before_standard = seat.reads();
+    seat.shortcut(47);
+    seat.wait_reads([before_standard[0] + 1, before_standard[1]]);
+    seat.wait("exact standard text applied in WebKit", |frame| {
+        frame.marker([238, 162, 65])
+    });
+    seat.copy("standard ñ");
+    session.quit();
 }

@@ -64,11 +64,23 @@ impl Desktop {
                 Task::none()
             }
             HostEvent::BrowserIme(ime) => {
+                let old = self.ime.as_ref().and_then(|ime| ime.selection_scope());
                 self.ime = if self.visible() && self.browser_focused && self.native_input_ready() {
                     ime
                 } else {
                     None
                 };
+                let next = self.ime.as_ref().and_then(|ime| ime.selection_scope());
+                if old != next {
+                    self.cancel_selection(true)
+                } else {
+                    Task::none()
+                }
+            }
+            HostEvent::PrimaryOwner { revision } => self.primary_owner_changed(revision),
+            HostEvent::SelectionDemand(ticket) => self.selection_demand(ticket),
+            HostEvent::SelectionFinished { nonce } => {
+                self.selection_finished(nonce);
                 Task::none()
             }
             HostEvent::BrowserClipboard(text)

@@ -1,0 +1,3522 @@
+--- a/examples/window.rs
++++ b/examples/window.rs
+@@ -148,7 +148,7 @@
+                 info!("Using X11 visual id {visual_id_str}");
+                 let visual_id = visual_id_str.parse()?;
+                 window_attributes = window_attributes.with_x11_visual(visual_id);
+-            },
++            }
+             Err(_) => info!("Set the X11_VISUAL_ID env variable to request specific X11 visual"),
+         }
+ 
+@@ -158,7 +158,7 @@
+                 info!("Placing the window on X11 screen {screen_id_str}");
+                 let screen_id = screen_id_str.parse()?;
+                 window_attributes = window_attributes.with_x11_screen(screen_id);
+-            },
++            }
+             Err(_) => info!(
+                 "Set the X11_SCREEN_ID env variable to place the window on non-default screen"
+             ),
+@@ -200,7 +200,7 @@
+         match action {
+             Action::CloseWindow => {
+                 let _ = self.windows.remove(&window_id);
+-            },
++            }
+             Action::CreateNewWindow => {
+                 #[cfg(any(x11_platform, wayland_platform))]
+                 if let Err(err) = window.window.request_activation_token() {
+@@ -212,7 +212,7 @@
+                 if let Err(err) = self.create_window(event_loop, None) {
+                     error!("Error creating new window: {err}");
+                 }
+-            },
++            }
+             Action::ToggleResizeIncrements => window.toggle_resize_increments(),
+             Action::ToggleCursorVisibility => window.toggle_cursor_visibility(),
+             Action::ToggleResizable => window.toggle_resizable(),
+@@ -228,7 +228,7 @@
+             #[cfg(web_platform)]
+             Action::AnimationCustomCursor => {
+                 window.animation_custom_cursor(event_loop, &self.custom_cursors)
+-            },
++            }
+             Action::CycleCursorGrab => window.cycle_cursor_grab(),
+             Action::DragWindow => window.drag_window(),
+             Action::DragResizeWindow => window.drag_resize_window(),
+@@ -239,16 +239,18 @@
+             Action::SetTheme(theme) => {
+                 window.window.set_theme(theme);
+                 // Get the resulting current theme to draw with
+-                let actual_theme = theme.or_else(|| window.window.theme()).unwrap_or(Theme::Dark);
++                let actual_theme = theme
++                    .or_else(|| window.window.theme())
++                    .unwrap_or(Theme::Dark);
+                 window.set_draw_theme(actual_theme);
+-            },
++            }
+             #[cfg(macos_platform)]
+             Action::CreateNewTab => {
+                 let tab_id = window.window.tabbing_identifier();
+                 if let Err(err) = self.create_window(event_loop, Some(tab_id)) {
+                     error!("Error creating new window: {err}");
+                 }
+-            },
++            }
+             Action::RequestResize => window.swap_dimensions(),
+         }
+     }
+@@ -289,23 +291,31 @@
+                 let PhysicalSize { width, height } = mode.size();
+                 let bits = mode.bit_depth();
+                 let m_hz = mode.refresh_rate_millihertz();
+-                info!("    {width}x{height}x{bits} @ {}.{} Hz", m_hz / 1000, m_hz % 1000);
++                info!(
++                    "    {width}x{height}x{bits} @ {}.{} Hz",
++                    m_hz / 1000,
++                    m_hz % 1000
++                );
+             }
+         }
+     }
+ 
+     /// Process the key binding.
+     fn process_key_binding(key: &str, mods: &ModifiersState) -> Option<Action> {
+-        KEY_BINDINGS
+-            .iter()
+-            .find_map(|binding| binding.is_triggered_by(&key, mods).then_some(binding.action))
++        KEY_BINDINGS.iter().find_map(|binding| {
++            binding
++                .is_triggered_by(&key, mods)
++                .then_some(binding.action)
++        })
+     }
+ 
+     /// Process mouse binding.
+     fn process_mouse_binding(button: MouseButton, mods: &ModifiersState) -> Option<Action> {
+-        MOUSE_BINDINGS
+-            .iter()
+-            .find_map(|binding| binding.is_triggered_by(&button, mods).then_some(binding.action))
++        MOUSE_BINDINGS.iter().find_map(|binding| {
++            binding
++                .is_triggered_by(&button, mods)
++                .then_some(binding.action)
++        })
+     }
+ 
+     fn print_help(&self) {
+@@ -351,46 +361,50 @@
+         match event {
+             WindowEvent::Resized(size) => {
+                 window.resize(size);
+-            },
++            }
+             WindowEvent::Focused(focused) => {
+                 if focused {
+                     info!("Window={window_id:?} focused");
+                 } else {
+                     info!("Window={window_id:?} unfocused");
+                 }
+-            },
++            }
+             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                 info!("Window={window_id:?} changed scale to {scale_factor}");
+-            },
++            }
+             WindowEvent::ThemeChanged(theme) => {
+                 info!("Theme changed to {theme:?}");
+                 window.set_draw_theme(theme);
+-            },
++            }
+             WindowEvent::RedrawRequested => {
+                 if let Err(err) = window.draw() {
+                     error!("Error drawing window: {err}");
+                 }
+-            },
++            }
+             WindowEvent::Occluded(occluded) => {
+                 window.set_occluded(occluded);
+-            },
++            }
+             WindowEvent::CloseRequested => {
+                 info!("Closing Window={window_id:?}");
+                 self.windows.remove(&window_id);
+-            },
++            }
+             WindowEvent::ModifiersChanged(modifiers) => {
+                 window.modifiers = modifiers.state();
+                 info!("Modifiers changed to {:?}", window.modifiers);
+-            },
++            }
+             WindowEvent::MouseWheel { delta, .. } => match delta {
+                 MouseScrollDelta::LineDelta(x, y) => {
+                     info!("Mouse wheel Line Delta: ({x},{y})");
+-                },
++                }
+                 MouseScrollDelta::PixelDelta(px) => {
+                     info!("Mouse wheel Pixel Delta: ({},{})", px.x, px.y);
+-                },
++                }
+             },
+-            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
++            WindowEvent::KeyboardInput {
++                event,
++                is_synthetic: false,
++                ..
++            } => {
+                 let mods = window.modifiers;
+ 
+                 // Dispatch actions only on press.
+@@ -405,23 +419,25 @@
+                         self.handle_action(event_loop, window_id, action);
+                     }
+                 }
+-            },
++            }
+             WindowEvent::MouseInput { button, state, .. } => {
+                 let mods = window.modifiers;
+-                if let Some(action) =
+-                    state.is_pressed().then(|| Self::process_mouse_binding(button, &mods)).flatten()
++                if let Some(action) = state
++                    .is_pressed()
++                    .then(|| Self::process_mouse_binding(button, &mods))
++                    .flatten()
+                 {
+                     self.handle_action(event_loop, window_id, action);
+                 }
+-            },
++            }
+             WindowEvent::CursorLeft { .. } => {
+                 info!("Cursor left Window={window_id:?}");
+                 window.cursor_left();
+-            },
++            }
+             WindowEvent::CursorMoved { position, .. } => {
+                 info!("Moved cursor to {position:?}");
+                 window.cursor_moved(position);
+-            },
++            }
+             WindowEvent::ActivationTokenDone { token: _token, .. } => {
+                 #[cfg(any(x11_platform, wayland_platform))]
+                 {
+@@ -430,15 +446,16 @@
+                         error!("Error creating new window: {err}");
+                     }
+                 }
+-            },
++            }
+             WindowEvent::Ime(event) => match event {
++                Ime::ScopedBatch { .. } => info!("Scoped IME batch (redacted)"),
+                 Ime::Enabled => info!("IME enabled for Window={window_id:?}"),
+                 Ime::Preedit(text, caret_pos) => {
+                     info!("Preedit: {}, with caret at {:?}", text, caret_pos);
+-                },
++                }
+                 Ime::Commit(text) => {
+                     info!("Committed: {}", text);
+-                },
++                }
+                 Ime::Disabled => info!("IME disabled for Window={window_id:?}"),
+             },
+             WindowEvent::PinchGesture { delta, .. } => {
+@@ -449,7 +466,7 @@
+                 } else {
+                     info!("Zoomed out {delta:.5} (now: {zoom:.5})");
+                 }
+-            },
++            }
+             WindowEvent::RotationGesture { delta, .. } => {
+                 window.rotated += delta;
+                 let rotated = window.rotated;
+@@ -458,15 +475,15 @@
+                 } else {
+                     info!("Rotated clockwise {delta:.5} (now: {rotated:.5})");
+                 }
+-            },
++            }
+             WindowEvent::PanGesture { delta, phase, .. } => {
+                 window.panned.x += delta.x;
+                 window.panned.y += delta.y;
+                 info!("Panned ({delta:?})) (now: {:?}), {phase:?}", window.panned);
+-            },
++            }
+             WindowEvent::DoubleTapGesture { .. } => {
+                 info!("Smart zoom");
+-            },
++            }
+             WindowEvent::TouchpadPressure { .. }
+             | WindowEvent::HoveredFileCancelled
+             | WindowEvent::KeyboardInput { .. }
+@@ -494,7 +511,8 @@
+         self.dump_monitors(event_loop);
+ 
+         // Create initial window.
+-        self.create_window(event_loop, None).expect("failed to create initial window");
++        self.create_window(event_loop, None)
++            .expect("failed to create initial window");
+ 
+         self.print_help();
+     }
+@@ -597,7 +615,8 @@
+         self.ime = !self.ime;
+         self.window.set_ime_allowed(self.ime);
+         if let Some(position) = self.ime.then_some(self.cursor_position).flatten() {
+-            self.window.set_ime_cursor_area(position, PhysicalSize::new(20, 20));
++            self.window
++                .set_ime_cursor_area(position, PhysicalSize::new(20, 20));
+         }
+     }
+ 
+@@ -608,7 +627,8 @@
+     pub fn cursor_moved(&mut self, position: PhysicalPosition<f64>) {
+         self.cursor_position = Some(position);
+         if self.ime {
+-            self.window.set_ime_cursor_area(position, PhysicalSize::new(20, 20));
++            self.window
++                .set_ime_cursor_area(position, PhysicalSize::new(20, 20));
+         }
+     }
+ 
+@@ -709,7 +729,8 @@
+     fn next_cursor(&mut self) {
+         self.named_idx = (self.named_idx + 1) % CURSORS.len();
+         info!("Setting cursor to \"{:?}\"", CURSORS[self.named_idx]);
+-        self.window.set_cursor(Cursor::Icon(CURSORS[self.named_idx]));
++        self.window
++            .set_cursor(Cursor::Icon(CURSORS[self.named_idx]));
+     }
+ 
+     /// Pick the next custom cursor.
+@@ -758,7 +779,9 @@
+                 (Some(width), Some(height)) => (width, height),
+                 _ => return,
+             };
+-            self.surface.resize(width, height).expect("failed to resize inner buffer");
++            self.surface
++                .resize(width, height)
++                .expect("failed to resize inner buffer");
+         }
+         self.window.request_redraw();
+     }
+@@ -792,7 +815,7 @@
+             None => {
+                 info!("Drag-resize requires cursor to be inside the window");
+                 return;
+-            },
++            }
+         };
+ 
+         let win_size = self.window.inner_size();
+@@ -881,7 +904,11 @@
+ 
+ impl<T: Eq> Binding<T> {
+     const fn new(trigger: T, mods: ModifiersState, action: Action) -> Self {
+-        Self { trigger, mods, action }
++        Self {
++            trigger,
++            mods,
++            action,
++        }
+     }
+ 
+     fn is_triggered_by(&self, trigger: &T, mods: &ModifiersState) -> bool {
+@@ -979,7 +1006,10 @@
+     static URL_COUNTER: AtomicU64 = AtomicU64::new(0);
+ 
+     CustomCursor::from_url(
+-        format!("https://picsum.photos/128?random={}", URL_COUNTER.fetch_add(1, Ordering::Relaxed)),
++        format!(
++            "https://picsum.photos/128?random={}",
++            URL_COUNTER.fetch_add(1, Ordering::Relaxed)
++        ),
+         64,
+         64,
+     )
+@@ -1095,8 +1125,16 @@
+     Binding::new("Z", ModifiersState::CONTROL, Action::ToggleCursorVisibility),
+     // K.
+     Binding::new("K", ModifiersState::empty(), Action::SetTheme(None)),
+-    Binding::new("K", ModifiersState::SUPER, Action::SetTheme(Some(Theme::Light))),
+-    Binding::new("K", ModifiersState::CONTROL, Action::SetTheme(Some(Theme::Dark))),
++    Binding::new(
++        "K",
++        ModifiersState::SUPER,
++        Action::SetTheme(Some(Theme::Light)),
++    ),
++    Binding::new(
++        "K",
++        ModifiersState::CONTROL,
++        Action::SetTheme(Some(Theme::Dark)),
++    ),
+     #[cfg(macos_platform)]
+     Binding::new("T", ModifiersState::SUPER, Action::CreateNewTab),
+     #[cfg(macos_platform)]
+@@ -1104,7 +1142,19 @@
+ ];
+ 
+ const MOUSE_BINDINGS: &[Binding<MouseButton>] = &[
+-    Binding::new(MouseButton::Left, ModifiersState::ALT, Action::DragResizeWindow),
+-    Binding::new(MouseButton::Left, ModifiersState::CONTROL, Action::DragWindow),
+-    Binding::new(MouseButton::Right, ModifiersState::CONTROL, Action::ShowWindowMenu),
++    Binding::new(
++        MouseButton::Left,
++        ModifiersState::ALT,
++        Action::DragResizeWindow,
++    ),
++    Binding::new(
++        MouseButton::Left,
++        ModifiersState::CONTROL,
++        Action::DragWindow,
++    ),
++    Binding::new(
++        MouseButton::Right,
++        ModifiersState::CONTROL,
++        Action::ShowWindowMenu,
++    ),
+ ];
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -67,12 +67,18 @@
+     /// See [`ApplicationHandler::window_event`] for details.
+     ///
+     /// [`ApplicationHandler::window_event`]: crate::application::ApplicationHandler::window_event
+-    WindowEvent { window_id: WindowId, event: WindowEvent },
++    WindowEvent {
++        window_id: WindowId,
++        event: WindowEvent,
++    },
+ 
+     /// See [`ApplicationHandler::device_event`] for details.
+     ///
+     /// [`ApplicationHandler::device_event`]: crate::application::ApplicationHandler::device_event
+-    DeviceEvent { device_id: DeviceId, event: DeviceEvent },
++    DeviceEvent {
++        device_id: DeviceId,
++        event: DeviceEvent,
++    },
+ 
+     /// See [`ApplicationHandler::user_event`] for details.
+     ///
+@@ -131,11 +137,17 @@
+     /// guaranteed to be equal to or after the requested resume time.
+     ///
+     /// [`ControlFlow::WaitUntil`]: crate::event_loop::ControlFlow::WaitUntil
+-    ResumeTimeReached { start: Instant, requested_resume: Instant },
++    ResumeTimeReached {
++        start: Instant,
++        requested_resume: Instant,
++    },
+ 
+     /// Sent if the OS has new events to send to the window, after a wait was requested. Contains
+     /// the moment the wait was requested and the resume time, if requested.
+-    WaitCancelled { start: Instant, requested_resume: Option<Instant> },
++    WaitCancelled {
++        start: Instant,
++        requested_resume: Option<Instant>,
++    },
+ 
+     /// Sent if the event loop is being resumed after the loop's control flow was set to
+     /// [`ControlFlow::Poll`].
+@@ -145,17 +157,91 @@
+ 
+     /// Sent once, immediately after `run` is called. Indicates that the loop was just initialized.
+     Init,
++}
++
++/// Causal physical input metadata for clipboard intent. Never synthesized
++/// from focus, modifier state, key repeat, touch or adjacent events.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum WaylandPressKind {
++    /// Linux evdev key code.
++    Key(u32),
++    /// Linux evdev button code.
++    Pointer(u32),
++}
++/// Actual press on the unique, focused Wayland keyboard seat.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub struct WaylandClipboardPress {
++    /// Winit's seat, focus and keymap incarnations.
++    pub identity: [u64; 3],
++    /// Sparse Winit snapshot sequence.
++    pub sequence: u64,
++    /// Compositor input serial (distinct from sequence).
++    pub serial: u32,
++    /// Physical gesture observed by Winit.
++    pub kind: WaylandPressKind,
++}
++impl WaylandClipboardPress {
++    pub(crate) fn new(snapshot: &WaylandKeyboardSnapshot, serial: u32, kind: WaylandPressKind) -> Self {
++        Self { identity: [snapshot.seat, snapshot.focus, snapshot.map_epoch],
++            sequence: snapshot.sequence, serial, kind }
++    }
++}
++/// Authoritative focused Wayland keyboard state. No text or key history.
++#[derive(Clone, PartialEq, Eq)]
++pub struct WaylandKeyboardSnapshot {
++    /// Opaque keyboard incarnation (never a reusable protocol object ID).
++    pub seat: u64,
++    /// Focus incarnation.
++    pub focus: u64,
++    /// Keymap incarnation.
++    pub map_epoch: u64,
++    /// Monotonic event sequence within the current backend.
++    pub sequence: u64,
++    /// Shared, bounded XKB text-v1 map.
++    pub map: std::sync::Arc<str>,
++    /// Depressed, latched, locked, and effective layout group.
++    pub masks: [u32; 4],
++    /// Compositor repeat rate and delay in milliseconds.
++    pub repeat: [i32; 2],
++}
++impl std::fmt::Debug for WaylandKeyboardSnapshot {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("WaylandKeyboardSnapshot([redacted])")
++    }
++}
++impl std::hash::Hash for WaylandKeyboardSnapshot {
++    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++        (
++            self.seat,
++            self.focus,
++            self.map_epoch,
++            self.sequence,
++            self.masks,
++            self.repeat,
++        )
++            .hash(state);
++    }
+ }
+ 
+ /// Describes an event from a [`Window`].
+ #[derive(Debug, Clone, PartialEq)]
+ pub enum WindowEvent {
++    /// Independent update of authoritative focused Wayland keyboard state.
++    /// None revokes authority (not an instruction to fall back to synthetic keys).
++    WaylandKeyboardState(Option<WaylandKeyboardSnapshot>),
++
+     /// The activation token was delivered back and now could be used.
+-    #[cfg_attr(not(any(x11_platform, wayland_platform)), allow(rustdoc::broken_intra_doc_links))]
++    #[cfg_attr(
++        not(any(x11_platform, wayland_platform)),
++        allow(rustdoc::broken_intra_doc_links)
++    )]
+     /// Delivered in response to [`request_activation_token`].
+     ///
+     /// [`request_activation_token`]: crate::platform::startup_notify::WindowExtStartupNotify::request_activation_token
+-    ActivationTokenDone { serial: AsyncRequestSerial, token: ActivationToken },
++    ActivationTokenDone {
++        serial: AsyncRequestSerial,
++        token: ActivationToken,
++    },
+ 
+     /// The size of the window has changed. Contains the client area's new dimensions.
+     Resized(PhysicalSize<u32>),
+@@ -272,10 +358,20 @@
+     CursorLeft { device_id: DeviceId },
+ 
+     /// A mouse wheel movement or touchpad scroll occurred.
+-    MouseWheel { device_id: DeviceId, delta: MouseScrollDelta, phase: TouchPhase },
++    MouseWheel {
++        device_id: DeviceId,
++        delta: MouseScrollDelta,
++        phase: TouchPhase,
++    },
+ 
+     /// An mouse button press has been received.
+-    MouseInput { device_id: DeviceId, state: ElementState, button: MouseButton },
++    MouseInput {
++        device_id: DeviceId,
++        state: ElementState,
++        button: MouseButton,
++        /// Exact outer Wayland press, when the focused seat is unambiguous.
++        wayland_press: Option<WaylandClipboardPress>,
++    },
+ 
+     /// Two-finger pinch gesture, often used for magnification.
+     ///
+@@ -347,10 +443,18 @@
+     /// At the moment, only supported on Apple forcetouch-capable macbooks.
+     /// The parameters are: pressure level (value between 0 and 1 representing how hard the
+     /// touchpad is being pressed) and stage (integer representing the click level).
+-    TouchpadPressure { device_id: DeviceId, pressure: f32, stage: i64 },
++    TouchpadPressure {
++        device_id: DeviceId,
++        pressure: f32,
++        stage: i64,
++    },
+ 
+     /// Motion on some analog axis. May report data redundant to other, more specific events.
+-    AxisMotion { device_id: DeviceId, axis: AxisId, value: f64 },
++    AxisMotion {
++        device_id: DeviceId,
++        axis: AxisId,
++        value: f64,
++    },
+ 
+     /// Touch event has been received
+     ///
+@@ -655,6 +759,31 @@
+     pub(crate) platform_specific: platform_impl::KeyEventExtra,
+ }
+ 
++impl KeyEvent {
++    /// The causal clipboard press for this event, never an adjacent event.
++    pub fn wayland_clipboard_press(&self) -> Option<WaylandClipboardPress> {
++        #[cfg(any(x11_platform, wayland_platform))]
++        { self.platform_specific.wayland_clipboard_press }
++        #[cfg(not(any(x11_platform, wayland_platform)))]
++        { None }
++    }
++    /// The causal Wayland keyboard state for this physical event.
++    /// Outer None is a non-Wayland/synthetic event. Inner None means unavailable.
++    pub fn wayland_keyboard_snapshot(&self) -> Option<Option<&WaylandKeyboardSnapshot>> {
++        #[cfg(any(x11_platform, wayland_platform))]
++        {
++            self.platform_specific
++                .wayland_keyboard
++                .as_ref()
++                .map(Option::as_ref)
++        }
++        #[cfg(not(any(x11_platform, wayland_platform)))]
++        {
++            None
++        }
++    }
++}
++
+ /// Describes keyboard modifiers event.
+ #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+ pub struct Modifiers {
+@@ -723,7 +852,10 @@
+ 
+ impl From<ModifiersState> for Modifiers {
+     fn from(value: ModifiersState) -> Self {
+-        Self { state: value, pressed_mods: Default::default() }
++        Self {
++            state: value,
++            pressed_mods: Default::default(),
++        }
+     }
+ }
+ 
+@@ -769,9 +901,23 @@
+ /// Ime::Preedit("", None) // Synthetic event generated by winit to clear preedit.
+ /// Ime::Commit("啊不")
+ /// ```
+-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++#[derive(Clone, PartialEq, Eq, Hash)]
+ #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+ pub enum Ime {
++    /// One Wayland v3 done transaction for an explicitly scoped editor.
++    ScopedBatch {
++        /// Caller-provided field epoch.
++        epoch: u64,
++        /// Current native seat, focus and keymap grant.
++        authority: [u64; 3],
++        /// New composing text (empty clears it).
++        preedit: String,
++        /// UTF-8 byte range, or hidden cursor.
++        selection: Option<(usize, usize)>,
++        /// Committed text, if present.
++        commit: Option<String>,
++    },
++
+     /// Notifies when the IME was enabled.
+     ///
+     /// After getting this event you could receive [`Preedit`][Self::Preedit] and
+@@ -800,6 +946,23 @@
+     /// also stop issuing IME related requests like [`Window::set_ime_cursor_area`] and clear
+     /// pending preedit text.
+     Disabled,
++}
++
++impl std::fmt::Debug for Ime {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Enabled => f.write_str("Enabled"),
++            Self::Disabled => f.write_str("Disabled"),
++            Self::Preedit(text, range) => {
++                f.debug_tuple("Preedit").field(text).field(range).finish()
++            }
++            Self::Commit(text) => f.debug_tuple("Commit").field(text).finish(),
++            Self::ScopedBatch { epoch, .. } => f
++                .debug_struct("ScopedBatch")
++                .field("epoch", epoch)
++                .finish_non_exhaustive(),
++        }
++    }
+ }
+ 
+ /// Describes touch-screen input state.
+@@ -897,13 +1060,17 @@
+     /// consistent across devices.
+     pub fn normalized(&self) -> f64 {
+         match self {
+-            Force::Calibrated { force, max_possible_force, altitude_angle } => {
++            Force::Calibrated {
++                force,
++                max_possible_force,
++                altitude_angle,
++            } => {
+                 let force = match altitude_angle {
+                     Some(altitude_angle) => force / altitude_angle.sin(),
+                     None => *force,
+                 };
+                 force / max_possible_force
+-            },
++            }
+             Force::Normalized(force) => *force,
+         }
+     }
+@@ -1036,7 +1203,12 @@
+                 x(Resumed);
+ 
+                 // Window events.
+-                let with_window_event = |wev| x(WindowEvent { window_id: wid, event: wev });
++                let with_window_event = |wev| {
++                    x(WindowEvent {
++                        window_id: wid,
++                        event: wev,
++                    })
++                };
+ 
+                 with_window_event(CloseRequested);
+                 with_window_event(Destroyed);
+@@ -1047,7 +1219,10 @@
+                 with_window_event(HoveredFile("x.txt".into()));
+                 with_window_event(HoveredFileCancelled);
+                 with_window_event(Ime(Enabled));
+-                with_window_event(CursorMoved { device_id: did, position: (0, 0).into() });
++                with_window_event(CursorMoved {
++                    device_id: did,
++                    position: (0, 0).into(),
++                });
+                 with_window_event(ModifiersChanged(event::Modifiers::default()));
+                 with_window_event(CursorEntered { device_id: did });
+                 with_window_event(CursorLeft { device_id: did });
+@@ -1060,6 +1235,7 @@
+                     device_id: did,
+                     state: event::ElementState::Pressed,
+                     button: event::MouseButton::Other(0),
++                    wayland_press: None,
+                 });
+                 with_window_event(PinchGesture {
+                     device_id: did,
+@@ -1077,8 +1253,16 @@
+                     delta: PhysicalPosition::<f32>::new(0.0, 0.0),
+                     phase: event::TouchPhase::Started,
+                 });
+-                with_window_event(TouchpadPressure { device_id: did, pressure: 0.0, stage: 0 });
+-                with_window_event(AxisMotion { device_id: did, axis: 0, value: 0.0 });
++                with_window_event(TouchpadPressure {
++                    device_id: did,
++                    pressure: 0.0,
++                    stage: 0,
++                });
++                with_window_event(AxisMotion {
++                    device_id: did,
++                    axis: 0,
++                    value: 0.0,
++                });
+                 with_window_event(Touch(event::Touch {
+                     device_id: did,
+                     phase: event::TouchPhase::Started,
+@@ -1094,17 +1278,29 @@
+             {
+                 use event::DeviceEvent::*;
+ 
+-                let with_device_event =
+-                    |dev_ev| x(event::Event::DeviceEvent { device_id: did, event: dev_ev });
++                let with_device_event = |dev_ev| {
++                    x(event::Event::DeviceEvent {
++                        device_id: did,
++                        event: dev_ev,
++                    })
++                };
+ 
+                 with_device_event(Added);
+                 with_device_event(Removed);
+-                with_device_event(MouseMotion { delta: (0.0, 0.0).into() });
++                with_device_event(MouseMotion {
++                    delta: (0.0, 0.0).into(),
++                });
+                 with_device_event(MouseWheel {
+                     delta: event::MouseScrollDelta::LineDelta(0.0, 0.0),
+                 });
+-                with_device_event(Motion { axis: 0, value: 0.0 });
+-                with_device_event(Button { button: 0, state: event::ElementState::Pressed });
++                with_device_event(Motion {
++                    axis: 0,
++                    value: 0.0,
++                });
++                with_device_event(Button {
++                    button: 0,
++                    state: event::ElementState::Pressed,
++                });
+             }
+         }};
+     }
+@@ -1136,8 +1332,11 @@
+         let force = event::Force::Normalized(0.0);
+         assert_eq!(force.normalized(), 0.0);
+ 
+-        let force2 =
+-            event::Force::Calibrated { force: 5.0, max_possible_force: 2.5, altitude_angle: None };
++        let force2 = event::Force::Calibrated {
++            force: 5.0,
++            max_possible_force: 2.5,
++            altitude_angle: None,
++        };
+         assert_eq!(force2.normalized(), 2.0);
+ 
+         let force3 = event::Force::Calibrated {
+@@ -1176,8 +1375,11 @@
+             force: Some(event::Force::Normalized(0.0)),
+         }
+         .clone();
+-        let _ =
+-            event::Force::Calibrated { force: 0.0, max_possible_force: 0.0, altitude_angle: None }
+-                .clone();
+-    }
+-}
++        let _ = event::Force::Calibrated {
++            force: 0.0,
++            max_possible_force: 0.0,
++            altitude_angle: None,
++        }
++        .clone();
++    }
++}
+--- a/src/platform/wayland.rs
++++ b/src/platform/wayland.rs
+@@ -79,11 +79,24 @@
+ ///
+ /// [`Window`]: crate::window::Window
+ pub trait WindowExtWayland {
++    /// Set a scoped nonsecure editor in surface-logical pixels, or disable it.
++    /// Returns false on a non-Wayland backend or for a retired keyboard grant.
++    fn set_scoped_ime(&self, next: Option<(u64, [u64; 3], [i32; 4])>) -> bool;
++
+     /// Returns `xdg_toplevel` of the window or [`None`] if the window is X11 window.
+     fn xdg_toplevel(&self) -> Option<NonNull<c_void>>;
+ }
+ 
+ impl WindowExtWayland for Window {
++    fn set_scoped_ime(&self, next: Option<(u64, [u64; 3], [i32; 4])>) -> bool {
++        match &self.window {
++            #[cfg(x11_platform)]
++            crate::platform_impl::Window::X(_) => false,
++            #[cfg(wayland_platform)]
++            crate::platform_impl::Window::Wayland(window) => window.set_scoped_ime(next),
++        }
++    }
++
+     #[inline]
+     fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
+         #[allow(clippy::single_match)]
+@@ -111,8 +124,10 @@
+ impl WindowAttributesExtWayland for WindowAttributes {
+     #[inline]
+     fn with_name(mut self, general: impl Into<String>, instance: impl Into<String>) -> Self {
+-        self.platform_specific.name =
+-            Some(crate::platform_impl::ApplicationName::new(general.into(), instance.into()));
++        self.platform_specific.name = Some(crate::platform_impl::ApplicationName::new(
++            general.into(),
++            instance.into(),
++        ));
+         self
+     }
+ }
+--- a/src/platform_impl/linux/common/xkb/keymap.rs
++++ b/src/platform_impl/linux/common/xkb/keymap.rs
+@@ -296,7 +296,7 @@
+                 NativeKeyCode::Xkb(raw) => Some(raw),
+                 _ => None,
+             };
+-        },
++        }
+     };
+ 
+     match code {
+@@ -917,6 +917,20 @@
+ 
+ impl XkbKeymap {
+     #[cfg(wayland_platform)]
++    pub fn from_text(context: &XkbContext, map: &str) -> Option<Self> {
++        let text = std::ffi::CString::new(map).ok()?;
++        let keymap = unsafe {
++            NonNull::new((XKBH.xkb_keymap_new_from_string)(
++                (*context).as_ptr(),
++                text.as_ptr(),
++                xkb::xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1,
++                xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
++            ))?
++        };
++        Some(Self::new_inner(keymap, 0))
++    }
++
++    #[cfg(wayland_platform)]
+     pub fn from_fd(context: &XkbContext, fd: OwnedFd, size: usize) -> Option<Self> {
+         let map = unsafe { MmapOptions::new().len(size).map_copy_read_only(&fd).ok()? };
+ 
+@@ -963,7 +977,11 @@
+             mod5: mod_index_for_name(keymap, b"Mod5\0"),
+         };
+ 
+-        Self { keymap, _mods_indices: mods_indices, _core_keyboard_id }
++        Self {
++            keymap,
++            _mods_indices: mods_indices,
++            _core_keyboard_id,
++        }
+     }
+ 
+     #[cfg(x11_platform)]
+--- a/src/platform_impl/linux/common/xkb/mod.rs
++++ b/src/platform_impl/linux/common/xkb/mod.rs
+@@ -139,10 +139,19 @@
+         self.keymap = keymap;
+     }
+ 
++    #[cfg(wayland_platform)]
++    pub fn set_keymap_from_text(&mut self, map: &str) {
++        let keymap = XkbKeymap::from_text(&self.context, map);
++        self.state = keymap.as_ref().and_then(XkbState::new_wayland);
++        self.keymap = keymap;
++    }
++
+     #[cfg(x11_platform)]
+     pub fn set_keymap_from_x11(&mut self, xcb: *mut xcb_connection_t) {
+         let keymap = XkbKeymap::from_x11_keymap(&self.context, xcb, self.core_keyboard_id);
+-        let state = keymap.as_ref().and_then(|keymap| XkbState::new_x11(xcb, keymap));
++        let state = keymap
++            .as_ref()
++            .and_then(|keymap| XkbState::new_x11(xcb, keymap));
+         if keymap.is_none() || state.is_none() {
+             warn!("failed to update xkb keymap");
+         }
+@@ -157,7 +166,13 @@
+         let compose_state1 = self.compose_state1.as_mut();
+         let compose_state2 = self.compose_state2.as_mut();
+         let scratch_buffer = &mut self.scratch_buffer;
+-        Some(KeyContext { state, keymap, compose_state1, compose_state2, scratch_buffer })
++        Some(KeyContext {
++            state,
++            keymap,
++            compose_state1,
++            compose_state2,
++            scratch_buffer,
++        })
+     }
+ 
+     /// Key builder context with the user provided xkb state.
+@@ -172,7 +187,13 @@
+         let compose_state1 = self.compose_state1.as_mut();
+         let compose_state2 = self.compose_state2.as_mut();
+         let scratch_buffer = &mut self.scratch_buffer;
+-        Some(KeyContext { state, keymap, compose_state1, compose_state2, scratch_buffer })
++        Some(KeyContext {
++            state,
++            keymap,
++            compose_state1,
++            compose_state2,
++            scratch_buffer,
++        })
+     }
+ }
+ 
+@@ -199,9 +220,22 @@
+         let (key_without_modifiers, _) = event.key_without_modifiers();
+         let text_with_all_modifiers = event.text_with_all_modifiers();
+ 
+-        let platform_specific = KeyEventExtra { text_with_all_modifiers, key_without_modifiers };
+-
+-        KeyEvent { physical_key, logical_key, text, location, state, repeat, platform_specific }
++        let platform_specific = KeyEventExtra {
++            text_with_all_modifiers,
++            key_without_modifiers,
++            wayland_keyboard: None,
++            wayland_clipboard_press: None,
++        };
++
++        KeyEvent {
++            physical_key,
++            logical_key,
++            text,
++            location,
++            state,
++            repeat,
++            platform_specific,
++        }
+     }
+ 
+     fn keysym_to_utf8_raw(&mut self, keysym: u32) -> Option<SmolStr> {
+@@ -220,7 +254,10 @@
+             } else if bytes_written == -1 {
+                 self.scratch_buffer.reserve(8);
+             } else {
+-                unsafe { self.scratch_buffer.set_len(bytes_written.try_into().unwrap()) };
++                unsafe {
++                    self.scratch_buffer
++                        .set_len(bytes_written.try_into().unwrap())
++                };
+                 break;
+             }
+         }
+@@ -252,7 +289,12 @@
+             ComposeStatus::None
+         };
+ 
+-        KeyEventResults { context, keycode, keysym, compose }
++        KeyEventResults {
++            context,
++            keycode,
++            keysym,
++            compose,
++        }
+     }
+ 
+     pub fn key(&mut self) -> (Key, KeyLocation) {
+@@ -292,15 +334,21 @@
+         // This will become a pointer to an array which libxkbcommon owns, so we don't need to
+         // deallocate it.
+         let layout = self.context.state.layout(self.keycode);
+-        let keysym = self.context.keymap.first_keysym_by_level(layout, self.keycode);
++        let keysym = self
++            .context
++            .keymap
++            .first_keysym_by_level(layout, self.keycode);
+ 
+         match self.keysym_to_key(keysym) {
+             Ok((key, location)) => (key, location),
+             Err((key, location)) => {
+-                let key =
+-                    self.context.keysym_to_utf8_raw(keysym).map(Key::Character).unwrap_or(key);
++                let key = self
++                    .context
++                    .keysym_to_utf8_raw(keysym)
++                    .map(Key::Character)
++                    .unwrap_or(key);
+                 (key, location)
+-            },
++            }
+         }
+     }
+ 
+@@ -315,7 +363,8 @@
+     }
+ 
+     pub fn text(&mut self) -> Option<SmolStr> {
+-        self.composed_text().unwrap_or_else(|_| self.context.keysym_to_utf8_raw(self.keysym))
++        self.composed_text()
++            .unwrap_or_else(|_| self.context.keysym_to_utf8_raw(self.keysym))
+     }
+ 
+     // The current behaviour makes it so composing a character overrides attempts to input a
+@@ -324,7 +373,10 @@
+     pub fn text_with_all_modifiers(&mut self) -> Option<SmolStr> {
+         match self.composed_text() {
+             Ok(text) => text,
+-            Err(_) => self.context.state.get_utf8_raw(self.keycode, self.context.scratch_buffer),
++            Err(_) => self
++                .context
++                .state
++                .get_utf8_raw(self.keycode, self.context.scratch_buffer),
+         }
+     }
+ 
+@@ -334,7 +386,7 @@
+                 xkb_compose_status::XKB_COMPOSE_COMPOSED => {
+                     let state = self.context.compose_state1.as_mut().unwrap();
+                     Ok(state.get_string(self.context.scratch_buffer))
+-                },
++                }
+                 xkb_compose_status::XKB_COMPOSE_COMPOSING
+                 | xkb_compose_status::XKB_COMPOSE_CANCELLED => Ok(None),
+                 xkb_compose_status::XKB_COMPOSE_NOTHING => Err(()),
+@@ -393,7 +445,10 @@
+     // The allocated buffer must include space for the null-terminator.
+     scratch_buffer.reserve(size + 1);
+     unsafe {
+-        let written = f(scratch_buffer.as_mut_ptr().cast(), scratch_buffer.capacity());
++        let written = f(
++            scratch_buffer.as_mut_ptr().cast(),
++            scratch_buffer.capacity(),
++        );
+         if usize::try_from(written).unwrap() != size {
+             // This will likely never happen.
+             return None;
+@@ -410,7 +465,10 @@
+     std::str::from_utf8(bytes)
+         .map(SmolStr::new)
+         .map_err(|e| {
+-            tracing::warn!("UTF-8 received from libxkbcommon ({:?}) was invalid: {e}", bytes)
++            tracing::warn!(
++                "UTF-8 received from libxkbcommon ({:?}) was invalid: {e}",
++                bytes
++            )
+         })
+         .ok()
+ }
+--- a/src/platform_impl/linux/mod.rs
++++ b/src/platform_impl/linux/mod.rs
+@@ -296,11 +296,11 @@
+             #[cfg(wayland_platform)]
+             ActiveEventLoop::Wayland(ref window_target) => {
+                 wayland::Window::new(window_target, attribs).map(Window::Wayland)
+-            },
++            }
+             #[cfg(x11_platform)]
+             ActiveEventLoop::X(ref window_target) => {
+                 x11::Window::new(window_target, attribs).map(Window::X)
+-            },
++            }
+         }
+     }
+ 
+@@ -560,13 +560,17 @@
+     pub fn available_monitors(&self) -> VecDeque<MonitorHandle> {
+         match self {
+             #[cfg(x11_platform)]
+-            Window::X(ref window) => {
+-                window.available_monitors().into_iter().map(MonitorHandle::X).collect()
+-            },
+-            #[cfg(wayland_platform)]
+-            Window::Wayland(ref window) => {
+-                window.available_monitors().into_iter().map(MonitorHandle::Wayland).collect()
+-            },
++            Window::X(ref window) => window
++                .available_monitors()
++                .into_iter()
++                .map(MonitorHandle::X)
++                .collect(),
++            #[cfg(wayland_platform)]
++            Window::Wayland(ref window) => window
++                .available_monitors()
++                .into_iter()
++                .map(MonitorHandle::Wayland)
++                .collect(),
+         }
+     }
+ 
+@@ -635,6 +639,8 @@
+ pub struct KeyEventExtra {
+     pub text_with_all_modifiers: Option<SmolStr>,
+     pub key_without_modifiers: Key,
++    pub wayland_keyboard: Option<Option<crate::event::WaylandKeyboardSnapshot>>,
++    pub wayland_clipboard_press: Option<crate::event::WaylandClipboardPress>,
+ }
+ 
+ #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+@@ -741,7 +747,9 @@
+                 .or_else(|| env::var("WAYLAND_SOCKET").ok())
+                 .filter(|var| !var.is_empty())
+                 .is_some(),
+-            env::var("DISPLAY").map(|var| !var.is_empty()).unwrap_or(false),
++            env::var("DISPLAY")
++                .map(|var| !var.is_empty())
++                .unwrap_or(false),
+         ) {
+             // User is forcing a backend.
+             (Some(backend), ..) => backend,
+@@ -763,7 +771,7 @@
+                     "neither WAYLAND_DISPLAY nor WAYLAND_SOCKET nor DISPLAY is set."
+                 };
+                 return Err(EventLoopError::Os(os_error!(OsError::Misc(msg))));
+-            },
++            }
+         };
+ 
+         // Create the display based on the backend.
+@@ -782,11 +790,17 @@
+ 
+     #[cfg(x11_platform)]
+     fn new_x11_any_thread() -> Result<EventLoop<T>, EventLoopError> {
+-        let xconn = match X11_BACKEND.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
++        let xconn = match X11_BACKEND
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .as_ref()
++        {
+             Ok(xconn) => xconn.clone(),
+             Err(err) => {
+-                return Err(EventLoopError::Os(os_error!(OsError::XNotSupported(err.clone()))))
+-            },
++                return Err(EventLoopError::Os(os_error!(OsError::XNotSupported(
++                    err.clone()
++                ))))
++            }
+         };
+ 
+         Ok(EventLoop::X(x11::EventLoop::new(xconn)))
+@@ -877,13 +891,14 @@
+     pub fn available_monitors(&self) -> VecDeque<MonitorHandle> {
+         match *self {
+             #[cfg(wayland_platform)]
+-            ActiveEventLoop::Wayland(ref evlp) => {
+-                evlp.available_monitors().map(MonitorHandle::Wayland).collect()
+-            },
++            ActiveEventLoop::Wayland(ref evlp) => evlp
++                .available_monitors()
++                .map(MonitorHandle::Wayland)
++                .collect(),
+             #[cfg(x11_platform)]
+             ActiveEventLoop::X(ref evlp) => {
+                 evlp.available_monitors().map(MonitorHandle::X).collect()
+-            },
++            }
+         }
+     }
+ 
+@@ -978,7 +993,7 @@
+                 xlib_handle.display = xconn.display.cast();
+                 xlib_handle.screen = xconn.default_screen_index() as _;
+                 xlib_handle.into()
+-            },
++            }
+ 
+             #[cfg(wayland_platform)]
+             Self::Wayland(conn) => {
+@@ -987,7 +1002,7 @@
+                 let mut wayland_handle = rwh_05::WaylandDisplayHandle::empty();
+                 wayland_handle.display = conn.display().id().as_ptr() as *mut _;
+                 wayland_handle.into()
+-            },
++            }
+         }
+     }
+ 
+@@ -1014,7 +1029,7 @@
+                     NonNull::new(conn.display().id().as_ptr().cast()).unwrap(),
+                 )
+                 .into())
+-            },
++            }
+         }
+     }
+ }
+@@ -1023,7 +1038,9 @@
+ /// equates to an infinite timeout, not a zero timeout (so can't just use
+ /// `Option::min`)
+ fn min_timeout(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+-    a.map_or(b, |a_timeout| b.map_or(Some(a_timeout), |b_timeout| Some(a_timeout.min(b_timeout))))
++    a.map_or(b, |a_timeout| {
++        b.map_or(Some(a_timeout), |b_timeout| Some(a_timeout.min(b_timeout)))
++    })
+ }
+ 
+ #[cfg(target_os = "linux")]
+--- a/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/keyboard/mod.rs
+@@ -1,19 +1,25 @@
+ //! The keyboard input handling.
+ 
+-use std::sync::Mutex;
++use std::collections::BTreeSet;
++use std::sync::{
++    atomic::{AtomicU64, Ordering},
++    Arc, Mutex,
++};
+ use std::time::Duration;
++use std::{fs::File, os::fd::OwnedFd, os::unix::fs::FileExt};
+ 
+ use calloop::timer::{TimeoutAction, Timer};
+ use calloop::{LoopHandle, RegistrationToken};
+ use tracing::warn;
+ 
++use sctk::reexports::client::backend::ObjectId;
+ use sctk::reexports::client::protocol::wl_keyboard::{
+     Event as WlKeyboardEvent, KeyState as WlKeyState, KeymapFormat as WlKeymapFormat, WlKeyboard,
+ };
+ use sctk::reexports::client::protocol::wl_seat::WlSeat;
+ use sctk::reexports::client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+ 
+-use crate::event::{ElementState, WindowEvent};
++use crate::event::{ElementState, WaylandKeyboardSnapshot, WindowEvent};
+ use crate::keyboard::ModifiersState;
+ 
+ use crate::platform_impl::common::xkb::Context;
+@@ -30,38 +36,86 @@
+         _: &Connection,
+         _: &QueueHandle<WinitState>,
+     ) {
++        // This prototype does not merge independent keyboards into one seat.
++        let single_keyboard = state
++            .seats
++            .values()
++            .filter(|s| s.keyboard_state.is_some())
++            .count()
++            == 1;
+         let seat_state = match state.seats.get_mut(&data.seat.id()) {
+             Some(seat_state) => seat_state,
+             None => {
+                 warn!("Received keyboard event {event:?} without seat");
+                 return;
+-            },
++            }
+         };
+         let keyboard_state = match seat_state.keyboard_state.as_mut() {
+             Some(keyboard_state) => keyboard_state,
+             None => {
+                 warn!("Received keyboard event {event:?} without keyboard");
+                 return;
+-            },
++            }
+         };
+ 
++        // Ignore delayed events from a retired keyboard object of this seat.
++        if &keyboard_state.keyboard != wl_keyboard {
++            return;
++        }
++
++        let state_event = matches!(
++            &event,
++            WlKeyboardEvent::Keymap { .. }
++                | WlKeyboardEvent::Enter { .. }
++                | WlKeyboardEvent::Modifiers { .. }
++                | WlKeyboardEvent::RepeatInfo { .. }
++        );
++        if matches!(&event, WlKeyboardEvent::Keymap { .. }) {
++            if let Some(window) = *data.window_id.lock().unwrap() {
++                if let Some(state) = state.windows.get_mut().get(&window) {
++                    state.lock().unwrap().revoke_scoped_ime();
++                }
++            }
++        }
+         match event {
+             WlKeyboardEvent::Keymap { format, fd, size } => match format {
+                 WEnum::Value(format) => match format {
+                     WlKeymapFormat::NoKeymap => {
++                        keyboard_state.raw_map = None;
++                        keyboard_state.raw_masks = None;
+                         warn!("non-xkb compatible keymap")
+-                    },
++                    }
+                     WlKeymapFormat::XkbV1 => {
++                        // Never reinterpret nonzero masks from a different layout table.
++                        let zero = keyboard_state.raw_masks == Some([0; 4])
++                            && keyboard_state.held.is_empty();
++                        keyboard_state.raw_masks = zero.then_some([0; 4]);
++                        keyboard_state.map_epoch = next_identity();
++                        keyboard_state.raw_map = read_bounded_map(&fd, size as usize);
+                         let context = &mut keyboard_state.xkb_context;
+-                        context.set_keymap_from_fd(fd, size as usize);
+-                    },
++                        if let Some(map) = &keyboard_state.raw_map {
++                            // Parse the same verified map that is exported.
++                            context.set_keymap_from_text(map);
++                        } else if size as usize > 512 * 1024 && valid_large_map(&fd, size as usize)
++                        {
++                            // Keep Winit's original large-map support; raw is unavailable.
++                            context.set_keymap_from_fd(fd, size as usize);
++                        } else {
++                            context.set_keymap_from_text("");
++                        }
++                        if context.state_mut().is_none() {
++                            keyboard_state.raw_map = None;
++                        }
++                    }
+                     _ => unreachable!(),
+                 },
+                 WEnum::Unknown(value) => {
++                    keyboard_state.raw_map = None;
++                    keyboard_state.raw_masks = None;
+                     warn!("unknown keymap format 0x{:x}", value)
+-                },
++                }
+             },
+-            WlKeyboardEvent::Enter { surface, .. } => {
++            WlKeyboardEvent::Enter { surface, keys, .. } => {
+                 let window_id = wayland::make_wid(&surface);
+ 
+                 // Mark the window as focused.
+@@ -71,7 +125,7 @@
+                         let was_unfocused = !window.has_focus();
+                         window.add_seat_focus(data.seat.id());
+                         was_unfocused
+-                    },
++                    }
+                     None => return,
+                 };
+ 
+@@ -82,10 +136,24 @@
+                 }
+ 
+                 *data.window_id.lock().unwrap() = Some(window_id);
++                keyboard_state.focus_epoch = next_identity();
++                // These keys belong to the previous surface, not this pane.
++                // Track them for map invalidation; do not synthesize transitions.
++                if let Some(held) = decode_enter_keys(&keys) {
++                    keyboard_state.held = held;
++                } else {
++                    keyboard_state.held.clear();
++                    keyboard_state.focus_epoch = 0;
++                }
++                if !std::mem::take(&mut keyboard_state.raw_pending_modifiers) {
++                    keyboard_state.raw_masks = None;
++                }
+ 
+                 // The keyboard focus is considered as general focus.
+                 if was_unfocused {
+-                    state.events_sink.push_window_event(WindowEvent::Focused(true), window_id);
++                    state
++                        .events_sink
++                        .push_window_event(WindowEvent::Focused(true), window_id);
+                 }
+ 
+                 // HACK: this is just for GNOME not fixing their ordering issue of modifiers.
+@@ -95,7 +163,7 @@
+                         window_id,
+                     );
+                 }
+-            },
++            }
+             WlKeyboardEvent::Leave { surface, .. } => {
+                 let window_id = wayland::make_wid(&surface);
+ 
+@@ -113,13 +181,21 @@
+                         let mut window = window.lock().unwrap();
+                         window.remove_seat_focus(&data.seat.id());
+                         window.has_focus()
+-                    },
++                    }
+                     None => return,
+                 };
+ 
+                 // We don't need to update it above, because the next `Enter` will overwrite
+                 // anyway.
+                 *data.window_id.lock().unwrap() = None;
++                keyboard_state.raw_masks = None;
++                keyboard_state.focus_epoch = 0;
++                keyboard_state.held.clear();
++                if focused {
++                    state
++                        .events_sink
++                        .push_window_event(WindowEvent::WaylandKeyboardState(None), window_id);
++                }
+ 
+                 if !focused {
+                     // Notify that no modifiers are being pressed.
+@@ -128,11 +204,22 @@
+                         window_id,
+                     );
+ 
+-                    state.events_sink.push_window_event(WindowEvent::Focused(false), window_id);
+-                }
+-            },
+-            WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Pressed), .. } => {
+-                let key = key + 8;
++                    state
++                        .events_sink
++                        .push_window_event(WindowEvent::Focused(false), window_id);
++                }
++            }
++            WlKeyboardEvent::Key {
++                serial,
++                key,
++                state: WEnum::Value(WlKeyState::Pressed),
++                ..
++            } => {
++                let Some(keycode) = key.checked_add(8) else {
++                    return;
++                };
++                keyboard_state.held.insert(key);
++                let key = keycode;
+ 
+                 key_input(
+                     keyboard_state,
+@@ -141,6 +228,8 @@
+                     key,
+                     ElementState::Pressed,
+                     false,
++                    single_keyboard,
++                    Some(serial),
+                 );
+ 
+                 let delay = match keyboard_state.repeat_info {
+@@ -148,7 +237,11 @@
+                     RepeatInfo::Disable => return,
+                 };
+ 
+-                if !keyboard_state.xkb_context.keymap_mut().unwrap().key_repeats(key) {
++                if !keyboard_state
++                    .xkb_context
++                    .keymap_mut()
++                    .is_some_and(|map| map.key_repeats(key))
++                {
+                     return;
+                 }
+ 
+@@ -193,6 +286,8 @@
+                             repeat_keycode,
+                             ElementState::Pressed,
+                             true,
++                            false,
++                            None,
+                         );
+ 
+                         // NOTE: the gap could change dynamically while repeat is going.
+@@ -202,9 +297,17 @@
+                         }
+                     })
+                     .ok();
+-            },
+-            WlKeyboardEvent::Key { key, state: WEnum::Value(WlKeyState::Released), .. } => {
+-                let key = key + 8;
++            }
++            WlKeyboardEvent::Key {
++                key,
++                state: WEnum::Value(WlKeyState::Released),
++                ..
++            } => {
++                let Some(keycode) = key.checked_add(8) else {
++                    return;
++                };
++                keyboard_state.held.remove(&key);
++                let key = keycode;
+ 
+                 key_input(
+                     keyboard_state,
+@@ -213,10 +316,15 @@
+                     key,
+                     ElementState::Released,
+                     false,
++                    single_keyboard,
++                    None,
+                 );
+ 
+                 if keyboard_state.repeat_info != RepeatInfo::Disable
+-                    && keyboard_state.xkb_context.keymap_mut().unwrap().key_repeats(key)
++                    && keyboard_state
++                        .xkb_context
++                        .keymap_mut()
++                        .is_some_and(|map| map.key_repeats(key))
+                     && Some(key) == keyboard_state.current_repeat
+                 {
+                     keyboard_state.current_repeat = None;
+@@ -224,9 +332,13 @@
+                         keyboard_state.loop_handle.remove(token);
+                     }
+                 }
+-            },
++            }
+             WlKeyboardEvent::Modifiers {
+-                mods_depressed, mods_latched, mods_locked, group, ..
++                mods_depressed,
++                mods_latched,
++                mods_locked,
++                group,
++                ..
+             } => {
+                 let xkb_context = &mut keyboard_state.xkb_context;
+                 let xkb_state = match xkb_context.state_mut() {
+@@ -234,6 +346,7 @@
+                     None => return,
+                 };
+ 
++                keyboard_state.raw_masks = Some([mods_depressed, mods_latched, mods_locked, group]);
+                 xkb_state.update_modifiers(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+                 seat_state.modifiers = xkb_state.modifiers().into();
+ 
+@@ -242,17 +355,22 @@
+                     Some(window_id) => window_id,
+                     None => {
+                         seat_state.modifiers_pending = true;
++                        keyboard_state.raw_pending_modifiers = true;
+                         return;
+-                    },
++                    }
+                 };
+ 
+                 state.events_sink.push_window_event(
+                     WindowEvent::ModifiersChanged(seat_state.modifiers.into()),
+                     window_id,
+                 );
+-            },
++            }
+             WlKeyboardEvent::RepeatInfo { rate, delay } => {
+-                keyboard_state.repeat_info = if rate == 0 {
++                keyboard_state.raw_repeat = (0..=1000)
++                    .contains(&rate)
++                    .then_some([rate, delay])
++                    .filter(|_| delay >= 0);
++                keyboard_state.repeat_info = if rate <= 0 || rate > 1000 || delay < 0 {
+                     // Stop the repeat once we get a disable event.
+                     keyboard_state.current_repeat = None;
+                     if let Some(repeat_token) = keyboard_state.repeat_token.take() {
+@@ -264,8 +382,30 @@
+                     let delay = Duration::from_millis(delay as u64);
+                     RepeatInfo::Repeat { gap, delay }
+                 };
+-            },
++            }
+             _ => unreachable!(),
++        }
++        if state_event {
++            if let Some(window_id) = *data.window_id.lock().unwrap() {
++                let snapshot = if single_keyboard {
++                    keyboard_state.snapshot()
++                } else {
++                    None
++                };
++                // A missing snapshot retires the previous authority. If
++                // usable state returns later, it must not revive an old grant.
++                if snapshot.is_none() && keyboard_state.focus_epoch != 0 {
++                    keyboard_state.focus_epoch = next_identity();
++                }
++                if let Some(window) = state.windows.get_mut().get(&window_id) {
++                    window.lock().unwrap().update_ime_keyboard_authority(
++                        snapshot.as_ref().map(|s| [s.seat, s.focus, s.map_epoch]),
++                    );
++                }
++                state
++                    .events_sink
++                    .push_window_event(WindowEvent::WaylandKeyboardState(snapshot), window_id);
++            }
+         }
+     }
+ }
+@@ -281,6 +421,14 @@
+ 
+     /// The state of the keyboard.
+     pub xkb_context: Context,
++    raw_map: Option<Arc<str>>,
++    raw_masks: Option<[u32; 4]>,
++    raw_pending_modifiers: bool,
++    raw_repeat: Option<[i32; 2]>,
++    seat_epoch: u64,
++    focus_epoch: u64,
++    map_epoch: u64,
++    held: BTreeSet<u32>,
+ 
+     /// The information about the repeat rate obtained from the compositor.
+     pub repeat_info: RepeatInfo,
+@@ -293,11 +441,43 @@
+ }
+ 
+ impl KeyboardState {
++    pub(super) fn snapshot_for_window(&self, window: WindowId) -> Option<WaylandKeyboardSnapshot> {
++        let data = self.keyboard.data::<KeyboardData>()?;
++        if *data.window_id.lock().unwrap() != Some(window) {
++            return None;
++        }
++        self.snapshot()
++    }
++
++    fn snapshot(&self) -> Option<WaylandKeyboardSnapshot> {
++        let sequence = next_identity();
++        if self.focus_epoch == 0 || sequence == 0 || self.map_epoch == 0 || self.seat_epoch == 0 {
++            return None;
++        }
++        Some(WaylandKeyboardSnapshot {
++            seat: self.seat_epoch,
++            focus: self.focus_epoch,
++            map_epoch: self.map_epoch,
++            sequence,
++            map: self.raw_map.clone()?,
++            masks: self.raw_masks?,
++            repeat: self.raw_repeat?,
++        })
++    }
++
+     pub fn new(keyboard: WlKeyboard, loop_handle: LoopHandle<'static, WinitState>) -> Self {
+         Self {
+             keyboard,
+             loop_handle,
+             xkb_context: Context::new().unwrap(),
++            raw_map: None,
++            raw_masks: None,
++            raw_pending_modifiers: false,
++            raw_repeat: Some([25, 200]),
++            seat_epoch: next_identity(),
++            focus_epoch: 0,
++            map_epoch: 0,
++            held: BTreeSet::new(),
+             repeat_info: RepeatInfo::default(),
+             repeat_token: None,
+             current_repeat: None,
+@@ -338,7 +518,10 @@
+     ///
+     /// The values are picked based on the default in various compositors and Xorg.
+     fn default() -> Self {
+-        Self::Repeat { gap: Duration::from_millis(40), delay: Duration::from_millis(200) }
++        Self::Repeat {
++            gap: Duration::from_millis(40),
++            delay: Duration::from_millis(200),
++        }
+     }
+ }
+ 
+@@ -354,7 +537,10 @@
+ 
+ impl KeyboardData {
+     pub fn new(seat: WlSeat) -> Self {
+-        Self { window_id: Default::default(), seat }
++        Self {
++            window_id: Default::default(),
++            seat,
++        }
+     }
+ }
+ 
+@@ -365,6 +551,8 @@
+     keycode: u32,
+     state: ElementState,
+     repeat: bool,
++    single_keyboard: bool,
++    serial: Option<u32>,
+ ) {
+     let window_id = match *data.window_id.lock().unwrap() {
+         Some(window_id) => window_id,
+@@ -372,9 +560,186 @@
+     };
+ 
+     let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
++    let snapshot = if !repeat && single_keyboard {
++        keyboard_state.snapshot()
++    } else {
++        None
++    };
+     if let Some(mut key_context) = keyboard_state.xkb_context.key_context() {
+-        let event = key_context.process_key_event(keycode, state, repeat);
+-        let event = WindowEvent::KeyboardInput { device_id, event, is_synthetic: false };
++        let mut event = key_context.process_key_event(keycode, state, repeat);
++        event.platform_specific.wayland_clipboard_press = serial.and_then(|serial| {
++            let snapshot = snapshot.as_ref()?;
++            Some(crate::event::WaylandClipboardPress::new(
++                snapshot,
++                serial,
++                crate::event::WaylandPressKind::Key(keycode.checked_sub(8)?),
++            ))
++        });
++        event.platform_specific.wayland_keyboard = Some(snapshot);
++        let event = WindowEvent::KeyboardInput {
++            device_id,
++            event,
++            is_synthetic: false,
++        };
+         event_sink.push_window_event(event, window_id);
+     }
+ }
++
++// Read the compositor's exact map once, without mutating the shared fd offset.
++// Never accept unbounded, nonregular, unterminated, or non-UTF8 data here.
++fn read_bounded_map(fd: &OwnedFd, size: usize) -> Option<Arc<str>> {
++    if !(2..=512 * 1024).contains(&size) {
++        return None;
++    }
++    let file = File::from(fd.try_clone().ok()?);
++    let metadata = file.metadata().ok()?;
++    if !metadata.is_file() || metadata.len() < size as u64 {
++        return None;
++    }
++    let mut data = vec![0; size];
++    file.read_exact_at(&mut data, 0).ok()?;
++    if data.pop()? != 0 || data.contains(&0) {
++        return None;
++    }
++    Some(Arc::from(String::from_utf8(data).ok()?))
++}
++
++// A process-local incarnation, not a Wayland serial or global input identifier.
++fn next_identity() -> u64 {
++    static NEXT: AtomicU64 = AtomicU64::new(1);
++    let mut current = NEXT.load(Ordering::Relaxed);
++    loop {
++        let Some(next) = current.checked_add(1) else {
++            return 0;
++        };
++        match NEXT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
++            Ok(value) => return value,
++            Err(value) => current = value,
++        }
++    }
++}
++
++fn decode_enter_keys(keys: &[u8]) -> Option<BTreeSet<u32>> {
++    if keys.len() > 768 * 4 || keys.len() % 4 != 0 {
++        return None;
++    }
++    let mut held = BTreeSet::new();
++    for b in keys.chunks_exact(4) {
++        let code = u32::from_ne_bytes(b.try_into().ok()?);
++        if code >= 768 || !held.insert(code) {
++            return None;
++        }
++    }
++    Some(held)
++}
++
++impl WinitState {
++    /// Publish state for an actual gesture on this seat/window; never use the
++    /// first available seat simply because the gesture did not identify one.
++    pub(super) fn raw_keyboard_for_gesture(&mut self, seat: &WlSeat, window: WindowId) {
++        let snapshot = if self
++            .seats
++            .values()
++            .filter(|s| s.keyboard_state.is_some())
++            .count()
++            == 1
++        {
++            self.seats
++                .get(&seat.id())
++                .and_then(|s| s.keyboard_state.as_ref())
++                .and_then(|k| {
++                    let data = k.keyboard.data::<KeyboardData>()?;
++                    if *data.window_id.lock().unwrap() != Some(window) {
++                        return None;
++                    }
++                    k.snapshot()
++                })
++        } else {
++            None
++        };
++        if let Some(state) = self.windows.get_mut().get(&window) {
++            state.lock().unwrap().update_ime_keyboard_authority(
++                snapshot.as_ref().map(|s| [s.seat, s.focus, s.map_epoch]),
++            );
++        }
++        self.events_sink
++            .push_window_event(WindowEvent::WaylandKeyboardState(snapshot), window);
++    }
++
++    /// The active scoped composition must belong to the same keyboard
++    /// incarnation, focused window and map. This never reads key contents.
++    pub(super) fn scoped_ime_keyboard_authority(
++        &self,
++        seat: &ObjectId,
++        window: WindowId,
++    ) -> Option<[u64; 3]> {
++        if self
++            .seats
++            .values()
++            .filter(|s| s.keyboard_state.is_some())
++            .count()
++            != 1
++        {
++            return None;
++        }
++        let k = self.seats.get(seat)?.keyboard_state.as_ref()?;
++        let data = k.keyboard.data::<KeyboardData>()?;
++        if *data.window_id.lock().unwrap() != Some(window)
++            || k.raw_map.is_none()
++            || k.raw_masks.is_none()
++            || k.raw_repeat.is_none()
++        {
++            return None;
++        }
++        let authority = [k.seat_epoch, k.focus_epoch, k.map_epoch];
++        (!authority.contains(&0)).then_some(authority)
++    }
++
++    /// Topology changes revoke old grants immediately, even without another key.
++    pub(super) fn raw_keyboard_topology_changed(&mut self) {
++        // A surviving focused keyboard is a new authority after topology
++        // changes even if its seat and keymap are otherwise identical.
++        for seat in self.seats.values_mut() {
++            if let Some(keyboard) = seat.keyboard_state.as_mut() {
++                if keyboard.focus_epoch != 0 {
++                    keyboard.focus_epoch = next_identity();
++                }
++            }
++        }
++        for (window, state) in self.windows.get_mut() {
++            state.lock().unwrap().revoke_scoped_ime();
++            self.events_sink
++                .push_window_event(WindowEvent::WaylandKeyboardState(None), *window);
++        }
++    }
++}
++
++fn valid_large_map(fd: &OwnedFd, size: usize) -> bool {
++    let Ok(fd) = fd.try_clone() else {
++        return false;
++    };
++    let file = File::from(fd);
++    let Ok(metadata) = file.metadata() else {
++        return false;
++    };
++    let mut terminal = [1u8];
++    metadata.is_file()
++        && metadata.len() >= size as u64
++        && file.read_exact_at(&mut terminal, size as u64 - 1).is_ok()
++        && terminal == [0]
++}
++
++#[cfg(test)]
++mod raw_tests {
++    use super::*;
++    #[test]
++    fn enter_keys_must_be_bounded_and_unique() {
++        let mut keys = 42u32.to_ne_bytes().to_vec();
++        keys.extend(30u32.to_ne_bytes());
++        assert_eq!(decode_enter_keys(&keys).unwrap().len(), 2);
++        keys.extend(42u32.to_ne_bytes());
++        assert!(decode_enter_keys(&keys).is_none());
++        assert!(decode_enter_keys(&[0; 3]).is_none());
++        assert!(decode_enter_keys(&[0; 769 * 4]).is_none());
++    }
++}
+--- a/src/platform_impl/linux/wayland/seat/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/mod.rs
+@@ -82,18 +82,18 @@
+             None => {
+                 warn!("Received wl_seat::new_capability for unknown seat");
+                 return;
+-            },
++            }
+         };
+ 
+         match capability {
+             SeatCapability::Touch if seat_state.touch.is_none() => {
+                 seat_state.touch = self.seat_state.get_touch(queue_handle, &seat).ok();
+-            },
++            }
+             SeatCapability::Keyboard if seat_state.keyboard_state.is_none() => {
+                 let keyboard = seat.get_keyboard(queue_handle, KeyboardData::new(seat.clone()));
+                 seat_state.keyboard_state =
+                     Some(KeyboardState::new(keyboard, self.loop_handle.clone()));
+-            },
++            }
+             SeatCapability::Pointer if seat_state.pointer.is_none() => {
+                 let surface = self.compositor_state.create_surface(queue_handle);
+                 let viewport = self
+@@ -125,21 +125,28 @@
+                 let themed_pointer = Arc::new(themed_pointer);
+ 
+                 // Register cursor surface.
+-                self.pointer_surfaces.insert(surface_id, themed_pointer.clone());
++                self.pointer_surfaces
++                    .insert(surface_id, themed_pointer.clone());
+ 
+                 seat_state.pointer = Some(themed_pointer);
+-            },
++            }
+             _ => (),
+         }
+ 
+-        if let Some(text_input_state) =
+-            seat_state.text_input.is_none().then_some(self.text_input_state.as_ref()).flatten()
++        if let Some(text_input_state) = seat_state
++            .text_input
++            .is_none()
++            .then_some(self.text_input_state.as_ref())
++            .flatten()
+         {
+             seat_state.text_input = Some(Arc::new(text_input_state.get_text_input(
+                 &seat,
+                 queue_handle,
+-                TextInputData::default(),
++                TextInputData::new(seat.id()),
+             )));
++        }
++        if capability == SeatCapability::Keyboard {
++            self.raw_keyboard_topology_changed();
+         }
+     }
+ 
+@@ -155,12 +162,10 @@
+             None => {
+                 warn!("Received wl_seat::remove_capability for unknown seat");
+                 return;
+-            },
++            }
+         };
+ 
+-        if let Some(text_input) = seat_state.text_input.take() {
+-            text_input.destroy();
+-        }
++        let retired_text_input = seat_state.text_input.take();
+ 
+         match capability {
+             SeatCapability::Touch => {
+@@ -169,7 +174,7 @@
+                         touch.release();
+                     }
+                 }
+-            },
++            }
+             SeatCapability::Pointer => {
+                 if let Some(relative_pointer) = seat_state.relative_pointer.take() {
+                     relative_pointer.destroy();
+@@ -190,12 +195,16 @@
+                         pointer.pointer().release();
+                     }
+                 }
+-            },
++            }
+             SeatCapability::Keyboard => {
+                 seat_state.keyboard_state = None;
+                 self.on_keyboard_destroy(&seat.id());
+-            },
++                self.raw_keyboard_topology_changed();
++            }
+             _ => (),
++        }
++        if let Some(text_input) = retired_text_input {
++            self.retire_text_input(&text_input);
+         }
+     }
+ 
+@@ -214,19 +223,35 @@
+         _queue_handle: &QueueHandle<Self>,
+         seat: WlSeat,
+     ) {
+-        let _ = self.seats.remove(&seat.id());
++        if let Some(mut state) = self.seats.remove(&seat.id()) {
++            if let Some(text_input) = state.text_input.take() {
++                self.retire_text_input(&text_input);
++            }
++        }
+         self.on_keyboard_destroy(&seat.id());
++        self.raw_keyboard_topology_changed();
+     }
+ }
+ 
+ impl WinitState {
++    fn retire_text_input(&mut self, input: &ZwpTextInputV3) {
++        for (_, window) in self.windows.get_mut() {
++            let mut window = window.lock().unwrap();
++            if window.text_input_left(input) {
++                window.refresh_scoped_ime();
++            }
++        }
++        input.destroy();
++    }
+     fn on_keyboard_destroy(&mut self, seat: &ObjectId) {
+         for (window_id, window) in self.windows.get_mut() {
+             let mut window = window.lock().unwrap();
+             let had_focus = window.has_focus();
+             window.remove_seat_focus(seat);
++            window.revoke_scoped_ime();
+             if had_focus != window.has_focus() {
+-                self.events_sink.push_window_event(WindowEvent::Focused(false), *window_id);
++                self.events_sink
++                    .push_window_event(WindowEvent::Focused(false), *window_id);
+             }
+         }
+     }
+--- a/src/platform_impl/linux/wayland/seat/pointer/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/pointer/mod.rs
+@@ -43,13 +43,19 @@
+         pointer: &WlPointer,
+         events: &[PointerEvent],
+     ) {
++        let single_keyboard = self
++            .seats
++            .values()
++            .filter(|s| s.keyboard_state.is_some())
++            .count()
++            == 1;
+         let seat = pointer.winit_data().seat();
+         let seat_state = match self.seats.get(&seat.id()) {
+             Some(seat_state) => seat_state,
+             None => {
+                 warn!("Received pointer event without seat");
+                 return;
+-            },
++            }
+         };
+ 
+         let themed_pointer = match seat_state.pointer.as_ref() {
+@@ -57,7 +63,7 @@
+             None => {
+                 warn!("Received pointer event without pointer");
+                 return;
+-            },
++            }
+         };
+ 
+         let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
+@@ -97,14 +103,20 @@
+                     ) {
+                         let _ = themed_pointer.set_cursor(connection, icon);
+                     }
+-                },
++                }
+                 PointerEventKind::Leave { .. } if parent_surface != surface => {
+                     window.frame_point_left();
+-                },
+-                ref kind @ PointerEventKind::Press { button, serial, time }
+-                | ref kind @ PointerEventKind::Release { button, serial, time }
+-                    if parent_surface != surface =>
+-                {
++                }
++                ref kind @ PointerEventKind::Press {
++                    button,
++                    serial,
++                    time,
++                }
++                | ref kind @ PointerEventKind::Release {
++                    button,
++                    serial,
++                    time,
++                } if parent_surface != surface => {
+                     let click = match wayland_button_to_winit(button) {
+                         MouseButton::Left => FrameClick::Normal,
+                         MouseButton::Right => FrameClick::Alternate,
+@@ -122,7 +134,7 @@
+                         window_id,
+                         &mut self.window_compositor_updates,
+                     );
+-                },
++                }
+                 // Regular events on the main surface.
+                 PointerEventKind::Enter { .. } => {
+                     self.events_sink
+@@ -134,10 +146,13 @@
+                     pointer.winit_data().inner.lock().unwrap().surface = Some(window_id);
+ 
+                     self.events_sink.push_window_event(
+-                        WindowEvent::CursorMoved { device_id, position },
++                        WindowEvent::CursorMoved {
++                            device_id,
++                            position,
++                        },
+                         window_id,
+                     );
+-                },
++                }
+                 PointerEventKind::Leave { .. } => {
+                     window.pointer_left(Arc::downgrade(themed_pointer));
+ 
+@@ -146,30 +161,72 @@
+ 
+                     self.events_sink
+                         .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
+-                },
++                }
+                 PointerEventKind::Motion { .. } => {
+                     self.events_sink.push_window_event(
+-                        WindowEvent::CursorMoved { device_id, position },
++                        WindowEvent::CursorMoved {
++                            device_id,
++                            position,
++                        },
+                         window_id,
+                     );
+-                },
++                }
+                 ref kind @ PointerEventKind::Press { button, serial, .. }
+                 | ref kind @ PointerEventKind::Release { button, serial, .. } => {
+                     // Update the last button serial.
+-                    pointer.winit_data().inner.lock().unwrap().latest_button_serial = serial;
+-
++                    pointer
++                        .winit_data()
++                        .inner
++                        .lock()
++                        .unwrap()
++                        .latest_button_serial = serial;
++
++                    let raw_button = button;
+                     let button = wayland_button_to_winit(button);
+                     let state = if matches!(kind, PointerEventKind::Press { .. }) {
+                         ElementState::Pressed
+                     } else {
+                         ElementState::Released
+                     };
++                    let snapshot = if single_keyboard {
++                        seat_state
++                            .keyboard_state
++                            .as_ref()
++                            .and_then(|k| k.snapshot_for_window(window_id))
++                    } else {
++                        None
++                    };
++                    let wayland_press = if state == ElementState::Pressed {
++                        snapshot.as_ref().map(|snapshot| {
++                            crate::event::WaylandClipboardPress::new(
++                                snapshot,
++                                serial,
++                                crate::event::WaylandPressKind::Pointer(raw_button),
++                            )
++                        })
++                    } else {
++                        None
++                    };
++                    window.update_ime_keyboard_authority(
++                        snapshot.as_ref().map(|s| [s.seat, s.focus, s.map_epoch]),
++                    );
++                    self.events_sink
++                        .push_window_event(WindowEvent::WaylandKeyboardState(snapshot), window_id);
+                     self.events_sink.push_window_event(
+-                        WindowEvent::MouseInput { device_id, state, button },
++                        WindowEvent::MouseInput {
++                            device_id,
++                            state,
++                            button,
++                            wayland_press,
++                        },
+                         window_id,
+                     );
+-                },
+-                PointerEventKind::Axis { horizontal, vertical, .. } => {
++                }
++                PointerEventKind::Axis {
++                    horizontal,
++                    vertical,
++                    ..
++                } => {
+                     // Get the current phase.
+                     let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
+ 
+@@ -210,10 +267,14 @@
+                     };
+ 
+                     self.events_sink.push_window_event(
+-                        WindowEvent::MouseWheel { device_id, delta, phase },
++                        WindowEvent::MouseWheel {
++                            device_id,
++                            delta,
++                            phase,
++                        },
+                         window_id,
+                     )
+-                },
++                }
+             }
+         }
+     }
+@@ -406,7 +467,8 @@
+ 
+ impl WinitPointerDataExt for WlPointer {
+     fn winit_data(&self) -> &WinitPointerData {
+-        self.data::<WinitPointerData>().expect("failed to get pointer data.")
++        self.data::<WinitPointerData>()
++            .expect("failed to get pointer data.")
+     }
+ }
+ 
+@@ -420,7 +482,9 @@
+         queue_handle: &QueueHandle<WinitState>,
+     ) -> Result<Self, BindError> {
+         let pointer_constraints = globals.bind(queue_handle, 1..=1, GlobalData)?;
+-        Ok(Self { pointer_constraints })
++        Ok(Self {
++            pointer_constraints,
++        })
+     }
+ }
+ 
+--- a/src/platform_impl/linux/wayland/seat/text_input/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/text_input/mod.rs
+@@ -1,6 +1,10 @@
+ use std::ops::Deref;
+ 
++mod scoped;
++use scoped::{Owner, Scope};
++
+ use sctk::globals::GlobalData;
++use sctk::reexports::client::backend::ObjectId;
+ use sctk::reexports::client::{Connection, Proxy, QueueHandle};
+ 
+ use sctk::reexports::client::globals::{BindError, GlobalList};
+@@ -59,109 +63,186 @@
+         _conn: &Connection,
+         _qhandle: &QueueHandle<WinitState>,
+     ) {
+-        let windows = state.windows.get_mut();
+-        let mut text_input_data = data.inner.lock().unwrap();
+         match event {
+             TextInputEvent::Enter { surface } => {
+                 let window_id = wayland::make_wid(&surface);
+-                text_input_data.surface = Some(surface);
+-
+-                let mut window = match windows.get(&window_id) {
++                {
++                    let mut d = data.inner.lock().unwrap();
++                    d.surface = Some(surface);
++                    d.scope.invalidate();
++                    d.clear_pending();
++                }
++                // Never lock a window while holding the object data.
++                let mut window = match state.windows.get_mut().get(&window_id) {
+                     Some(window) => window.lock().unwrap(),
+                     None => return,
+                 };
+-
+-                if window.ime_allowed() {
++                window.text_input_entered(text_input);
++                if window.scoped_ime_active() {
++                    window.refresh_scoped_ime();
++                } else if window.ime_allowed() {
+                     text_input.enable();
+                     text_input.set_content_type_by_purpose(window.ime_purpose());
+-                    text_input.commit();
+-                    state.events_sink.push_window_event(WindowEvent::Ime(Ime::Enabled), window_id);
+-                }
+-
+-                window.text_input_entered(text_input);
+-            },
++                    text_input.tracked_commit(None, true, true);
++                    state
++                        .events_sink
++                        .push_window_event(WindowEvent::Ime(Ime::Enabled), window_id);
++                }
++            }
+             TextInputEvent::Leave { surface } => {
+-                text_input_data.surface = None;
+-
+-                // Always issue a disable.
++                let was_scoped = {
++                    let mut d = data.inner.lock().unwrap();
++                    let scoped = matches!(d.scope.owner(), Owner::Scoped(..));
++                    d.surface = None;
++                    d.scope.invalidate();
++                    d.clear_pending();
++                    scoped
++                };
+                 text_input.disable();
+-                text_input.commit();
+-
++                text_input.tracked_commit(None, false, true);
+                 let window_id = wayland::make_wid(&surface);
+-
+-                // XXX this check is essential, because `leave` could have a
+-                // reference to nil surface...
+-                let mut window = match windows.get(&window_id) {
++                let mut window = match state.windows.get_mut().get(&window_id) {
+                     Some(window) => window.lock().unwrap(),
+                     None => return,
+                 };
+-
+                 window.text_input_left(text_input);
+-
+-                state.events_sink.push_window_event(WindowEvent::Ime(Ime::Disabled), window_id);
+-            },
+-            TextInputEvent::PreeditString { text, cursor_begin, cursor_end } => {
+-                let text = text.unwrap_or_default();
+-                let cursor_begin = usize::try_from(cursor_begin)
+-                    .ok()
+-                    .and_then(|idx| text.is_char_boundary(idx).then_some(idx));
+-                let cursor_end = usize::try_from(cursor_end)
+-                    .ok()
+-                    .and_then(|idx| text.is_char_boundary(idx).then_some(idx));
+-
+-                text_input_data.pending_preedit = Some(Preedit { text, cursor_begin, cursor_end })
+-            },
+-            TextInputEvent::CommitString { text } => {
+-                text_input_data.pending_preedit = None;
+-                text_input_data.pending_commit = text;
+-            },
+-            TextInputEvent::Done { .. } => {
+-                let window_id = match text_input_data.surface.as_ref() {
+-                    Some(surface) => wayland::make_wid(surface),
+-                    None => return,
+-                };
+-
+-                // Clear preedit, unless all we'll be doing next is sending a new preedit.
+-                if text_input_data.pending_commit.is_some()
+-                    || text_input_data.pending_preedit.is_none()
+-                {
+-                    state.events_sink.push_window_event(
+-                        WindowEvent::Ime(Ime::Preedit(String::new(), None)),
+-                        window_id,
+-                    );
+-                }
+-
+-                // Send `Commit`.
+-                if let Some(text) = text_input_data.pending_commit.take() {
++                if was_scoped || window.scoped_ime_active() {
++                    window.refresh_scoped_ime();
++                } else {
+                     state
+                         .events_sink
+-                        .push_window_event(WindowEvent::Ime(Ime::Commit(text)), window_id);
+-                }
+-
+-                // Send preedit.
+-                if let Some(preedit) = text_input_data.pending_preedit.take() {
+-                    let cursor_range =
+-                        preedit.cursor_begin.map(|b| (b, preedit.cursor_end.unwrap_or(b)));
+-
+-                    state.events_sink.push_window_event(
+-                        WindowEvent::Ime(Ime::Preedit(preedit.text, cursor_range)),
+-                        window_id,
+-                    );
+-                }
+-            },
+-            TextInputEvent::DeleteSurroundingText { .. } => {
+-                // Not handled.
+-            },
+-            _ => {},
++                        .push_window_event(WindowEvent::Ime(Ime::Disabled), window_id);
++                }
++            }
++            TextInputEvent::PreeditString {
++                text,
++                cursor_begin,
++                cursor_end,
++            } => {
++                let mut d = data.inner.lock().unwrap();
++                let text = text.unwrap_or_default();
++                let range = match (cursor_begin, cursor_end) {
++                    (-1, -1) => Some(None),
++                    (a, b) => usize::try_from(a)
++                        .ok()
++                        .zip(usize::try_from(b).ok())
++                        .filter(|(a, b)| text.is_char_boundary(*a) && text.is_char_boundary(*b))
++                        .map(Some),
++                };
++                d.invalid |= range.is_none() || !valid_text(&text);
++                d.pending_preedit = Some((text, range.flatten()));
++            }
++            TextInputEvent::CommitString { text } => {
++                let mut d = data.inner.lock().unwrap();
++                d.invalid |= text.as_ref().is_some_and(|s| !valid_text(s));
++                d.pending_commit = text;
++            }
++            TextInputEvent::DeleteSurroundingText {
++                before_length,
++                after_length,
++            } => {
++                let mut d = data.inner.lock().unwrap();
++                d.invalid |= before_length != 0 || after_length != 0;
++            }
++            TextInputEvent::Done { serial } => {
++                let mut d = data.inner.lock().unwrap();
++                let preedit = d.pending_preedit.take();
++                let commit = d.pending_commit.take();
++                let invalid = std::mem::take(&mut d.invalid);
++                let owner = d.scope.owner();
++                if !d.scope.accepts(serial) {
++                    return;
++                }
++                let Some(surface) = d.surface.as_ref() else {
++                    return;
++                };
++                let window_id = wayland::make_wid(surface);
++                match owner {
++                    Owner::Scoped(epoch, authority) => {
++                        // The owning Wayland seat and focused window must still have
++                        // exactly the same keyboard grant as the editor request.
++                        if state.scoped_ime_keyboard_authority(&data.seat, window_id)
++                            != Some(authority)
++                        {
++                            return;
++                        }
++                        // A rejected deletion/invalid UTF-8 cursor clears preedit but never
++                        // inserts its associated commit. No surrounding context was provided.
++                        let (preedit, selection) = if invalid {
++                            (String::new(), None)
++                        } else {
++                            preedit.unwrap_or_default()
++                        };
++                        state.events_sink.push_window_event(
++                            WindowEvent::Ime(Ime::ScopedBatch {
++                                epoch,
++                                authority,
++                                preedit,
++                                selection,
++                                commit: if invalid { None } else { commit },
++                            }),
++                            window_id,
++                        );
++                    }
++                    Owner::Legacy => {
++                        // Preserve ordinary Iced widget semantics; use the tracked field only
++                        // to prevent a stale scoped batch leaking into a regular text input.
++                        if commit.is_some() || preedit.is_none() {
++                            state.events_sink.push_window_event(
++                                WindowEvent::Ime(Ime::Preedit(String::new(), None)),
++                                window_id,
++                            );
++                        }
++                        if let Some(text) = commit {
++                            state
++                                .events_sink
++                                .push_window_event(WindowEvent::Ime(Ime::Commit(text)), window_id);
++                        }
++                        if let Some((text, selection)) = preedit {
++                            state.events_sink.push_window_event(
++                                WindowEvent::Ime(Ime::Preedit(text, selection)),
++                                window_id,
++                            );
++                        }
++                    }
++                    Owner::Disabled => {}
++                }
++            }
++            _ => {}
+         }
+     }
+ }
+ 
+ pub trait ZwpTextInputV3Ext {
+     fn set_content_type_by_purpose(&self, purpose: ImePurpose);
++    fn tracked_commit(&self, owner: Option<(u64, [u64; 3])>, enabled: bool, fresh: bool);
++    fn text_input_seat(&self) -> Option<&ObjectId>;
+ }
+ 
+ impl ZwpTextInputV3Ext for ZwpTextInputV3 {
++    fn tracked_commit(&self, owner: Option<(u64, [u64; 3])>, enabled: bool, fresh: bool) {
++        let data = self
++            .data::<TextInputData>()
++            .expect("text-input object data");
++        let mut d = data.inner.lock().unwrap();
++        let owner = if !enabled {
++            Owner::Disabled
++        } else if let Some((epoch, authority)) = owner {
++            Owner::Scoped(epoch, authority)
++        } else {
++            Owner::Legacy
++        };
++        if fresh || owner != d.scope.owner() {
++            d.clear_pending();
++        }
++        d.scope.commit(owner, fresh);
++        self.commit();
++    }
++
++    fn text_input_seat(&self) -> Option<&ObjectId> {
++        Some(&self.data::<TextInputData>()?.seat)
++    }
++
+     fn set_content_type_by_purpose(&self, purpose: ImePurpose) {
+         let (hint, purpose) = match purpose {
+             ImePurpose::Normal => (ContentHint::None, ContentPurpose::Normal),
+@@ -173,9 +254,18 @@
+ }
+ 
+ /// The Data associated with the text input.
+-#[derive(Default)]
+ pub struct TextInputData {
++    seat: ObjectId,
+     inner: std::sync::Mutex<TextInputDataInner>,
++}
++
++impl TextInputData {
++    pub fn new(seat: ObjectId) -> Self {
++        Self {
++            seat,
++            inner: Default::default(),
++        }
++    }
+ }
+ 
+ #[derive(Default)]
+@@ -187,14 +277,20 @@
+     pending_commit: Option<String>,
+ 
+     /// The preedit to submit on `done`.
+-    pending_preedit: Option<Preedit>,
+-}
+-
+-/// The state of the preedit.
+-struct Preedit {
+-    text: String,
+-    cursor_begin: Option<usize>,
+-    cursor_end: Option<usize>,
++    pending_preedit: Option<(String, Option<(usize, usize)>)>,
++    invalid: bool,
++    scope: Scope,
++}
++
++impl TextInputDataInner {
++    fn clear_pending(&mut self) {
++        self.pending_preedit = None;
++        self.pending_commit = None;
++        self.invalid = false;
++    }
++}
++fn valid_text(text: &str) -> bool {
++    text.len() <= 4000 && !text.contains('\0')
+ }
+ 
+ delegate_dispatch!(WinitState: [ZwpTextInputManagerV3: GlobalData] => TextInputState);
+--- /dev/null
++++ b/src/platform_impl/linux/wayland/seat/text_input/scoped.rs
+@@ -0,0 +1,106 @@
++//! The v3 serial is a count of this object's commits, not a global event sequence.
++use std::collections::VecDeque;
++
++const HISTORY: usize = 64;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Owner {
++    Disabled,
++    Legacy,
++    Scoped(u64, [u64; 3]),
++}
++
++pub(super) struct Scope {
++    serial: u32,
++    owner: Owner,
++    history: VecDeque<(u32, Owner)>,
++}
++impl Default for Scope {
++    fn default() -> Self {
++        Self {
++            serial: 0,
++            owner: Owner::Disabled,
++            history: VecDeque::new(),
++        }
++    }
++}
++impl Scope {
++    pub(super) fn owner(&self) -> Owner {
++        self.owner
++    }
++    pub(super) fn invalidate(&mut self) {
++        self.owner = Owner::Disabled;
++        self.history.clear();
++    }
++    pub(super) fn commit(&mut self, owner: Owner, fresh: bool) {
++        if fresh || owner != self.owner {
++            self.history.clear();
++        }
++        self.serial = self.serial.wrapping_add(1);
++        self.owner = owner;
++        if owner != Owner::Disabled {
++            if self.history.len() == HISTORY {
++                self.history.pop_front();
++            }
++            self.history.push_back((self.serial, owner));
++        }
++    }
++    pub(super) fn accepts(&self, serial: u32) -> bool {
++        self.owner != Owner::Disabled && self.history.contains(&(serial, self.owner))
++    }
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn same_field_older_serial_and_repeat_are_valid() {
++        let mut s = Scope::default();
++        s.commit(Owner::Scoped(1, [1, 2, 3]), true);
++        s.commit(Owner::Scoped(1, [1, 2, 3]), false);
++        assert!(s.accepts(1));
++        assert!(s.accepts(1));
++        assert!(s.accepts(2));
++    }
++    #[test]
++    fn retirement_legacy_leave_and_reeanble_reject_old_serials() {
++        let mut s = Scope::default();
++        s.commit(Owner::Scoped(1, [1, 2, 3]), true);
++        s.commit(Owner::Scoped(2, [1, 2, 3]), true);
++        assert!(!s.accepts(1));
++        s.commit(Owner::Legacy, true);
++        assert!(!s.accepts(2));
++        s.invalidate();
++        s.commit(Owner::Disabled, true);
++        s.commit(Owner::Legacy, true);
++        assert!(!s.accepts(3));
++        s.commit(Owner::Scoped(1, [1, 2, 3]), true);
++        assert!(!s.accepts(1));
++        assert!(s.accepts(6));
++    }
++    #[test]
++    fn changing_keyboard_grant_retires_same_editor_epoch() {
++        let mut s = Scope::default();
++        s.commit(Owner::Scoped(1, [1, 2, 3]), true);
++        s.commit(Owner::Scoped(1, [1, 2, 4]), false);
++        assert!(!s.accepts(1));
++        assert!(s.accepts(2));
++    }
++
++    #[test]
++    fn serial_wrap_and_history_are_bounded_per_object() {
++        let mut s = Scope {
++            serial: u32::MAX - 1,
++            ..Scope::default()
++        };
++        s.commit(Owner::Scoped(1, [1, 2, 3]), true);
++        s.commit(Owner::Scoped(1, [1, 2, 3]), false);
++        assert!(s.accepts(u32::MAX));
++        assert!(s.accepts(0));
++        assert!(!Scope::default().accepts(0));
++        for _ in 0..HISTORY {
++            s.commit(Owner::Scoped(1, [1, 2, 3]), false);
++        }
++        assert_eq!(s.history.len(), HISTORY);
++        assert!(!s.accepts(0));
++    }
++}
+--- a/src/platform_impl/linux/wayland/seat/touch/mod.rs
++++ b/src/platform_impl/linux/wayland/seat/touch/mod.rs
+@@ -38,13 +38,16 @@
+             None => {
+                 warn!("Received wl_touch::down without seat");
+                 return;
+-            },
++            }
+         };
+ 
+         // Update the state of the point.
+         let location = LogicalPosition::<f64>::from(position);
+-        seat_state.touch_map.insert(id, TouchPoint { surface, location });
+-
++        seat_state
++            .touch_map
++            .insert(id, TouchPoint { surface, location });
++
++        self.raw_keyboard_for_gesture(touch.seat(), window_id);
+         self.events_sink.push_window_event(
+             WindowEvent::Touch(Touch {
+                 device_id: crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(
+@@ -73,7 +76,7 @@
+             None => {
+                 warn!("Received wl_touch::up without seat");
+                 return;
+-            },
++            }
+         };
+ 
+         // Remove the touch point.
+@@ -116,7 +119,7 @@
+             None => {
+                 warn!("Received wl_touch::motion without seat");
+                 return;
+-            },
++            }
+         };
+ 
+         // Remove the touch point.
+@@ -153,7 +156,7 @@
+             None => {
+                 warn!("Received wl_touch::cancel without seat");
+                 return;
+-            },
++            }
+         };
+ 
+         for (id, touch_point) in seat_state.touch_map.drain() {
+@@ -213,7 +216,9 @@
+ 
+ impl TouchDataExt for WlTouch {
+     fn seat(&self) -> &WlSeat {
+-        self.data::<TouchData>().expect("failed to get touch data.").seat()
++        self.data::<TouchData>()
++            .expect("failed to get touch data.")
++            .seat()
+     }
+ }
+ 
+--- a/src/platform_impl/linux/wayland/window/mod.rs
++++ b/src/platform_impl/linux/wayland/window/mod.rs
+@@ -90,11 +90,15 @@
+ 
+         let surface = state.compositor_state.create_surface(&queue_handle);
+         let compositor = state.compositor_state.clone();
+-        let xdg_activation =
+-            state.xdg_activation.as_ref().map(|activation_state| activation_state.global().clone());
++        let xdg_activation = state
++            .xdg_activation
++            .as_ref()
++            .map(|activation_state| activation_state.global().clone());
+         let display = event_loop_window_target.connection.display();
+ 
+-        let size: Size = attributes.inner_size.unwrap_or(LogicalSize::new(800., 600.).into());
++        let size: Size = attributes
++            .inner_size
++            .unwrap_or(LogicalSize::new(800., 600.).into());
+ 
+         // We prefer server side decorations, however to not have decorations we ask for client
+         // side decorations instead.
+@@ -105,7 +109,9 @@
+         };
+ 
+         let window =
+-            state.xdg_shell.create_window(surface.clone(), default_decorations, &queue_handle);
++            state
++                .xdg_shell
++                .create_window(surface.clone(), default_decorations, &queue_handle);
+ 
+         let mut window_state = WindowState::new(
+             event_loop_window_target.connection.clone(),
+@@ -146,7 +152,7 @@
+         match attributes.fullscreen.map(Into::into) {
+             Some(Fullscreen::Exclusive(_)) => {
+                 warn!("`Fullscreen::Exclusive` is ignored on Wayland");
+-            },
++            }
+             #[cfg_attr(not(x11_platform), allow(clippy::bind_instead_of_map))]
+             Some(Fullscreen::Borderless(monitor)) => {
+                 let output = monitor.and_then(|monitor| match monitor {
+@@ -156,7 +162,7 @@
+                 });
+ 
+                 window.set_fullscreen(output.as_ref())
+-            },
++            }
+             _ if attributes.maximized => window.set_maximized(),
+             _ => (),
+         };
+@@ -173,9 +179,10 @@
+         }
+ 
+         // Activate the window when the token is passed.
+-        if let (Some(xdg_activation), Some(token)) =
+-            (xdg_activation.as_ref(), attributes.platform_specific.activation_token)
+-        {
++        if let (Some(xdg_activation), Some(token)) = (
++            xdg_activation.as_ref(),
++            attributes.platform_specific.activation_token,
++        ) {
+             xdg_activation.activate(token.token, &surface);
+         }
+ 
+@@ -185,14 +192,20 @@
+         // Add the window and window requests into the state.
+         let window_state = Arc::new(Mutex::new(window_state));
+         let window_id = super::make_wid(&surface);
+-        state.windows.get_mut().insert(window_id, window_state.clone());
++        state
++            .windows
++            .get_mut()
++            .insert(window_id, window_state.clone());
+ 
+         let window_requests = WindowRequests {
+             redraw_requested: AtomicBool::new(true),
+             closed: AtomicBool::new(false),
+         };
+         let window_requests = Arc::new(window_requests);
+-        state.window_requests.get_mut().insert(window_id, window_requests.clone());
++        state
++            .window_requests
++            .get_mut()
++            .insert(window_id, window_requests.clone());
+ 
+         // Setup the event sync to insert `WindowEvents` right from the window.
+         let window_events_sink = state.window_events_sink.clone();
+@@ -202,13 +215,17 @@
+ 
+         // Do a roundtrip.
+         event_queue.roundtrip(&mut state).map_err(|error| {
+-            os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
++            os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(
++                error
++            ))))
+         })?;
+ 
+         // XXX Wait for the initial configure to arrive.
+         while !window_state.lock().unwrap().is_configured() {
+             event_queue.blocking_dispatch(&mut state).map_err(|error| {
+-                os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(error))))
++                os_error!(OsError::WaylandError(Arc::new(WaylandError::Dispatch(
++                    error
++                ))))
+             })?;
+         }
+ 
+@@ -322,7 +339,10 @@
+     pub fn set_min_inner_size(&self, min_size: Option<Size>) {
+         let scale_factor = self.scale_factor();
+         let min_size = min_size.map(|size| size.to_logical(scale_factor));
+-        self.window_state.lock().unwrap().set_min_inner_size(min_size);
++        self.window_state
++            .lock()
++            .unwrap()
++            .set_min_inner_size(min_size);
+         // NOTE: Requires commit to be applied.
+         self.request_redraw();
+     }
+@@ -332,7 +352,10 @@
+     pub fn set_max_inner_size(&self, max_size: Option<Size>) {
+         let scale_factor = self.scale_factor();
+         let max_size = max_size.map(|size| size.to_logical(scale_factor));
+-        self.window_state.lock().unwrap().set_max_inner_size(max_size);
++        self.window_state
++            .lock()
++            .unwrap()
++            .set_max_inner_size(max_size);
+         // NOTE: Requires commit to be applied.
+         self.request_redraw();
+     }
+@@ -356,7 +379,10 @@
+ 
+     #[inline]
+     pub fn set_transparent(&self, transparent: bool) {
+-        self.window_state.lock().unwrap().set_transparent(transparent);
++        self.window_state
++            .lock()
++            .unwrap()
++            .set_transparent(transparent);
+     }
+ 
+     #[inline]
+@@ -379,7 +405,10 @@
+ 
+     #[inline]
+     pub fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
+-        self.window_state.lock().unwrap().drag_resize_window(direction)
++        self.window_state
++            .lock()
++            .unwrap()
++            .drag_resize_window(direction)
+     }
+ 
+     #[inline]
+@@ -487,7 +516,7 @@
+         match fullscreen {
+             Some(Fullscreen::Exclusive(_)) => {
+                 warn!("`Fullscreen::Exclusive` is ignored on Wayland");
+-            },
++            }
+             #[cfg_attr(not(x11_platform), allow(clippy::bind_instead_of_map))]
+             Some(Fullscreen::Borderless(monitor)) => {
+                 let output = monitor.and_then(|monitor| match monitor {
+@@ -497,7 +526,7 @@
+                 });
+ 
+                 self.window.set_fullscreen(output.as_ref())
+-            },
++            }
+             None => self.window.unset_fullscreen(),
+         }
+     }
+@@ -514,7 +543,10 @@
+ 
+     #[inline]
+     pub fn set_cursor_visible(&self, visible: bool) {
+-        self.window_state.lock().unwrap().set_cursor_visible(visible);
++        self.window_state
++            .lock()
++            .unwrap()
++            .set_cursor_visible(visible);
+     }
+ 
+     pub fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
+@@ -523,7 +555,7 @@
+             None => {
+                 warn!("`request_user_attention` isn't supported");
+                 return;
+-            },
++            }
+         };
+ 
+         // Urgency is only removed by the compositor and there's no need to raise urgency when it
+@@ -598,6 +630,11 @@
+         }
+     }
+ 
++    /// Scope an external Wayland editor to a caller-issued epoch.
++    pub fn set_scoped_ime(&self, next: Option<(u64, [u64; 3], [i32; 4])>) -> bool {
++        self.window_state.lock().unwrap().set_scoped_ime(next)
++    }
++
+     #[inline]
+     pub fn set_ime_cursor_area(&self, position: Position, size: Size) {
+         let window_state = self.window_state.lock().unwrap();
+@@ -615,7 +652,10 @@
+ 
+         if window_state.ime_allowed() != allowed && window_state.set_ime_allowed(allowed) {
+             let event = WindowEvent::Ime(if allowed { Ime::Enabled } else { Ime::Disabled });
+-            self.window_events_sink.lock().unwrap().push_window_event(event, self.window_id);
++            self.window_events_sink
++                .lock()
++                .unwrap()
++                .push_window_event(event, self.window_id);
+             self.event_loop_awakener.ping();
+         }
+     }
+--- a/src/platform_impl/linux/wayland/window/state.rs
++++ b/src/platform_impl/linux/wayland/window/state.rs
+@@ -108,6 +108,8 @@
+ 
+     /// Whether the IME input is allowed for that window.
+     ime_allowed: bool,
++    scoped_ime: Option<(u64, [u64; 3], [i32; 4])>,
++    ime_keyboard_authority: Option<[u64; 3]>,
+ 
+     /// The current IME purpose.
+     ime_purpose: ImePurpose,
+@@ -199,6 +201,8 @@
+             seat_focus: Default::default(),
+             has_pending_move: None,
+             ime_allowed: false,
++            scoped_ime: None,
++            ime_keyboard_authority: None,
+             ime_purpose: ImePurpose::Normal,
+             last_configure: None,
+             max_inner_size: None,
+@@ -228,10 +232,13 @@
+         &self,
+         mut callback: F,
+     ) {
+-        self.pointers.iter().filter_map(Weak::upgrade).for_each(|pointer| {
+-            let data = pointer.pointer().winit_data();
+-            callback(pointer.as_ref(), data);
+-        })
++        self.pointers
++            .iter()
++            .filter_map(Weak::upgrade)
++            .for_each(|pointer| {
++                let data = pointer.pointer().winit_data();
++                callback(pointer.as_ref(), data);
++            })
+     }
+ 
+     /// Get the current state of the frame callback.
+@@ -256,7 +263,7 @@
+             FrameCallbackState::None | FrameCallbackState::Received => {
+                 self.frame_callback_state = FrameCallbackState::Requested;
+                 surface.frame(&self.queue_handle, surface.clone());
+-            },
++            }
+             FrameCallbackState::Requested => (),
+         }
+     }
+@@ -296,11 +303,11 @@
+                     // Hide the frame if we were asked to not decorate.
+                     frame.set_hidden(!self.decorate);
+                     self.frame = Some(frame);
+-                },
++                }
+                 Err(err) => {
+                     warn!("Failed to create client side decorations frame: {err}");
+                     self.csd_fails = true;
+-                },
++                }
+             }
+         } else if configure.decoration_mode == DecorationMode::Server {
+             // Drop the frame for server side decorations to save resources.
+@@ -319,7 +326,7 @@
+                     let width = width.map(|w| w.get()).unwrap_or(1);
+                     let height = height.map(|h| h.get()).unwrap_or(1);
+                     ((width, height).into(), false)
+-                },
++                }
+                 (..) if stateless => (self.stateless_size, true),
+                 _ => (self.size, true),
+             }
+@@ -334,8 +341,10 @@
+         // Apply configure bounds only when compositor let the user decide what size to pick.
+         if constrain {
+             let bounds = self.inner_size_bounds(&configure);
+-            new_size.width =
+-                bounds.0.map(|bound_w| new_size.width.min(bound_w.get())).unwrap_or(new_size.width);
++            new_size.width = bounds
++                .0
++                .map(|bound_w| new_size.width.min(bound_w.get()))
++                .unwrap_or(new_size.width);
+             new_size.height = bounds
+                 .1
+                 .map(|bound_h| new_size.height.min(bound_h.get()))
+@@ -379,7 +388,10 @@
+         }
+ 
+         let new_state = configure.state;
+-        let old_state = self.last_configure.as_ref().map(|configure| configure.state);
++        let old_state = self
++            .last_configure
++            .as_ref()
++            .map(|configure| configure.state);
+ 
+         let state_change_requires_resize = old_state
+             .map(|old_state| {
+@@ -417,7 +429,10 @@
+                 configure_bounds.0.unwrap_or(NonZeroU32::new(1).unwrap()),
+                 configure_bounds.1.unwrap_or(NonZeroU32::new(1).unwrap()),
+             );
+-            (configure_bounds.0.and(width), configure_bounds.1.and(height))
++            (
++                configure_bounds.0.and(width),
++                configure_bounds.1.and(height),
++            )
+         } else {
+             configure_bounds
+         }
+@@ -487,7 +502,7 @@
+                     _ => return None,
+                 };
+                 self.window.resize(seat, serial, edge);
+-            },
++            }
+             FrameAction::ShowMenu(x, y) => self.window.show_window_menu(seat, serial, (x, y)),
+             _ => (),
+         };
+@@ -670,7 +685,12 @@
+ 
+     /// Try to resize the window when the user can do so.
+     pub fn request_inner_size(&mut self, inner_size: Size) -> PhysicalSize<u32> {
+-        if self.last_configure.as_ref().map(Self::is_stateless).unwrap_or(true) {
++        if self
++            .last_configure
++            .as_ref()
++            .map(Self::is_stateless)
++            .unwrap_or(true)
++        {
+             self.resize(inner_size.to_logical(self.scale_factor()))
+         }
+ 
+@@ -696,7 +716,10 @@
+                 );
+             }
+ 
+-            (frame.location(), frame.add_borders(self.size.width, self.size.height).into())
++            (
++                frame.location(),
++                frame.add_borders(self.size.width, self.size.height).into(),
++            )
+         } else {
+             ((0, 0), self.size)
+         };
+@@ -743,12 +766,16 @@
+     /// Set the custom cursor icon.
+     pub(crate) fn set_custom_cursor(&mut self, cursor: RootCustomCursor) {
+         let cursor = match cursor {
+-            RootCustomCursor { inner: PlatformCustomCursor::Wayland(cursor) } => cursor.0,
++            RootCustomCursor {
++                inner: PlatformCustomCursor::Wayland(cursor),
++            } => cursor.0,
+             #[cfg(x11_platform)]
+-            RootCustomCursor { inner: PlatformCustomCursor::X(_) } => {
++            RootCustomCursor {
++                inner: PlatformCustomCursor::X(_),
++            } => {
+                 tracing::error!("passed a X11 cursor to Wayland backend");
+                 return;
+-            },
++            }
+         };
+ 
+         let cursor = {
+@@ -785,7 +812,11 @@
+                 viewport.set_destination(size.width, size.height);
+                 scale
+             } else {
+-                let scale = surface.data::<SurfaceData>().unwrap().surface_data().scale_factor();
++                let scale = surface
++                    .data::<SurfaceData>()
++                    .unwrap()
++                    .surface_data()
++                    .scale_factor();
+                 surface.set_buffer_scale(scale);
+                 scale as f64
+             };
+@@ -807,7 +838,9 @@
+ 
+             let hotspot =
+                 PhysicalPosition::new(cursor.hotspot_x, cursor.hotspot_y).to_logical(scale);
+-            pointer.pointer().set_cursor(serial, Some(surface), hotspot.x, hotspot.y);
++            pointer
++                .pointer()
++                .set_cursor(serial, Some(surface), hotspot.x, hotspot.y);
+         });
+     }
+ 
+@@ -895,7 +928,7 @@
+                     data.unlock_pointer();
+                     unset_old = true;
+                 });
+-            },
++            }
+         }
+ 
+         // In case we haven't unset the old mode, it means that we don't have a cursor above
+@@ -920,7 +953,7 @@
+             CursorGrabMode::None => {
+                 // Current lock/confine was already removed.
+                 set_mode = true;
+-            },
++            }
+         }
+ 
+         // Replace the current grab mode after we've ensure that it got updated.
+@@ -948,9 +981,11 @@
+ 
+         // Position can be set only for locked cursor.
+         if self.cursor_grab_mode.current_grab_mode != CursorGrabMode::Locked {
+-            return Err(ExternalError::Os(os_error!(crate::platform_impl::OsError::Misc(
+-                "cursor position can be set only for locked cursor."
+-            ))));
++            return Err(ExternalError::Os(os_error!(
++                crate::platform_impl::OsError::Misc(
++                    "cursor position can be set only for locked cursor."
++                )
++            )));
+         }
+ 
+         self.apply_on_pointer(|_, data| {
+@@ -973,7 +1008,9 @@
+             for pointer in self.pointers.iter().filter_map(|pointer| pointer.upgrade()) {
+                 let latest_enter_serial = pointer.pointer().winit_data().latest_enter_serial();
+ 
+-                pointer.pointer().set_cursor(latest_enter_serial, None, 0, 0);
++                pointer
++                    .pointer()
++                    .set_cursor(latest_enter_serial, None, 0, 0);
+             }
+         }
+     }
+@@ -987,12 +1024,19 @@
+ 
+         self.decorate = decorate;
+ 
+-        match self.last_configure.as_ref().map(|configure| configure.decoration_mode) {
++        match self
++            .last_configure
++            .as_ref()
++            .map(|configure| configure.decoration_mode)
++        {
+             Some(DecorationMode::Server) if !self.decorate => {
+                 // To disable decorations we should request client and hide the frame.
+-                self.window.request_decoration_mode(Some(DecorationMode::Client))
+-            },
+-            _ if self.decorate => self.window.request_decoration_mode(Some(DecorationMode::Server)),
++                self.window
++                    .request_decoration_mode(Some(DecorationMode::Client))
++            }
++            _ if self.decorate => self
++                .window
++                .request_decoration_mode(Some(DecorationMode::Server)),
+             _ => (),
+         }
+ 
+@@ -1007,17 +1051,20 @@
+     #[inline]
+     pub fn add_seat_focus(&mut self, seat: ObjectId) {
+         self.seat_focus.insert(seat);
++        self.revoke_scoped_ime();
+     }
+ 
+     /// Remove seat focus from the window.
+     #[inline]
+     pub fn remove_seat_focus(&mut self, seat: &ObjectId) {
+         self.seat_focus.remove(seat);
++        self.revoke_scoped_ime();
+     }
+ 
+     /// Returns `true` if the requested state was applied.
+     pub fn set_ime_allowed(&mut self, allowed: bool) -> bool {
+         self.ime_allowed = allowed;
++        self.scoped_ime = None;
+ 
+         let mut applied = false;
+         for text_input in &self.text_inputs {
+@@ -1028,10 +1075,89 @@
+             } else {
+                 text_input.disable();
+             }
+-            text_input.commit();
++            text_input.tracked_commit(None, allowed, true);
+         }
+ 
+         applied
++    }
++
++    /// True when a caller requested an isolated, scoped editor.
++    pub fn scoped_ime_active(&self) -> bool {
++        self.scoped_ime.is_some()
++    }
++
++    /// Set all Wayland text input state in one commit. No surrounding data.
++    pub fn set_scoped_ime(&mut self, next: Option<(u64, [u64; 3], [i32; 4])>) -> bool {
++        // A queued redraw may still propose the old editor before the new
++        // keyboard snapshot reaches Iced. Never reopen a retired grant.
++        if !scoped_ime_matches_keyboard(
++            next.map(|(_, authority, _)| authority),
++            self.ime_keyboard_authority,
++        ) {
++            return false;
++        }
++        if self.scoped_ime == next && !self.ime_allowed {
++            return true;
++        }
++        let fresh = self
++            .scoped_ime
++            .map(|(epoch, authority, _)| (epoch, authority))
++            != next.map(|(epoch, authority, _)| (epoch, authority))
++            || self.ime_allowed;
++        self.ime_allowed = false;
++        self.scoped_ime = next;
++        self.apply_scoped_ime(fresh);
++        true
++    }
++
++    /// Enter/leave can replace the object or change the set of seats.
++    pub fn refresh_scoped_ime(&self) {
++        if self.scoped_ime.is_some() {
++            self.apply_scoped_ime(true);
++        }
++    }
++
++    /// Publish authority synchronously with the actual Wayland keyboard.
++    pub fn update_ime_keyboard_authority(&mut self, next: Option<[u64; 3]>) {
++        if self.ime_keyboard_authority != next {
++            self.revoke_scoped_ime();
++            self.ime_keyboard_authority = next;
++        }
++    }
++
++    /// Revoke an existing editor immediately without touching stock IME.
++    pub fn revoke_scoped_ime(&mut self) {
++        self.ime_keyboard_authority = None;
++        if self.scoped_ime.is_some() {
++            self.set_scoped_ime(None);
++        }
++    }
++
++    fn apply_scoped_ime(&self, fresh: bool) {
++        // This editor is not seat-aware. Multiple seats are ambiguous, so disable.
++        let next = if self.text_inputs.len() == 1
++            && self.seat_focus.len() == 1
++            && self.text_inputs[0]
++                .text_input_seat()
++                .is_some_and(|seat| self.seat_focus.contains(seat))
++        {
++            self.scoped_ime
++        } else {
++            None
++        };
++        for text_input in &self.text_inputs {
++            if let Some((epoch, authority, [x, y, w, h])) = next {
++                if fresh {
++                    text_input.enable();
++                }
++                text_input.set_content_type_by_purpose(ImePurpose::Normal);
++                text_input.set_cursor_rectangle(x, y, w, h);
++                text_input.tracked_commit(Some((epoch, authority)), true, fresh);
++            } else {
++                text_input.disable();
++                text_input.tracked_commit(None, false, true);
++            }
++        }
+     }
+ 
+     /// Set the IME position.
+@@ -1043,7 +1169,7 @@
+         let (width, height) = (size.width as i32, size.height as i32);
+         for text_input in self.text_inputs.iter() {
+             text_input.set_cursor_rectangle(x, y, width, height);
+-            text_input.commit();
++            text_input.tracked_commit(None, self.ime_allowed, false);
+         }
+     }
+ 
+@@ -1053,7 +1179,7 @@
+ 
+         for text_input in &self.text_inputs {
+             text_input.set_content_type_by_purpose(purpose);
+-            text_input.commit();
++            text_input.tracked_commit(None, self.ime_allowed, false);
+         }
+     }
+ 
+@@ -1089,7 +1215,10 @@
+                 info!("Blur manager unavailable, unable to change blur")
+             }
+         } else if !blurred && self.blur.is_some() {
+-            self.blur_manager.as_ref().unwrap().unset(self.window.wl_surface());
++            self.blur_manager
++                .as_ref()
++                .unwrap()
++                .unset(self.window.wl_surface());
+             self.blur.take().unwrap().release();
+         }
+     }
+@@ -1134,9 +1263,12 @@
+ 
+     /// The text input left the top-level.
+     #[inline]
+-    pub fn text_input_left(&mut self, text_input: &ZwpTextInputV3) {
++    pub fn text_input_left(&mut self, text_input: &ZwpTextInputV3) -> bool {
+         if let Some(position) = self.text_inputs.iter().position(|t| t == text_input) {
+             self.text_inputs.remove(position);
++            true
++        } else {
++            false
+         }
+     }
+ 
+@@ -1178,7 +1310,10 @@
+ 
+ impl GrabState {
+     fn new() -> Self {
+-        Self { user_grab_mode: CursorGrabMode::None, current_grab_mode: CursorGrabMode::None }
++        Self {
++            user_grab_mode: CursorGrabMode::None,
++            current_grab_mode: CursorGrabMode::None,
++        }
+     }
+ }
+ 
+@@ -1218,3 +1353,30 @@
+         None => sctk_adwaita::FrameConfig::auto(),
+     }
+ }
++
++// A disable is always allowed, including after focus loss. Only the current
++// keyboard grant may enable a scoped editor.
++fn scoped_ime_matches_keyboard(request: Option<[u64; 3]>, current: Option<[u64; 3]>) -> bool {
++    request.is_none_or(|id| current == Some(id) && !id.contains(&0))
++}
++
++#[cfg(test)]
++mod scoped_ime_keyboard_tests {
++    use super::scoped_ime_matches_keyboard;
++
++    #[test]
++    fn redraw_cannot_reopen_retired_keyboard_grant() {
++        let old = [1, 2, 3];
++        let new = [1, 2, 4];
++        assert!(scoped_ime_matches_keyboard(Some(old), Some(old)));
++        assert!(!scoped_ime_matches_keyboard(Some(old), None));
++        assert!(!scoped_ime_matches_keyboard(Some(old), Some(new)));
++        assert!(scoped_ime_matches_keyboard(Some(new), Some(new)));
++        assert!(!scoped_ime_matches_keyboard(Some(new), None));
++        assert!(!scoped_ime_matches_keyboard(
++            Some([1, 2, 0]),
++            Some([1, 2, 0])
++        ));
++        assert!(scoped_ime_matches_keyboard(None, None));
++    }
++}
+--- a/src/platform_impl/linux/x11/event_processor.rs
++++ b/src/platform_impl/linux/x11/event_processor.rs
+@@ -1066,14 +1066,14 @@
+ 
+         let event = match event.detail as u32 {
+             xlib::Button1 => {
+-                WindowEvent::MouseInput { device_id, state, button: MouseButton::Left }
++                WindowEvent::MouseInput { device_id, state, button: MouseButton::Left, wayland_press: None }
+             },
+             xlib::Button2 => {
+-                WindowEvent::MouseInput { device_id, state, button: MouseButton::Middle }
++                WindowEvent::MouseInput { device_id, state, button: MouseButton::Middle, wayland_press: None }
+             },
+ 
+             xlib::Button3 => {
+-                WindowEvent::MouseInput { device_id, state, button: MouseButton::Right }
++                WindowEvent::MouseInput { device_id, state, button: MouseButton::Right, wayland_press: None }
+             },
+ 
+             // Suppress emulated scroll wheel clicks, since we handle the real motion events for
+@@ -1091,10 +1091,10 @@
+                 },
+                 phase: TouchPhase::Moved,
+             },
+-            8 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Back },
+-
+-            9 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Forward },
+-            x => WindowEvent::MouseInput { device_id, state, button: MouseButton::Other(x as u16) },
++            8 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Back, wayland_press: None },
++
++            9 => WindowEvent::MouseInput { device_id, state, button: MouseButton::Forward, wayland_press: None },
++            x => WindowEvent::MouseInput { device_id, state, button: MouseButton::Other(x as u16), wayland_press: None },
+         };
+ 
+         let event = Event::WindowEvent { window_id, event };
+--- a/src/platform_impl/macos/view.rs
++++ b/src/platform_impl/macos/view.rs
+@@ -1055,6 +1055,7 @@
+             device_id: DEVICE_ID,
+             state: button_state,
+             button,
++            wayland_press: None,
+         });
+     }
+ 
+--- a/src/platform_impl/orbital/event_loop.rs
++++ b/src/platform_impl/orbital/event_loop.rs
+@@ -432,6 +432,7 @@
+                             device_id: event::DeviceId(DeviceId),
+                             state,
+                             button,
++                            wayland_press: None,
+                         },
+                     });
+                 }
+--- a/src/platform_impl/web/event_loop/window_target.rs
++++ b/src/platform_impl/web/event_loop/window_target.rs
+@@ -349,7 +349,7 @@
+                         },
+                         Event::WindowEvent {
+                             window_id: RootWindowId(id),
+-                            event: WindowEvent::MouseInput { device_id, state, button },
++                            event: WindowEvent::MouseInput { device_id, state, button, wayland_press: None },
+                         },
+                     ]));
+                 }
+@@ -386,6 +386,7 @@
+                                 device_id,
+                                 state: ElementState::Pressed,
+                                 button,
++                                wayland_press: None,
+                             },
+                         },
+                     ]));
+@@ -452,6 +453,7 @@
+                                 device_id,
+                                 state: ElementState::Released,
+                                 button,
++                                wayland_press: None,
+                             },
+                         },
+                     ]));
+--- a/src/platform_impl/windows/event_loop.rs
++++ b/src/platform_impl/windows/event_loop.rs
+@@ -1789,7 +1789,7 @@
+ 
+             userdata.send_event(Event::WindowEvent {
+                 window_id: RootWindowId(WindowId(window)),
+-                event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Left },
++                event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Left, wayland_press: None },
+             });
+             result = ProcResult::Value(0);
+         },
+@@ -1805,7 +1805,7 @@
+ 
+             userdata.send_event(Event::WindowEvent {
+                 window_id: RootWindowId(WindowId(window)),
+-                event: MouseInput { device_id: DEVICE_ID, state: Released, button: Left },
++                event: MouseInput { device_id: DEVICE_ID, state: Released, button: Left, wayland_press: None },
+             });
+             result = ProcResult::Value(0);
+         },
+@@ -1821,7 +1821,7 @@
+ 
+             userdata.send_event(Event::WindowEvent {
+                 window_id: RootWindowId(WindowId(window)),
+-                event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Right },
++                event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Right, wayland_press: None },
+             });
+             result = ProcResult::Value(0);
+         },
+@@ -1837,7 +1837,7 @@
+ 
+             userdata.send_event(Event::WindowEvent {
+                 window_id: RootWindowId(WindowId(window)),
+-                event: MouseInput { device_id: DEVICE_ID, state: Released, button: Right },
++                event: MouseInput { device_id: DEVICE_ID, state: Released, button: Right, wayland_press: None },
+             });
+             result = ProcResult::Value(0);
+         },
+@@ -1853,7 +1853,7 @@
+ 
+             userdata.send_event(Event::WindowEvent {
+                 window_id: RootWindowId(WindowId(window)),
+-                event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Middle },
++                event: MouseInput { device_id: DEVICE_ID, state: Pressed, button: Middle, wayland_press: None },
+             });
+             result = ProcResult::Value(0);
+         },
+@@ -1869,7 +1869,7 @@
+ 
+             userdata.send_event(Event::WindowEvent {
+                 window_id: RootWindowId(WindowId(window)),
+-                event: MouseInput { device_id: DEVICE_ID, state: Released, button: Middle },
++                event: MouseInput { device_id: DEVICE_ID, state: Released, button: Middle, wayland_press: None },
+             });
+             result = ProcResult::Value(0);
+         },
+@@ -1894,6 +1894,7 @@
+                         2 => Forward,
+                         _ => Other(xbutton),
+                     },
++                    wayland_press: None,
+                 },
+             });
+             result = ProcResult::Value(0);
+@@ -1919,6 +1920,7 @@
+                         2 => Forward,
+                         _ => Other(xbutton),
+                     },
++                    wayland_press: None,
+                 },
+             });
+             result = ProcResult::Value(0);

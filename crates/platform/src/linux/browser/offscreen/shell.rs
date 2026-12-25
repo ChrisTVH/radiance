@@ -113,7 +113,19 @@ impl XdgShellHandler for State {
         self.focus_toplevel();
         self.dirty = true;
     }
-    fn popup_destroyed(&mut self, _: PopupSurface) {
+    fn popup_destroyed(&mut self, popup: PopupSurface) {
+        // The default PopupKeyboardGrab otherwise only restores focus on its
+        // next key/set_focus. Complete a dead popup's focus handoff now so a
+        // later explicit paste does not become the event that restores focus.
+        // An active nested grab ignores a request to focus the toplevel.
+        let owned = self.seat.get_keyboard().is_some_and(|keyboard| {
+            keyboard.is_grabbed() && keyboard.current_focus().as_ref() == Some(popup.wl_surface())
+        });
+        self.popups.cleanup();
+        if owned {
+            self.focus_toplevel();
+        }
+        self.report_ime(false);
         self.dirty = true;
     }
 }

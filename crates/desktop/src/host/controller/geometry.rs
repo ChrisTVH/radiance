@@ -174,6 +174,9 @@ impl Desktop {
                 };
                 Task::batch([task, query, search])
             }
+            SurfaceEvent::SelectionInput { input, candidate } => {
+                self.selection_input(input, candidate)
+            }
             SurfaceEvent::Input(input)
                 if self.phase == Phase::Native
                     && self.visible()
@@ -181,11 +184,63 @@ impl Desktop {
                     && self.presentation.matches_viewport()
                     && self.transition.is_none() =>
             {
+                if let BrowserInput::InstallRawKeymap {
+                    token: 0,
+                    identity,
+                    sequence,
+                    map,
+                    masks,
+                    repeat,
+                } = input
+                {
+                    return self.install_raw_keyboard(identity, sequence, map, masks, repeat);
+                }
+                if matches!(input, BrowserInput::RawKeyboardRevoked) {
+                    return self.keymap_failure();
+                }
+                if let BrowserInput::Ime {
+                    generation,
+                    input: edit,
+                } = &input
+                {
+                    if !self.browser_focused
+                        || !self.native_input_ready()
+                        || self
+                            .ime
+                            .as_ref()
+                            .is_none_or(|s| s.secure || s.generation != *generation)
+                    {
+                        return Task::none();
+                    }
+                    // Reject legacy composition on the integrated surface and
+                    // never allow a new scope to overtake its replica ACK.
+                    match edit {
+                        radiance_desktop::browser_bridge::ImeInput::Batch { authority, .. }
+                            if self.acknowledged_ime_authority() == Some(*authority) => {}
+                        radiance_desktop::browser_bridge::ImeInput::Closed => {}
+                        _ => return Task::none(),
+                    }
+                }
+                let cancelled = if matches!(
+                    &input,
+                    BrowserInput::RawKey { pressed: true, .. }
+                        | BrowserInput::Button { pressed: true, .. }
+                        | BrowserInput::Key { pressed: true, .. }
+                        | BrowserInput::Focus(false)
+                ) {
+                    self.cancel_selection(matches!(&input, BrowserInput::Focus(false)))
+                } else {
+                    Task::none()
+                };
                 let refresh = if let BrowserInput::Focus(active) = &input {
                     self.focus_after_transition = false;
                     self.browser_focused = *active;
                     if *active {
-                        self.refresh_keymap()
+                        if self.keymap_probe.raw_token.is_some() {
+                            Task::none()
+                        } else {
+                            self.refresh_keymap()
+                        }
                     } else {
                         self.keymap_probe.cancel();
                         self.ime = None;
@@ -195,7 +250,7 @@ impl Desktop {
                     Task::none()
                 };
                 let ordered = self.ordered_input(HostCommand::Input(input));
-                Task::batch([refresh, ordered])
+                Task::batch([cancelled, refresh, ordered])
             }
             SurfaceEvent::Shortcut(action)
                 if self.phase == Phase::Native

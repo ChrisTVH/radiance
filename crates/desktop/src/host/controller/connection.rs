@@ -25,11 +25,43 @@ pub(super) enum Incoming {
 struct Queue {
     items: VecDeque<HostCommand>,
     closed: bool,
+    input_bytes: usize,
 }
 #[derive(Default)]
 struct Outbox {
     queue: Mutex<Queue>,
     wake: Condvar,
+}
+const MAX_INPUT_BYTES: usize = 512 * 1024;
+
+/// Variable-size input payloads waiting for the private seat. Motion and
+/// lifecycle controls cost no payload bytes and have a separate item cap.
+pub(super) fn input_cost(command: &HostCommand) -> usize {
+    use wire::ImeInput;
+    match command {
+        HostCommand::Input(
+            BrowserInput::Clipboard(text)
+            | BrowserInput::Keymap(text)
+            | BrowserInput::InstallKeymap { map: text, .. }
+            | BrowserInput::InstallRawKeymap { map: text, .. }
+            | BrowserInput::SelectionReply {
+                text: Some(text), ..
+            }
+            | BrowserInput::Ime {
+                input: ImeInput::Preedit(text, _) | ImeInput::Commit(text),
+                ..
+            },
+        ) => text.len(),
+        HostCommand::Input(BrowserInput::Ime {
+            input: ImeInput::Batch {
+                preedit, commit, ..
+            },
+            ..
+        }) => preedit
+            .len()
+            .saturating_add(commit.as_ref().map_or(0, String::len)),
+        _ => 0,
+    }
 }
 impl Outbox {
     fn send(&self, command: HostCommand) -> bool {
@@ -52,12 +84,15 @@ impl Outbox {
             *q.items.back_mut().expect("queued sample") = command;
             return true;
         }
-        if q.items.len() >= 128 {
+        let bytes = q.input_bytes.saturating_add(input_cost(&command));
+        if q.items.len() >= 128 || bytes > MAX_INPUT_BYTES {
             q.closed = true;
             q.items.clear();
+            q.input_bytes = 0;
             self.wake.notify_all();
             return false;
         }
+        q.input_bytes = bytes;
         q.items.push_back(command);
         self.wake.notify_one();
         true
@@ -66,6 +101,7 @@ impl Outbox {
         let mut q = self.queue.lock().expect("browser outbox");
         loop {
             if let Some(item) = q.items.pop_front() {
+                q.input_bytes -= input_cost(&item);
                 return Some(item);
             }
             if q.closed {
@@ -77,6 +113,7 @@ impl Outbox {
     fn close(&self) {
         let mut q = self.queue.lock().expect("browser outbox");
         q.items.clear();
+        q.input_bytes = 0;
         q.closed = true;
         self.wake.notify_all();
     }
@@ -164,7 +201,9 @@ impl Connection {
 
     #[cfg(test)]
     pub(super) fn take_test_commands(&self) -> Vec<HostCommand> {
-        self.outbox.queue.lock().unwrap().items.drain(..).collect()
+        let mut queue = self.outbox.queue.lock().unwrap();
+        queue.input_bytes = 0;
+        queue.items.drain(..).collect()
     }
 
     pub(super) fn open(gpu: bool) -> io::Result<(Self, mpsc::Receiver<Incoming>)> {
@@ -433,6 +472,34 @@ mod tests {
             Some(Incoming::Disconnected)
         ));
         assert!(block_on(events.next()).is_none());
+    }
+
+    #[test]
+    fn input_byte_budget_is_shared_and_released_on_dequeue() {
+        let queue = Outbox::default();
+        let map = || {
+            HostCommand::Input(BrowserInput::InstallRawKeymap {
+                token: 1,
+                identity: [1; 3],
+                sequence: 1,
+                masks: [0; 4],
+                repeat: [0; 2],
+                map: "x".repeat(MAX_INPUT_BYTES),
+            })
+        };
+        assert!(queue.send(map()));
+        assert!(queue.next().is_some());
+        assert!(queue.send(map()));
+        assert!(!queue.send(HostCommand::Input(BrowserInput::Ime {
+            generation: 1,
+            input: wire::ImeInput::Batch {
+                authority: [1; 3],
+                preedit: String::new(),
+                selection: None,
+                commit: Some("x".into()),
+            }
+        })));
+        assert!(queue.next().is_none());
     }
 
     fn viewport(n: u32) -> HostCommand {

@@ -1,0 +1,37 @@
+{
+  "iced_core-0.14.0": {
+    "archive": "91ab1937d699403e7e69252ae743a902bcee9f4ab2052cc4c9a46fcf34729d85",
+    "patch": "48a275aa91617c4708e5edc5dc7ed3ac1a9b8b3c349e89c585a2ac814e8c276e",
+    "tree": "544df3fcda0aaf89d1fd06a4279586f22d9b5eaeae381f649f5eb1ac0476305b"
+  },
+  "iced_runtime-0.14.0": {
+    "archive": "d1889b819ce4c06674183242e336c8d49465665441396914dc07cc86f44fa8d4",
+    "patch": "03ec7c5c7d0001662ba0a1dec16a09f17ad95233bd421c7b00a75b9939df174b",
+    "tree": "885441d4ab45c8e696ccfd336e1594ac34eb3ffe554839cbe1f1eaf0aa44fbd8"
+  },
+  "iced_widget-0.14.2": {
+    "archive": "b1596afa0d3109c2618e8bc12bae6c11d3064df8f95c42dfce570397dbe957ab",
+    "patch": "ab1d40e3864293ac03cc2318b9d25d720bb05b38d5013f0d085c07edf80f5698",
+    "tree": "8f6380b519d8fc136b6cd2ec9b751c570ead677dee20ef4688a74a5dec21f5ea"
+  },
+  "iced_winit-0.14.1": {
+    "archive": "7589888c8e951899cc688247a69933bb7a0511f0b4b2e122ac3fcd5dacb37f72",
+    "patch": "5fba9c8e846ddc25247f1e4a119a82d079224cf90509277ff9eaa939ea71ab0f",
+    "tree": "2abf0d294693d3a388c050d5c80a22bb508139e67015c5c0fef2c4f819855963"
+  },
+  "smithay-0.7.1": {
+    "archive": "ceb642472a691bf1bd765ec0373f82bbaf45e0f9437be27bf3daa1e7d1ddd05d",
+    "patch": "c7f9c42601871ec24cd11a4e4b259ba26c1a7d063b5539443c1a026ec176a224",
+    "tree": "71685a53687509b5a916c71e4b8fcb81fb529066f12448e6106c91f1d20b2d0c"
+  },
+  "smithay-clipboard-0.7.3": {
+    "archive": "71704c03f739f7745053bde45fa203a46c58d25bc5c4efba1d9a60e9dba81226",
+    "patch": "313a70beb860a8330b112205dbd705926e8e15ad76d4de75fb0a0ac9f180efa0",
+    "tree": "8287e8985d7876bb8f0026b655f544e21aaea530d16b0fd498a370a843fd8386"
+  },
+  "winit-0.30.13": {
+    "archive": "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d",
+    "patch": "e527521743c15a1b01b76955c884a171a84b0a55c64b39f53183d5de798a28b6",
+    "tree": "feb8b8b9486810d40bc470a3db9fe577f13c2e08e95f7765168fdc7dadf0f23c"
+  }
+}

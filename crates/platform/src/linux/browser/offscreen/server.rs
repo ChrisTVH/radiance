@@ -56,9 +56,14 @@ pub(super) struct State {
     pub(super) gpu: GpuState,
     pub(super) seats: SeatState<Self>,
     pub(super) seat: Seat<Self>,
+    #[cfg(feature = "input-fixture")]
+    pub(super) test_seat: Option<Seat<Self>>,
     pub(super) output: Output,
     pub(super) data: DataDeviceState,
     pub(super) clipboard: Clipboard,
+    pub(super) lazy_selection: super::selection::LazySelection,
+    pub(super) primary_selection:
+        smithay::wayland::selection::primary_selection::PrimarySelectionState,
     pub(super) ime: super::ime::TextInput,
     pub(super) handle: DisplayHandle,
     pub(super) callback: Box<dyn Fn(Event) + Send>,
@@ -73,6 +78,10 @@ pub(super) struct State {
     pub(super) pointer: Option<[f32; 2]>,
     pub(super) buttons: HashSet<u32>,
     pub(super) keymap: Option<String>,
+    pub(super) raw_mode: bool,
+    pub(super) raw_keyboard_state: Option<super::RawKeyboardState>,
+    pub(super) raw_token: Option<u64>,
+    pub(super) raw_sequence: u64,
     pub(super) clock: Clock<Monotonic>,
 }
 pub(super) struct Server {
@@ -148,8 +157,15 @@ impl Server {
             data: DataDeviceState::new::<State>(&handle),
             seats,
             seat,
+            #[cfg(feature = "input-fixture")]
+            test_seat: None,
             output,
             clipboard: Clipboard::default(),
+            lazy_selection: Default::default(),
+            primary_selection:
+                smithay::wayland::selection::primary_selection::PrimarySelectionState::new::<State>(
+                    &handle,
+                ),
             ime: Default::default(),
             handle,
             callback,
@@ -164,6 +180,10 @@ impl Server {
             pointer: None,
             buttons: HashSet::new(),
             keymap: None,
+            raw_mode: false,
+            raw_keyboard_state: None,
+            raw_token: None,
+            raw_sequence: 0,
             clock: Clock::new(),
         };
         state.update_output();
@@ -198,7 +218,7 @@ impl Server {
                 if q.overflow {
                     return Err(io::Error::other("offscreen input backlog exceeded"));
                 }
-                std::mem::take(&mut q.items)
+                q.take()
             };
             for command in commands {
                 match command {
@@ -277,6 +297,7 @@ impl Server {
                 return Err(io::Error::other("native paint fence timed out"));
             }
             self.state.drive_clipboard();
+            self.state.drive_lazy_selection();
             self.state.report_ime(false);
             self.state.popups.cleanup();
             let now = Instant::now();
@@ -293,6 +314,7 @@ impl Server {
                 .clipboard
                 .deadline()
                 .into_iter()
+                .chain(self.state.lazy_selection.deadline())
                 .chain((self.state.visible && self.state.dirty).then_some(frame_at))
                 .chain(self.state.paint.deadline())
                 .min();
@@ -310,6 +332,7 @@ impl Server {
                     PollFd::new(&self.display, PollFlags::IN),
                 ];
                 fds.extend(self.state.clipboard.pollfds());
+                fds.extend(self.state.lazy_selection.pollfds());
                 if let Err(e) = poll(&mut fds, timeout.as_ref())
                     && e != rustix::io::Errno::INTR
                 {
@@ -372,6 +395,13 @@ impl CompositorHandler for State {
         on_commit_buffer_handler::<Self>(surface);
         self.output.enter(surface);
         self.popups.commit(surface);
+        // Observe mapped/unmapped popup scope synchronously, even if another
+        // request removes it in this same Wayland dispatch batch.
+        if smithay::wayland::compositor::get_role(surface)
+            == Some(smithay::wayland::shell::xdg::XDG_POPUP_ROLE)
+        {
+            self.report_ime(false);
+        }
         self.paint.commit(surface);
         for window in &self.windows {
             window.on_commit();

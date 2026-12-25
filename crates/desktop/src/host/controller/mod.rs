@@ -6,6 +6,7 @@ mod geometry;
 mod keymap;
 mod lifecycle;
 mod presentation;
+mod selection;
 #[cfg(test)]
 mod tests;
 mod transition;
@@ -75,6 +76,11 @@ enum Msg {
         Option<radiance_platform::offscreen::KeymapBackend>,
     ),
     KeymapDeadline(keymap::Request),
+    SelectionDeadline(u64),
+    SelectionReady(
+        radiance_desktop::browser_bridge::SelectionTicket,
+        Option<String>,
+    ),
     RetryKeymap,
     HistorySearch(u64, u64, Option<(i32, bool)>),
     TransitionFrame(std::time::Instant),
@@ -125,6 +131,7 @@ struct Desktop {
     viewport_seq: u64,
     resume_geometry: Option<geometry::ResumeGeometry>,
     keymap_probe: keymap::Probe,
+    selection_bridge: selection::SelectionBridge,
     divider_ratio: f32,
     download_queue: VecDeque<DownloadOffer>,
     replacement_navigation: Option<radiance_desktop::browser_bridge::BrowserOrigin>,
@@ -230,6 +237,7 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
                         && s.visible()
                         && s.resume_geometry.is_none()
                         && s.presentation.matches_viewport(),
+                    ime_authority: s.acknowledged_ime_authority(),
                     shortcuts: &s.app.preferences.browser_shortcuts,
                     restore_focus: s.focus_after_transition
                         && transition.is_none()
@@ -252,7 +260,7 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
                     }),
                 },
                 &s.cursor,
-                s.ime.as_ref(),
+                s.ime.as_ref().filter(|_| s.native_input_ready()),
                 text_scale,
                 colors,
                 (s.surface_epoch << 1)
@@ -377,6 +385,7 @@ impl Desktop {
             viewport_seq: 0,
             resume_geometry: None,
             keymap_probe: keymap::Probe::default(),
+            selection_bridge: Default::default(),
             divider_ratio: 0.5,
             download_queue: VecDeque::new(),
             replacement_navigation: None,
@@ -388,6 +397,7 @@ impl Desktop {
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         let was_shutting_down = self.app.shutdown_requested;
         let task = self.update_event(msg);
+        let task = Task::batch([task, self.sync_selection_bridge()]);
         if self.phase != Phase::Native || self.temporary_host {
             // A candidate from a retired or failed helper cannot authorize
             // capture in its successor, even if a GPU fallback is pending.
@@ -548,6 +558,8 @@ impl Desktop {
             Msg::Keymap(request, map) => self.complete_keymap(request, map),
             Msg::KeymapBackend(request, backend) => self.complete_keymap_backend(request, backend),
             Msg::KeymapDeadline(request) => self.keymap_deadline(request),
+            Msg::SelectionDeadline(nonce) => self.selection_deadline(nonce),
+            Msg::SelectionReady(ticket, text) => self.selection_ready(ticket, text),
             Msg::RetryKeymap if self.keymap_probe.failed && self.visible() => self.refresh_keymap(),
             Msg::TransitionFrame(now) => {
                 if self.visible()

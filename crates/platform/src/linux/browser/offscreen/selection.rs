@@ -1,6 +1,8 @@
 //! Text-only clipboard exchange on the private display. Descriptor readiness, not
 //! periodic timers or blocking copies, drives transfers on the compositor loop.
-use super::{Event, server::State};
+use super::{Event, SelectionKind, SelectionTicket, server::State};
+mod lazy;
+pub(super) use lazy::{LazySelection, SelectionUserData};
 use rustix::{
     event::{PollFd, PollFlags},
     fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat},
@@ -122,6 +124,10 @@ pub(super) struct Clipboard {
     // from a later paste or retain a copy after this focus owner goes away.
     offer: Option<(u64, Arc<str>)>,
     serial: u64,
+    #[cfg(feature = "clipboard-fixture")]
+    fixture: [Option<(u64, Arc<str>, bool)>; 2],
+    #[cfg(feature = "clipboard-fixture")]
+    fixture_held: Option<Outgoing>,
 }
 impl Clipboard {
     pub(super) fn pollfds(&self) -> Vec<PollFd<'_>> {
@@ -136,16 +142,23 @@ impl Clipboard {
             .collect()
     }
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.incoming
+        let deadline = self
+            .incoming
             .iter()
             .map(|r| r.expires)
-            .chain(self.outgoing.iter().map(|w| w.expires))
-            .min()
+            .chain(self.outgoing.iter().map(|w| w.expires));
+        #[cfg(feature = "clipboard-fixture")]
+        let deadline = deadline.chain(self.fixture_held.iter().map(|w| w.expires));
+        deadline.min()
     }
     fn cancel(&mut self) {
         self.mime = None;
         self.incoming = None;
         self.outgoing.clear();
+        #[cfg(feature = "clipboard-fixture")]
+        {
+            self.fixture_held = None;
+        }
     }
 }
 impl State {
@@ -153,6 +166,9 @@ impl State {
         let client = surface
             .and_then(Resource::client)
             .filter(|_| self.visible && self.focused);
+        // The lazy grant identifies the actual surface, not just the GTK
+        // process (several tabs/popovers share one Wayland client).
+        self.lazy_focus(surface.filter(|_| client.is_some()));
         let id = client.as_ref().map(|c| c.id());
         if self.clipboard.client != id {
             self.clipboard.cancel();
@@ -161,6 +177,11 @@ impl State {
             }
             self.clipboard.client = id;
         }
+        smithay::wayland::selection::primary_selection::set_primary_focus(
+            &self.handle,
+            &self.seat,
+            client.clone(),
+        );
         set_data_device_focus(&self.handle, &self.seat, client);
     }
     fn can_exchange_text(&self) -> bool {
@@ -171,6 +192,7 @@ impl State {
         if !self.can_exchange_text() || text.len() > TEXT_LIMIT {
             return;
         }
+        self.cancel_lazy(None, true);
         self.clipboard.cancel();
         self.clipboard.serial = self.clipboard.serial.wrapping_add(1);
         let serial = self.clipboard.serial;
@@ -179,7 +201,7 @@ impl State {
             &self.handle,
             &self.seat,
             FORMATS.map(str::to_owned).to_vec(),
-            serial,
+            SelectionUserData::Legacy(serial),
         );
     }
     pub(super) fn drive_clipboard(&mut self) {
@@ -210,17 +232,37 @@ impl State {
             }
         }
         self.clipboard.outgoing.retain_mut(|w| w.pending(now));
+        #[cfg(feature = "clipboard-fixture")]
+        if self
+            .clipboard
+            .fixture_held
+            .as_ref()
+            .is_some_and(|w| w.expires <= now)
+        {
+            self.clipboard.fixture_held = None;
+        }
     }
 }
 
 impl SelectionHandler for State {
-    type SelectionUserData = u64;
+    type SelectionUserData = SelectionUserData;
     fn new_selection(
         &mut self,
         target: SelectionTarget,
         source: Option<SelectionSource>,
-        _: Seat<Self>,
+        seat: Seat<Self>,
     ) {
+        if seat != self.seat {
+            return;
+        }
+        self.lazy_owner_changed(target, source.is_some());
+        #[cfg(feature = "clipboard-fixture")]
+        {
+            self.clipboard.fixture[fixture_index(match target {
+                SelectionTarget::Clipboard => SelectionKind::Standard,
+                SelectionTarget::Primary => SelectionKind::Primary,
+            })] = None;
+        }
         if target != SelectionTarget::Clipboard {
             return;
         }
@@ -244,9 +286,48 @@ impl SelectionHandler for State {
         target: SelectionTarget,
         mime: String,
         fd: OwnedFd,
-        _: Seat<Self>,
-        serial: &u64,
+        seat: Seat<Self>,
+        data: &SelectionUserData,
     ) {
+        if seat != self.seat {
+            return;
+        }
+        let serial = match data {
+            SelectionUserData::Lazy(ticket) => {
+                self.receive_lazy(target, &mime, fd, *ticket);
+                return;
+            }
+            SelectionUserData::Legacy(serial) => serial,
+            #[cfg(feature = "clipboard-fixture")]
+            SelectionUserData::Fixture(serial, kind) => {
+                if match target {
+                    SelectionTarget::Clipboard => SelectionKind::Standard,
+                    SelectionTarget::Primary => SelectionKind::Primary,
+                } != *kind
+                    || !self.can_exchange_text()
+                    || !FORMATS.contains(&mime.as_str())
+                    || self.clipboard.outgoing.len() >= MAX_WRITES
+                {
+                    return;
+                }
+                if let Some((current, text, withhold)) =
+                    &self.clipboard.fixture[fixture_index(*kind)]
+                    && current == serial
+                    && let Some(write) = Outgoing::new(fd, Arc::clone(text), Instant::now())
+                {
+                    if *withhold {
+                        if self.clipboard.fixture_held.is_some() {
+                            return;
+                        }
+                        self.clipboard.fixture_held = Some(write);
+                    } else {
+                        self.clipboard.outgoing.push(write);
+                    }
+                    (self.callback)(Event::FixtureSelectionRead(*kind));
+                }
+                return;
+            }
+        };
         if target != SelectionTarget::Clipboard
             || !self.can_exchange_text()
             || self.clipboard.outgoing.len() >= MAX_WRITES
@@ -259,6 +340,58 @@ impl SelectionHandler for State {
             && let Some(write) = Outgoing::new(fd, Arc::clone(text), Instant::now())
         {
             self.clipboard.outgoing.push(write);
+            #[cfg(feature = "clipboard-fixture")]
+            (self.callback)(Event::FixtureSelectionRead(SelectionKind::Standard));
+        }
+    }
+}
+#[cfg(feature = "clipboard-fixture")]
+fn fixture_index(kind: SelectionKind) -> usize {
+    match kind {
+        SelectionKind::Standard => 0,
+        SelectionKind::Primary => 1,
+    }
+}
+#[cfg(feature = "clipboard-fixture")]
+impl State {
+    pub(super) fn fixture_release_selection(&mut self) {
+        if let Some(write) = self.clipboard.fixture_held.take()
+            && self.clipboard.outgoing.len() < MAX_WRITES
+        {
+            self.clipboard.outgoing.push(write);
+        }
+    }
+    pub(super) fn fixture_selection(&mut self, kind: SelectionKind, text: String, withhold: bool) {
+        if !self.can_exchange_text() || text.len() > TEXT_LIMIT || text.contains('\0') {
+            return;
+        }
+        self.clipboard.serial = self
+            .clipboard
+            .serial
+            .checked_add(1)
+            .expect("synthetic fixture serial");
+        let serial = self.clipboard.serial;
+        self.clipboard.fixture_held = None;
+        self.clipboard.fixture[fixture_index(kind)] = Some((serial, Arc::from(text), withhold));
+        let data = SelectionUserData::Fixture(serial, kind);
+        match kind {
+            SelectionKind::Standard => {
+                self.clipboard.offer = None;
+                set_data_device_selection(
+                    &self.handle,
+                    &self.seat,
+                    FORMATS.map(str::to_owned).to_vec(),
+                    data,
+                );
+            }
+            SelectionKind::Primary => {
+                smithay::wayland::selection::primary_selection::set_primary_selection(
+                    &self.handle,
+                    &self.seat,
+                    FORMATS.map(str::to_owned).to_vec(),
+                    data,
+                )
+            }
         }
     }
 }

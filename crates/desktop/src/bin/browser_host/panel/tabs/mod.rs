@@ -441,6 +441,7 @@ impl Inner {
             return;
         };
         if changed {
+            self.invalidate_selection();
             tab.activate
                 .update_state(&[gtk::accessible::State::Selected(Some(true))]);
         }
@@ -541,6 +542,7 @@ impl Inner {
     }
 
     pub(super) fn close_all(&self) {
+        self.invalidate_selection();
         self.cancel_upload(None);
         self.pins_loaded_root.take();
         let tabs = self.tabs.drain();
@@ -551,6 +553,9 @@ impl Inner {
     }
 
     fn close(self: &Rc<Self>, id: u64, hide_if_last: bool) {
+        if self.tabs.active() == Some(id) {
+            self.invalidate_selection();
+        }
         let Some(tab) = self.tab(id) else {
             return;
         };

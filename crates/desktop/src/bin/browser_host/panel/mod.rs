@@ -83,6 +83,7 @@ struct Inner {
     generation: Cell<u64>,
     catalog_epoch: Cell<u64>,
     direct_menu_epoch: Cell<u64>,
+    selection_scope_changed: RefCell<Option<Box<dyn Fn()>>>,
     direct_menu_presented: Cell<bool>,
     direct_menu_focused: Cell<bool>,
     next_direct_intent: Cell<u64>,
@@ -119,6 +120,7 @@ impl BrowserPanel {
             generation: Cell::new(0),
             catalog_epoch: Cell::new(0),
             direct_menu_epoch: Cell::new(0),
+            selection_scope_changed: RefCell::new(None),
             direct_menu_presented: Cell::new(false),
             direct_menu_focused: Cell::new(false),
             next_direct_intent: Cell::new(1),
@@ -210,6 +212,20 @@ impl BrowserPanel {
     }
     pub(crate) fn widget(&self) -> &gtk::Box {
         &self.0.ui.root
+    }
+    pub(crate) fn connect_selection_scope(&self, callback: impl Fn() + 'static) {
+        self.0
+            .selection_scope_changed
+            .replace(Some(Box::new(callback)));
+    }
+    pub(crate) fn selection_ready(&self) -> bool {
+        self.0.enabled()
+            && !self.0.retiring.get()
+            && !self.0.owner_gone.get()
+            && !self.0.page_dialog.get()
+            && self.0.direct_menu_presented.get()
+            && self.0.direct_menu_focused.get()
+            && self.0.tabs.active().is_some()
     }
     pub(crate) fn connect_geometry(&self, on_resize: impl Fn() + 'static) {
         // The full-width hatch also observes browser-only resizes, when the
@@ -308,6 +324,7 @@ impl BrowserPanel {
             panel
                 .catalog_epoch
                 .set(panel.catalog_epoch.get().wrapping_add(1));
+            panel.invalidate_selection();
         }
         // A snapshot may change while its resource ID remains the same.
         let language_changed = previous
@@ -516,7 +533,13 @@ impl Inner {
         self.ui.address.set_uri(None, "");
     }
 
+    fn invalidate_selection(&self) {
+        if let Some(callback) = self.selection_scope_changed.borrow().as_ref() {
+            callback();
+        }
+    }
     fn invalidate_direct_menu(&self) {
+        self.invalidate_selection();
         self.direct_menu_epoch
             .set(self.direct_menu_epoch.get().saturating_add(1));
     }

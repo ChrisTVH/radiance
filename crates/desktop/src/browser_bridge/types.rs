@@ -55,13 +55,85 @@ pub struct ImeSpec {
     pub cursor: [i32; 4],
     pub secure: bool,
     pub generation: u64,
+    /// Separate one-time field authority; private popups do not grant imports.
+    pub clipboard_scope: Option<u64>,
+}
+impl ImeSpec {
+    /// Selection authority is restricted to an explicitly reported, nonsecure field.
+    pub fn selection_scope(&self) -> Option<u64> {
+        self.clipboard_scope
+            .filter(|scope| *scope != 0 && !self.secure && self.generation != 0)
+    }
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum ImeInput {
+    Batch {
+        authority: [u64; 3],
+        preedit: String,
+        selection: Option<(usize, usize)>,
+        commit: Option<String>,
+    },
     Preedit(String, Option<(usize, usize)>),
     Commit(String),
     Closed,
 }
+
+/// Independent selection targets on the disposable Wayland seat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectionKind {
+    Standard,
+    Primary,
+}
+
+/// A private-host offer bound to a single parent gesture and reported clipboard scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionTicket {
+    pub nonce: u64,
+    pub scope: u64,
+    pub kind: SelectionKind,
+}
+impl SelectionTicket {
+    pub fn valid(self) -> bool {
+        self.nonce != 0 && self.scope != 0
+    }
+}
+
+/// The original input is dispatched once, not replayed after reading text.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectionPressInput {
+    RawKey {
+        code: u32,
+        identity: [u64; 3],
+        sequence: u64,
+        masks: [u32; 4],
+    },
+    MiddleButton {
+        supersedes: Option<u64>,
+    },
+}
+impl SelectionPressInput {
+    pub fn matches_kind(&self, kind: SelectionKind) -> bool {
+        match (self, kind) {
+            (
+                Self::RawKey {
+                    code,
+                    identity,
+                    sequence,
+                    ..
+                },
+                SelectionKind::Standard,
+            ) => *code < 768 && *sequence != 0 && !identity.contains(&0),
+            (Self::MiddleButton { supersedes }, SelectionKind::Primary) => *supersedes != Some(0),
+            _ => false,
+        }
+    }
+}
+impl std::fmt::Debug for SelectionPressInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SelectionPressInput([redacted])")
+    }
+}
+pub const SELECTION_TEXT_LIMIT: usize = 256 * 1024;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum BrowserInput {
@@ -81,8 +153,48 @@ pub enum BrowserInput {
         code: u32,
         pressed: bool,
     },
+    /// Install authoritative map and masks before permitting input for this grant.
+    InstallRawKeymap {
+        token: u64,
+        identity: [u64; 3],
+        sequence: u64,
+        map: String,
+        masks: [u32; 4],
+        repeat: [i32; 2],
+    },
+    /// Independent authoritative state update (including while a key repeats).
+    RawKeyboardState {
+        identity: [u64; 3],
+        sequence: u64,
+        masks: [u32; 4],
+        repeat: [i32; 2],
+    },
+    /// Physical key with its causal, pre-transition mask; no master synthesis.
+    RawKey {
+        code: u32,
+        pressed: bool,
+        identity: [u64; 3],
+        sequence: u64,
+        masks: [u32; 4],
+    },
+    RawKeyboardRevoked,
     Focus(bool),
     Clipboard(String),
+    /// Metadata-only grant and actual physical input, indivisible on the wire.
+    SelectionPress {
+        nonce: u64,
+        scope: u64,
+        kind: SelectionKind,
+        input: SelectionPressInput,
+    },
+    /// Text only after native demand; None closes the private receipt.
+    SelectionReply {
+        ticket: SelectionTicket,
+        text: Option<String>,
+    },
+    SelectionCancel {
+        nonce: u64,
+    },
     /// The real desktop keymap, obtained without modifying its state.
     Keymap(String),
     InstallKeymap {
@@ -236,6 +348,9 @@ pub enum HostEvent {
     KeymapReady { token: u64, success: bool },
     BrowserIme(Option<ImeSpec>),
     BrowserClipboard(String),
+    PrimaryOwner { revision: u64 },
+    SelectionDemand(SelectionTicket),
+    SelectionFinished { nonce: u64 },
     DownloadOffer(DownloadOffer),
     DirectDownloadIntent(DirectDownloadIntent),
     ChooseUpload { id: u64, multiple: bool },
@@ -266,6 +381,7 @@ impl std::fmt::Debug for BrowserFrame {
 impl std::fmt::Debug for ImeInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Batch { .. } => "ImeInput::Batch([redacted])",
             Self::Preedit(..) => "ImeInput::Preedit([redacted])",
             Self::Commit(..) => "ImeInput::Commit([redacted])",
             Self::Closed => "ImeInput::Closed",
@@ -292,8 +408,15 @@ impl std::fmt::Debug for BrowserInput {
                 .field("code", code)
                 .field("pressed", pressed)
                 .finish(),
+            Self::InstallRawKeymap { .. } => f.write_str("InstallRawKeymap([redacted])"),
+            Self::RawKeyboardState { .. } => f.write_str("RawKeyboardState([redacted])"),
+            Self::RawKeyboardRevoked => f.write_str("RawKeyboardRevoked"),
+            Self::RawKey { .. } => f.write_str("RawKey([redacted])"),
             Self::Focus(active) => f.debug_tuple("Focus").field(active).finish(),
             Self::Clipboard(_) => f.write_str("Clipboard([redacted])"),
+            Self::SelectionPress { .. } => f.write_str("SelectionPress([redacted])"),
+            Self::SelectionReply { .. } => f.write_str("SelectionReply([redacted])"),
+            Self::SelectionCancel { .. } => f.write_str("SelectionCancel"),
             Self::Keymap(_) => f.write_str("Keymap([redacted])"),
             Self::InstallKeymap { token, .. } => {
                 f.debug_tuple("InstallKeymap").field(token).finish()
@@ -323,6 +446,9 @@ impl std::fmt::Debug for HostEvent {
             }
             Self::BrowserIme(spec) => return f.debug_tuple("BrowserIme").field(spec).finish(),
             Self::BrowserClipboard(_) => "BrowserClipboard([redacted])",
+            Self::PrimaryOwner { .. } => "PrimaryOwner",
+            Self::SelectionDemand(_) => "SelectionDemand",
+            Self::SelectionFinished { .. } => "SelectionFinished",
             Self::DownloadOffer(offer) => return offer.fmt(f),
             Self::DirectDownloadIntent(intent) => return intent.fmt(f),
             Self::ChooseUpload { id, multiple } => {

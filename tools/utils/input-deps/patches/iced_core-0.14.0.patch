@@ -1,0 +1,258 @@
+--- a/src/clipboard.rs
++++ b/src/clipboard.rs
+@@ -8,6 +8,24 @@
+ 
+     /// Writes the given text contents to the [`Clipboard`].
+     fn write(&mut self, kind: Kind, contents: String);
++
++    /// Renderer-owned input metadata scoped to exactly one widget update.
++    fn physical_press(&self) -> Option<PhysicalPress> {
++        None
++    }
++
++    /// Runtime-only context setter; clear after each widget dispatch.
++    fn set_physical_press(&mut self, _press: Option<PhysicalPress>) {}
++
++    /// Bounded guest metadata (never selection bytes).
++    fn bounded_metadata(&self) -> Option<SelectionMetadata> {
++        None
++    }
++
++    /// Actual native backend, even while the bounded guest is starting.
++    fn bounded_backend(&self) -> BoundedBackend {
++        BoundedBackend::Other
++    }
+ }
+ 
+ /// The kind of [`Clipboard`].
+@@ -32,3 +50,65 @@
+ 
+     fn write(&mut self, _kind: Kind, _contents: String) {}
+ }
++
++/// Clipboard gesture backend capability. Wayland without a guest never
++/// falls back to the synchronous selection API.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum BoundedBackend {
++    /// The actual native Wayland display.
++    Wayland,
++    /// The actual native X11 display.
++    X11,
++    /// No supported bounded clipboard backend.
++    Other,
++}
++
++/// Actual Winit event metadata; never inferred from adjacent state.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum PressKind {
++    /// Linux evdev keyboard code.
++    Key(u32),
++    /// Linux evdev pointer button code.
++    Pointer(u32),
++}
++/// One actual physical press on the focused native window.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct PhysicalPress {
++    /// Winit seat/focus/keymap incarnations, not guest seat id.
++    pub identity: [u64; 3],
++    /// Backend-local causal sequence; not a Wayland protocol serial.
++    pub sequence: u64,
++    /// Actual Wayland input serial attached to the press.
++    pub serial: u32,
++    /// Physical key or button that generated the serial.
++    pub kind: PressKind,
++}
++
++/// Opaque metadata token for a specific focused guest selection.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct SelectionOffer {
++    /// Guest window token.
++    pub window: u64,
++    /// Guest seat incarnation.
++    pub seat: u64,
++    /// Guest focus incarnation.
++    pub focus: u64,
++    /// Guest selection offer incarnation.
++    pub offer: u64,
++    /// Selection protocol kind.
++    pub kind: Kind,
++}
++/// A metadata-only snapshot of the bounded guest selection capabilities.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct SelectionMetadata {
++    /// Currently available standard text selection, if any.
++    pub standard: Option<SelectionOffer>,
++    /// Currently available primary text selection, if any.
++    pub primary: Option<SelectionOffer>,
++    /// Acknowledged owner checkpoint preceding this exact primary offer.
++    pub primary_after_checkpoint: Option<u64>,
++    /// Whether the guest supports the standard selection protocol.
++    pub standard_supported: bool,
++    /// Whether the guest supports the primary selection protocol.
++    pub primary_supported: bool,
++}
+--- a/src/input_method.rs
++++ b/src/input_method.rs
+@@ -8,6 +8,15 @@
+ pub enum InputMethod<T = String> {
+     /// Input method is disabled.
+     Disabled,
++    /// An opt-in native editor with an explicit lifetime and no surrounding text.
++    Scoped {
++        /// Caret rectangle.
++        cursor: Rectangle,
++        /// Unique activation epoch.
++        epoch: u64,
++        /// Current native seat, focus and keymap grant.
++        authority: [u64; 3],
++    },
+     /// Input method is enabled.
+     Enabled {
+         /// The area of the cursor of the input method.
+@@ -110,7 +119,7 @@
+     /// assert_eq!(ime, open);
+     /// ```
+     pub fn merge<T: AsRef<str>>(&mut self, other: &InputMethod<T>) {
+-        if let InputMethod::Enabled { .. } = self {
++        if self.is_enabled() {
+             return;
+         }
+ 
+@@ -119,7 +128,7 @@
+ 
+     /// Returns true if the [`InputMethod`] is open.
+     pub fn is_enabled(&self) -> bool {
+-        matches!(self, Self::Enabled { .. })
++        !matches!(self, Self::Disabled)
+     }
+ }
+ 
+@@ -131,6 +140,15 @@
+     {
+         match self {
+             Self::Disabled => InputMethod::Disabled,
++            Self::Scoped {
++                cursor,
++                epoch,
++                authority,
++            } => InputMethod::Scoped {
++                cursor: *cursor,
++                epoch: *epoch,
++                authority: *authority,
++            },
+             Self::Enabled {
+                 cursor,
+                 purpose,
+@@ -153,8 +171,22 @@
+ /// However, one couldn't possibly have a key for every single
+ /// unicode character that the user might want to type. The solution operating systems employ is
+ /// to allow the user to type these using _a sequence of keypresses_ instead.
+-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++#[derive(Clone, PartialEq, Eq, Hash)]
+ pub enum Event {
++    /// Atomic Wayland v3 transaction for an explicitly scoped editor.
++    ScopedBatch {
++        /// The active editor lifetime.
++        epoch: u64,
++        /// Current native seat, focus and keymap grant.
++        authority: [u64; 3],
++        /// New composing text.
++        preedit: String,
++        /// UTF-8 byte offsets.
++        selection: Option<(usize, usize)>,
++        /// Committed text.
++        commit: Option<String>,
++    },
++
+     /// Notifies when the IME was opened.
+     ///
+     /// After getting this event you could receive [`Preedit`][Self::Preedit] and
+@@ -188,3 +220,20 @@
+     /// [`Shell::request_input_method`]: crate::Shell::request_input_method
+     Closed,
+ }
++
++impl std::fmt::Debug for Event {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Opened => f.write_str("Opened"),
++            Self::Closed => f.write_str("Closed"),
++            Self::Preedit(text, range) => {
++                f.debug_tuple("Preedit").field(text).field(range).finish()
++            }
++            Self::Commit(text) => f.debug_tuple("Commit").field(text).finish(),
++            Self::ScopedBatch { epoch, .. } => f
++                .debug_struct("ScopedBatch")
++                .field("epoch", epoch)
++                .finish_non_exhaustive(),
++        }
++    }
++}
+--- a/src/keyboard/event.rs
++++ b/src/keyboard/event.rs
+@@ -1,7 +1,30 @@
+-use crate::SmolStr;
+ use crate::keyboard::key;
+ use crate::keyboard::{Key, Location, Modifiers};
++use crate::SmolStr;
+ 
++/// Authoritative focused Wayland keyboard state. No text or key history.
++#[derive(Clone, PartialEq, Eq)]
++pub struct WaylandKeyboardSnapshot {
++    /// Opaque keyboard incarnation (never a reusable protocol object ID).
++    pub seat: u64,
++    /// Focus incarnation.
++    pub focus: u64,
++    /// Keymap incarnation.
++    pub map_epoch: u64,
++    /// Monotonic event sequence within the current backend.
++    pub sequence: u64,
++    /// Shared, bounded XKB text-v1 map.
++    pub map: std::sync::Arc<str>,
++    /// Depressed, latched, locked, and effective layout group.
++    pub masks: [u32; 4],
++    /// Compositor repeat rate and delay in milliseconds.
++    pub repeat: [i32; 2],
++}
++impl std::fmt::Debug for WaylandKeyboardSnapshot {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("WaylandKeyboardSnapshot([redacted])")
++    }
++}
+ /// A keyboard event.
+ ///
+ /// _**Note:** This type is largely incomplete! If you need to track
+@@ -10,8 +33,13 @@
+ /// [open an issue]: https://github.com/iced-rs/iced/issues
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum Event {
++    /// Independent authoritative state update; None revokes the grant.
++    WaylandKeyboardState(Option<WaylandKeyboardSnapshot>),
++
+     /// A keyboard key was pressed.
+     KeyPressed {
++        /// Causal Wayland state attached to this key (outer None for other backends).
++        wayland_keyboard: Option<Option<WaylandKeyboardSnapshot>>,
+         /// The key pressed.
+         key: Key,
+ 
+@@ -36,6 +64,8 @@
+ 
+     /// A keyboard key was released.
+     KeyReleased {
++        /// Causal Wayland state attached to this key (outer None for other backends).
++        wayland_keyboard: Option<Option<WaylandKeyboardSnapshot>>,
+         /// The key released.
+         key: Key,
+ 
+--- a/src/keyboard.rs
++++ b/src/keyboard.rs
+@@ -5,7 +5,7 @@
+ mod location;
+ mod modifiers;
+ 
+-pub use event::Event;
++pub use event::{Event, WaylandKeyboardSnapshot};
+ pub use key::Key;
+ pub use location::Location;
+ pub use modifiers::Modifiers;

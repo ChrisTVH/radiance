@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+input-fixture = ["ime-fixture", "clipboard-fixture"] # isolated native input fixture only
+ime-fixture = ["offscreen"] # isolated prototype fault injection only
+clipboard-fixture = ["offscreen"] # synthetic outer clipboard owner and receive counts only
 offscreen = ["dep:wayland-client", "dep:smithay", "dep:tempfile", "dep:rustix", "rustix/event", "rustix/net", "rustix/process"]
 offscreen-gpu = ["offscreen", "dep:radiance-gpu-context", "smithay/renderer_gl"]
 locale = []

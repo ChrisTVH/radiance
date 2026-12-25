@@ -11,6 +11,11 @@ fn rejects_wrong_version_without_accepting_commands() {
         b"RadianceGUI\0\x0b",
         b"RadianceGUI\0\x0c",
         b"RadianceGUI\0\x0d",
+        b"RadianceGUI\0\x0e",
+        b"RadianceGUI\0\x0f",
+        b"RadianceGUI\0\x10",
+        b"RadianceGUI\0\x11",
+        b"RadianceGUI\0\x12",
     ] {
         let mut buf = greeting.to_vec();
         buf.extend_from_slice(&command);
@@ -329,4 +334,102 @@ fn direct_intent_contains_only_a_validated_private_url() {
     let mut packet = (forged.len() as u32).to_be_bytes().to_vec();
     packet.extend(forged);
     assert!(read_event(&packet[..]).is_err());
+}
+
+#[test]
+fn raw_key_snapshot_is_atomic_and_redacted() {
+    let input = BrowserInput::RawKey {
+        code: 39,
+        pressed: true,
+        identity: [1, 2, 3],
+        sequence: 4,
+        masks: [1, 2, 4, 1],
+    };
+    assert_eq!(format!("{input:?}"), "RawKey([redacted])");
+    let mut wire = Vec::new();
+    write_command(&mut wire, &HostCommand::Input(input.clone())).unwrap();
+    let HostCommand::Input(decoded) = read_command(&wire[..]).unwrap() else {
+        panic!("expected raw input");
+    };
+    assert_eq!(decoded, input);
+}
+
+#[test]
+fn scoped_ime_roundtrip_is_redacted() {
+    let input = BrowserInput::Ime {
+        generation: 123,
+        input: ImeInput::Batch {
+            authority: [1, 2, 3],
+            preedit: "synthetic-marker".into(),
+            selection: Some((3, 0)),
+            commit: Some("한글".into()),
+        },
+    };
+    let mut bytes = vec![];
+    write_command(&mut bytes, &HostCommand::Input(input.clone())).unwrap();
+    let HostCommand::Input(decoded) = read_command(&bytes[..]).unwrap() else {
+        panic!()
+    };
+    assert_eq!(decoded, input);
+    assert!(!format!("{decoded:?}").contains("synthetic-marker"));
+    assert!(!format!("{decoded:?}").contains("한글"));
+}
+
+#[test]
+fn selection_packets_are_bounded_and_redacted() {
+    use super::types::{SELECTION_TEXT_LIMIT, SelectionKind, SelectionPressInput, SelectionTicket};
+    let ticket = SelectionTicket {
+        nonce: 7,
+        scope: 9,
+        kind: SelectionKind::Primary,
+    };
+    let mut packet = Vec::new();
+    let command = HostCommand::Input(BrowserInput::SelectionReply {
+        ticket,
+        text: Some("sensitive fixture".into()),
+    });
+    assert!(!format!("{command:?}").contains("sensitive fixture"));
+    write_command(&mut packet, &command).unwrap();
+    assert!(
+        matches!(read_command(&packet[..]).unwrap(), HostCommand::Input(BrowserInput::SelectionReply {
+        ticket: t, text: Some(text)
+    }) if t == ticket && text == "sensitive fixture")
+    );
+    for text in ["a".repeat(SELECTION_TEXT_LIMIT + 1), "a\0b".into()] {
+        assert!(
+            write_command(
+                Vec::new(),
+                &HostCommand::Input(BrowserInput::SelectionReply {
+                    ticket,
+                    text: Some(text)
+                })
+            )
+            .is_err()
+        );
+    }
+    let mismatch = HostCommand::Input(BrowserInput::SelectionPress {
+        nonce: 1,
+        scope: 9,
+        kind: SelectionKind::Standard,
+        input: SelectionPressInput::MiddleButton { supersedes: None },
+    });
+    assert!(write_command(Vec::new(), &mismatch).is_err());
+    let missing_scope = HostCommand::Input(BrowserInput::SelectionPress {
+        nonce: 1,
+        scope: 0,
+        kind: SelectionKind::Primary,
+        input: SelectionPressInput::MiddleButton { supersedes: None },
+    });
+    assert!(write_command(Vec::new(), &missing_scope).is_err());
+    let valid = BrowserInput::SelectionPress {
+        nonce: 1,
+        scope: 9,
+        kind: SelectionKind::Primary,
+        input: SelectionPressInput::MiddleButton { supersedes: None },
+    };
+    let mut bytes = vec![];
+    write_command(&mut bytes, &HostCommand::Input(valid.clone())).unwrap();
+    assert!(
+        matches!(read_command(&bytes[..]).unwrap(), HostCommand::Input(decoded) if decoded == valid)
+    );
 }

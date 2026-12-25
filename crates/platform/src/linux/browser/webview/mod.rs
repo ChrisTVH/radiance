@@ -259,6 +259,7 @@ fn create_view(
 fn configure_view(view: &WebView) {
     if let Some(settings) = WebViewExt::settings(view) {
         settings.set_javascript_can_open_windows_automatically(false);
+        settings.set_javascript_can_access_clipboard(false);
     }
     view.connect_permission_request(|_, request| {
         request.deny();

@@ -7,6 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 pub(super) fn serve() -> (String, thread::JoinHandle<()>) {
+    serve_page(false)
+}
+#[cfg(feature = "clipboard-fixture")]
+pub(super) fn serve_selection() -> (String, thread::JoinHandle<()>) {
+    serve_page(true)
+}
+fn serve_page(selection: bool) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -26,11 +33,52 @@ pub(super) fn serve() -> (String, thread::JoinHandle<()>) {
                         request.extend_from_slice(&chunk[..n]);
                     }
                     assert!(request.starts_with(b"GET / HTTP/"));
-                    let html = r#"<!doctype html><html><title>Input parity</title>
+                    let html = if selection {
+                        r##"<!doctype html><meta charset=utf-8><title>Selection fixture</title>
+                    <style>body{background:#173c56;margin:0}
+                    input{position:absolute;top:45%;left:20%;width:60%;height:42px;background:#ff00ff}
+                    a{position:absolute;top:18%;left:20%;width:60%;height:42px;background:#00bccc;display:block}</style>
+                    <input aria-label="Synthetic selection" oninput="this.style.background=this.value==='primary 東京'?'#23df71':this.value==='standard ñ'?'#eea241':'#ff00ff'">
+                    <a href="#middle-test" onauxclick="if(event.isTrusted&amp;&amp;event.button===1){event.preventDefault();this.style.background='#08e155'}">Synthetic link</a>"##
+                    } else {
+                        r#"<!doctype html><html><meta charset="utf-8"><title>Input parity</title>
                     <style>body{background:#173c56;margin:0}
                     input{position:absolute;top:45%;left:20%;width:60%;height:42px;background:#ff00ff}</style>
-                    <input aria-label="Synthetic text field"></html>"#;
-                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html).unwrap();
+                    <input aria-label="Synthetic text field">
+                    <div id="repeat" style="position:absolute;top:8%;left:10%;width:60%;height:36px;background:#212121"></div>
+                    <div id="released" style="position:absolute;top:16%;left:10%;width:60%;height:36px;background:#212121"></div>
+                    <script>
+                    const marker = document.getElementById('repeat');
+                    const released = document.getElementById('released');
+                    const field = document.querySelector('input');
+                    let releases = 0, aCount = 0;
+                    marker.style.background = '#9543dd';
+                    field.addEventListener('input', () => {
+                        const value = field.value;
+                        // A single physical press producing multiple characters
+                        // is evidence of GTK/WebKit repeat even if WebKit omits
+                        // KeyboardEvent.repeat for a synthesized native event.
+                        if (/\u00f1{2,}/.test(value)) marker.style.background = '#0bf246';
+                        if (value.includes(';')) marker.style.background = '#f2b10b';
+                        const count = (value.match(/a/g) || []).length;
+                        if (count > aCount) {
+                            aCount = count;
+                            // Delay of the previous repeat configuration was 250 ms.
+                            // Run the assertion in the actual document.
+                            if (count === 1) setTimeout(() => {
+                                marker.style.background = aCount === 1 ? '#1389fd' : '#ec092a';
+                            }, 700);
+                            else marker.style.background = '#ec092a';
+                        }
+                    });
+                    document.addEventListener('keyup', e => {
+                        if (e.code === 'Semicolon' || e.key === ';' || e.key === '\u00f1') {
+                            releases++; released.style.background = releases === 1 ? '#0bc7f2' : '#ba0bf2';
+                        }
+                    });
+                    </script></html>"#
+                    };
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", html.len(), html).unwrap();
                     return;
                 }
                 Err(err)

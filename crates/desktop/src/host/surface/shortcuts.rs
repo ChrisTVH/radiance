@@ -99,6 +99,7 @@ mod tests {
     };
     fn press(key: Key, physical_key: Physical, modifiers: Modifiers, repeat: bool) -> Event {
         Event::Keyboard(keyboard::Event::KeyPressed {
+            wayland_keyboard: None,
             modified_key: key.clone(),
             key,
             physical_key,

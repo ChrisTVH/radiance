@@ -59,6 +59,7 @@ fn start_compositor(sink: &EventSink, size: [u32; 2], gpu: bool) -> io::Result<C
                 generation: spec.generation,
                 cursor: spec.cursor,
                 secure: spec.secure,
+                clipboard_scope: spec.clipboard_scope,
             })))
         }
         CompositorEvent::KeymapReady { token, success } => {
@@ -66,6 +67,28 @@ fn start_compositor(sink: &EventSink, size: [u32; 2], gpu: bool) -> io::Result<C
         }
         CompositorEvent::Cursor(s) => sink.emit(HostEvent::BrowserCursor(s)),
         CompositorEvent::Clipboard(s) => sink.emit(HostEvent::BrowserClipboard(s)),
+        CompositorEvent::PrimaryOwner { revision } => {
+            sink.emit(HostEvent::PrimaryOwner { revision })
+        }
+        CompositorEvent::SelectionDemand(ticket) => {
+            sink.emit(HostEvent::SelectionDemand(bridge::SelectionTicket {
+                nonce: ticket.nonce,
+                scope: ticket.scope,
+                kind: match ticket.kind {
+                    radiance_platform::offscreen::SelectionKind::Standard => {
+                        bridge::SelectionKind::Standard
+                    }
+                    radiance_platform::offscreen::SelectionKind::Primary => {
+                        bridge::SelectionKind::Primary
+                    }
+                },
+            }))
+        }
+        CompositorEvent::SelectionFinished { nonce } => {
+            sink.emit(HostEvent::SelectionFinished { nonce })
+        }
+        #[cfg(feature = "clipboard-fixture")]
+        CompositorEvent::FixtureSelectionRead(_) => {}
         CompositorEvent::Failed(_) => sink.fail("The private browser compositor stopped."),
     };
     if gpu {

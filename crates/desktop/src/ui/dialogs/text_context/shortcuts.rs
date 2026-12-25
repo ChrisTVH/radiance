@@ -22,6 +22,7 @@ pub(super) fn shortcut_events(
     let physical_key =
         keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
     let release = keyboard::Event::KeyReleased {
+        wayland_keyboard: None,
         key: key.clone(),
         modified_key: key.clone(),
         physical_key,
@@ -34,6 +35,7 @@ pub(super) fn shortcut_events(
     clear_paste.into_iter().chain([
         keyboard::Event::ModifiersChanged(modifiers),
         keyboard::Event::KeyPressed {
+            wayland_keyboard: None,
             key: key.clone(),
             modified_key: key.clone(),
             physical_key,

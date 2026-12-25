@@ -515,6 +515,7 @@ mod tests {
         let kind = NotificationKind::Completed;
         let key = keyboard::Key::Named(keyboard::key::Named::Enter);
         let enter = Event::Keyboard(keyboard::Event::KeyPressed {
+            wayland_keyboard: None,
             key: key.clone(),
             modified_key: key,
             physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),

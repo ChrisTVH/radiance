@@ -21,6 +21,7 @@ struct State {
     retiring: bool,
     retired: bool,
     drained: bool,
+    finished_selection: u64,
     failure: Option<oneshot::Sender<()>>,
 }
 fn cost(event: &HostEvent) -> usize {
@@ -49,6 +50,7 @@ impl EventSink {
                     retiring: false,
                     retired: false,
                     drained: false,
+                    finished_selection: 0,
                     failure: Some(failure),
                 }),
                 Condvar::new(),
@@ -62,6 +64,25 @@ impl EventSink {
         let mut state = lock.lock().expect("browser event queue");
         if state.closed {
             return;
+        }
+        // A view revocation may reach the outbox just before its compositor
+        // terminal notification. Never revive/re-read a cancelled demand.
+        match &event {
+            // Only the newest private owner can ever be superseded; retained
+            // notifications carry metadata only and never selection bytes.
+            HostEvent::PrimaryOwner { .. } => state
+                .events
+                .retain(|e| !matches!(e, HostEvent::PrimaryOwner { .. })),
+            HostEvent::SelectionFinished { nonce } if *nonce <= state.finished_selection => return,
+            HostEvent::SelectionFinished { nonce } => {
+                state.finished_selection = *nonce;
+                state.events.retain(|event| !matches!(event, HostEvent::SelectionDemand(ticket) if ticket.nonce <= *nonce));
+                // SelectionDemand has zero payload cost.
+            }
+            HostEvent::SelectionDemand(ticket) if ticket.nonce <= state.finished_selection => {
+                return;
+            }
+            _ => {}
         }
         // The two lifecycle acknowledgements have dedicated capacity, even
         // when input backpressure has invalidated the presentation session.
@@ -158,7 +179,9 @@ impl EventSink {
         let replace = match (state.events.back(), &event) {
             (Some(HostEvent::BrowserCursor(_)), HostEvent::BrowserCursor(_)) => true,
             (Some(HostEvent::BrowserIme(Some(old))), HostEvent::BrowserIme(Some(new))) => {
-                old.generation == new.generation && old.secure == new.secure
+                old.generation == new.generation
+                    && old.secure == new.secure
+                    && old.clipboard_scope == new.clipboard_scope
             }
             _ => false,
         };
@@ -429,6 +452,7 @@ mod tests {
                 cursor: [x, 3, 1, 16],
                 generation,
                 secure,
+                clipboard_scope: (!secure).then_some(generation),
             }))
         };
         sink.emit(sample(1, 11, false));
@@ -452,6 +476,30 @@ mod tests {
                 spec.map(|s| (s.cursor[0], s.generation, s.secure)),
                 expected
             );
+        }
+        assert!(sink.next().is_none());
+    }
+    #[test]
+    fn preserves_clipboard_scope_revocation_without_resetting_ime() {
+        let (sink, _) = EventSink::new();
+        let sample = |clipboard_scope| {
+            HostEvent::BrowserIme(Some(radiance_desktop::browser_bridge::ImeSpec {
+                cursor: [1, 2, 3, 4],
+                generation: 90,
+                secure: false,
+                clipboard_scope,
+            }))
+        };
+        sink.emit(sample(Some(12)));
+        sink.emit(sample(None)); // A native popup owns the focus.
+        sink.emit(sample(Some(13))); // Same IME generation, new clipboard grant.
+        sink.finish();
+        for expected in [Some(12), None, Some(13)] {
+            let Some(HostEvent::BrowserIme(Some(spec))) = sink.next() else {
+                panic!("missing clipboard scope transition");
+            };
+            assert_eq!(spec.generation, 90);
+            assert_eq!(spec.clipboard_scope, expected);
         }
         assert!(sink.next().is_none());
     }

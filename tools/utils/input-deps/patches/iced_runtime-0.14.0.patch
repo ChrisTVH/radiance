@@ -1,0 +1,225 @@
+--- a/src/clipboard.rs
++++ b/src/clipboard.rs
+@@ -1,5 +1,5 @@
+ //! Access the clipboard.
+-use crate::core::clipboard::Kind;
++use crate::core::clipboard::{Kind, PhysicalPress, SelectionOffer};
+ use crate::futures::futures::channel::oneshot;
+ use crate::task::{self, Task};
+ 
+@@ -8,6 +8,38 @@
+ /// [`Task`]: crate::Task
+ #[derive(Debug)]
+ pub enum Action {
++    /// Start/stop the read-only guest only whilst the browser needs it.
++    BoundedActive {
++        /// Window associated with the guest display.
++        window: crate::core::window::Id,
++        /// Whether the browser needs the bounded guest.
++        active: bool,
++    },
++    /// Fence exterior selection metadata after a private ownership notification.
++    MarkPrimaryOwner {
++        /// Window associated with the bounded guest.
++        window: crate::core::window::Id,
++        /// Unique, increasing checkpoint for this private owner.
++        checkpoint: u64,
++        /// Require an initial selection announcement after rebinding a window.
++        retained: bool,
++    },
++    /// Consume one selection grant after a private native demand.
++    ReadBounded {
++        /// Window associated with the actual focused gesture.
++        window: crate::core::window::Id,
++        /// Exact metadata-only selection offer.
++        offer: SelectionOffer,
++        /// Causal physical press authorizing the offer.
++        press: PhysicalPress,
++        /// Bounded read completion channel.
++        channel: oneshot::Sender<Option<String>>,
++    },
++    /// Invalidate pending requests without clearing the normal clipboard.
++    RevokeBounded {
++        /// Window whose pending bounded reads are revoked.
++        window: crate::core::window::Id,
++    },
+     /// Read the clipboard and produce `T` with the result.
+     Read {
+         /// The clipboard target.
+@@ -60,3 +92,34 @@
+         contents,
+     }))
+ }
++
++/// Activate or deactivate the bounded guest for an explicit window.
++pub fn bounded_active<T>(window: crate::core::window::Id, active: bool) -> Task<T> {
++    task::effect(crate::Action::Clipboard(Action::BoundedActive {
++        window,
++        active,
++    }))
++}
++/// Mark an exterior protocol checkpoint without reading any selection data.
++pub fn mark_primary_owner<T>(window: crate::core::window::Id, checkpoint: u64, retained: bool) -> Task<T> {
++    task::effect(crate::Action::Clipboard(Action::MarkPrimaryOwner { window, checkpoint, retained }))
++}
++/// Read one offer associated with the exact physical press.
++pub fn read_bounded(
++    window: crate::core::window::Id,
++    offer: SelectionOffer,
++    press: PhysicalPress,
++) -> Task<Option<String>> {
++    task::oneshot(|channel| {
++        crate::Action::Clipboard(Action::ReadBounded {
++            window,
++            offer,
++            press,
++            channel,
++        })
++    })
++}
++/// Revoke pending bounded reads for an explicit window.
++pub fn revoke_bounded<T>(window: crate::core::window::Id) -> Task<T> {
++    task::effect(crate::Action::Clipboard(Action::RevokeBounded { window }))
++}
+--- a/src/user_interface.rs
++++ b/src/user_interface.rs
+@@ -9,6 +9,30 @@
+ use crate::core::{
+     Clipboard, Element, InputMethod, Layout, Rectangle, Shell, Size, Vector,
+ };
++
++/// Event-local native context. Buttons use the cursor at their transition, not
++/// a later location from the same window dispatch. Other events continue to
++/// use the current cursor for layout, hover and drawing.
++#[derive(Debug, Clone, Copy, Default)]
++pub struct NativeEventContext {
++    /// An actual press, supplied only by the native input backend.
++    pub press: Option<crate::core::clipboard::PhysicalPress>,
++    /// Snapshot for a mouse button transition (including an unavailable cursor).
++    pub button_cursor: Option<mouse::Cursor>,
++}
++
++impl NativeEventContext {
++    /// A button sampled in another surface geometry cannot authorize a hit
++    /// or a clipboard read. Preserve the event itself: a release must still
++    /// be able to retire an already-held grab.
++    pub fn for_surface(mut self, sampled: u64, current: u64, layout: u64) -> Self {
++        if self.button_cursor.is_some() && (sampled != current || current != layout) {
++            self.button_cursor = Some(mouse::Cursor::Unavailable);
++            self.press = None;
++        }
++        self
++    }
++}
+ 
+ /// A set of interactive graphical elements with a specific [`Layout`].
+ ///
+@@ -189,6 +213,28 @@
+         clipboard: &mut dyn Clipboard,
+         messages: &mut Vec<Message>,
+     ) -> (State, Vec<event::Status>) {
++        self.update_with_context(events, &[], cursor, renderer, clipboard, messages)
++    }
++
++    /// Like update, with causal input metadata attached to the same event
++    /// envelope by the native runtime. A length mismatch grants no metadata.
++    pub fn update_with_context(
++        &mut self,
++        events: &[Event],
++        contexts: &[NativeEventContext],
++        cursor: mouse::Cursor,
++        renderer: &mut Renderer,
++        clipboard: &mut dyn Clipboard,
++        messages: &mut Vec<Message>,
++    ) -> (State, Vec<event::Status>) {
++        let context = |index: usize| {
++            if contexts.len() == events.len() {
++                contexts[index]
++            } else {
++                NativeEventContext::default()
++            }
++        };
++        clipboard.set_physical_press(None);
+         let mut outdated = false;
+         let mut redraw_request = window::RedrawRequest::Wait;
+         let mut input_method = InputMethod::Disabled;
+@@ -215,19 +261,36 @@
+                 let mut layout = overlay.layout(renderer, bounds);
+                 let mut event_statuses = Vec::new();
+ 
+-                for event in events {
++                for (index, event) in events.iter().enumerate() {
+                     let mut shell = Shell::new(messages);
+-
++                    clipboard.set_physical_press(context(index).press);
++
++                    let button_cursor = context(index).button_cursor;
++                    let event_cursor = button_cursor.unwrap_or(cursor);
++                    // Hit-test the overlay at the transition itself. Reusing its
++                    // final hover result would let a subsequent motion redirect
++                    // an earlier click through (or away from) the overlay.
++                    let button_base = button_cursor.map(|at| {
++                        if at.position().is_some()
++                            && overlay.mouse_interaction(Layout::new(&layout), at, renderer)
++                                != mouse::Interaction::None
++                        {
++                            mouse::Cursor::Unavailable
++                        } else {
++                            at
++                        }
++                    });
+                     overlay.update(
+                         event,
+                         Layout::new(&layout),
+-                        cursor,
++                        event_cursor,
+                         renderer,
+                         clipboard,
+                         &mut shell,
+                     );
+ 
+-                    event_statuses.push(shell.event_status());
++                    clipboard.set_physical_press(None);
++                    event_statuses.push((shell.event_status(), button_base));
+                     redraw_request = redraw_request.min(shell.redraw_request());
+                     input_method.merge(shell.input_method());
+ 
+@@ -300,7 +363,7 @@
+             } else {
+                 (
+                     cursor,
+-                    vec![event::Status::Ignored; events.len()],
++                    vec![(event::Status::Ignored, None); events.len()],
+                     mouse::Interaction::None,
+                 )
+             };
+@@ -310,24 +373,27 @@
+         let event_statuses = events
+             .iter()
+             .zip(overlay_statuses)
+-            .map(|(event, overlay_status)| {
++            .enumerate()
++            .map(|(index, (event, (overlay_status, button_base)))| {
+                 if matches!(overlay_status, event::Status::Captured) {
+                     return overlay_status;
+                 }
+ 
+                 let mut shell = Shell::new(messages);
+ 
++                clipboard.set_physical_press(context(index).press);
+                 self.root.as_widget_mut().update(
+                     &mut self.state,
+                     event,
+                     Layout::new(&self.base),
+-                    base_cursor,
++                    button_base.or(context(index).button_cursor).unwrap_or(base_cursor),
+                     renderer,
+                     clipboard,
+                     &mut shell,
+                     &viewport,
+                 );
+ 
++                clipboard.set_physical_press(None);
+                 if shell.event_status() == event::Status::Captured {
+                     self.overlay = None;
+                 }

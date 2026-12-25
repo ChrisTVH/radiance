@@ -1,7 +1,10 @@
 //! Drive the outer native seat; commands move through the same paths as user input.
 use super::{SIZE, WAIT, frame::Frame};
-use radiance_platform::offscreen::{Compositor, DisplaySocket, Event, ImeInput, ImeSpec, Input};
+use radiance_platform::offscreen::{
+    Compositor, DisplaySocket, Event, ImeInput, ImeSpec, Input, RawKey, RawKeyboardState,
+};
 use std::{
+    cell::RefCell,
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -12,7 +15,24 @@ pub(super) struct Seat {
     ime: mpsc::Receiver<Option<ImeSpec>>,
     clipboard: mpsc::Receiver<String>,
     cursor: mpsc::Receiver<String>,
+    replica: RefCell<Option<Replica>>,
+    #[cfg(feature = "clipboard-fixture")]
+    reads: Arc<[std::sync::atomic::AtomicUsize; 2]>,
 }
+// The test seat may model authoritative compositor masks without a physical
+// modifier transition. This is not an installed compositor or global hook.
+struct Replica {
+    state: RawKeyboardState,
+    ctrl: u32,
+    shift: u32,
+}
+impl Replica {
+    fn next(&mut self) -> RawKeyboardState {
+        self.state.sequence += 1;
+        self.state
+    }
+}
+
 impl Seat {
     pub(super) fn start(socket: &DisplaySocket, vulkan: bool) -> Self {
         let frame = Arc::new(Mutex::new(Frame::default()));
@@ -20,6 +40,13 @@ impl Seat {
         let (clipboard_tx, clipboard) = mpsc::channel();
         let (cursor_tx, cursor) = mpsc::channel();
         let store = Arc::clone(&frame);
+        #[cfg(feature = "clipboard-fixture")]
+        let reads = Arc::new([
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ]);
+        #[cfg(feature = "clipboard-fixture")]
+        let counts = Arc::clone(&reads);
         let callback = move |event| match event {
             Event::Frame {
                 width,
@@ -43,6 +70,17 @@ impl Seat {
                 let _ = cursor_tx.send(name);
             }
             Event::KeymapReady { .. } => {}
+            Event::PrimaryOwner { .. }
+            | Event::SelectionDemand(_)
+            | Event::SelectionFinished { .. } => {}
+            #[cfg(feature = "clipboard-fixture")]
+            Event::FixtureSelectionRead(kind) => {
+                let index = match kind {
+                    radiance_platform::offscreen::SelectionKind::Standard => 0,
+                    radiance_platform::offscreen::SelectionKind::Primary => 1,
+                };
+                counts[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Event::Failed(error) => panic!("private compositor: {error}"),
         };
         #[cfg(feature = "offscreen-gpu")]
@@ -63,23 +101,173 @@ impl Seat {
             ime,
             clipboard,
             cursor,
+            replica: RefCell::new(None),
+            #[cfg(feature = "clipboard-fixture")]
+            reads,
         };
+        seat.layout("es", "");
+        seat.compositor.input(Input::Focus(true));
+        seat
+    }
+    pub(super) fn layout(&self, layouts: &str, options: &str) {
         use smithay::input::keyboard::xkb;
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let map = xkb::Keymap::new_from_names(
             &context,
             "",
             "pc105",
-            "es",
+            layouts,
+            "",
+            Some(options.to_owned()),
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("synthetic keymap");
+        // The same compositor queue orders the replacement before the next
+        // physical press. The Iced history field is the outer-seat control.
+        self.compositor
+            .input(Input::Keymap(map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)));
+    }
+    pub(super) fn replica_layout(&self, layouts: &str, repeat: [i32; 2]) {
+        use smithay::input::keyboard::xkb;
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = xkb::Keymap::new_from_names(
+            &context,
+            "",
+            "pc105",
+            layouts,
             "",
             None,
             xkb::KEYMAP_COMPILE_NO_FLAGS,
         )
         .unwrap();
-        seat.compositor
-            .input(Input::Keymap(map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)));
-        seat.compositor.input(Input::Focus(true));
-        seat
+        let ctrl = 1u32.checked_shl(map.mod_get_index("Control")).unwrap();
+        let shift = 1u32.checked_shl(map.mod_get_index("Shift")).unwrap();
+        let mut replica = self.replica.borrow_mut();
+        let (epoch, sequence) = replica
+            .as_ref()
+            .map_or((1, 1), |r| (r.state.identity[2] + 1, r.state.sequence + 1));
+        let state = RawKeyboardState {
+            identity: [1, 1, epoch],
+            sequence,
+            masks: [0; 4],
+            repeat,
+        };
+        self.compositor.input(Input::InstallRawKeymap {
+            token: epoch,
+            state,
+            map: map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1),
+        });
+        *replica = Some(Replica { state, ctrl, shift });
+    }
+    pub(super) fn replica_group(&self, group: u32) {
+        let mut replica = self.replica.borrow_mut();
+        let r = replica.as_mut().unwrap();
+        r.state.masks[3] = group;
+        self.compositor.input(Input::RawKeyboardState(r.next()));
+    }
+    pub(super) fn replica_rate(&self, repeat: [i32; 2]) {
+        let mut replica = self.replica.borrow_mut();
+        let r = replica.as_mut().unwrap();
+        r.state.repeat = repeat;
+        self.compositor.input(Input::RawKeyboardState(r.next()));
+    }
+    pub(super) fn transition(&self, code: u32, pressed: bool) {
+        let mut replica = self.replica.borrow_mut();
+        if let Some(r) = replica.as_mut() {
+            let state = r.next();
+            self.compositor.input(Input::RawKey(RawKey {
+                code,
+                pressed,
+                identity: state.identity,
+                sequence: state.sequence,
+                masks: state.masks,
+            }));
+            let mask = match code {
+                29 => r.ctrl,
+                42 => r.shift,
+                _ => 0,
+            };
+            if mask != 0 {
+                if pressed {
+                    r.state.masks[0] |= mask;
+                } else {
+                    r.state.masks[0] &= !mask;
+                }
+                self.compositor.input(Input::RawKeyboardState(r.next()));
+            }
+        } else {
+            self.compositor.input(Input::Key { code, pressed });
+        }
+    }
+    #[cfg(feature = "input-fixture")]
+    pub(super) fn second_keyboard(&self, enabled: bool) {
+        self.ime.try_iter().for_each(drop);
+        self.compositor.input(Input::TestSecondKeyboard(enabled));
+    }
+    #[cfg(feature = "input-fixture")]
+    pub(super) fn wait_ime_disabled(&self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if self
+                .ime
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("IME disabled after revoke")
+                .is_none()
+            {
+                return;
+            }
+        }
+    }
+    #[cfg(feature = "ime-fixture")]
+    pub(super) fn fixture_ime(&self, mode: radiance_platform::offscreen::FixtureIme) {
+        self.compositor.input(Input::FixtureIme(mode));
+    }
+    #[cfg(any(feature = "ime-fixture", feature = "clipboard-fixture"))]
+    pub(super) fn await_new_ime_generation(&self, previous: u64) -> u64 {
+        self.await_new_ime_spec(previous).generation
+    }
+    #[cfg(any(feature = "ime-fixture", feature = "clipboard-fixture"))]
+    pub(super) fn await_new_ime_spec(&self, previous: u64) -> ImeSpec {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(spec) = self
+                .ime
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("expected new nonsecure outer field generation")
+                && !spec.secure
+                && spec.generation != previous
+            {
+                return spec;
+            }
+        }
+    }
+    #[cfg(feature = "clipboard-fixture")]
+    pub(super) fn caret_change(&self, previous: &ImeSpec) -> ImeSpec {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(spec) = self
+                .ime
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("actual GTK caret moves after text is applied")
+                && !spec.secure
+                && spec.generation == previous.generation
+                && spec.cursor[..2] != previous.cursor[..2]
+            {
+                return spec;
+            }
+        }
+    }
+    #[cfg(feature = "clipboard-fixture")]
+    pub(super) fn latest_field(&self, mut previous: ImeSpec) -> ImeSpec {
+        for spec in self.ime.try_iter().flatten() {
+            if !spec.secure {
+                previous = spec;
+            }
+        }
+        previous
+    }
+    pub(super) fn compose(&self, generation: u64, input: ImeInput) {
+        self.compositor.input(Input::Ime { generation, input });
     }
     pub(super) fn click(&self, point: [f32; 2]) {
         self.compositor.input(Input::Pointer(Some(point)));
@@ -89,22 +277,16 @@ impl Seat {
     }
     pub(super) fn key(&self, code: u32) {
         for pressed in [true, false] {
-            self.compositor.input(Input::Key { code, pressed });
+            self.transition(code, pressed);
         }
     }
     pub(super) fn chord(&self, modifiers: &[u32], code: u32) {
         for &code in modifiers {
-            self.compositor.input(Input::Key {
-                code,
-                pressed: true,
-            });
+            self.transition(code, true);
         }
         self.key(code);
         for &code in modifiers.iter().rev() {
-            self.compositor.input(Input::Key {
-                code,
-                pressed: false,
-            });
+            self.transition(code, false);
         }
     }
     pub(super) fn shortcut(&self, code: u32) {
@@ -130,6 +312,13 @@ impl Seat {
         self.frame.lock().unwrap().capture(name);
     }
     pub(super) fn wait_text_cursor(&self, point: [f32; 2]) {
+        self.wait_native_cursor(point, &["text", "vertical-text", "xterm"]);
+    }
+    #[cfg(feature = "clipboard-fixture")]
+    pub(super) fn wait_link_cursor(&self, point: [f32; 2]) {
+        self.wait_native_cursor(point, &["pointer", "hand", "hand1", "hand2"]);
+    }
+    fn wait_native_cursor(&self, point: [f32; 2], expected: &[&str]) {
         self.cursor.try_iter().for_each(drop);
         self.compositor.input(Input::Pointer(Some(point)));
         let deadline = Instant::now() + WAIT;
@@ -141,7 +330,7 @@ impl Seat {
                 .cursor
                 .recv_timeout(remaining.min(Duration::from_millis(100)))
             {
-                Ok(name) if matches!(name.as_str(), "text" | "vertical-text" | "xterm") => return,
+                Ok(name) if expected.contains(&name.as_str()) => return,
                 Ok(name) => {
                     if observed.last() != Some(&name) {
                         observed.push(name);
@@ -158,7 +347,7 @@ impl Seat {
                 Err(error) => {
                     self.capture("failure");
                     panic!(
-                        "browser did not restore its interactive text cursor: {error}; observed {observed:?}"
+                        "browser did not restore expected cursor {expected:?}: {error}; observed {observed:?}"
                     );
                 }
             }
@@ -246,5 +435,66 @@ impl Seat {
         });
         self.paste("é");
         self.copy("東京é");
+    }
+}
+
+#[cfg(feature = "clipboard-fixture")]
+impl Seat {
+    pub(super) fn seed_selection(
+        &self,
+        kind: radiance_platform::offscreen::SelectionKind,
+        text: &str,
+    ) {
+        self.seed_selection_mode(kind, text, false);
+    }
+    pub(super) fn seed_held_selection(
+        &self,
+        kind: radiance_platform::offscreen::SelectionKind,
+        text: &str,
+    ) {
+        self.seed_selection_mode(kind, text, true);
+    }
+    pub(super) fn release_held_selection(&self) {
+        self.compositor.input(Input::FixtureReleaseSelection);
+    }
+    fn seed_selection_mode(
+        &self,
+        kind: radiance_platform::offscreen::SelectionKind,
+        text: &str,
+        withhold: bool,
+    ) {
+        self.compositor.input(Input::FixtureSelection {
+            kind,
+            text: text.into(),
+            withhold,
+        });
+        // Explicit synthetic fixture setup: allow Wayland metadata dispatch,
+        // not a production paste delay.
+        thread::sleep(Duration::from_millis(300));
+    }
+    pub(super) fn reads(&self) -> [usize; 2] {
+        self.reads
+            .each_ref()
+            .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    pub(super) fn wait_reads(&self, expected: [usize; 2]) {
+        let deadline = Instant::now() + WAIT;
+        while self.reads() != expected {
+            assert!(
+                Instant::now() < deadline,
+                "selection reads: {:?}, expected {expected:?}",
+                self.reads()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    pub(super) fn move_pointer(&self, point: [f32; 2]) {
+        self.compositor.input(Input::Pointer(Some(point)));
+    }
+    pub(super) fn button_at(&self, button: u16, point: [f32; 2]) {
+        self.compositor.input(Input::Pointer(Some(point)));
+        for pressed in [true, false] {
+            self.compositor.input(Input::Button { button, pressed });
+        }
     }
 }

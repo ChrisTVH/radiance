@@ -1,6 +1,5 @@
 //! Order the first focused input after the private seat installs its keymap.
 use super::*;
-use radiance_desktop::browser_bridge::ImeInput;
 use radiance_platform::offscreen::KeymapBackend;
 use std::time::Duration;
 
@@ -25,6 +24,8 @@ pub(super) struct Probe {
     queued: VecDeque<HostCommand>,
     bytes: usize,
     pub(super) failed: bool,
+    pub(super) raw_token: Option<u64>,
+    raw_identity: Option<[u64; 3]>,
 }
 
 impl Probe {
@@ -34,6 +35,8 @@ impl Probe {
         self.queued.clear();
         self.bytes = 0;
         self.failed = false;
+        self.raw_token = None;
+        self.raw_identity = None;
         // The window callback may never run after a window closes. It has
         // not launched blocking work, so invalidate it immediately. Keep a
         // running OS probe until completion instead of spawning more of them.
@@ -44,16 +47,7 @@ impl Probe {
     }
 
     fn enqueue(&mut self, command: HostCommand) -> bool {
-        let bytes = match &command {
-            HostCommand::Input(
-                BrowserInput::Clipboard(text)
-                | BrowserInput::Ime {
-                    input: ImeInput::Preedit(text, _) | ImeInput::Commit(text),
-                    ..
-                },
-            ) => text.len(),
-            _ => 0,
-        };
+        let bytes = connection::input_cost(&command);
         if matches!(
             (self.queued.back(), &command),
             (
@@ -96,8 +90,53 @@ impl Desktop {
         ])
     }
 
+    pub(super) fn install_raw_keyboard(
+        &mut self,
+        identity: [u64; 3],
+        sequence: u64,
+        map: String,
+        masks: [u32; 4],
+        repeat: [i32; 2],
+    ) -> Task<Msg> {
+        // A second live map cannot overtake queued input belonging to an
+        // earlier map. Revoke instead of dropping any accepted transition.
+        if self.keymap_probe.raw_token.is_some() && self.keymap_probe.wanted.is_some() {
+            return self.keymap_failure();
+        }
+        self.keymap_probe.cancel();
+        let Some(token) = self.keymap_probe.next.checked_add(1) else {
+            return self.keymap_failure();
+        };
+        self.keymap_probe.next = token;
+        let request = Request {
+            generation: self.gen_id,
+            token,
+            epoch: self.surface_epoch,
+        };
+        self.keymap_probe.wanted = Some(request);
+        self.keymap_probe.installing = true;
+        self.keymap_probe.raw_token = Some(token);
+        self.keymap_probe.raw_identity = Some(identity);
+        self.ime = None;
+        self.browser_focused = true;
+        if !self.send(HostCommand::Input(BrowserInput::InstallRawKeymap {
+            token,
+            identity,
+            sequence,
+            map,
+            masks,
+            repeat,
+        })) {
+            return self.transport_failure();
+        }
+        Task::future(async move {
+            tokio::time::sleep(DEADLINE).await;
+            Msg::KeymapDeadline(request)
+        })
+    }
+
     fn start_keymap_probe(&mut self) -> Task<Msg> {
-        if self.keymap_probe.active.is_some() {
+        if self.keymap_probe.active.is_some() || self.keymap_probe.raw_token.is_some() {
             return Task::none();
         }
         let Some(request) = self.keymap_probe.wanted else {
@@ -134,6 +173,16 @@ impl Desktop {
             self.keymap_probe.active = None;
             return self.keymap_failure();
         };
+        if matches!(backend, KeymapBackend::Wayland) {
+            self.keymap_probe.active = None;
+            if self.browser_focused {
+                // Focus on Wayland requires an authoritative grant from the
+                // actual Winit keyboard, not a secondary connection.
+                return self.keymap_failure();
+            }
+            self.keymap_probe.cancel();
+            return Task::none();
+        }
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -176,6 +225,9 @@ impl Desktop {
     }
 
     pub(super) fn acknowledge_keymap(&mut self, token: u64, success: bool) -> Task<Msg> {
+        if !success && self.keymap_probe.raw_token == Some(token) {
+            return self.keymap_failure();
+        }
         let Some(request) = self.keymap_probe.wanted.filter(|request| {
             self.keymap_probe.installing
                 && request.token == token
@@ -187,8 +239,12 @@ impl Desktop {
             return self.keymap_failure();
         }
         let queued = std::mem::take(&mut self.keymap_probe.queued);
+        let raw_token = self.keymap_probe.raw_token;
+        let raw_identity = self.keymap_probe.raw_identity;
         self.keymap_probe.cancel();
-        if queued.is_empty() {
+        self.keymap_probe.raw_token = raw_token;
+        self.keymap_probe.raw_identity = raw_identity;
+        if queued.is_empty() && raw_token.is_none() {
             return Task::none();
         }
         // The private keyboard keymap precedes these commands on its Wayland
@@ -204,6 +260,7 @@ impl Desktop {
         {
             // A stale local focus cannot become interactive just because an
             // unrelated installation completed. Reset both sides' focus.
+            self.keymap_probe.cancel();
             self.browser_focused = false;
             self.focus_after_transition = false;
             self.ime = None;
@@ -223,6 +280,17 @@ impl Desktop {
 
     pub(super) fn native_input_ready(&self) -> bool {
         !self.keymap_probe.failed && self.keymap_probe.wanted.is_none()
+    }
+
+    /// A scoped editor may open only under an acknowledged replica grant.
+    pub(super) fn acknowledged_ime_authority(&self) -> Option<[u64; 3]> {
+        if !self.browser_focused
+            || !self.native_input_ready()
+            || self.keymap_probe.raw_token.is_none()
+        {
+            return None;
+        }
+        self.keymap_probe.raw_identity
     }
 
     pub(super) fn keymap_deadline(&mut self, request: Request) -> Task<Msg> {
@@ -252,7 +320,8 @@ impl Desktop {
         Task::none()
     }
 
-    fn keymap_failure(&mut self) -> Task<Msg> {
+    pub(super) fn keymap_failure(&mut self) -> Task<Msg> {
+        let raw = self.keymap_probe.raw_token.is_some();
         self.keymap_probe.cancel();
         // Drop the captured input rather than replay it with an unknown
         // layout. Keep the existing helper/tabs alive and offer explicit retry.
@@ -261,7 +330,11 @@ impl Desktop {
         self.focus_after_transition = false;
         self.ime = None;
         self.surface_epoch = self.surface_epoch.wrapping_add(1);
-        if !self.send(HostCommand::Input(BrowserInput::Focus(false))) {
+        if !self.send(HostCommand::Input(if raw {
+            BrowserInput::RawKeyboardRevoked
+        } else {
+            BrowserInput::Focus(false)
+        })) {
             return self.transport_failure();
         }
         Task::none()
@@ -271,6 +344,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use radiance_desktop::browser_bridge::ImeInput;
 
     #[test]
     fn delayed_input_is_bounded_and_keeps_button_and_key_order() {
@@ -332,5 +406,24 @@ mod tests {
         probe.cancel();
         assert!(probe.queued.is_empty());
         assert_eq!(probe.bytes, 0);
+    }
+    #[test]
+    fn scoped_batch_counts_both_payloads_toward_pending_budget() {
+        let mut probe = Probe::default();
+        assert!(probe.enqueue(HostCommand::Input(BrowserInput::Clipboard(
+            "a".repeat(MAX_BYTES - 8)
+        ))));
+        let batch = BrowserInput::Ime {
+            generation: 7,
+            input: ImeInput::Batch {
+                authority: [1, 2, 3],
+                preedit: "abcd".into(),
+                selection: None,
+                commit: Some("αβ".into()),
+            },
+        };
+        assert!(probe.enqueue(HostCommand::Input(batch.clone())));
+        assert_eq!(probe.bytes, MAX_BYTES);
+        assert!(!probe.enqueue(HostCommand::Input(batch)));
     }
 }

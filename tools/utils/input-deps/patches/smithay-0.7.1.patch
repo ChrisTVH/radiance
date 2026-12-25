@@ -1,0 +1,405 @@
+--- a/src/backend/allocator/swapchain.rs
++++ b/src/backend/allocator/swapchain.rs
+@@ -204,18 +204,13 @@
+         slot.0.age.store(1, Ordering::SeqCst);
+         for other_slot in &mut self.slots {
+             if !Arc::ptr_eq(other_slot, &slot.0) && other_slot.buffer.is_some() {
+-                let res = other_slot
+-                    .age
+-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |age| {
+-                        if age > 0 {
+-                            age.checked_add(1)
+-                        } else {
+-                            Some(0)
+-                        }
+-                    });
+-                // If the age overflows the slot was not used for a long time. Lets clear it
+-                if res.is_err() {
++                // Only the owning swapchain writes the age; outstanding slots may read it.
++                let age = other_slot.age.load(Ordering::SeqCst);
++                if age == u8::MAX {
++                    // Discard a slot that has not been used for a long time.
+                     *other_slot = Default::default();
++                } else if age != 0 {
++                    other_slot.age.store(age + 1, Ordering::SeqCst);
+                 }
+             }
+         }
+--- a/src/input/keyboard/keymap_file.rs
++++ b/src/input/keyboard/keymap_file.rs
+@@ -78,9 +78,10 @@
+ 
+             let mut file = tempfile::tempfile_in(dir)?;
+             file.write_all(self.keymap.as_bytes())?;
++            file.write_all(&[0])?;
+             file.flush()?;
+ 
+-            cb(file.as_fd(), self.keymap.len());
++            cb(file.as_fd(), self.keymap.len() + 1);
+         }
+         Ok(())
+     }
+--- a/src/input/keyboard/mod.rs
++++ b/src/input/keyboard/mod.rs
+@@ -12,7 +12,7 @@
+     sync::{Arc, Mutex},
+ };
+ use thiserror::Error;
+-use tracing::{debug, error, info, info_span, instrument, trace};
++use tracing::{debug, info, info_span, instrument, trace};
+ 
+ use xkbcommon::xkb::ffi::XKB_STATE_LAYOUT_EFFECTIVE;
+ pub use xkbcommon::xkb::{self, keysyms, Keycode, Keysym};
+@@ -512,6 +512,36 @@
+         *self.leds_changed = self.leds_state.update_with(&xkb.state, self.leds_mapping);
+     }
+ 
++    /// Number of modifier indices and layouts in the active XKB map.
++    pub fn keymap_dimensions(&self) -> (u32, u32) {
++        let xkb = self.xkb.lock().unwrap();
++        (xkb.keymap.num_mods(), xkb.keymap.num_layouts())
++    }
++
++    /// Set the modifier state from raw masks.
++    ///
++    /// The arguments are the raw xkb depressed, latched and locked modifier
++    /// masks, and the locked layout group index, e.g. as specified by the
++    /// modifiers request of zwp_virtual_keyboard_v1.
++    pub fn set_modifier_mask(
++        &mut self,
++        mods_depressed: u32,
++        mods_latched: u32,
++        mods_locked: u32,
++        group: u32,
++    ) {
++        let mut xkb = self.xkb.lock().unwrap();
++        let state = xkb
++            .state
++            .update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
++
++        if state != 0 {
++            self.mods_state.update_with(&xkb.state);
++            *self.mods_changed = true;
++        }
++        *self.leds_changed = self.leds_state.update_with(&xkb.state, self.leds_mapping);
++    }
++
+     /// Switches layout forward cycling when it reaches the end.
+     pub fn cycle_next_layout(&mut self) {
+         let xkb = self.xkb.lock().unwrap();
+@@ -767,6 +797,45 @@
+         true
+     }
+ 
++    #[cfg(feature = "wayland_frontend")]
++    fn send_keymap_checked(
++        &self,
++        data: &mut D,
++        focus: &Option<&mut <D as SeatHandler>::KeyboardFocus>,
++        keymap_file: &KeymapFile,
++        mods: ModifiersState,
++    ) -> Result<bool, io::Error> {
++        use std::os::unix::io::AsFd;
++        use wayland_server::{protocol::wl_keyboard::KeymapFormat, Resource};
++
++        // Ignore request which do not change the keymap.
++        let new_id = keymap_file.id();
++        if new_id == *self.arc.active_keymap.read().unwrap() {
++            return Ok(false);
++        }
++
++        // Update keymap for every wl_keyboard.
++        let known_kbds = &self.arc.known_kbds;
++        for kbd in &*known_kbds.lock().unwrap() {
++            let Ok(kbd) = kbd.upgrade() else {
++                continue;
++            };
++
++            keymap_file.with_fd(kbd.version() >= 7, |fd, size| {
++                kbd.keymap(KeymapFormat::XkbV1, fd.as_fd(), size as u32)
++            })?;
++        }
++        *self.arc.active_keymap.write().unwrap() = new_id;
++
++        // Send updated modifiers.
++        let seat = self.get_seat(data);
++        if let Some(focus) = focus {
++            focus.modifiers(&seat, data, mods, SERIAL_COUNTER.next_serial());
++        }
++
++        Ok(true)
++    }
++
+     fn update_xkb_state(&self, data: &mut D, keymap: xkb::Keymap) {
+         let mut internal = self.arc.internal.lock().unwrap();
+ 
+@@ -802,6 +871,66 @@
+             let seat = self.get_seat(data);
+             data.led_state_changed(&seat, led_state);
+         }
++    }
++
++    /// Install an authoritative client-replica map and masks together.
++    ///
++    /// Holds must have been released by the owner before replacement. Never
++    /// call input_intercept/input on this replica; they are master operations.
++    #[cfg(feature = "wayland_frontend")]
++    pub fn mirror_replace_map(&self, data: &mut D, map: String, masks: [u32; 4]) -> Result<(), Error> {
++        let mut internal = self.arc.internal.lock().unwrap();
++        if !internal.pressed_keys.is_empty() || !internal.forwarded_pressed_keys.is_empty() {
++            return Err(Error::BadKeymap);
++        }
++        let [depressed, latched, locked, group] = masks;
++        let keymap = xkb::Keymap::new_from_string(
++            &internal.xkb.lock().unwrap().context,
++            map,
++            xkb::KEYMAP_FORMAT_TEXT_V1,
++            xkb::KEYMAP_COMPILE_NO_FLAGS,
++        )
++        .ok_or(Error::BadKeymap)?;
++        let allowed = if keymap.num_mods() >= 32 {
++            u32::MAX
++        } else {
++            (1u32 << keymap.num_mods()) - 1
++        };
++        if (depressed | latched | locked) & !allowed != 0 || group >= keymap.num_layouts() {
++            return Err(Error::BadKeymap);
++        }
++        let mut state = xkb::State::new(&keymap);
++        state.update_mask(depressed, latched, locked, 0, 0, group);
++        let led_mapping = LedMapping::from_keymap(&keymap);
++        internal.led_mapping = led_mapping;
++        internal.mods_state.update_with(&state);
++        let leds_changed = internal.led_state.update_with(&state, &led_mapping);
++        {
++            let mut xkb = internal.xkb.lock().unwrap();
++            xkb.keymap = keymap.clone();
++            xkb.state = state;
++        }
++        let mods = internal.mods_state;
++        let focus = internal.focus.as_mut().map(|(surface, _)| surface);
++        let mut file = self.arc.keymap.lock().unwrap();
++        file.change_keymap(&keymap);
++        let changed = self
++            .send_keymap_checked(data, &focus, &file, mods)
++            .map_err(Error::IoError)?;
++        drop(file);
++        if !changed {
++            if let Some(focus) = focus {
++                let seat = self.get_seat(data);
++                focus.modifiers(&seat, data, mods, SERIAL_COUNTER.next_serial());
++            }
++        }
++        let led_state = internal.led_state;
++        drop(internal);
++        if leds_changed {
++            let seat = self.get_seat(data);
++            data.led_state_changed(&seat, led_state);
++        }
++        Ok(())
+     }
+ 
+     /// Change the [`Keymap`](xkb::Keymap) used by the keyboard.
+@@ -1040,6 +1169,39 @@
+         } else {
+             trace!("No client currently focused");
+         }
++    }
++
++    /// Forward a physical transition on a client-replica keyboard without
++    /// calling xkb_state_update_key. The owner sends authoritative masks in
++    /// protocol order; both held sets represent only accepted transitions.
++    pub fn mirror_forward_key(
++        &self,
++        data: &mut D,
++        keycode: Keycode,
++        state: KeyState,
++        serial: Serial,
++        time: u32,
++    ) {
++        let mut guard = self.arc.internal.lock().unwrap();
++        let changed = match state {
++            KeyState::Pressed => guard.pressed_keys.insert(keycode),
++            KeyState::Released => guard.pressed_keys.remove(&keycode),
++        };
++        if !changed {
++            return;
++        }
++        match state {
++            KeyState::Pressed => {
++                guard.forwarded_pressed_keys.insert(keycode);
++            }
++            KeyState::Released => {
++                guard.forwarded_pressed_keys.remove(&keycode);
++            }
++        }
++        let seat = self.get_seat(data);
++        guard.with_grab(data, &seat, |data, handle, grab| {
++            grab.input(data, handle, keycode, state, None, serial, time);
++        });
+     }
+ 
+     /// Set the current focus of this keyboard
+--- a/src/input/pointer/mod.rs
++++ b/src/input/pointer/mod.rs
+@@ -470,7 +470,7 @@
+     /// In other words this will return `None` again, once a `pointer_leave` event occurred.
+     #[cfg(feature = "wayland_frontend")]
+     pub fn last_enter(&self) -> Option<Serial> {
+-        *self.wl_pointer.last_enter.lock().unwrap()
++        self.wl_pointer.last_enter()
+     }
+ 
+     fn get_seat(&self, data: &mut D) -> Seat<D> {
+--- a/src/wayland/seat/keyboard.rs
++++ b/src/wayland/seat/keyboard.rs
+@@ -1,6 +1,6 @@
+ use std::fmt;
+ 
+-use tracing::{error, instrument, trace, warn};
++use tracing::{instrument, trace, warn};
+ use wayland_server::{
+     backend::{ClientId, ObjectId},
+     protocol::{
+--- a/src/wayland/seat/mod.rs
++++ b/src/wayland/seat/mod.rs
+@@ -281,7 +281,7 @@
+                 );
+ 
+                 if let Some(ref ptr_handle) = inner.pointer {
+-                    ptr_handle.wl_pointer.new_pointer(pointer);
++                    ptr_handle.wl_pointer.new_pointer::<D>(pointer);
+                 } else {
+                     // we should send a protocol error... but the protocol does not allow
+                     // us, so this pointer will just remain inactive ¯\_(ツ)_/¯
+--- a/src/wayland/seat/pointer.rs
++++ b/src/wayland/seat/pointer.rs
+@@ -24,7 +24,7 @@
+         },
+         Seat,
+     },
+-    utils::{iter::new_locked_obj_iter_from_vec, Client as ClientCoords, Point, Serial},
++    utils::{iter::new_locked_obj_iter_from_vec, Client as ClientCoords, Logical, Point, Serial},
+     wayland::{compositor, pointer_constraints::with_pointer_constraint},
+ };
+ 
+@@ -56,19 +56,62 @@
+     }
+ }
+ 
++#[derive(Debug)]
++struct PointerFocusSnapshot {
++    // Never retain a destroyed client's surface merely to restore focus.
++    surface: Weak<WlSurface>,
++    location: Point<f64, Logical>,
++    serial: Serial,
++}
++
+ #[derive(Debug, Default)]
+ pub(crate) struct WlPointerHandle {
+-    pub(crate) last_enter: Mutex<Option<Serial>>,
++    focus: Mutex<Option<PointerFocusSnapshot>>,
+     known_pointers: Mutex<Vec<Weak<WlPointer>>>,
+ }
+ 
+ impl WlPointerHandle {
+-    pub(super) fn new_pointer(&self, pointer: WlPointer) {
++    pub(super) fn new_pointer<D: SeatHandler + 'static>(&self, pointer: WlPointer) {
++        // A client may bind a second pointer while already focused (e.g. an
++        // independent native event queue). Initialize that resource only;
++        // subsequent buttons and motion must not precede its focus enter.
++        let focus = self.focus.lock().unwrap();
++        if let Some((snapshot, surface)) = focus.as_ref().and_then(|snapshot| {
++            let surface = snapshot.surface.upgrade().ok()?;
++            pointer
++                .id()
++                .same_client_as(&surface.id())
++                .then_some((snapshot, surface))
++        }) {
++            let client_scale = pointer
++                .data::<PointerUserData<D>>()
++                .unwrap()
++                .client_scale
++                .load(Ordering::Acquire);
++            let location = snapshot.location.to_client(client_scale);
++            pointer.enter(snapshot.serial.into(), &surface, location.x, location.y);
++            if pointer.version() >= 5 {
++                pointer.frame();
++            }
++        }
+         self.known_pointers.lock().unwrap().push(pointer.downgrade());
+     }
+ 
++    pub(crate) fn last_enter(&self) -> Option<Serial> {
++        self.focus
++            .lock()
++            .unwrap()
++            .as_ref()
++            .map(|snapshot| snapshot.serial)
++    }
++
+     fn enter<D: SeatHandler + 'static>(&self, surface: &WlSurface, event: &MotionEvent) {
+-        *self.last_enter.lock().unwrap() = Some(event.serial);
++        let mut focus = self.focus.lock().unwrap();
++        *focus = Some(PointerFocusSnapshot {
++            surface: surface.downgrade(),
++            location: event.location,
++            serial: event.serial,
++        });
+ 
+         self.for_each_focused_pointer(surface, |ptr| {
+             let client_scale = ptr
+@@ -82,17 +125,24 @@
+     }
+ 
+     fn leave(&self, surface: &WlSurface, serial: Serial, _time: u32) {
++        let mut focus = self.focus.lock().unwrap();
++        *focus = None;
+         self.for_each_focused_pointer(surface, |ptr| {
+             ptr.leave(serial.into(), surface);
+             if ptr.version() >= 5 {
+                 ptr.frame();
+             }
+         });
+-
+-        *self.last_enter.lock().unwrap() = None;
+     }
+ 
+     fn motion<D: SeatHandler + 'static>(&self, surface: &WlSurface, event: &MotionEvent) {
++        let mut focus = self.focus.lock().unwrap();
++        if let Some(snapshot) = focus
++            .as_mut()
++            .filter(|snapshot| snapshot.surface.id() == surface.id())
++        {
++            snapshot.location = event.location;
++        }
+         self.for_each_focused_pointer(surface, |ptr| {
+             let client_scale = ptr
+                 .data::<PointerUserData<D>>()
+@@ -527,14 +577,7 @@
+         return true;
+     }
+ 
+-    if !handle
+-        .wl_pointer
+-        .last_enter
+-        .lock()
+-        .unwrap()
+-        .as_ref()
+-        .is_some_and(|last_serial| *last_serial == serial)
+-    {
++    if handle.wl_pointer.last_enter() != Some(serial) {
+         return false; // Ignore mismatches in serial
+     }
+ 
+--- a/src/wayland/shm/pool.rs
++++ b/src/wayland/shm/pool.rs
+@@ -300,7 +300,7 @@
+             // We use `mem::zeroed()` because regular struct init as well as struct update syntax require all fields to be public
+             // and libc does not guarantee that for all targets
+             let mut action: libc::sigaction = mem::zeroed();
+-            action.sa_sigaction = sigbus_handler as _;
++            action.sa_sigaction = sigbus_handler as *const () as _;
+             action.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
+ 
+             let mut old_action = mem::zeroed();

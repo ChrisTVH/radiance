@@ -1100,14 +1100,20 @@ fn first_click_and_key_wait_for_install_ack_and_blur_cancels_pending_input() {
             code: 39,
             pressed: false,
         },
-        BrowserInput::Ime {
-            generation: 3,
-            input: radiance_desktop::browser_bridge::ImeInput::Commit("ñ".into()),
-        },
     ];
     for event in first.clone() {
         let _ = state.surface(SurfaceEvent::Input(event));
     }
+    // Composition cannot cross a pending keymap ACK or an unknown field.
+    let _ = state.surface(SurfaceEvent::Input(BrowserInput::Ime {
+        generation: 3,
+        input: radiance_desktop::browser_bridge::ImeInput::Batch {
+            authority: [1, 2, 3],
+            preedit: String::new(),
+            selection: None,
+            commit: Some("ñ".into()),
+        },
+    }));
     assert!(
         state
             .connection
@@ -1719,6 +1725,7 @@ fn settings_preserves_the_native_pane_and_commits_only_the_restored_geometry() {
         state.ime = Some(ImeSpec {
             generation: 1,
             secure: false,
+            clipboard_scope: Some(1),
             cursor: [2, 3, 4, 5],
         });
         let old_seq = state.viewport_seq;
@@ -1989,4 +1996,97 @@ fn direct_link_event_only_opens_a_current_focused_download_form() {
     );
     drop(state);
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn raw_map_ack_is_bound_to_the_current_grant_and_live_changes_cannot_overtake_input() {
+    use iced::{
+        Font, Pixels, Renderer,
+        advanced::{image::Renderer as _, renderer::Headless},
+        futures::FutureExt,
+        widget::image::Handle,
+    };
+    let mut state = open_demo();
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.phase = Phase::Native;
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .unwrap();
+    state.presentation.install_test_frame(
+        renderer
+            .load_image(&Handle::from_rgba(1, 1, vec![42; 4]))
+            .unwrap(),
+    );
+    let _ = state.install_raw_keyboard([1, 2, 3], 1, "map".into(), [0; 4], [25, 200]);
+    let request = state.keymap_probe.wanted.unwrap();
+    assert_eq!(state.acknowledged_ime_authority(), None);
+    assert!(
+        matches!(state.connection.as_ref().unwrap().take_test_commands().as_slice(),
+        [HostCommand::Input(BrowserInput::InstallRawKeymap {token, ..})] if *token == request.token)
+    );
+    let focus = BrowserInput::Focus(true);
+    let press = BrowserInput::RawKey {
+        code: 39,
+        pressed: true,
+        identity: [1, 2, 3],
+        sequence: 2,
+        masks: [0; 4],
+    };
+    for input in [focus.clone(), press.clone()] {
+        let _ = state.surface(SurfaceEvent::Input(input));
+    }
+    let _ = state.acknowledge_keymap(request.token + 1, true);
+    assert_eq!(state.acknowledged_ime_authority(), None);
+    assert!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .is_empty()
+    );
+    let _ = state.acknowledge_keymap(request.token, true);
+    assert_eq!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .len(),
+        2
+    );
+    assert_eq!(state.keymap_probe.raw_token, Some(request.token));
+    assert_eq!(state.acknowledged_ime_authority(), Some([1, 2, 3]));
+
+    let _ = state.install_raw_keyboard([1, 2, 4], 3, "map-b".into(), [0; 4], [25, 200]);
+    let live = state.keymap_probe.wanted.unwrap();
+    assert_eq!(state.acknowledged_ime_authority(), None);
+    let _ = state.ordered_input(HostCommand::Input(BrowserInput::RawKeyboardState {
+        identity: [1, 2, 4],
+        sequence: 4,
+        masks: [0, 0, 1, 0],
+        repeat: [25, 200],
+    }));
+    // A second map while this barrier is active cannot replace the queue.
+    let _ = state.install_raw_keyboard([1, 2, 5], 5, "map-c".into(), [0; 4], [25, 200]);
+    assert!(state.keymap_probe.failed);
+    assert_eq!(state.acknowledged_ime_authority(), None);
+    assert!(!state.browser_focused);
+    assert!(
+        matches!(state.connection.as_ref().unwrap().take_test_commands().as_slice(),
+        [HostCommand::Input(BrowserInput::InstallRawKeymap {token, ..}), HostCommand::Input(BrowserInput::RawKeyboardRevoked)] if *token == live.token)
+    );
+    let _ = state.acknowledge_keymap(live.token, true);
+    assert!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .is_empty()
+    );
 }

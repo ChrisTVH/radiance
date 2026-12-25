@@ -6,7 +6,9 @@ mod ime;
 mod input;
 mod keymap;
 mod loading;
+mod raw_keyboard;
 mod selection;
+pub(crate) use selection::Candidate as SelectionCandidate;
 mod shortcuts;
 mod sliding;
 pub(crate) use sliding::{sliding_history, transition_divider};
@@ -34,6 +36,10 @@ pub(crate) enum SurfaceEvent {
         history_search: Option<(i32, bool)>,
     },
     Input(BrowserInput),
+    SelectionInput {
+        input: BrowserInput,
+        candidate: SelectionCandidate,
+    },
     Shortcut(ShortcutAction),
     Divider(f32),
     FramePrepared {
@@ -57,6 +63,7 @@ pub(crate) struct FrameView<'a> {
     pub pending: Option<&'a StreamFrame>,
     pub measure: bool,
     pub interactive: bool,
+    pub ime_authority: Option<[u64; 3]>,
     pub shortcuts: &'a ShortcutSet,
     pub restore_focus: bool,
     pub revealed_at: Option<Instant>,
@@ -108,6 +115,9 @@ struct State {
     pointer: Option<[f32; 2]>,
     keys: Vec<u32>,
     outer_modifiers: keyboard::Modifiers,
+    raw_keyboard: bool,
+    raw_snapshot: Option<iced_runtime::core::keyboard::WaylandKeyboardSnapshot>,
+    raw_installed: Option<[u64; 3]>,
     alt_graph_keys: Vec<u32>,
     buttons: Vec<u16>,
     finger: Option<iced::touch::Finger>,
@@ -161,13 +171,21 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
         if state.generation != Some(self.generation) {
+            let raw_keyboard = state.raw_keyboard;
+            let raw_snapshot = state.raw_snapshot.take();
             *state = State {
+                raw_keyboard,
+                raw_snapshot,
                 generation: Some(self.generation),
                 focused: self.frame.restore_focus,
                 ..Default::default()
             };
         }
+        if !self.frame.interactive || self.frame.transition.is_some() || !self.frame.measure {
+            state.cache_raw_while_hidden(event);
+        }
         if !self.frame.measure {
+            state.ime.select(None, shell);
             // A covered pane cannot publish geometry. Force a fresh sample
             // the first time the browser becomes visible again.
             state.size = None;
@@ -205,12 +223,14 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
             }
         }
         if let Some(t) = &self.frame.transition {
+            state.ime.select(None, shell);
             if t.animating {
                 shell.request_redraw();
             }
             return;
         }
         if !self.frame.interactive {
+            state.ime.select(None, shell);
             return;
         }
         if let Some(start) = self.frame.revealed_at
@@ -218,11 +238,22 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
         {
             shell.request_redraw();
         }
+        state.raw_observe_event(event, shell);
         state.sync_focus(shell);
         let spec = self.ime.filter(|_| state.focused);
-        state
-            .ime
-            .select(spec.filter(|s| !s.secure).map(|s| s.generation), shell);
+        let authority = if matches!(event, Event::Window(window::Event::Unfocused)) {
+            None
+        } else {
+            state
+                .scoped_ime_authority()
+                .filter(|id| Some(*id) == self.frame.ime_authority)
+        };
+        state.ime.select(
+            spec.filter(|s| !s.secure)
+                .map(|s| s.generation)
+                .zip(authority),
+            shell,
+        );
         if state.shortcut(event, self.frame.shortcuts, shell) {
             return;
         }

@@ -1,0 +1,2163 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -50,13 +50,13 @@
+ version = "0.2.149"
+ 
+ [dependencies.sctk]
+-version = "0.20.0"
++version = "=0.20.0"
+ features = ["calloop"]
+ default-features = false
+ package = "smithay-client-toolkit"
+ 
+ [dependencies.wayland-backend]
+-version = "0.3.5"
++version = "=0.3.17"
+ features = ["client_system"]
+ default-features = false
+ 
+@@ -68,3 +68,20 @@
+ ]
+ default-features = false
+ package = "smithay-client-toolkit"
++
++[dependencies.wayland-client]
++version = "=0.31.15"
++
++[dependencies.wayland-protocols]
++version = "=0.32.13"
++features = ["client", "unstable"]
++
++[dependencies.calloop]
++version = "=0.14.5"
++
++[dev-dependencies.wayland-server]
++version = "=0.31.14"
++
++[dev-dependencies.wayland-protocols]
++version = "=0.32.13"
++features = ["server", "client", "unstable"]
+--- /dev/null
++++ b/src/bounded/mod.rs
+@@ -0,0 +1,367 @@
++//! Experimental read-only Wayland clipboard guest. This does not replace the
++//! legacy synchronous API. A trusted caller must correlate the actual paste
++//! action with the input serial; offer metadata and mouse movement are not consent.
++use std::ffi::c_void;
++use std::future::Future;
++use std::pin::Pin;
++use std::sync::{
++    Arc, Mutex,
++    atomic::{AtomicBool, AtomicU64, Ordering},
++    mpsc,
++};
++use std::task::{Context, Poll, Waker};
++use std::time::{Duration, Instant};
++
++use calloop::{
++    channel::{self, SyncSender},
++    ping::{self, Ping},
++};
++use wayland_backend::client::{Backend, ObjectId};
++use wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
++
++mod protocol;
++mod transfer;
++
++pub const MAX_TEXT_BYTES: usize = 256 * 1024;
++pub const TIMEOUT: Duration = Duration::from_secs(3);
++const REQUEST_CAPACITY: usize = 8;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Kind {
++    Clipboard,
++    Primary,
++}
++impl Kind {
++    fn index(self) -> usize {
++        match self {
++            Self::Clipboard => 0,
++            Self::Primary => 1,
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Press {
++    Keyboard { key: u32 },
++    Pointer { button: u32 },
++}
++
++/// A metadata token identifies one offer for the unique focused seat/surface.
++/// It cannot reveal selection content.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct OfferToken {
++    pub window: u64,
++    pub seat: u64,
++    pub focus: u64,
++    pub offer: u64,
++    pub kind: Kind,
++}
++
++/// The caller must supply the exact outer event serial, not a guessed serial,
++/// and attest that this is a committed paste action.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Gesture {
++    pub serial: u32,
++    pub press: Press,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Metadata {
++    pub clipboard_supported: bool,
++    pub primary_supported: bool,
++    pub clipboard: Option<OfferToken>,
++    pub primary: Option<OfferToken>,
++    /// Private-owner checkpoint which this exact primary offer follows.
++    /// Only set after the display acknowledged the checkpoint on this seat.
++    pub primary_after_checkpoint: Option<u64>,
++    #[cfg(test)]
++    primary_checkpoint_ack: Option<(u64, u64)>,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Failure {
++    Unsupported,
++    Stale,
++    Gesture,
++    Busy,
++    Cancelled,
++    Timeout,
++    TooLarge,
++    InvalidText,
++    Io,
++    WorkerGone,
++}
++pub type Result<T> = std::result::Result<T, Failure>;
++
++struct Control {
++    epoch: AtomicU64,
++    primary_checkpoint: AtomicU64,
++    retained_owner_checkpoint: AtomicU64,
++    shutdown: AtomicBool,
++    wake: Ping,
++}
++struct Reply {
++    sender: Option<mpsc::SyncSender<Result<String>>>,
++    waker: Arc<Mutex<Option<Waker>>>,
++}
++impl Reply {
++    fn try_send(
++        &self,
++        result: Result<String>,
++    ) -> std::result::Result<(), mpsc::TrySendError<Result<String>>> {
++        self.sender.as_ref().expect("live reply").try_send(result)
++    }
++}
++impl Drop for Reply {
++    fn drop(&mut self) {
++        // Close sender before waking the future even on worker startup failure.
++        self.sender.take();
++        let wake = self.waker.lock().ok().and_then(|mut slot| slot.take());
++        if let Some(waker) = wake {
++            waker.wake();
++        }
++    }
++}
++struct Request {
++    token: OfferToken,
++    gesture: Gesture,
++    epoch: u64,
++    deadline: Instant,
++    cancel: Arc<AtomicBool>,
++    reply: Reply,
++}
++
++pub struct ReadHandle {
++    cancel: Arc<AtomicBool>,
++    wake: Ping,
++    reply: mpsc::Receiver<Result<String>>,
++    control: Arc<Control>,
++    metadata: Arc<Mutex<Metadata>>,
++    token: OfferToken,
++    epoch: u64,
++    done: bool,
++    waker: Arc<Mutex<Option<Waker>>>,
++}
++impl ReadHandle {
++    pub fn cancel(&self) {
++        self.cancel.store(true, Ordering::Release);
++        self.wake.ping();
++    }
++    /// Nonblocking; a disconnected worker yields one terminal error.
++    pub fn try_result(&mut self) -> Option<Result<String>> {
++        if self.done {
++            return None;
++        }
++        let result = match self.reply.try_recv() {
++            Ok(result) => result,
++            Err(mpsc::TryRecvError::Empty) => return None,
++            Err(mpsc::TryRecvError::Disconnected) => Err(Failure::WorkerGone),
++        };
++        self.done = true;
++        if result.is_ok() {
++            let metadata = self.metadata.try_lock().ok();
++            let live = metadata.as_ref().and_then(|meta| match self.token.kind {
++                Kind::Clipboard => meta.clipboard,
++                Kind::Primary => meta.primary,
++            });
++            if self.cancel.load(Ordering::Acquire) || self.control.shutdown.load(Ordering::Acquire)
++            {
++                return Some(Err(Failure::Cancelled));
++            }
++            if self.epoch != self.control.epoch.load(Ordering::Acquire) || live != Some(self.token)
++            {
++                return Some(Err(Failure::Stale));
++            }
++        }
++        Some(result)
++    }
++}
++impl Future for ReadHandle {
++    type Output = Result<String>;
++    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
++        if self.done {
++            return Poll::Ready(Err(Failure::WorkerGone));
++        }
++        // Register before checking the channel: no missed completion wakeup.
++        if let Ok(mut slot) = self.waker.lock() {
++            *slot = Some(cx.waker().clone());
++        }
++        match self.try_result() {
++            Some(result) => Poll::Ready(result),
++            None => Poll::Pending,
++        }
++    }
++}
++impl Drop for ReadHandle {
++    fn drop(&mut self) {
++        self.cancel();
++    }
++}
++
++/// One guest over the existing focused application display. No export API.
++/// Keep this broker alive throughout the outer window's lifetime.
++pub struct Broker {
++    commands: SyncSender<Request>,
++    metadata: Arc<Mutex<Metadata>>,
++    control: Arc<Control>,
++    worker: Option<std::thread::JoinHandle<()>>,
++}
++impl Broker {
++    /// Existing connection path, for clients which own a wayland-client connection.
++    pub fn from_connection(conn: Connection, surface: WlSurface, window: u64) -> Result<Self> {
++        // Reconstructing the same live proxy validates connection object identity.
++        let same = WlSurface::from_id(&conn, surface.id()).map_err(|_| Failure::Stale)?;
++        if !surface.is_alive() || same != surface {
++            return Err(Failure::Stale);
++        }
++        Self::spawn(conn, surface.id(), window, ())
++    }
++
++    /// Use the already focused native display; do not disconnect it.
++    ///
++    /// # Safety
++    /// Both pointers are live and belong to the same display. `owner` must
++    /// guarantee they remain valid until dropped by the worker (not merely
++    /// until Broker drops). The toolkit must revoke before surface/focus changes.
++    pub unsafe fn from_foreign_display<T: Send + Sync + 'static>(
++        display: *mut c_void,
++        surface: *mut c_void,
++        owner: Arc<T>,
++        window: u64,
++    ) -> Result<Self> {
++        if display.is_null() || surface.is_null() {
++            return Err(Failure::Stale);
++        }
++        let backend = unsafe { Backend::from_foreign_display(display.cast()) };
++        let conn = Connection::from_backend(backend);
++        let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) }
++            .map_err(|_| Failure::Stale)?;
++        Self::spawn(conn, id, window, owner)
++    }
++
++    fn spawn<T: Send + 'static>(
++        conn: Connection,
++        surface: ObjectId,
++        window: u64,
++        keepalive: T,
++    ) -> Result<Self> {
++        let (commands, rx) = channel::sync_channel(REQUEST_CAPACITY);
++        let (wake, ping_source) = ping::make_ping().map_err(|_| Failure::Io)?;
++        let control =
++            Arc::new(Control { epoch: AtomicU64::new(1), primary_checkpoint: AtomicU64::new(0), retained_owner_checkpoint: AtomicU64::new(0), shutdown: AtomicBool::new(false), wake });
++        let metadata = Arc::new(Mutex::new(Metadata::default()));
++        let worker_control = Arc::clone(&control);
++        let worker_metadata = Arc::clone(&metadata);
++        let worker = std::thread::Builder::new()
++            .name("bounded-clipboard".into())
++            .spawn(move || {
++                let _keepalive = keepalive;
++                protocol::run(
++                    conn,
++                    surface,
++                    window,
++                    rx,
++                    ping_source,
++                    worker_control,
++                    worker_metadata,
++                );
++            })
++            .map_err(|_| Failure::Io)?;
++        Ok(Self { commands, metadata, control, worker: Some(worker) })
++    }
++
++    /// A snapshot contains no text; the GUI never waits on the worker.
++    pub fn metadata(&self) -> Option<Metadata> {
++        self.metadata.try_lock().ok().map(|metadata| *metadata)
++    }
++    /// Fence previously advertised PRIMARY offers after a private owner change.
++    /// This never requests the selection contents or blocks the caller.
++    pub fn mark_primary_owner(&self, checkpoint: u64, retained: bool) {
++        if retained {
++            self.control.retained_owner_checkpoint.fetch_max(checkpoint, Ordering::Release);
++        }
++        if checkpoint > self.control.primary_checkpoint.fetch_max(checkpoint, Ordering::AcqRel) {
++            self.control.wake.ping();
++        }
++    }
++    /// No transfer happens without this separate caller-authorized action.
++    pub fn read(&self, token: OfferToken, gesture: Gesture) -> Result<ReadHandle> {
++        if self.control.shutdown.load(Ordering::Acquire) {
++            return Err(Failure::WorkerGone);
++        }
++        let (reply, receiver) = mpsc::sync_channel(1);
++        let waker = Arc::new(Mutex::new(None));
++        let reply = Reply { sender: Some(reply), waker: Arc::clone(&waker) };
++        let cancel = Arc::new(AtomicBool::new(false));
++        let epoch = self.control.epoch.load(Ordering::Acquire);
++        let request = Request {
++            token,
++            gesture,
++            deadline: Instant::now() + TIMEOUT,
++            epoch,
++            cancel: Arc::clone(&cancel),
++            reply,
++        };
++        self.commands.try_send(request).map_err(|err| match err {
++            mpsc::TrySendError::Full(_) => Failure::Busy,
++            mpsc::TrySendError::Disconnected(_) => Failure::WorkerGone,
++        })?;
++        Ok(ReadHandle {
++            cancel,
++            wake: self.control.wake.clone(),
++            reply: receiver,
++            control: Arc::clone(&self.control),
++            metadata: Arc::clone(&self.metadata),
++            token,
++            epoch,
++            done: false,
++            waker,
++        })
++    }
++    /// Revoke all queued and pending accesses during modal/tab/view transitions.
++    pub fn revoke(&self) {
++        let mut old = self.control.epoch.load(Ordering::Acquire);
++        loop {
++            let Some(next) = old.checked_add(1) else {
++                self.shutdown();
++                break;
++            };
++            match self.control.epoch.compare_exchange_weak(
++                old,
++                next,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            ) {
++                Ok(_) => break,
++                Err(current) => old = current,
++            }
++        }
++        self.control.wake.ping();
++    }
++    pub fn shutdown(&self) {
++        self.control.shutdown.store(true, Ordering::Release);
++        self.control.wake.ping();
++    }
++    /// Poll only; never join a live worker on the UI thread.
++    pub fn is_finished(&self) -> bool {
++        self.worker.as_ref().is_none_or(std::thread::JoinHandle::is_finished)
++    }
++    /// Join only after observing finish. Useful for deterministic test cleanup.
++    pub fn reap(&mut self) -> bool {
++        if !self.is_finished() {
++            return false;
++        }
++        if let Some(worker) = self.worker.take() {
++            let _ = worker.join();
++        }
++        true
++    }
++}
++impl Drop for Broker {
++    fn drop(&mut self) {
++        self.shutdown();
++    }
++}
++
++#[cfg(test)]
++mod tests;
+--- /dev/null
++++ b/src/bounded/protocol.rs
+@@ -0,0 +1,967 @@
++use calloop::{
++    EventLoop, Interest, LoopHandle, Mode, PostAction, RegistrationToken,
++    channel::{Channel, Event as ChannelEvent},
++    generic::Generic,
++    ping::PingSource,
++    timer::{TimeoutAction, Timer},
++};
++use sctk::reexports::calloop_wayland_source::WaylandSource;
++use std::{
++    os::fd::{AsFd, OwnedFd},
++    sync::{Arc, Mutex, atomic::Ordering},
++    time::Instant,
++};
++use wayland_backend::client::ObjectId;
++use wayland_client::{
++    Connection, Dispatch, Proxy, QueueHandle, event_created_child,
++    protocol::{
++        wl_callback, wl_data_device, wl_data_device_manager, wl_data_offer, wl_keyboard,
++        wl_pointer, wl_registry, wl_seat,
++    },
++};
++use wayland_protocols::wp::primary_selection::zv1::client::{
++    zwp_primary_selection_device_manager_v1 as pm, zwp_primary_selection_device_v1 as pd,
++    zwp_primary_selection_offer_v1 as po,
++};
++
++use super::{
++    Control, Failure, Gesture, Kind, Metadata, OfferToken, Press, Request, Result, TIMEOUT,
++    transfer,
++};
++
++const MAX_SEATS: usize = 8;
++const MAX_UNCLASSIFIED_OFFERS: usize = 16;
++const CLIPBOARD: Kind = Kind::Clipboard;
++const PRIMARY: Kind = Kind::Primary;
++
++#[derive(Clone)]
++enum Offer {
++    Standard(wl_data_offer::WlDataOffer),
++    Primary(po::ZwpPrimarySelectionOfferV1),
++}
++impl Offer {
++    fn id(&self) -> ObjectId {
++        match self {
++            Self::Standard(o) => o.id(),
++            Self::Primary(o) => o.id(),
++        }
++    }
++    fn destroy(&self) {
++        match self {
++            Self::Standard(o) => o.destroy(),
++            Self::Primary(o) => o.destroy(),
++        }
++    }
++    fn receive(&self, mime: &'static str, write: &OwnedFd) {
++        match self {
++            Self::Standard(o) => o.receive(mime.to_owned(), write.as_fd()),
++            Self::Primary(o) => o.receive(mime.to_owned(), write.as_fd()),
++        }
++    }
++}
++#[derive(Clone, Copy, Default)]
++struct Mime(u8);
++impl Mime {
++    fn add(&mut self, mime: &str) {
++        // Retain only flags, never attacker-controlled strings or an offer list.
++        let bit = match mime {
++            "text/plain;charset=utf-8" => 1,
++            "UTF8_STRING" => 2,
++            "text/plain" => 4,
++            _ => 0,
++        };
++        self.0 |= bit;
++    }
++    fn preferred(self) -> Option<&'static str> {
++        if self.0 & 1 != 0 {
++            Some("text/plain;charset=utf-8")
++        } else if self.0 & 2 != 0 {
++            Some("UTF8_STRING")
++        } else if self.0 & 4 != 0 {
++            Some("text/plain")
++        } else {
++            None
++        }
++    }
++}
++struct Selection {
++    offer: Offer,
++    mime: Mime,
++    generation: u64,
++}
++struct ObservedPress {
++    // Each protocol target has its own source. UI and broker queues may
++    // dispatch at different speeds; never import a post-gesture selection.
++    offers: [Option<u64>; 2],
++    gesture: Gesture,
++    at: Instant,
++    epoch: u64,
++    focus: u64,
++}
++struct Seat {
++    name: u32,
++    id: u64,
++    proxy: wl_seat::WlSeat,
++    keyboard: Option<wl_keyboard::WlKeyboard>,
++    pointer: Option<wl_pointer::WlPointer>,
++    standard: Option<wl_data_device::WlDataDevice>,
++    primary: Option<pd::ZwpPrimarySelectionDeviceV1>,
++    focused: bool,
++    pointer_here: bool,
++    press: Option<ObservedPress>,
++    consumed_press: Option<Gesture>,
++    selections: [Option<Selection>; 2],
++    // Following a focus handoff the first announcement may merely repeat
++    // the old selection. Treat it (including explicit null) as a baseline.
++    await_initial_primary: bool,
++    primary_announced: bool,
++}
++impl Seat {
++    fn clear(&mut self) {
++        for selection in &mut self.selections {
++            if let Some(s) = selection.take() {
++                s.offer.destroy();
++            }
++        }
++        self.press = None;
++        self.consumed_press = None;
++        self.focused = false;
++        self.await_initial_primary = true;
++        self.primary_announced = false;
++    }
++    fn keyboard_removed(&mut self) {
++        self.clear();
++        if let Some(k) = self.keyboard.take() {
++            if k.version() >= 3 {
++                k.release();
++            }
++        }
++        if let Some(d) = self.standard.take() {
++            if d.version() >= 2 {
++                d.release();
++            }
++        }
++        if let Some(d) = self.primary.take() {
++            d.destroy();
++        }
++    }
++}
++impl Drop for Seat {
++    fn drop(&mut self) {
++        self.keyboard_removed();
++        if let Some(p) = self.pointer.take() {
++            if p.version() >= 3 {
++                p.release();
++            }
++        }
++        if self.proxy.version() >= 5 {
++            self.proxy.release();
++        }
++    }
++}
++
++struct AwaitingPress {
++    request: Request,
++    timer: RegistrationToken,
++}
++struct Pending {
++    id: u64,
++    request: Request,
++    reader: transfer::Reader,
++    fd: RegistrationToken,
++    timer: RegistrationToken,
++}
++#[derive(Clone, Copy)]
++enum Source {
++    Fd,
++    Timer,
++    Other,
++}
++
++struct State {
++    surface: ObjectId,
++    window: u64,
++    focus: u64,
++    next_generation: u64,
++    epoch: u64,
++    control: Arc<Control>,
++    metadata: Arc<Mutex<Metadata>>,
++    display: wayland_client::protocol::wl_display::WlDisplay,
++    queue: QueueHandle<Self>,
++    primary_sync_issued: (u64, u64),
++    primary_sync_pending: bool,
++    primary_fence: Option<PrimaryFence>,
++    loop_handle: LoopHandle<'static, Self>,
++    registry_ready: bool,
++    exit: bool,
++    standard_manager: Option<(u32, wl_data_device_manager::WlDataDeviceManager)>,
++    primary_manager: Option<(u32, pm::ZwpPrimarySelectionDeviceManagerV1)>,
++    seats: Vec<Seat>,
++    new_offers: Vec<(Offer, Mime)>,
++    pending: [Option<Pending>; 2],
++    awaiting: [Option<AwaitingPress>; 2],
++}
++
++pub(super) fn run(
++    conn: Connection,
++    surface: ObjectId,
++    window: u64,
++    rx: Channel<Request>,
++    ping: PingSource,
++    control: Arc<Control>,
++    metadata: Arc<Mutex<Metadata>>,
++) {
++    let Ok(mut event_loop) = EventLoop::<State>::try_new() else {
++        return;
++    };
++    let handle = event_loop.handle();
++    let queue = conn.new_event_queue::<State>();
++    let qh = queue.handle();
++    let mut state = State {
++        display: conn.display(),
++        queue: qh.clone(),
++        primary_sync_issued: (0, 0),
++        primary_sync_pending: false,
++        primary_fence: None,
++        surface,
++        window,
++        focus: 1,
++        next_generation: 1,
++        epoch: 1,
++        control,
++        metadata,
++        loop_handle: handle.clone(),
++        registry_ready: false,
++        exit: false,
++        standard_manager: None,
++        primary_manager: None,
++        seats: Vec::new(),
++        new_offers: Vec::new(),
++        pending: [None, None],
++        awaiting: [None, None],
++    };
++    // No blocking registry_queue_init / roundtrip: registry and sync are ordinary
++    // asynchronous protocol requests, and shutdown can be processed before ready.
++    conn.display().get_registry(&qh, ());
++    conn.display().sync(&qh, ());
++    if handle
++        .insert_source(rx, |event, _, state| match event {
++            ChannelEvent::Msg(request) => state.read(request),
++            ChannelEvent::Closed => state.exit = true,
++        })
++        .is_err()
++    {
++        return;
++    }
++    if handle.insert_source(ping, |_, _, state| state.check_control()).is_err() {
++        return;
++    }
++    if WaylandSource::new(conn, queue).insert(handle).is_err() {
++        return;
++    }
++    while !state.exit && !state.control.shutdown.load(Ordering::Acquire) {
++        if event_loop.dispatch(None, &mut state).is_err() {
++            break;
++        }
++        state.check_control();
++    }
++    state.cancel_all(Failure::WorkerGone);
++    state.clear_metadata();
++}
++
++struct PrimaryFence {
++    checkpoint: u64,
++    seat: u64,
++    focus: u64,
++    watermark: u64,
++}
++
++impl PrimaryFence {
++    fn precedes(&self, offer: OfferToken) -> bool {
++        // One broker per window lifetime. The seat and focus incarnations
++        // belong to this broker; neither is a serial on the private display.
++        offer.kind == PRIMARY && self.seat == offer.seat && self.focus == offer.focus
++            && self.watermark < offer.offer
++    }
++}
++
++impl State {
++    fn check_primary_checkpoint(&mut self) {
++        let requested = self.control.primary_checkpoint.load(Ordering::Acquire);
++        let stamp = (requested, self.focus);
++        if requested == 0 || self.primary_sync_pending || stamp == self.primary_sync_issued
++            || !self.registry_ready || self.primary_manager.is_none()
++            || self.unique_seat().is_none_or(|s| s.await_initial_primary ||
++                (!s.primary_announced && self.control.retained_owner_checkpoint.load(Ordering::Acquire) == requested))
++        { return; }
++        // At most one callback and one (coalesced) request. A stalled display
++        // cannot accumulate sync objects, nor may cached metadata stand in for Done.
++        self.primary_sync_issued = stamp;
++        self.primary_sync_pending = true;
++        self.display.sync(&self.queue, stamp);
++    }
++    fn bump(&mut self) -> u64 {
++        if let Some(value) = self.next_generation.checked_add(1) {
++            self.next_generation = value;
++        } else {
++            self.exit = true;
++        }
++        self.next_generation
++    }
++    fn clear_metadata(&self) {
++        if let Ok(mut meta) = self.metadata.lock() {
++            *meta = Metadata::default();
++        }
++    }
++    fn unique_seat(&self) -> Option<&Seat> {
++        // Fail closed on more than one keyboard-capable seat, even if only
++        // one is currently focused. The Winit prototype uses the same gate.
++        let mut seats = self.seats.iter().filter(|s| s.keyboard.is_some());
++        let seat = seats.next()?;
++        if seats.next().is_some() || !seat.focused {
++            return None;
++        }
++        Some(seat)
++    }
++    fn token(&self, kind: Kind) -> Option<OfferToken> {
++        if !self.registry_ready || self.exit {
++            return None;
++        }
++        let seat = self.unique_seat()?;
++        let selection = seat.selections[kind.index()].as_ref()?;
++        selection.mime.preferred()?;
++        Some(OfferToken {
++            window: self.window,
++            seat: seat.id,
++            focus: self.focus,
++            offer: selection.generation,
++            kind,
++        })
++    }
++    fn publish(&self) {
++        let snapshot = Metadata {
++            clipboard_supported: self.registry_ready && self.standard_manager.is_some(),
++            primary_supported: self.registry_ready && self.primary_manager.is_some(),
++            clipboard: self.token(CLIPBOARD),
++            primary: self.token(PRIMARY),
++            #[cfg(test)]
++            primary_checkpoint_ack: self.primary_fence.as_ref()
++                .filter(|fence| fence.focus == self.focus).map(|fence| (fence.checkpoint, fence.focus)),
++            primary_after_checkpoint: self.primary_fence.as_ref().and_then(|fence| {
++                (fence.checkpoint == self.control.primary_checkpoint.load(Ordering::Acquire)
++                    && self.token(PRIMARY).is_some_and(|offer| fence.precedes(offer)))
++                    .then_some(fence.checkpoint)
++            }),
++        };
++        if let Ok(mut meta) = self.metadata.lock() {
++            *meta = snapshot;
++        }
++    }
++    fn focus_changed(&mut self) {
++        self.focus = self.bump();
++        for seat in &mut self.seats {
++            seat.press = None;
++            seat.consumed_press = None;
++        }
++        self.publish();
++        self.cancel_all(Failure::Stale);
++    }
++    fn check_control(&mut self) {
++        if self.control.shutdown.load(Ordering::Acquire) {
++            self.exit = true;
++            self.cancel_all(Failure::Cancelled);
++            self.clear_metadata();
++            return;
++        }
++        self.check_primary_checkpoint();
++        let epoch = self.control.epoch.load(Ordering::Acquire);
++        if epoch != self.epoch {
++            self.epoch = epoch;
++            self.focus_changed();
++        }
++        for kind in [CLIPBOARD, PRIMARY] {
++            if self.pending[kind.index()]
++                .as_ref()
++                .is_some_and(|p| p.request.cancel.load(Ordering::Acquire))
++            {
++                self.finish(kind, Err(Failure::Cancelled), Source::Other);
++            }
++            if self.awaiting[kind.index()]
++                .as_ref()
++                .is_some_and(|p| p.request.cancel.load(Ordering::Acquire))
++            {
++                self.finish_waiting(kind, Failure::Cancelled, false);
++            }
++        }
++    }
++    fn cancel_all(&mut self, error: Failure) {
++        for kind in [CLIPBOARD, PRIMARY] {
++            self.finish(kind, Err(error), Source::Other);
++            self.finish_waiting(kind, error, false);
++        }
++    }
++    fn finish_waiting(&mut self, kind: Kind, error: Failure, timer: bool) {
++        let Some(waiting) = self.awaiting[kind.index()].take() else {
++            return;
++        };
++        if !timer {
++            self.loop_handle.remove(waiting.timer);
++        }
++        Self::reject(waiting.request, error);
++    }
++    fn defer_press(&mut self, request: Request) {
++        let kind = request.token.kind;
++        self.finish_waiting(kind, Failure::Cancelled, false);
++        let timer = match self.loop_handle.insert_source(
++            Timer::from_deadline(request.deadline),
++            move |_, _, state| {
++                state.finish_waiting(kind, Failure::Timeout, true);
++                TimeoutAction::Drop
++            },
++        ) {
++            Ok(token) => token,
++            Err(_) => return Self::reject(request, Failure::Io),
++        };
++        self.awaiting[kind.index()] = Some(AwaitingPress { request, timer });
++    }
++    fn finish(&mut self, kind: Kind, result: Result<String>, source: Source) {
++        let Some(pending) = self.pending[kind.index()].take() else {
++            return;
++        };
++        if !matches!(source, Source::Fd) {
++            self.loop_handle.remove(pending.fd);
++        }
++        if !matches!(source, Source::Timer) {
++            self.loop_handle.remove(pending.timer);
++        }
++        let result = if self.control.shutdown.load(Ordering::Acquire)
++            || pending.request.cancel.load(Ordering::Acquire)
++        {
++            Err(Failure::Cancelled)
++        } else if pending.request.epoch != self.control.epoch.load(Ordering::Acquire)
++            || self.token(kind) != Some(pending.request.token)
++        {
++            Err(Failure::Stale)
++        } else if Instant::now() >= pending.request.deadline {
++            Err(Failure::Timeout)
++        } else {
++            result
++        };
++        let _ = pending.request.reply.try_send(result);
++    }
++    fn reject(request: Request, error: Failure) {
++        let _ = request.reply.try_send(Err(error));
++    }
++    fn read(&mut self, request: Request) {
++        self.check_control();
++        let kind = request.token.kind;
++        if self.exit || request.cancel.load(Ordering::Acquire) {
++            return Self::reject(request, Failure::Cancelled);
++        }
++        if request.epoch != self.epoch || self.token(kind) != Some(request.token) {
++            return Self::reject(request, Failure::Stale);
++        }
++        if Instant::now() >= request.deadline {
++            return Self::reject(request, Failure::Timeout);
++        }
++        let Some(seat) = self.seats.iter_mut().find(|s| s.id == request.token.seat) else {
++            return Self::reject(request, Failure::Stale);
++        };
++        // A genuine, recent, single-use, matching press. The toolkit must
++        // additionally prove actual paste intent (e.g. menu activation).
++        if seat.consumed_press == Some(request.gesture) {
++            return Self::reject(request, Failure::Gesture);
++        }
++        if !seat.press.as_ref().is_some_and(|press| {
++            press.gesture == request.gesture
++                && press.epoch == self.epoch
++                && press.focus == self.focus
++                && press.at.elapsed() <= TIMEOUT
++        }) {
++            // Winit's event queue and this same-display guest queue may be
++            // dispatched in either order. Wait for the exact physical serial
++            // on the actual seat, not an approximate latest press. No receive
++            // until it arrives; finite slot and absolute deadline.
++            return self.defer_press(request);
++        }
++        let press = seat.press.take().expect("matched physical press");
++        seat.consumed_press = Some(request.gesture);
++        if press.offers[kind.index()] != Some(request.token.offer) {
++            return Self::reject(request, Failure::Stale);
++        }
++        let Some(selection) = seat.selections[kind.index()].as_ref() else {
++            return Self::reject(request, Failure::Stale);
++        };
++        let Some(mime) = selection.mime.preferred() else {
++            return Self::reject(request, Failure::Unsupported);
++        };
++        let offer = selection.offer.clone();
++        self.finish_waiting(kind, Failure::Cancelled, false);
++        self.finish(kind, Err(Failure::Cancelled), Source::Other);
++        let Ok((read, write)) = transfer::pipe() else {
++            return Self::reject(request, Failure::Io);
++        };
++        let id = self.bump();
++        let deadline = request.deadline;
++        let fd = match self.loop_handle.insert_source(
++            Generic::new(read, Interest::READ, Mode::Level),
++            move |_, fd, state| {
++                let Some(pending) = state.pending[kind.index()].as_mut().filter(|p| p.id == id)
++                else {
++                    return Ok(PostAction::Remove);
++                };
++                let result = if pending.request.cancel.load(Ordering::Acquire)
++                    || state.control.shutdown.load(Ordering::Acquire)
++                    || pending.request.epoch != state.control.epoch.load(Ordering::Acquire)
++                {
++                    Some(Err(Failure::Cancelled))
++                } else {
++                    pending.reader.step(fd, deadline)
++                };
++                if let Some(result) = result {
++                    state.finish(kind, result, Source::Fd);
++                    Ok(PostAction::Remove)
++                } else {
++                    Ok(PostAction::Continue)
++                }
++            },
++        ) {
++            Ok(token) => token,
++            Err(_) => return Self::reject(request, Failure::Io),
++        };
++        let timer = match self.loop_handle.insert_source(
++            Timer::from_deadline(deadline),
++            move |_, _, state| {
++                if state.pending[kind.index()].as_ref().is_some_and(|p| p.id == id) {
++                    state.finish(kind, Err(Failure::Timeout), Source::Timer);
++                }
++                TimeoutAction::Drop
++            },
++        ) {
++            Ok(token) => token,
++            Err(_) => {
++                self.loop_handle.remove(fd);
++                return Self::reject(request, Failure::Io);
++            },
++        };
++        self.pending[kind.index()] =
++            Some(Pending { id, request, reader: transfer::Reader::default(), fd, timer });
++        // Register both cancelable sources before issuing the only receive.
++        offer.receive(mime, &write);
++    }
++    fn attach_devices(&mut self, qh: &QueueHandle<Self>) {
++        for seat in &mut self.seats {
++            if seat.keyboard.is_none() {
++                continue;
++            }
++            if seat.standard.is_none() {
++                if let Some((_, manager)) = &self.standard_manager {
++                    seat.standard = Some(manager.get_data_device(&seat.proxy, qh, seat.id));
++                }
++            }
++            if seat.primary.is_none() {
++                if let Some((_, manager)) = &self.primary_manager {
++                    seat.primary = Some(manager.get_device(&seat.proxy, qh, seat.id));
++                }
++            }
++        }
++        self.publish();
++    }
++    fn add_offer(&mut self, offer: Offer) {
++        if self.new_offers.len() >= MAX_UNCLASSIFIED_OFFERS {
++            offer.destroy();
++            // Treat a flood as an unsupported compositor and fail closed.
++            self.exit = true;
++        } else {
++            self.new_offers.push((offer, Mime::default()));
++        }
++    }
++    fn mime(&mut self, id: ObjectId, mime: &str) {
++        if let Some((_, flags)) = self.new_offers.iter_mut().find(|(o, _)| o.id() == id) {
++            flags.add(mime);
++        }
++    }
++    fn extract_offer(&mut self, id: ObjectId) -> Option<(Offer, Mime)> {
++        let index = self.new_offers.iter().position(|(o, _)| o.id() == id)?;
++        Some(self.new_offers.swap_remove(index))
++    }
++    fn selection(&mut self, seat_id: u64, kind: Kind, offer: Option<Offer>) {
++        let incoming = offer.and_then(|offer| {
++            let id = offer.id();
++            self.extract_offer(id)
++        });
++        let generation = self.bump();
++        let Some(seat) = self.seats.iter_mut().find(|s| s.id == seat_id) else {
++            if let Some((offer, _)) = incoming {
++                offer.destroy();
++            }
++            return;
++        };
++        if kind == PRIMARY {
++            seat.await_initial_primary = false;
++            seat.primary_announced = true;
++        }
++        if let Some(old) = seat.selections[kind.index()].take() {
++            old.offer.destroy();
++        }
++        seat.selections[kind.index()] =
++            incoming.map(|(offer, mime)| Selection { offer, mime, generation });
++        self.publish();
++        self.finish(kind, Err(Failure::Stale), Source::Other);
++        self.finish_waiting(kind, Failure::Stale, false);
++    }
++    fn note_press(&mut self, seat_id: u64, gesture: Gesture) {
++        self.check_control();
++        if self.unique_seat().map(|seat| seat.id) != Some(seat_id) {
++            return;
++        }
++        if let Some(seat) = self.seats.iter_mut().find(|s| s.id == seat_id) {
++            seat.press = Some(ObservedPress {
++                offers: seat.selections.each_ref().map(|s| s.as_ref().map(|s| s.generation)),
++                gesture,
++                at: Instant::now(),
++                epoch: self.epoch,
++                focus: self.focus,
++            });
++        }
++        for kind in [CLIPBOARD, PRIMARY] {
++            if self.awaiting[kind.index()]
++                .as_ref()
++                .is_some_and(|waiting| waiting.request.gesture == gesture)
++            {
++                let waiting = self.awaiting[kind.index()].take().expect("matching press");
++                self.loop_handle.remove(waiting.timer);
++                self.read(waiting.request);
++            }
++        }
++    }
++}
++impl Drop for State {
++    fn drop(&mut self) {
++        for (offer, _) in self.new_offers.drain(..) {
++            offer.destroy();
++        }
++        // wl_registry and legacy manager objects have no destructor request.
++        if let Some((_, manager)) = self.primary_manager.take() {
++            manager.destroy();
++        }
++        self.clear_metadata();
++    }
++}
++
++impl Dispatch<wl_registry::WlRegistry, ()> for State {
++    fn event(
++        state: &mut Self,
++        registry: &wl_registry::WlRegistry,
++        event: wl_registry::Event,
++        _: &(),
++        _: &Connection,
++        qh: &QueueHandle<Self>,
++    ) {
++        match event {
++            wl_registry::Event::Global { name, interface, version } => match interface.as_str() {
++                "wl_seat" if version >= 5 => {
++                    if state.seats.len() >= MAX_SEATS {
++                        state.exit = true;
++                        return;
++                    }
++                    let id = state.bump();
++                    // Version 7 permits sealed keymap descriptors; older
++                    // seats retain the existing v5/v6 compatibility.
++                    let proxy = registry.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, id);
++                    state.seats.push(Seat {
++                        name,
++                        id,
++                        proxy,
++                        keyboard: None,
++                        pointer: None,
++                        standard: None,
++                        primary: None,
++                        focused: false,
++                        pointer_here: false,
++                        press: None,
++                        consumed_press: None,
++                        selections: [None, None],
++                        primary_announced: false,
++                        await_initial_primary: state.control.primary_checkpoint.load(Ordering::Acquire) != 0,
++                    });
++                    state.focus_changed();
++                },
++                "wl_data_device_manager" if version >= 2 && state.standard_manager.is_none() => {
++                    state.standard_manager =
++                        Some((name, registry.bind(name, version.min(3), qh, ())));
++                    state.attach_devices(qh);
++                },
++                "zwp_primary_selection_device_manager_v1"
++                    if version >= 1 && state.primary_manager.is_none() =>
++                {
++                    state.primary_manager = Some((name, registry.bind(name, 1, qh, ())));
++                    state.attach_devices(qh);
++                },
++                _ => (),
++            },
++            wl_registry::Event::GlobalRemove { name } => {
++                let old_len = state.seats.len();
++                state.seats.retain(|seat| seat.name != name);
++                if state.seats.len() != old_len {
++                    state.focus_changed();
++                }
++                if state.standard_manager.as_ref().is_some_and(|(n, _)| *n == name)
++                    || state.primary_manager.as_ref().is_some_and(|(n, _)| *n == name)
++                {
++                    // The broker cannot safely infer a replacement's ownership.
++                    state.exit = true;
++                }
++            },
++            _ => (),
++        }
++    }
++}
++impl Dispatch<wl_callback::WlCallback, (u64, u64)> for State {
++    fn event(state: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event,
++        stamp: &(u64, u64), _: &Connection, _: &QueueHandle<Self>) {
++        let (checkpoint, focus) = *stamp;
++        state.primary_sync_pending = false;
++        state.primary_fence = state.unique_seat().filter(|_| {
++            focus == state.focus && checkpoint == state.control.primary_checkpoint.load(Ordering::Acquire)
++                && state.registry_ready && state.primary_manager.is_some()
++        }).map(|seat| PrimaryFence {
++            checkpoint, seat: seat.id, focus,
++            watermark: state.next_generation,
++        });
++        state.publish();
++        state.check_primary_checkpoint();
++    }
++}
++
++impl Dispatch<wl_callback::WlCallback, ()> for State {
++    fn event(
++        state: &mut Self,
++        _: &wl_callback::WlCallback,
++        _: wl_callback::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        state.registry_ready = true;
++        state.publish();
++    }
++}
++impl Dispatch<wl_seat::WlSeat, u64> for State {
++    fn event(
++        state: &mut Self,
++        proxy: &wl_seat::WlSeat,
++        event: wl_seat::Event,
++        id: &u64,
++        _: &Connection,
++        qh: &QueueHandle<Self>,
++    ) {
++        let wl_seat::Event::Capabilities { capabilities: wayland_client::WEnum::Value(caps) } =
++            event
++        else {
++            return;
++        };
++        let Some(seat) = state.seats.iter_mut().find(|s| s.id == *id) else {
++            return;
++        };
++        let mut changed = false;
++        if caps.contains(wl_seat::Capability::Keyboard) {
++            if seat.keyboard.is_none() {
++                seat.keyboard = Some(proxy.get_keyboard(qh, *id));
++                changed = true;
++            }
++        } else if seat.keyboard.is_some() {
++            seat.keyboard_removed();
++            changed = true;
++        }
++        if caps.contains(wl_seat::Capability::Pointer) {
++            if seat.pointer.is_none() {
++                seat.pointer = Some(proxy.get_pointer(qh, *id));
++            }
++        } else if let Some(pointer) = seat.pointer.take() {
++            pointer.release();
++            seat.pointer_here = false;
++            seat.press = None;
++            changed = true;
++        }
++        if changed {
++            state.focus_changed();
++        }
++        state.attach_devices(qh);
++    }
++}
++impl Dispatch<wl_keyboard::WlKeyboard, u64> for State {
++    fn event(
++        state: &mut Self,
++        _: &wl_keyboard::WlKeyboard,
++        event: wl_keyboard::Event,
++        id: &u64,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        match event {
++            wl_keyboard::Event::Enter { surface, .. } => {
++                if let Some(seat) = state.seats.iter_mut().find(|s| s.id == *id) {
++                    // wl_data_device.selection can precede wl_keyboard.enter.
++                    // Keep freshly advertised metadata on the exact target;
++                    // it was not accessible until this focus event. Leave and
++                    // capability loss still destroy old offers, and a focus
++                    // event elsewhere must not expose that client's selection.
++                    let target = surface.id() == state.surface;
++                    if seat.focused || !target {
++                        // Duplicate enter without leave is not a new grant.
++                        seat.clear();
++                    }
++                    seat.focused = target;
++                    state.focus_changed();
++                }
++            },
++            wl_keyboard::Event::Leave { .. } => {
++                if let Some(seat) = state.seats.iter_mut().find(|s| s.id == *id) {
++                    seat.clear();
++                    state.focus_changed();
++                }
++            },
++            wl_keyboard::Event::Key {
++                serial,
++                key,
++                state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
++                ..
++            } => {
++                state.note_press(*id, Gesture { serial, press: Press::Keyboard { key } });
++            },
++            _ => (),
++        }
++    }
++}
++impl Dispatch<wl_pointer::WlPointer, u64> for State {
++    fn event(
++        state: &mut Self,
++        _: &wl_pointer::WlPointer,
++        event: wl_pointer::Event,
++        id: &u64,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        // Track pointer surface separately: a keyboard-focused window does not
++        // authorize a pointer press on a different surface of the same client.
++        match event {
++            wl_pointer::Event::Enter { surface, .. } => {
++                // Pointer object user-data is only a seat id; keep a predicate
++                // on Seat rather than assuming keyboard focus equals pointer.
++                if let Some(seat) = state.seats.iter_mut().find(|s| s.id == *id) {
++                    seat.pointer_here = surface.id() == state.surface;
++                }
++            },
++            wl_pointer::Event::Leave { .. } => {
++                if let Some(seat) = state.seats.iter_mut().find(|s| s.id == *id) {
++                    seat.pointer_here = false;
++                    seat.press = None;
++                }
++            },
++            wl_pointer::Event::Button {
++                serial,
++                button,
++                state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
++                ..
++            } if state.seats.iter().any(|s| s.id == *id && s.pointer_here) => {
++                state.note_press(*id, Gesture { serial, press: Press::Pointer { button } });
++            },
++            _ => (),
++        }
++    }
++}
++impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &wl_data_device_manager::WlDataDeviceManager,
++        _: wl_data_device_manager::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++impl Dispatch<pm::ZwpPrimarySelectionDeviceManagerV1, ()> for State {
++    fn event(
++        _: &mut Self,
++        _: &pm::ZwpPrimarySelectionDeviceManagerV1,
++        _: pm::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++impl Dispatch<wl_data_device::WlDataDevice, u64> for State {
++    event_created_child!(State, wl_data_device::WlDataDevice, [0 => (wl_data_offer::WlDataOffer, ())]);
++    fn event(
++        state: &mut Self,
++        _: &wl_data_device::WlDataDevice,
++        event: wl_data_device::Event,
++        id: &u64,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        match event {
++            wl_data_device::Event::DataOffer { id } => state.add_offer(Offer::Standard(id)),
++            wl_data_device::Event::Selection { id: offer } => {
++                state.selection(*id, CLIPBOARD, offer.map(Offer::Standard))
++            },
++            wl_data_device::Event::Enter { id: Some(offer), .. } => {
++                // This read-only clipboard device is not a DnD consumer.
++                if let Some((offer, _)) = state.extract_offer(offer.id()) {
++                    offer.destroy();
++                }
++            },
++            _ => (),
++        }
++    }
++}
++impl Dispatch<pd::ZwpPrimarySelectionDeviceV1, u64> for State {
++    event_created_child!(State, pd::ZwpPrimarySelectionDeviceV1, [0 => (po::ZwpPrimarySelectionOfferV1, ())]);
++    fn event(
++        state: &mut Self,
++        _: &pd::ZwpPrimarySelectionDeviceV1,
++        event: pd::Event,
++        id: &u64,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        match event {
++            pd::Event::DataOffer { offer } => state.add_offer(Offer::Primary(offer)),
++            pd::Event::Selection { id: offer } => {
++                state.selection(*id, PRIMARY, offer.map(Offer::Primary))
++            },
++            _ => (),
++        }
++    }
++}
++impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
++    fn event(
++        state: &mut Self,
++        proxy: &wl_data_offer::WlDataOffer,
++        event: wl_data_offer::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let wl_data_offer::Event::Offer { mime_type } = event {
++            state.mime(proxy.id(), &mime_type);
++        }
++    }
++}
++impl Dispatch<po::ZwpPrimarySelectionOfferV1, ()> for State {
++    fn event(
++        state: &mut Self,
++        proxy: &po::ZwpPrimarySelectionOfferV1,
++        event: po::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let po::Event::Offer { mime_type } = event {
++            state.mime(proxy.id(), &mime_type);
++        }
++    }
++}
+--- /dev/null
++++ b/src/bounded/tests.rs
+@@ -0,0 +1,705 @@
++//! Entirely synthetic compositor using a socket pair. No session display or
++//! system clipboard is accessed.
++use super::*;
++use std::{
++    io::Write,
++    os::{
++        fd::{AsRawFd, OwnedFd},
++        unix::net::UnixStream,
++    },
++    sync::atomic::AtomicUsize,
++    thread,
++};
++use wayland_client::{
++    Dispatch as ClientDispatch, QueueHandle,
++    protocol::{wl_compositor as cc, wl_registry as cr},
++};
++use wayland_protocols::wp::primary_selection::zv1::server::{
++    zwp_primary_selection_device_manager_v1 as pm, zwp_primary_selection_device_v1 as pd,
++    zwp_primary_selection_offer_v1 as po, zwp_primary_selection_source_v1 as ps,
++};
++use wayland_server::{
++    Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
++    protocol::{
++        wl_compositor as c, wl_data_device as dd, wl_data_device_manager as dm,
++        wl_data_offer as dof, wl_data_source as ds, wl_keyboard as k, wl_pointer as p,
++        wl_region as r, wl_seat as seat, wl_surface as s, wl_touch as t,
++    },
++};
++
++#[derive(Clone)]
++enum Payload {
++    Text(Vec<u8>),
++    Hang,
++}
++enum Command {
++    Press(Gesture),
++    Replace(Kind, Payload),
++    LoseFocus,
++    ReturnFocus,
++    HoldCheck(mpsc::SyncSender<bool>),
++    Stop,
++}
++struct Server {
++    surface: Option<s::WlSurface>,
++    keyboard: Option<k::WlKeyboard>,
++    pointer: Option<p::WlPointer>,
++    clipboard: Option<dd::WlDataDevice>,
++    primary: Option<pd::ZwpPrimarySelectionDeviceV1>,
++    started: bool,
++    offers_before_enter: bool,
++    payloads: [Payload; 2],
++    counts: Arc<[AtomicUsize; 2]>,
++    held_fds: Vec<OwnedFd>,
++}
++impl Server {
++    fn ready(&mut self, dh: &DisplayHandle) {
++        if self.started
++            || self.surface.is_none()
++            || self.keyboard.is_none()
++            || self.clipboard.is_none()
++            || self.primary.is_none()
++        {
++            return;
++        }
++        self.started = true;
++        if self.offers_before_enter {
++            self.offer(dh, Kind::Clipboard);
++            self.offer(dh, Kind::Primary);
++        }
++        let surface = self.surface.as_ref().unwrap();
++        self.keyboard.as_ref().unwrap().enter(1, surface, Vec::new());
++        if let Some(pointer) = &self.pointer {
++            pointer.enter(2, surface, 0.0, 0.0);
++            pointer.frame();
++        }
++        if !self.offers_before_enter {
++            self.offer(dh, Kind::Clipboard);
++            self.offer(dh, Kind::Primary);
++        }
++    }
++    fn offer(&self, dh: &DisplayHandle, kind: Kind) {
++        match kind {
++            Kind::Clipboard => {
++                let device = self.clipboard.as_ref().unwrap();
++                let client = device.client().unwrap();
++                let offer = client
++                    .create_resource::<dof::WlDataOffer, _, Self>(
++                        dh,
++                        device.version(),
++                        self.payloads[0].clone(),
++                    )
++                    .unwrap();
++                device.data_offer(&offer);
++                offer.offer("text/plain;charset=utf-8".into());
++                device.selection(Some(&offer));
++            },
++            Kind::Primary => {
++                let device = self.primary.as_ref().unwrap();
++                let client = device.client().unwrap();
++                let offer = client
++                    .create_resource::<po::ZwpPrimarySelectionOfferV1, _, Self>(
++                        dh,
++                        1,
++                        self.payloads[1].clone(),
++                    )
++                    .unwrap();
++                device.data_offer(&offer);
++                offer.offer("text/plain;charset=utf-8".into());
++                device.selection(Some(&offer));
++            },
++        }
++    }
++    fn receive(&mut self, kind: Kind, payload: &Payload, fd: OwnedFd) {
++        self.counts[kind.index()].fetch_add(1, Ordering::AcqRel);
++        match payload {
++            Payload::Text(text) => {
++                let text = text.clone();
++                // Synthetic peer may block while writing; only guest is bounded.
++                thread::spawn(move || {
++                    let _ = std::fs::File::from(fd).write_all(&text);
++                });
++            },
++            Payload::Hang => self.held_fds.push(fd),
++        }
++    }
++    fn command(&mut self, cmd: Command, dh: &DisplayHandle) -> bool {
++        match cmd {
++            Command::Press(gesture) => match gesture.press {
++                Press::Keyboard { key } => self.keyboard.as_ref().unwrap().key(
++                    gesture.serial,
++                    10,
++                    key,
++                    k::KeyState::Pressed,
++                ),
++                Press::Pointer { button } => {
++                    let pointer = self.pointer.as_ref().unwrap();
++                    // Re-send actual pointer enter for any ordering of get_pointer.
++                    pointer.enter(3, self.surface.as_ref().unwrap(), 0.0, 0.0);
++                    pointer.button(gesture.serial, 10, button, p::ButtonState::Pressed);
++                    pointer.frame();
++                },
++            },
++            Command::Replace(kind, payload) => {
++                self.payloads[kind.index()] = payload;
++                self.offer(dh, kind);
++            },
++            Command::LoseFocus => {
++                self.keyboard.as_ref().unwrap().leave(44, self.surface.as_ref().unwrap())
++            },
++            Command::ReturnFocus => {
++                self.keyboard.as_ref().unwrap().enter(45, self.surface.as_ref().unwrap(), Vec::new());
++            },
++            Command::HoldCheck(reply) => {
++                let closed = !self.held_fds.is_empty()
++                    && self.held_fds.iter().all(|fd| {
++                        let mut poll =
++                            libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
++                        (unsafe { libc::poll(&mut poll, 1, 0) }) > 0
++                            && poll.revents & (libc::POLLERR | libc::POLLHUP) != 0
++                    });
++                let _ = reply.try_send(closed);
++            },
++            Command::Stop => return false,
++        }
++        true
++    }
++}
++macro_rules! global {
++    ($interface:ty, $body:expr) => {
++        impl GlobalDispatch<$interface, ()> for Server {
++            fn bind(
++                state: &mut Self,
++                _: &DisplayHandle,
++                _: &Client,
++                resource: New<$interface>,
++                _: &(),
++                init: &mut DataInit<'_, Self>,
++            ) {
++                let proxy = init.init(resource, ());
++                ($body)(state, proxy);
++            }
++        }
++    };
++}
++global!(c::WlCompositor, |_: &mut Server, _| {});
++global!(seat::WlSeat, |_: &mut Server, proxy: seat::WlSeat| {
++    proxy.capabilities(seat::Capability::Keyboard | seat::Capability::Pointer);
++    proxy.name("synthetic-seat".into());
++});
++global!(dm::WlDataDeviceManager, |_: &mut Server, _| {});
++global!(pm::ZwpPrimarySelectionDeviceManagerV1, |_: &mut Server, _| {});
++impl Dispatch<c::WlCompositor, ()> for Server {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &c::WlCompositor,
++        request: c::Request,
++        _: &(),
++        dh: &DisplayHandle,
++        init: &mut DataInit<'_, Self>,
++    ) {
++        match request {
++            c::Request::CreateSurface { id } => {
++                state.surface = Some(init.init(id, ()));
++                state.ready(dh);
++            },
++            c::Request::CreateRegion { id } => {
++                init.init(id, ());
++            },
++            _ => (),
++        }
++    }
++}
++impl Dispatch<seat::WlSeat, ()> for Server {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &seat::WlSeat,
++        request: seat::Request,
++        _: &(),
++        dh: &DisplayHandle,
++        init: &mut DataInit<'_, Self>,
++    ) {
++        match request {
++            seat::Request::GetKeyboard { id } => {
++                let keyboard = init.init(id, ());
++                if state.offers_before_enter {
++                    // The modern compositor advertises v9; v7 permits sealed
++                    // keymaps and still covers every event this broker needs.
++                    assert_eq!(keyboard.version(), 7);
++                } else {
++                    assert_eq!(keyboard.version(), 5);
++                }
++                state.keyboard = Some(keyboard);
++                state.ready(dh);
++            },
++            seat::Request::GetPointer { id } => {
++                state.pointer = Some(init.init(id, ()));
++            },
++            seat::Request::GetTouch { id } => {
++                init.init(id, ());
++            },
++            _ => (),
++        }
++    }
++}
++impl Dispatch<dm::WlDataDeviceManager, ()> for Server {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &dm::WlDataDeviceManager,
++        request: dm::Request,
++        _: &(),
++        dh: &DisplayHandle,
++        init: &mut DataInit<'_, Self>,
++    ) {
++        match request {
++            dm::Request::GetDataDevice { id, .. } => {
++                state.clipboard = Some(init.init(id, ()));
++                state.ready(dh);
++            },
++            dm::Request::CreateDataSource { id } => {
++                init.init(id, ());
++            },
++            _ => (),
++        }
++    }
++}
++impl Dispatch<pm::ZwpPrimarySelectionDeviceManagerV1, ()> for Server {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &pm::ZwpPrimarySelectionDeviceManagerV1,
++        request: pm::Request,
++        _: &(),
++        dh: &DisplayHandle,
++        init: &mut DataInit<'_, Self>,
++    ) {
++        match request {
++            pm::Request::GetDevice { id, .. } => {
++                state.primary = Some(init.init(id, ()));
++                state.ready(dh);
++            },
++            pm::Request::CreateSource { id } => {
++                init.init(id, ());
++            },
++            _ => (),
++        }
++    }
++}
++impl Dispatch<dof::WlDataOffer, Payload> for Server {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &dof::WlDataOffer,
++        request: dof::Request,
++        payload: &Payload,
++        _: &DisplayHandle,
++        _: &mut DataInit<'_, Self>,
++    ) {
++        if let dof::Request::Receive { mime_type, fd } = request {
++            assert_eq!(mime_type, "text/plain;charset=utf-8");
++            state.receive(Kind::Clipboard, payload, fd);
++        }
++    }
++}
++impl Dispatch<po::ZwpPrimarySelectionOfferV1, Payload> for Server {
++    fn request(
++        state: &mut Self,
++        _: &Client,
++        _: &po::ZwpPrimarySelectionOfferV1,
++        request: po::Request,
++        payload: &Payload,
++        _: &DisplayHandle,
++        _: &mut DataInit<'_, Self>,
++    ) {
++        if let po::Request::Receive { mime_type, fd } = request {
++            assert_eq!(mime_type, "text/plain;charset=utf-8");
++            state.receive(Kind::Primary, payload, fd);
++        }
++    }
++}
++macro_rules! no_request {
++    ($interface:ty, $request:ty) => {
++        impl Dispatch<$interface, ()> for Server {
++            fn request(
++                _: &mut Self,
++                _: &Client,
++                _: &$interface,
++                _: $request,
++                _: &(),
++                _: &DisplayHandle,
++                _: &mut DataInit<'_, Self>,
++            ) {
++            }
++        }
++    };
++}
++no_request!(s::WlSurface, s::Request);
++no_request!(r::WlRegion, r::Request);
++no_request!(k::WlKeyboard, k::Request);
++no_request!(p::WlPointer, p::Request);
++no_request!(t::WlTouch, t::Request);
++no_request!(dd::WlDataDevice, dd::Request);
++no_request!(ds::WlDataSource, ds::Request);
++no_request!(pd::ZwpPrimarySelectionDeviceV1, pd::Request);
++no_request!(ps::ZwpPrimarySelectionSourceV1, ps::Request);
++
++struct Outer;
++macro_rules! noop_client {
++    ($interface:ty, $event:ty) => {
++        impl ClientDispatch<$interface, ()> for Outer {
++            fn event(
++                _: &mut Self,
++                _: &$interface,
++                _: $event,
++                _: &(),
++                _: &Connection,
++                _: &QueueHandle<Self>,
++            ) {
++            }
++        }
++    };
++}
++noop_client!(cc::WlCompositor, cc::Event);
++noop_client!(WlSurface, wayland_client::protocol::wl_surface::Event);
++impl ClientDispatch<cr::WlRegistry, wayland_client::globals::GlobalListContents> for Outer {
++    fn event(
++        _: &mut Self,
++        _: &cr::WlRegistry,
++        _: cr::Event,
++        _: &wayland_client::globals::GlobalListContents,
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++    }
++}
++
++struct Fixture {
++    broker: Broker,
++    commands: mpsc::Sender<Command>,
++    counts: Arc<[AtomicUsize; 2]>,
++    server: Option<thread::JoinHandle<()>>,
++    next_serial: u32,
++    // Keep the real outer connection and surface alive.
++    _outer: Connection,
++    _surface: WlSurface,
++}
++impl Fixture {
++    fn new() -> Self {
++        Self::with_offer_order(false)
++    }
++    fn with_offer_order(offers_before_enter: bool) -> Self {
++        let (outer, server_socket) = UnixStream::pair().unwrap();
++        let (commands, rx) = mpsc::channel();
++        let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
++        let server_counts = Arc::clone(&counts);
++        let server = thread::spawn(move || {
++            let mut display = Display::<Server>::new().unwrap();
++            let mut dh = display.handle();
++            dh.create_global::<Server, c::WlCompositor, _>(4, ());
++            dh.create_global::<Server, seat::WlSeat, _>(if offers_before_enter { 9 } else { 5 }, ());
++            dh.create_global::<Server, dm::WlDataDeviceManager, _>(3, ());
++            dh.create_global::<Server, pm::ZwpPrimarySelectionDeviceManagerV1, _>(1, ());
++            dh.insert_client(server_socket, Arc::new(())).unwrap();
++            let mut state = Server {
++                surface: None,
++                keyboard: None,
++                pointer: None,
++                clipboard: None,
++                primary: None,
++                started: false,
++                offers_before_enter,
++                payloads: [
++                    Payload::Text("CLIP español".as_bytes().to_vec()),
++                    Payload::Text("PRIMARY 日本語".as_bytes().to_vec()),
++                ],
++                counts: server_counts,
++                held_fds: Vec::new(),
++            };
++            loop {
++                display.dispatch_clients(&mut state).unwrap();
++                while let Ok(command) = rx.try_recv() {
++                    if !state.command(command, &dh) {
++                        return;
++                    }
++                }
++                display.flush_clients().unwrap();
++                thread::sleep(Duration::from_millis(1));
++            }
++        });
++        let conn = Connection::from_socket(outer).unwrap();
++        let (globals, mut queue) =
++            wayland_client::globals::registry_queue_init::<Outer>(&conn).unwrap();
++        let qh = queue.handle();
++        let compositor: cc::WlCompositor = globals.bind(&qh, 1..=4, ()).unwrap();
++        let surface = compositor.create_surface(&qh, ());
++        queue.roundtrip(&mut Outer).unwrap();
++        // Exercise the exact same foreign-display guest used by Winit, not a
++        // second connection or XDG/Wayland display from the host session.
++        let broker = unsafe {
++            Broker::from_foreign_display(
++                conn.backend().display_ptr().cast(),
++                surface.id().as_ptr().cast(),
++                Arc::new(conn.clone()),
++                17,
++            )
++        }
++        .unwrap();
++        let fixture = Self {
++            broker,
++            commands,
++            counts,
++            server: Some(server),
++            next_serial: 100,
++            _outer: conn,
++            _surface: surface,
++        };
++        wait(|| {
++            fixture.broker.metadata().is_some_and(|m| m.clipboard.is_some() && m.primary.is_some())
++        });
++        fixture
++    }
++    fn token(&self, kind: Kind) -> OfferToken {
++        let metadata = self.broker.metadata().unwrap();
++        match kind {
++            Kind::Clipboard => metadata.clipboard,
++            Kind::Primary => metadata.primary,
++        }
++        .unwrap()
++    }
++    fn press(&mut self, press: Press) -> Gesture {
++        self.next_serial += 1;
++        let gesture = Gesture { serial: self.next_serial, press };
++        self.commands.send(Command::Press(gesture)).unwrap();
++        // Synthetic peer flushes on 1ms tick. Do not use this delay in production.
++        thread::sleep(Duration::from_millis(35));
++        gesture
++    }
++    fn replace(&self, kind: Kind, payload: Payload) {
++        let old = self.token(kind);
++        self.commands.send(Command::Replace(kind, payload)).unwrap();
++        wait(|| {
++            self.broker
++                .metadata()
++                .and_then(|m| match kind {
++                    Kind::Clipboard => m.clipboard,
++                    Kind::Primary => m.primary,
++                })
++                .is_some_and(|token| token != old)
++        });
++    }
++    fn count(&self, kind: Kind) -> usize {
++        self.counts[kind.index()].load(Ordering::Acquire)
++    }
++    fn read(&mut self, kind: Kind) -> ReadHandle {
++        let gesture = self.press(Press::Keyboard { key: 47 });
++        self.broker.read(self.token(kind), gesture).unwrap()
++    }
++    fn closed(&self) -> bool {
++        let (tx, rx) = mpsc::sync_channel(1);
++        self.commands.send(Command::HoldCheck(tx)).unwrap();
++        rx.recv_timeout(Duration::from_secs(1)).unwrap()
++    }
++}
++impl Drop for Fixture {
++    fn drop(&mut self) {
++        self.broker.shutdown();
++        wait(|| self.broker.is_finished());
++        assert!(self.broker.reap());
++        let _ = self.commands.send(Command::Stop);
++        if let Some(server) = self.server.take() {
++            let _ = server.join();
++        }
++    }
++}
++fn wait(mut condition: impl FnMut() -> bool) {
++    let deadline = Instant::now() + Duration::from_secs(5);
++    while !condition() {
++        assert!(Instant::now() < deadline, "synthetic fixture timeout");
++        thread::sleep(Duration::from_millis(2));
++    }
++}
++fn result(read: &mut ReadHandle) -> Result<String> {
++    let mut result = None;
++    wait(|| {
++        result = read.try_result();
++        result.is_some()
++    });
++    assert!(read.try_result().is_none());
++    result.unwrap()
++}
++
++#[test]
++fn focused_lazy_independent_clipboards() {
++    let mut f = Fixture::new();
++    // Metadata/menu opening and a link middle-click must not read either kind.
++    assert_ne!(f.token(Kind::Clipboard).offer, f.token(Kind::Primary).offer);
++    let gesture = f.press(Press::Pointer { button: 0x112 });
++    assert_eq!(f.count(Kind::Clipboard), 0);
++    assert_eq!(f.count(Kind::Primary), 0);
++    // Actual trusted PRIMARY paste action subsequently requests data on demand.
++    let mut read = f.broker.read(f.token(Kind::Primary), gesture).unwrap();
++    assert_eq!(result(&mut read), Ok("PRIMARY 日本語".into()));
++    assert_eq!(f.count(Kind::Primary), 1);
++    let mut replay = f.broker.read(f.token(Kind::Primary), gesture).unwrap();
++    assert_eq!(result(&mut replay), Err(Failure::Gesture));
++    assert_eq!(f.count(Kind::Primary), 1);
++    let mut read = f.read(Kind::Clipboard);
++    assert_eq!(result(&mut read), Ok("CLIP español".into()));
++    assert_eq!(f.count(Kind::Clipboard), 1);
++}
++
++#[test]
++fn bounded_hostile_text_and_timeout_close_fd() {
++    let mut f = Fixture::new();
++    for (payload, expected) in [
++        (vec![b'z'; MAX_TEXT_BYTES], Ok("z".repeat(MAX_TEXT_BYTES))),
++        (vec![b'z'; MAX_TEXT_BYTES + 1], Err(Failure::TooLarge)),
++        (vec![0xff], Err(Failure::InvalidText)),
++        (vec![b'a', 0, b'b'], Err(Failure::InvalidText)),
++        (Vec::new(), Ok(String::new())),
++    ] {
++        f.replace(Kind::Clipboard, Payload::Text(payload));
++        let mut read = f.read(Kind::Clipboard);
++        let actual = result(&mut read);
++        assert!(actual == expected, "unexpected result type/length");
++    }
++    f.replace(Kind::Clipboard, Payload::Hang);
++    let before = f.count(Kind::Clipboard);
++    let start = Instant::now();
++    let mut read = f.read(Kind::Clipboard);
++    wait(|| f.count(Kind::Clipboard) == before + 1);
++    assert_eq!(result(&mut read), Err(Failure::Timeout));
++    assert!(start.elapsed() >= TIMEOUT && start.elapsed() < TIMEOUT + Duration::from_secs(1));
++    wait(|| f.closed());
++}
++
++#[test]
++fn cancel_and_revoke_close_fd_without_stale_read() {
++    let mut f = Fixture::new();
++    f.replace(Kind::Primary, Payload::Hang);
++    let mut read = f.read(Kind::Primary);
++    wait(|| f.count(Kind::Primary) == 1);
++    read.cancel();
++    assert_eq!(result(&mut read), Err(Failure::Cancelled));
++    wait(|| f.closed());
++    let mut read = f.read(Kind::Primary);
++    wait(|| f.count(Kind::Primary) == 2);
++    let stale = f.token(Kind::Primary);
++    f.broker.revoke();
++    assert_eq!(result(&mut read), Err(Failure::Stale));
++    wait(|| f.closed());
++    let gesture = f.press(Press::Keyboard { key: 47 });
++    let mut stale_read = f.broker.read(stale, gesture).unwrap();
++    assert_eq!(result(&mut stale_read), Err(Failure::Stale));
++    assert_eq!(f.count(Kind::Primary), 2);
++    f.commands.send(Command::LoseFocus).unwrap();
++    wait(|| f.broker.metadata().is_some_and(|m| m.primary.is_none() && m.clipboard.is_none()));
++}
++
++#[test]
++fn shutdown_before_registry_ready() {
++    let (outer, _unresponsive_compositor) = UnixStream::pair().unwrap();
++    let conn = Connection::from_socket(outer).unwrap();
++    // A synthetic unresponsive peer cannot answer the registry or sync.
++    // For startup/teardown only the live display id suffices; no selection is granted.
++    let mut broker = Broker::spawn(conn.clone(), conn.display().id(), 99, ()).unwrap();
++    broker.shutdown();
++    wait(|| broker.is_finished());
++    assert!(broker.reap());
++}
++
++#[test]
++fn demand_before_guest_press_waits_for_exact_serial_without_receiving() {
++    let f = Fixture::new();
++    let gesture = Gesture { serial: 999, press: Press::Keyboard { key: 47 } };
++    let mut read = f.broker.read(f.token(Kind::Clipboard), gesture).unwrap();
++    // Simulate Winit delivering the physical event before this guest's queue
++    // dispatches it. A different event may not authorize the waiting read.
++    let other = Gesture { serial: 998, press: Press::Keyboard { key: 29 } };
++    f.commands.send(Command::Press(other)).unwrap();
++    thread::sleep(Duration::from_millis(50));
++    assert_eq!(f.count(Kind::Clipboard), 0);
++    assert!(read.try_result().is_none());
++    f.commands.send(Command::Press(gesture)).unwrap();
++    assert_eq!(result(&mut read), Ok("CLIP español".into()));
++    assert_eq!(f.count(Kind::Clipboard), 1);
++}
++
++#[test]
++fn offers_before_enter_remain_metadata_only_until_exact_gesture() {
++    let mut f = Fixture::with_offer_order(true);
++    assert_eq!(f.count(Kind::Clipboard), 0);
++    assert_eq!(f.count(Kind::Primary), 0);
++    let stale = f.token(Kind::Clipboard);
++    let mut read = f.read(Kind::Clipboard);
++    assert_eq!(result(&mut read), Ok("CLIP español".into()));
++    assert_eq!(f.count(Kind::Clipboard), 1);
++    assert_eq!(f.count(Kind::Primary), 0);
++    f.commands.send(Command::LoseFocus).unwrap();
++    wait(|| f.broker.metadata().is_some_and(|m| m.clipboard.is_none() && m.primary.is_none()));
++    let gesture = Gesture { serial: 999, press: Press::Keyboard { key: 47 } };
++    let mut rejected = f.broker.read(stale, gesture).unwrap();
++    assert_eq!(result(&mut rejected), Err(Failure::Stale));
++    assert_eq!(f.count(Kind::Clipboard), 1);
++}
++
++#[test]
++fn only_new_primary_after_ack_can_supersede_the_marked_owner() {
++    let f = Fixture::new();
++    let checkpoint = |n| {
++        f.broker.mark_primary_owner(n, false);
++        wait(|| f.broker.metadata().is_some_and(|m| m.primary_checkpoint_ack.is_some_and(|(owner, _)| owner == n)));
++    };
++    let after = || f.broker.metadata().and_then(|m| m.primary_after_checkpoint);
++    checkpoint(3);
++    assert_eq!(after(), None, "an already advertised offer is not a newer owner");
++    f.replace(Kind::Clipboard, Payload::Text(b"unrelated".to_vec()));
++    assert_eq!(after(), None);
++    f.replace(Kind::Primary, Payload::Text(b"new source".to_vec()));
++    assert_eq!(after(), Some(3));
++    f.broker.mark_primary_owner(4, false);
++    checkpoint(5);
++    f.broker.mark_primary_owner(4, false);
++    assert_eq!(after(), None, "no stale or reordered acknowledgement");
++    f.replace(Kind::Primary, Payload::Text(b"newer source".to_vec()));
++    assert_eq!(after(), Some(5));
++    let old_ack = f.broker.metadata().unwrap().primary_checkpoint_ack;
++    f.broker.revoke();
++    wait(|| f.broker.metadata().is_some_and(|m| m.primary_checkpoint_ack.is_some()
++        && m.primary_checkpoint_ack != old_ack));
++    assert_eq!(after(), None, "a fence cannot cross an input revocation");
++    f.replace(Kind::Primary, Payload::Text(b"same seat after rearming".to_vec()));
++    assert_eq!(after(), Some(5));
++    f.commands.send(Command::LoseFocus).unwrap();
++    wait(|| f.broker.metadata().is_some_and(|m| m.primary.is_none()));
++    f.commands.send(Command::ReturnFocus).unwrap();
++    f.commands.send(Command::Replace(Kind::Primary, Payload::Text(b"re-advertisement".to_vec()))).unwrap();
++    wait(|| f.broker.metadata().is_some_and(|m| m.primary.is_some() && m.primary_checkpoint_ack.is_some()));
++    assert_eq!(after(), None, "first offer after a focus change is ambiguous");
++    f.replace(Kind::Primary, Payload::Text(b"new offer after focus".to_vec()));
++    assert_eq!(after(), Some(5), "the still-live private revision must rearm");
++    assert_eq!([f.count(Kind::Clipboard), f.count(Kind::Primary)], [0,0]);
++}
++
++#[test]
++fn changing_an_offer_after_a_press_requires_another_gesture() {
++    let mut f = Fixture::new();
++    for (kind, press) in [
++        (Kind::Clipboard, Press::Keyboard { key: 47 }),
++        (Kind::Primary, Press::Pointer { button: 0x112 }),
++    ] {
++        let gesture = f.press(press);
++        let before = f.count(kind);
++        f.replace(kind, Payload::Text(b"replacement".to_vec()));
++        let mut stale = f.broker.read(f.token(kind), gesture).unwrap();
++        assert_eq!(result(&mut stale), Err(Failure::Stale));
++        assert_eq!(f.count(kind), before);
++        let next = f.press(press);
++        let mut valid = f.broker.read(f.token(kind), next).unwrap();
++        assert_eq!(result(&mut valid), Ok("replacement".into()));
++        assert_eq!(f.count(kind), before + 1);
++    }
++}
+--- /dev/null
++++ b/src/bounded/transfer.rs
+@@ -0,0 +1,64 @@
++use std::io;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
++use std::time::Instant;
++
++use super::{Failure, MAX_TEXT_BYTES, Result};
++
++const CHUNK: usize = 16 * 1024;
++
++pub(super) fn pipe() -> Result<(OwnedFd, OwnedFd)> {
++    let mut fds = [-1; 2];
++    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
++        return Err(Failure::Io);
++    }
++    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
++    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
++    let flags = unsafe { libc::fcntl(read.as_raw_fd(), libc::F_GETFL) };
++    if flags < 0
++        || unsafe { libc::fcntl(read.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
++    {
++        return Err(Failure::Io);
++    }
++    Ok((read, write))
++}
++
++#[derive(Default)]
++pub(super) struct Reader {
++    bytes: Vec<u8>,
++}
++impl Reader {
++    /// At most one bounded read per readiness notification. Even a continuously
++    /// writable source cannot starve timer, command or Wayland event dispatch.
++    pub fn step(&mut self, fd: &OwnedFd, deadline: Instant) -> Option<Result<String>> {
++        if Instant::now() >= deadline {
++            return Some(Err(Failure::Timeout));
++        }
++        let mut chunk = [0u8; CHUNK];
++        let remaining = MAX_TEXT_BYTES - self.bytes.len();
++        let count = (remaining + 1).min(CHUNK);
++        let n = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr().cast(), count) };
++        if n < 0 {
++            let e = io::Error::last_os_error();
++            return match e.kind() {
++                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => None,
++                _ => Some(Err(Failure::Io)),
++            };
++        }
++        if n == 0 {
++            let bytes = std::mem::take(&mut self.bytes);
++            return Some(String::from_utf8(bytes).map_err(|_| Failure::InvalidText));
++        }
++        let n = n as usize;
++        if n > remaining {
++            return Some(Err(Failure::TooLarge));
++        }
++        if chunk[..n].contains(&0) {
++            return Some(Err(Failure::InvalidText));
++        }
++        if self.bytes.try_reserve_exact(n).is_err() {
++            return Some(Err(Failure::Io));
++        }
++        self.bytes.extend_from_slice(&chunk[..n]);
++        None
++    }
++}
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -102,3 +102,6 @@
+         }
+     }
+ }
++
++/// Experimental bounded read-only clipboard guest.
++pub mod bounded;

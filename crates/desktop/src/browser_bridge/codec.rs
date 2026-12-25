@@ -1,9 +1,9 @@
 //! Bounded versioned framing; RGBA bytes are never embedded in JSON.
-use super::types::{BrowserFrame, HostCommand, HostEvent};
+use super::types::{BrowserFrame, BrowserInput, HostCommand, HostEvent, SELECTION_TEXT_LIMIT};
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
-const GREETING: &[u8; 13] = b"RadianceGUI\0\x0e";
+const GREETING: &[u8; 13] = b"RadianceGUI\0\x13";
 const CONTROL_LIMIT: usize = 2 * 1024 * 1024;
 const PIXEL_LIMIT: usize = 16_777_216;
 
@@ -79,16 +79,52 @@ pub(super) fn frame_length(frame: &BrowserFrame) -> io::Result<usize> {
     Ok(pixels * 4)
 }
 
+fn valid_selection_command(command: &HostCommand) -> bool {
+    match command {
+        HostCommand::Input(BrowserInput::SelectionPress {
+            nonce,
+            scope,
+            kind,
+            input,
+        }) => *nonce != 0 && *scope != 0 && input.matches_kind(*kind),
+        HostCommand::Input(BrowserInput::SelectionReply { ticket, text }) => {
+            ticket.valid()
+                && text
+                    .as_ref()
+                    .is_none_or(|s| s.len() <= SELECTION_TEXT_LIMIT && !s.contains('\0'))
+        }
+        HostCommand::Input(BrowserInput::SelectionCancel { nonce }) => *nonce != 0,
+        _ => true,
+    }
+}
+fn valid_selection_event(event: &HostEvent) -> bool {
+    match event {
+        HostEvent::PrimaryOwner { revision } => *revision != 0,
+        HostEvent::SelectionDemand(ticket) => ticket.valid(),
+        HostEvent::SelectionFinished { nonce } => *nonce != 0,
+        _ => true,
+    }
+}
 pub fn read_command(mut reader: impl Read) -> io::Result<HostCommand> {
-    read_header(&mut reader)
+    let command = read_header(&mut reader)?;
+    if !valid_selection_command(&command) {
+        return Err(invalid());
+    }
+    Ok(command)
 }
 pub fn write_command(mut writer: impl Write, command: &HostCommand) -> io::Result<()> {
+    if !valid_selection_command(command) {
+        return Err(invalid());
+    }
     write_header(&mut writer, command)?;
     writer.flush()
 }
 
 pub fn read_event(mut reader: impl Read) -> io::Result<HostEvent> {
     let mut event: HostEvent = read_header(&mut reader)?;
+    if !valid_selection_event(&event) {
+        return Err(invalid());
+    }
     if let HostEvent::DirectDownloadIntent(intent) = &event
         && !intent.valid()
     {
@@ -102,6 +138,9 @@ pub fn read_event(mut reader: impl Read) -> io::Result<HostEvent> {
 }
 
 pub fn write_event(mut writer: impl Write, event: &HostEvent) -> io::Result<()> {
+    if !valid_selection_event(event) {
+        return Err(invalid());
+    }
     if let HostEvent::DirectDownloadIntent(intent) = event
         && !intent.valid()
     {

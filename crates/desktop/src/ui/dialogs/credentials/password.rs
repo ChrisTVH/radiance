@@ -494,6 +494,7 @@ mod tests {
             widget.update(
                 &mut tree,
                 &Event::Keyboard(keyboard::Event::KeyPressed {
+                    wayland_keyboard: None,
                     key: keyboard::Key::Named(key::Named::Space),
                     modified_key: keyboard::Key::Named(key::Named::Space),
                     physical_key: key::Physical::Code(key::Code::Space),

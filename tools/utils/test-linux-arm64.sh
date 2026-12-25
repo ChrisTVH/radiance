@@ -56,6 +56,8 @@ fi
 command -v readelf >/dev/null || fail "readelf is required to verify the executable"
 command -v python3 >/dev/null || fail "Python 3 is required to read Cargo artifact messages"
 
+tools/utils/prepare-input-deps.py --input-only
+
 # Use the explicit runner rather than an inherited environment override.
 # Forward it to the tests that re-execute themselves.
 unset CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER RADIANCE_TEST_EXEC_RUNNER
@@ -75,36 +77,46 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 cargo "${config[@]}" build --locked --release --target "$target" \
-    -p radiance-desktop --bin radiance --message-format=json-render-diagnostics >"$work/build.jsonl"
-artifact=$(python3 - "$work/build.jsonl" <<'PY'
+    -p radiance-desktop --bins --message-format=json-render-diagnostics >"$work/build.jsonl"
+python3 - "$work/build.jsonl" >"$work/artifacts" <<'PYARTIFACTS'
 import json
+import os
 import sys
 
+names = ("radiance", "radiance-browser-host")
+paths = {name: [] for name in names}
 with open(sys.argv[1], encoding="utf-8") as stream:
-    records = (json.loads(line) for line in stream if line.strip())
-    paths = [record["executable"] for record in records
-             if record.get("reason") == "compiler-artifact"
-             and record["target"]["name"] == "radiance"
-             and "bin" in record["target"]["kind"]
-             and record.get("executable")]
-if len(paths) != 1:
-    sys.exit("Expected exactly one Radiance executable in Cargo output.")
-print(paths[0])
-PY
-)
-header=$(LC_ALL=C readelf --file-header -- "$artifact")
-grep -Eq 'Class:[[:space:]]+ELF64' <<<"$header" || fail "Radiance is not an ELF64 executable"
-grep -Eq 'Machine:[[:space:]]+AArch64' <<<"$header" || fail "Radiance is not an ARM64 executable"
-segments=$(LC_ALL=C readelf --wide --program-headers -- "$artifact")
-grep -Eq '^[[:space:]]*\[Requesting program interpreter: /lib/ld-linux-aarch64[.]so[.]1\][[:space:]]*$' <<<"$segments" \
-    || fail "Radiance does not use the expected ARM64 glibc loader"
-printf 'Verified ARM64 glibc executable: %s\n' "$artifact"
+    for line in stream:
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if record.get("reason") != "compiler-artifact" or not record.get("executable"):
+            continue
+        name = record["target"]["name"]
+        if name in paths and "bin" in record["target"]["kind"]:
+            if set(record["features"]) != {"default", "browser", "browser-gpu"}:
+                sys.exit(f"Unexpected {name} build features.")
+            paths[name].append(record["executable"])
+for name in names:
+    if len(paths[name]) != 1:
+        sys.exit(f"Expected exactly one {name} executable in Cargo output.")
+    sys.stdout.buffer.write(os.fsencode(paths[name][0]) + b"\0")
+PYARTIFACTS
+mapfile -d '' -t artifacts <"$work/artifacts"
+for artifact in "${artifacts[@]}"; do
+    header=$(LC_ALL=C readelf --file-header -- "$artifact")
+    grep -Eq 'Class:[[:space:]]+ELF64' <<<"$header" || fail "$artifact is not an ELF64 executable"
+    grep -Eq 'Machine:[[:space:]]+AArch64' <<<"$header" || fail "$artifact is not an ARM64 executable"
+    segments=$(LC_ALL=C readelf --wide --program-headers -- "$artifact")
+    grep -Eq '^[[:space:]]*\[Requesting program interpreter: /lib/ld-linux-aarch64[.]so[.]1\][[:space:]]*$' <<<"$segments" \
+        || fail "$artifact does not use the expected ARM64 glibc loader"
+    printf 'Verified ARM64 glibc executable: %s\n' "$artifact"
+done
 if [[ $build_only == true ]]; then
     printf 'Execution and tests skipped (--build-only).\n'
     exit 0
 fi
 
-reported=$("${executor[@]}" "$artifact" --version)
 if [[ -n ${RADIANCE_BUILD_VERSION:-} ]]; then
     expected=$RADIANCE_BUILD_VERSION
 elif git rev-parse --verify --quiet 'HEAD^{commit}' >/dev/null; then
@@ -112,8 +124,11 @@ elif git rev-parse --verify --quiet 'HEAD^{commit}' >/dev/null; then
 else
     expected=dev
 fi
-[[ $reported == "Radiance $expected" ]] || fail "unexpected version: $reported"
-printf '%s\n' "$reported"
+for artifact in "${artifacts[@]}"; do
+    reported=$("${executor[@]}" "$artifact" --version)
+    [[ $reported == "Radiance $expected" ]] || fail "unexpected version for $artifact: $reported"
+    printf '%s\n' "$reported"
+done
 
 cargo "${config[@]}" test --locked --release --workspace --all-features --target "$target" -- --test-threads=1
 # The outer process supplies a private bus; avoid re-executing the test without the runner.

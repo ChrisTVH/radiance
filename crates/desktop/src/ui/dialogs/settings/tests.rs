@@ -71,6 +71,7 @@ fn compact_graphics_keeps_back_and_scale_accessible_at_two_hundred_percent() {
         .expect("headless renderer");
     let enter = keyboard::Key::Named(keyboard::key::Named::Enter);
     let event = Event::Keyboard(keyboard::Event::KeyPressed {
+        wayland_keyboard: None,
         key: enter.clone(),
         modified_key: enter,
         physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),

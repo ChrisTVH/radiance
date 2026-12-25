@@ -158,6 +158,7 @@ fn keyboard_shortcuts_respect_privacy_selection_and_usable_clipboard_text() {
         for event in [
             keyboard::Event::ModifiersChanged(modifiers),
             keyboard::Event::KeyPressed {
+                wayland_keyboard: None,
                 key: key.clone(),
                 modified_key: key,
                 physical_key: keyboard::key::Physical::Unidentified(
@@ -481,6 +482,7 @@ fn scrolled_field_near_window_corner_hits_only_painted_enabled_rows() {
 fn escape_and_outside_click_close_without_editing() {
     let mut fixture = Fixture::new(Access::Editable);
     let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+        wayland_keyboard: None,
         key: keyboard::Key::Named(keyboard::key::Named::Escape),
         modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
         physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),

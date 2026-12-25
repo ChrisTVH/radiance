@@ -924,6 +924,7 @@ fn clock_backspace_uses_native_editing_across_the_separator() {
         widget.update(
             &mut tree,
             &Event::Keyboard(keyboard::Event::KeyPressed {
+                wayland_keyboard: None,
                 key: key.clone(),
                 modified_key: key,
                 physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Backspace),
