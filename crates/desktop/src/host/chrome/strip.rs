@@ -16,7 +16,7 @@ pub(super) fn header<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
         let pins = tabs.iter().filter(|t| t.pin_id.is_some()).count();
         let ordinary = tabs.len() - pins;
         let slot =
-            ((size.width - 125. - pins as f32 * 44.) / (ordinary.max(1) as f32)).clamp(96., 192.);
+            ((size.width - 161. - pins as f32 * 44.) / (ordinary.max(1) as f32)).clamp(96., 192.);
         let mut strip = Row::new().spacing(3).align_y(Alignment::Center);
         for (i, t) in tabs.iter().enumerate() {
             strip = strip.push(tab_button(state, v, t, slot));
@@ -81,7 +81,27 @@ pub(super) fn header<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
             l.browser_ui_hide_browser.as_ref(),
             c,
         );
-        row![tabs, expand, close]
+        let mode = controls::hint(
+            controls::square(
+                Glyph::PointerDown.text(24.).color(color(if v.native_mode {
+                    c.error
+                } else {
+                    c.success
+                })),
+                34.,
+                (!v.blocked && v.native_available).then_some(Event::ToggleNativeMode),
+                c,
+            ),
+            if !v.native_available {
+                l.browser_ui_native_mode_unavailable.as_ref()
+            } else if v.native_mode {
+                l.browser_ui_native_mode_disable.as_ref()
+            } else {
+                l.browser_ui_native_mode_enable.as_ref()
+            },
+            c,
+        );
+        row![tabs, mode, expand, close]
             .spacing(2)
             .align_y(Alignment::Center)
             .height(u32::from(geometry::HEADER_HEIGHT))

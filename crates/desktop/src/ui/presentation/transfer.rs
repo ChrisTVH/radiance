@@ -92,7 +92,11 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
     } else if let Some(credentials) = credentials {
         credentials.label(&app.language)
     } else if state == State::Downloading && entry.telemetry.assembling {
-        catalog.ui_transfer_assembling.as_ref()
+        if entry.single_attempt {
+            catalog.ui_transfer_publishing.as_ref()
+        } else {
+            catalog.ui_transfer_assembling.as_ref()
+        }
     } else if checking {
         catalog.ui_transfer_checking_source.as_ref()
     } else if state == State::Downloading && entry.telemetry.connections == 0 {
@@ -167,6 +171,7 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
             .then(|| entry.telemetry.display_lanes()),
         mode,
         can_pause: app.can_pause(),
+        cancel_only: entry.single_attempt,
         can_resume: app.can_resume(),
         can_change_link: app.can_offer_replacement(),
         can_cancel: app.can_delete(),

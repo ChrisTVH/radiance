@@ -19,6 +19,7 @@ pub(in crate::host) enum Event {
     Submit(u64),
     Action(ChromeAction),
     ToggleExpanded,
+    ToggleNativeMode,
     Hide,
     ManageProfiles,
     Menu(Menu),
@@ -41,6 +42,7 @@ impl std::fmt::Debug for Event {
 pub(in crate::host) enum Effect {
     Action(ChromeAction),
     ToggleExpanded,
+    ToggleNativeMode,
     Hide,
     ManageProfiles,
 }
@@ -224,6 +226,10 @@ impl State {
             Event::ToggleExpanded => {
                 self.dismiss();
                 Some(Effect::ToggleExpanded)
+            }
+            Event::ToggleNativeMode => {
+                self.dismiss();
+                Some(Effect::ToggleNativeMode)
             }
             Event::Hide => {
                 self.dismiss();

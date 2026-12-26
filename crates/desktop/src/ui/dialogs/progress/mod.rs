@@ -50,6 +50,7 @@ pub(crate) struct Snapshot<'a> {
     pub mode: Mode,
     pub show_details: bool,
     pub can_pause: bool,
+    pub cancel_only: bool,
     pub can_resume: bool,
     pub can_change_link: bool,
     pub can_cancel: bool,
@@ -299,7 +300,14 @@ fn progress_dialog<'a>(
     let action_width = 118.0;
     if snapshot.can_pause || snapshot.can_resume {
         let (title, message) = if snapshot.can_pause {
-            (catalog.pause.clone(), Message::Pause)
+            (
+                if snapshot.cancel_only {
+                    catalog.close.clone()
+                } else {
+                    catalog.pause.clone()
+                },
+                Message::Pause,
+            )
         } else {
             (catalog.resume.clone(), Message::Resume)
         };
@@ -487,6 +495,7 @@ mod tests {
             mode: Mode::Receiving,
             show_details,
             can_pause: true,
+            cancel_only: false,
             can_resume: false,
             can_change_link: false,
             can_cancel: true,

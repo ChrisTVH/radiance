@@ -102,6 +102,25 @@ pub(super) fn choose(panel: &Rc<Inner>, download: &Download, suggested: &str) {
         reject(panel, download);
         return;
     }
+    if panel.native_enabled() {
+        let offered = super::native_downloads::response_total(&response)
+            .zip(radiance_http::server_key(&url))
+            .is_some_and(|(total, host)| {
+                !draining
+                    && panel.native_enabled()
+                    && super::native_downloads::hold(
+                        panel,
+                        download,
+                        suggested_name(suggested),
+                        host,
+                        total,
+                    )
+            });
+        if !offered {
+            reject(panel, download);
+        }
+        return;
+    }
     let headers = request.http_headers();
     let header = |name: &str| {
         headers

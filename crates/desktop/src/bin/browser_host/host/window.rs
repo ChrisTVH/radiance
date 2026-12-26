@@ -69,6 +69,13 @@ impl Host {
                     PanelEvent::ExpandToggle => HostEvent::ExpandToggle,
                     PanelEvent::ManageProfiles => HostEvent::ManageProfiles,
                     PanelEvent::DownloadOffer(offer) => HostEvent::DownloadOffer(offer),
+                    PanelEvent::NativeDownloadOffer(offer) => HostEvent::NativeDownloadOffer(offer),
+                    PanelEvent::NativeDownloadProgress { ticket, received } => {
+                        HostEvent::NativeDownloadProgress { ticket, received }
+                    }
+                    PanelEvent::NativeDownloadFinished { ticket, success } => {
+                        HostEvent::NativeDownloadFinished { ticket, success }
+                    }
                     PanelEvent::DirectDownloadIntent(intent) => {
                         HostEvent::DirectDownloadIntent(intent)
                     }
@@ -279,7 +286,12 @@ impl Host {
     pub(super) fn command(self: &Rc<Self>, cmd: HostCommand) {
         match cmd {
             HostCommand::Stop => self.owner_gone(),
+            HostCommand::NativeDownloadCancel(ticket) => self.panel.cancel_native_download(ticket),
             _ if self.retired.get() => {}
+            HostCommand::NativeDownloadPolicy(enabled) => {
+                self.panel.native_download_policy(enabled)
+            }
+            HostCommand::NativeDownloadGrant(grant) => self.panel.grant_native_download(grant),
             HostCommand::ChromeBootstrap(seed) => {
                 if !self.panel.bootstrap(seed) {
                     self.sink

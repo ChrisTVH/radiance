@@ -35,6 +35,8 @@ pub(super) struct View<'a> {
     pub language: &'a Language,
     pub colors: Colors,
     pub expanded: bool,
+    pub native_mode: bool,
+    pub native_available: bool,
     /// Match the original browser's 640 logical-pixel responsive breakpoint.
     pub regular: bool,
     pub blocked: bool,

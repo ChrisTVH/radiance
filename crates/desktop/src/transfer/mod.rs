@@ -73,6 +73,21 @@ impl Destination {
 /// An existing directory uses an automatic name; an explicit path takes precedence.
 pub fn resolve_destination(url: &str, destination: &str) -> Option<Destination> {
     let fallback = radiance_http::suggested_filename(url.trim()).ok()?;
+    resolve_named_destination(&fallback, destination)
+}
+
+/// Resolve an already authorized native response filename without a URL or a
+/// network probe. The chosen file remains subject to exclusive publication.
+pub fn resolve_named_destination(fallback: &str, destination: &str) -> Option<Destination> {
+    if fallback.is_empty()
+        || fallback.len() > 255
+        || fallback.starts_with('.')
+        || fallback
+            .chars()
+            .any(|c| c.is_control() || c == '/' || c == '\\')
+    {
+        return None;
+    }
     let path = Path::new(destination);
     if !path.is_absolute() || destination.contains('\0') {
         return None;
@@ -80,7 +95,7 @@ pub fn resolve_destination(url: &str, destination: &str) -> Option<Destination> 
     if path.is_dir() {
         return Some(Destination(DestinationKind::Folder {
             path: path.to_owned(),
-            fallback,
+            fallback: fallback.to_owned(),
             unique_name: false,
         }));
     }

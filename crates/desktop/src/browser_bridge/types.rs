@@ -1,5 +1,7 @@
 //! Bounded presentation data shared by the persistent desktop and browser child.
-use super::{ChromeActionRequest, ChromeBootstrap, ChromeSnapshot};
+use super::{
+    ChromeActionRequest, ChromeBootstrap, ChromeSnapshot, NativeDownloadGrant, NativeDownloadOffer,
+};
 use crate::{
     i18n::{ByteUnits, Language},
     theme::Colors,
@@ -321,6 +323,9 @@ pub use crate::upload::UploadFiles;
 pub enum HostCommand {
     ChromeBootstrap(ChromeBootstrap),
     ChromeAction(ChromeActionRequest),
+    NativeDownloadPolicy(bool),
+    NativeDownloadGrant(NativeDownloadGrant),
+    NativeDownloadCancel(u64),
     Configure(Box<Config>),
     Viewport {
         size: [u32; 2],
@@ -376,6 +381,15 @@ pub enum HostEvent {
         nonce: u64,
     },
     DownloadOffer(DownloadOffer),
+    NativeDownloadOffer(NativeDownloadOffer),
+    NativeDownloadProgress {
+        ticket: u64,
+        received: u64,
+    },
+    NativeDownloadFinished {
+        ticket: u64,
+        success: bool,
+    },
     DirectDownloadIntent(DirectDownloadIntent),
     ChooseUpload {
         id: u64,
@@ -480,6 +494,9 @@ impl std::fmt::Debug for HostEvent {
             Self::SelectionDemand(_) => "SelectionDemand",
             Self::SelectionFinished { .. } => "SelectionFinished",
             Self::DownloadOffer(offer) => return offer.fmt(f),
+            Self::NativeDownloadOffer(offer) => return offer.fmt(f),
+            Self::NativeDownloadProgress { .. } => "NativeDownloadProgress",
+            Self::NativeDownloadFinished { .. } => "NativeDownloadFinished",
             Self::DirectDownloadIntent(intent) => return intent.fmt(f),
             Self::ChooseUpload { id, multiple } => {
                 return f

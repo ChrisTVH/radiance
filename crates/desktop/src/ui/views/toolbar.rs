@@ -25,7 +25,14 @@ fn toolbar_actions(
     colors: Colors,
     narrow: bool,
 ) -> Vec<Element<'static, Message>> {
-    let labels = toolbar_labels(catalog);
+    let mut labels = toolbar_labels(catalog);
+    if app.can_pause()
+        && app
+            .selected_entry()
+            .is_some_and(|entry| entry.single_attempt)
+    {
+        labels[0] = catalog.close.clone();
+    }
     let layout = app.preferences.history_layout;
     let mut buttons = Vec::with_capacity(4);
     let mut hidden = Vec::new();

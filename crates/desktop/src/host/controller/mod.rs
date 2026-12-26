@@ -6,6 +6,7 @@ mod events;
 mod geometry;
 mod keymap;
 mod lifecycle;
+mod native_download;
 mod presentation;
 mod selection;
 #[cfg(test)]
@@ -61,6 +62,9 @@ enum Msg {
     App(Message),
     Chrome(ui_chrome::Event),
     ChromeLoaded(u64, Result<Vec<radiance_browser::PinnedTab>, ()>),
+    NativePrepared(u64, u64, native_download::Prepared),
+    NativePublished(u64, u64, Option<native_download::Published>),
+    NativeCleanup,
     ChromePinRemoved(u64, bool),
     RetryChromePins,
     Surface(u64, SurfaceEvent),
@@ -143,6 +147,7 @@ struct Desktop {
     selection_bridge: selection::SelectionBridge,
     divider_ratio: f32,
     download_queue: VecDeque<DownloadOffer>,
+    native_downloads: native_download::NativeDownloads,
     replacement_navigation: Option<radiance_desktop::browser_bridge::BrowserOrigin>,
     upload_request: Option<(u64, u64)>,
     shutdown_cycle: u64,
@@ -317,6 +322,8 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
                     language: &s.app.language,
                     colors,
                     expanded: mode == BrowserPanelMode::Expanded,
+                    native_mode: s.native_downloads.requested && s.native_mode_available(),
+                    native_available: s.native_mode_available(),
                     regular: ui_chrome::regular(size.width - extent),
                     blocked: !s.panel_visible(),
                     ready: s.chrome_ready(),
@@ -451,6 +458,7 @@ impl Desktop {
             selection_bridge: Default::default(),
             divider_ratio: 0.5,
             download_queue: VecDeque::new(),
+            native_downloads: Default::default(),
             replacement_navigation: None,
             upload_request: None,
             shutdown_cycle: 0,
@@ -605,8 +613,16 @@ impl Desktop {
                     ReapOutcome::Unconfirmed => Phase::ExitUnconfirmed,
                     ReapOutcome::CleanupFailed => Phase::CleanupFailed,
                 };
-                Task::batch([self.maybe_show_download(), self.reconcile()])
+                let native = if outcome != ReapOutcome::Unconfirmed {
+                    self.native_host_gone()
+                } else {
+                    Task::none()
+                };
+                Task::batch([self.maybe_show_download(), native, self.reconcile()])
             }
+            Msg::NativePrepared(g, ticket, result) => self.native_prepared(g, ticket, result),
+            Msg::NativePublished(g, ticket, result) => self.native_published(g, ticket, result),
+            Msg::NativeCleanup => Task::none(),
             Msg::OpenBrowser(g) if g == self.gen_id && self.can_open() => self.start(),
             Msg::Deadline(g)
                 if g == self.gen_id
@@ -688,7 +704,9 @@ impl Desktop {
         let before = self.app.browser_panel;
         let resized = matches!(&m, Message::TrayWindow(id, window::Event::Resized(_))
             if Some(*id) == self.app.presentation_window());
+        let native_before = self.app.native_draft_ticket();
         let task = self.app.update(m).map(Msg::App);
+        let native = self.native_after_message(native_before);
         if !self.panel_visible() {
             self.chrome.state.dismiss();
             self.cancel_cold_demand();
@@ -732,6 +750,7 @@ impl Desktop {
         let navigation = self.flush_replacement_navigation();
         Task::batch([
             task,
+            native,
             cancellation,
             transition,
             focus,

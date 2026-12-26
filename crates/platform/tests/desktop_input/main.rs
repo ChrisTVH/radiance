@@ -5,6 +5,7 @@
 mod frame;
 mod lifecycle;
 mod memory;
+mod native_download;
 mod page;
 mod parity;
 #[cfg(feature = "clipboard-fixture")]

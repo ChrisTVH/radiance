@@ -8,6 +8,7 @@ mod home;
 mod home_footer_layout;
 mod home_layout;
 mod icons;
+mod native_downloads;
 mod page_dialogs;
 mod profile_menu;
 mod rules;
@@ -62,6 +63,9 @@ pub(crate) enum PanelEvent {
     ChromeFocusAddress,
     ChromeReplacementRejected { serial: u64 },
     DownloadOffer(radiance_desktop::browser_bridge::DownloadOffer),
+    NativeDownloadOffer(radiance_desktop::browser_bridge::NativeDownloadOffer),
+    NativeDownloadProgress { ticket: u64, received: u64 },
+    NativeDownloadFinished { ticket: u64, success: bool },
     DirectDownloadIntent(radiance_desktop::browser_bridge::DirectDownloadIntent),
     ChooseUpload { id: u64, multiple: bool },
     CancelUpload(u64),
@@ -97,6 +101,7 @@ struct Inner {
     refresh_timer: RefCell<Option<gtk::glib::SourceId>>,
     memory_timer: RefCell<Option<gtk::glib::SourceId>>,
     capture: RefCell<Option<(u64, radiance_browser::Download)>>,
+    native_downloads: native_downloads::NativeDownloads,
     next_capture: Cell<u64>,
     owner_gone: Cell<bool>,
     page_dialog: Cell<bool>,
@@ -140,6 +145,7 @@ impl BrowserPanel {
             refresh_timer: Default::default(),
             memory_timer: Default::default(),
             capture: Default::default(),
+            native_downloads: Default::default(),
             next_capture: Cell::new(1),
             owner_gone: Cell::new(false),
             page_dialog: Cell::new(false),
@@ -211,6 +217,7 @@ impl BrowserPanel {
 
     pub(crate) fn retire(&self) {
         self.0.retiring.set(true);
+        self.0.cancel_native(true);
         self.0.closing_last.set(true);
         self.0.close_all();
     }
@@ -224,13 +231,16 @@ impl BrowserPanel {
     pub(crate) fn owner_gone(&self) {
         self.0.cancel_upload(None);
         self.0.owner_gone.set(true);
+        self.0.cancel_native(false);
         let offered = self.0.capture.take();
         if let Some((_, download)) = offered {
             download.cancel();
         }
     }
     pub(crate) fn is_drained(&self) -> bool {
-        self.0.capture.borrow().is_none() && !radiance_browser::Browser::has_active_downloads()
+        self.0.capture.borrow().is_none()
+            && !self.0.native_held()
+            && !radiance_browser::Browser::has_active_downloads()
     }
     pub(crate) fn widget(&self) -> &gtk::Box {
         &self.0.ui.root

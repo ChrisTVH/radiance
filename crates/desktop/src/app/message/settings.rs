@@ -136,6 +136,10 @@ impl App {
                     .proxy_draft
                     .set_active_credentials(&self.proxy_credentials);
                 editor.autostart = startup_status(self.engine);
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                {
+                    editor.native_transfer_active = !self.native_active.is_empty();
+                }
                 editor.notification_sounds = self.notification_sounds.clone();
                 editor.notification_sounds_available =
                     self.engine == Engine::Real && self.profile.is_some();

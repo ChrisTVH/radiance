@@ -339,8 +339,19 @@ impl App {
                 if entry.path != prompt.path {
                     return Err(std::io::Error::other("download path changed"));
                 }
+                let published = entry.transfer.state() == State::Completed;
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                if entry.single_attempt
+                    && let Some(profile) = &self.profile
+                {
+                    super::native_download::discard_native_data(
+                        profile,
+                        id,
+                        entry.path.as_deref(),
+                        published,
+                    )?;
+                }
                 if let Some(path) = &entry.path {
-                    let published = entry.transfer.state() == State::Completed;
                     if unverified {
                         let journal = journal.as_deref().ok_or_else(|| {
                             std::io::Error::other("protected checkpoint unavailable")

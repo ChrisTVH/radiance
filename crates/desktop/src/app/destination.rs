@@ -45,7 +45,11 @@ impl Draft {
         preferences: &Preferences,
         fallback: Option<Category>,
     ) -> DraftPreview<'_> {
-        let name = crate::profile::sources::source_name(self.preview_url());
+        let name = if self.native_size().is_some() {
+            self.browser_filename.clone()
+        } else {
+            crate::profile::sources::source_name(self.preview_url())
+        };
         let destination = name.as_ref().and_then(|_| {
             let path = absolute_destination(&self.destination)?;
             let is_dir = self.destination_probe.as_ref().and_then(|probe| {
@@ -88,9 +92,9 @@ impl App {
         let Some(draft) = &mut self.draft else {
             return Task::none();
         };
-        let Some(path) = absolute_destination(&draft.destination)
-            .filter(|_| crate::profile::sources::valid_url(draft.preview_url()))
-        else {
+        let Some(path) = absolute_destination(&draft.destination).filter(|_| {
+            draft.native_size().is_some() || crate::profile::sources::valid_url(draft.preview_url())
+        }) else {
             return Task::none();
         };
         // At most one in-flight stat per draft. While it runs, edits collapse to

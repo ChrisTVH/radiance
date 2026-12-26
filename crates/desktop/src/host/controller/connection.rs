@@ -66,6 +66,7 @@ pub(super) fn input_cost(command: &HostCommand) -> usize {
         }) => text.len(),
         HostCommand::ChromeReplacement { origin, .. } => origin.page.len() + origin.suggested.len(),
         HostCommand::ChromeBootstrap(seed) => seed.tabs.len().saturating_mul(64),
+        HostCommand::NativeDownloadGrant(grant) => grant.path.len(),
         _ => 0,
     }
 }
@@ -171,6 +172,10 @@ pub(super) struct Connection {
     /// without a two-second kill deadline; still reap it when it finishes.
     pub(super) accepted: bool,
     last_direct_intent: u64,
+    // Each fresh host starts in HTTP mode; no redundant initial false IPC.
+    pub(super) native_policy_sent: Option<bool>,
+    pub(super) last_native_offer: u64,
+    metadata: Option<radiance_platform::browser_storage::NativeMetadataBoundary>,
     child: Option<Child>,
     pub(super) memory_source: Option<radiance_platform::browser::BrowserMemorySource>,
     control: Endpoint,
@@ -186,6 +191,9 @@ impl Connection {
             Self {
                 accepted: true,
                 last_direct_intent: 0,
+                native_policy_sent: Some(false),
+                last_native_offer: 0,
+                metadata: None,
                 child: None,
                 memory_source: None,
                 control,
@@ -227,6 +235,12 @@ impl Connection {
             .env_remove("WAYLAND_SOCKET")
             .env_remove("DISPLAY");
         configure_renderer(&mut command, gpu);
+        let metadata = display.path().parent().and_then(|directory| {
+            radiance_platform::browser_storage::NativeMetadataBoundary::start(directory).ok()
+        });
+        if let Some(boundary) = &metadata {
+            boundary.configure(&mut command);
+        }
         let (
             child,
             ParentChannel {
@@ -243,6 +257,9 @@ impl Connection {
         let this = Self {
             accepted: false,
             last_direct_intent: 0,
+            native_policy_sent: Some(false),
+            last_native_offer: 0,
+            metadata,
             child: Some(child),
             memory_source,
             control,
@@ -285,6 +302,15 @@ impl Connection {
         }
         Ok((this, events))
     }
+    pub(super) fn native_metadata_supported(&self) -> bool {
+        self.metadata.is_some()
+    }
+    pub(super) fn native_metadata_available(&mut self) -> bool {
+        if self.metadata.as_mut().is_some_and(|guard| !guard.alive()) {
+            self.metadata.take();
+        }
+        self.metadata.is_some()
+    }
     pub(super) fn take_frame(&self) -> Option<BrowserFrame> {
         let frame = self
             .latest_frame
@@ -318,8 +344,10 @@ impl Connection {
         };
         let accepted = self.accepted;
         let display = self.display.take();
+        let metadata = self.metadata.take();
         thread::spawn(move || {
             let _display = display;
+            let _metadata = metadata;
             if !accepted {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {

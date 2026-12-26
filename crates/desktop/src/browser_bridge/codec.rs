@@ -3,7 +3,7 @@ use super::types::{BrowserFrame, BrowserInput, HostCommand, HostEvent, SELECTION
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
-const GREETING: &[u8; 13] = b"RadianceGUI\0\x14";
+const GREETING: &[u8; 13] = b"RadianceGUI\0\x15";
 pub(super) const CONTROL_LIMIT: usize = 2 * 1024 * 1024;
 const PIXEL_LIMIT: usize = 16_777_216;
 
@@ -82,6 +82,8 @@ pub(super) fn frame_length(frame: &BrowserFrame) -> io::Result<usize> {
 fn valid_command(command: &HostCommand) -> bool {
     match command {
         HostCommand::ChromeBootstrap(seed) => seed.valid(),
+        HostCommand::NativeDownloadGrant(grant) => grant.valid(),
+        HostCommand::NativeDownloadCancel(ticket) => *ticket != 0,
         HostCommand::ChromeAction(action) => action.valid(),
         HostCommand::ChromeReplacement { serial, origin } => {
             *serial != 0 && origin.profile_id != Some(0) && origin.valid()
@@ -105,6 +107,9 @@ fn valid_command(command: &HostCommand) -> bool {
 fn valid_event(event: &HostEvent) -> bool {
     match event {
         HostEvent::ChromeState(state) => state.valid(),
+        HostEvent::NativeDownloadOffer(offer) => offer.valid(),
+        HostEvent::NativeDownloadProgress { ticket, .. }
+        | HostEvent::NativeDownloadFinished { ticket, .. } => *ticket != 0,
         HostEvent::ChromeReplacementRejected { serial } => *serial != 0,
         HostEvent::PrimaryOwner { revision } => *revision != 0,
         HostEvent::SelectionDemand(ticket) => ticket.valid(),

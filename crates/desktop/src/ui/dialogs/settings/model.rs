@@ -38,6 +38,7 @@ pub struct Editor {
     pub active: Category,
     pub page: Page,
     pub write_error: bool,
+    pub(crate) native_transfer_active: bool,
     pub(crate) autostart: Autostart,
     pub(crate) browser_profiles: super::browser::BrowserEditor,
     #[cfg(all(feature = "browser", target_os = "linux"))]
@@ -78,6 +79,7 @@ impl Editor {
             active,
             page: Page::General,
             write_error: false,
+            native_transfer_active: false,
             autostart: Autostart::Unavailable,
             browser_profiles: Default::default(),
             #[cfg(all(feature = "browser", target_os = "linux"))]

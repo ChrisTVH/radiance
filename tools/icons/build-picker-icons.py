@@ -328,6 +328,28 @@ SHIELD, SHIELD_HOLE = frame(
 )
 SHIELD += stroke((9, 12), (11, 14), (15, 10))
 
+# Tabler pointer-down (user-provided SVG). Sample the two short circular
+# corners of the pointer path; the shared stroke routine supplies round joins.
+def pointer_arc(a, b, r):
+    x, y = ((a[0] - b[0]) / 2, (a[1] - b[1]) / 2)
+    k = -((r * r / (x * x + y * y) - 1) ** 0.5)
+    cx = (a[0] + b[0]) / 2 + k * y
+    cy = (a[1] + b[1]) / 2 - k * x
+    begin = atan2(a[1] - cy, a[0] - cx)
+    end = atan2(b[1] - cy, b[0] - cx)
+    sweep = -((begin - end) % (2 * radians(180)))
+    return [(cx + r * cos(begin + sweep * j / 8), cy + r * sin(begin + sweep * j / 8)) for j in range(1, 8)]
+
+
+POINTER_DOWN = stroke(
+    (15.992, 13.436), (14.778, 12.222), (17.891, 10.132),
+    *pointer_arc((17.891, 10.132), (17.582, 7.904), 1.2),
+    (17.582, 7.904), (4, 4), (7.904, 17.563),
+    *pointer_arc((7.904, 17.563), (10.132, 17.871), 1.2),
+    (10.132, 17.871), (12.222, 14.778), (13.393, 15.949),
+) + stroke((19, 16), (19, 22)) + stroke((22, 19), (19, 22), (16, 19))
+
+
 # E600–E610. Keep order and metrics compatible with the existing UI.
 GLYPHS = [
     (BACK, []),
@@ -374,6 +396,7 @@ GLYPHS = [
     (GLOBE, GLOBE_HOLE),
     (LAYERS, LAYERS_HOLE),
     (SHIELD, SHIELD_HOLE),
+    (POINTER_DOWN, []),
 ]
 
 

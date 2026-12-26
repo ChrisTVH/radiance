@@ -69,6 +69,7 @@ fn progress_dialog_cpu() {
             mode: Mode::Receiving,
             show_details: true,
             can_pause: true,
+            cancel_only: false,
             can_resume: false,
             can_change_link: false,
             can_cancel: true,

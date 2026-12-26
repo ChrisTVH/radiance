@@ -81,6 +81,10 @@ impl App {
             let _ = std::thread::Builder::new()
                 .name("radiance-vault-recovery".into())
                 .spawn(move || {
+                    #[cfg(all(feature = "browser", target_os = "linux"))]
+                    if radiance_platform::browser_storage::recover_stale_native_spools(&root).is_err() {
+                        eprintln!("Radiance: a native download vault is still mounted.");
+                    }
                     if radiance_platform::browser_storage::recover_stale_vaults(&root).is_err() {
                         eprintln!("Radiance: an encrypted browser vault could not be closed; it will not be reused until normal cleanup succeeds.");
                     }
@@ -99,7 +103,11 @@ impl App {
             Task::none()
         };
         let presentation = self.load_initial_presentation();
-        (self, Task::batch([window, tray, presentation]))
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let native = self.recover_native_history();
+        #[cfg(not(all(feature = "browser", target_os = "linux")))]
+        let native = Task::none();
+        (self, Task::batch([window, tray, presentation, native]))
     }
 
     pub(super) fn tray_subscription(&self) -> Subscription<Message> {

@@ -3,6 +3,7 @@
 mod chrome;
 mod chrome_sequence;
 mod codec;
+mod native_download;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -14,6 +15,7 @@ pub use chrome::{
 };
 pub use chrome_sequence::ChromeSequence;
 pub use codec::{read_command, read_event, read_hello, write_command, write_event, write_hello};
+pub use native_download::{MAX_NATIVE_OFFERS, NativeDownloadGrant, NativeDownloadOffer};
 pub use types::{
     BrowserFrame, BrowserInput, BrowserOrigin, Config, DirectDownloadIntent, DownloadOffer,
     FilterRegion, HostCommand, HostEvent, ImeInput, ImeSpec, SELECTION_TEXT_LIMIT, SelectionKind,

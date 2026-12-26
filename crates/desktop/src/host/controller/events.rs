@@ -28,6 +28,13 @@ impl Desktop {
                 self.transport_failure()
             }
             HostEvent::KeymapReady { token, success } => self.acknowledge_keymap(token, success),
+            HostEvent::NativeDownloadOffer(offer) => self.native_offer(offer),
+            HostEvent::NativeDownloadProgress { ticket, received } => {
+                self.native_received(ticket, received)
+            }
+            HostEvent::NativeDownloadFinished { ticket, success } => {
+                self.native_finished(ticket, success)
+            }
             HostEvent::DirectDownloadIntent(intent) => {
                 // Consume before checking presentation state: a rejected
                 // command must not be replayable after the next dialog closes.

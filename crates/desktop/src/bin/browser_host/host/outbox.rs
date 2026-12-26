@@ -31,6 +31,7 @@ fn cost(event: &HostEvent) -> usize {
         }
         HostEvent::ChromeState(snapshot) => snapshot.byte_cost(),
         HostEvent::DownloadOffer(offer) => offer.byte_cost(),
+        HostEvent::NativeDownloadOffer(offer) => offer.suggested.len() + offer.host.len(),
         HostEvent::DirectDownloadIntent(intent) => intent.byte_cost(),
         _ => 0,
     }
@@ -97,6 +98,9 @@ impl EventSink {
                     matches!(
                         event,
                         HostEvent::DownloadOffer(..)
+                            | HostEvent::NativeDownloadOffer(..)
+                            | HostEvent::NativeDownloadProgress { .. }
+                            | HostEvent::NativeDownloadFinished { .. }
                             | HostEvent::LastTabClosed
                             | HostEvent::Quit
                             | HostEvent::Close
@@ -119,6 +123,9 @@ impl EventSink {
             // A pending WebKit request may finish capture after its last tab closed.
             // Keep the offer available until Drained or the owner disconnects.
             HostEvent::DownloadOffer(..)
+            | HostEvent::NativeDownloadProgress { .. }
+            | HostEvent::NativeDownloadFinished { .. }
+            | HostEvent::NativeDownloadOffer(..)
                 if state.retired && !state.drained && state.failure.is_some() =>
             {
                 if state.events.len() < CAPACITY
@@ -177,6 +184,9 @@ impl EventSink {
         }
         // Replace adjacent caret samples only. Never discard an IME disable
         // or a secure-field transition, including changes between two inputs.
+        if let HostEvent::NativeDownloadProgress { ticket, .. } = &event {
+            state.events.retain(|entry| !matches!(entry, HostEvent::NativeDownloadProgress { ticket: old, .. } if old == ticket));
+        }
         let replace = match (state.events.back(), &event) {
             (Some(HostEvent::ChromeState(_)), HostEvent::ChromeState(_))
             | (Some(HostEvent::BrowserCursor(_)), HostEvent::BrowserCursor(_)) => true,

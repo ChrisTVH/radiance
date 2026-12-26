@@ -117,6 +117,9 @@ impl Desktop {
                     }
                     self.last_config = Some(config);
                 }
+                if !self.sync_native_download_policy() {
+                    return self.transport_failure();
+                }
                 let viewport = self.sync_viewport();
                 if uncover
                     && self.connection.is_some()

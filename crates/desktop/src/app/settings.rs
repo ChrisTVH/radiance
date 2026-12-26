@@ -24,6 +24,13 @@ impl App {
         change(&mut editor.values, editor.active);
         editor.refresh_validation();
         change(&mut updated, editor.active);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if !self.native_active.is_empty() && (updated.speed_limit_enabled || updated.quota_enabled)
+        {
+            editor.values = self.preferences.clone();
+            editor.refresh_validation();
+            return false;
+        }
         if !updated.valid() {
             return false;
         }

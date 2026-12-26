@@ -145,6 +145,8 @@ fn field_and_page_slot_fit_regular_and_double_scale_logical_panes() {
         language: &Language::English,
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         expanded: false,
+        native_mode: false,
+        native_available: true,
         regular: false,
         blocked: false,
         ready: false,

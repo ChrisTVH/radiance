@@ -455,6 +455,7 @@ impl Desktop {
     fn chrome_effect(&mut self, effect: ui_chrome::Effect) -> Task<Msg> {
         match effect {
             ui_chrome::Effect::ToggleExpanded => self.message(Message::ExpandBrowser),
+            ui_chrome::Effect::ToggleNativeMode => self.toggle_native_mode(),
             ui_chrome::Effect::Hide => self.message(Message::HideBrowser),
             ui_chrome::Effect::ManageProfiles => self.message(Message::PreferencesPage(
                 crate::ui::dialogs::settings::Page::Browser,

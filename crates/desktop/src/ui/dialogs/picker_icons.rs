@@ -55,6 +55,8 @@ pub(crate) enum Glyph {
     Layers,
     #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
     ShieldCheck,
+    #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
+    PointerDown,
 }
 
 impl Glyph {
@@ -126,7 +128,7 @@ mod tests {
             .unwrap();
         let offset = u32::from_be_bytes(cmap[8..12].try_into().unwrap()) as usize + 12;
         assert_eq!(u16_at(offset), 4); // BMP segment mapping.
-        assert_eq!(u16_at(offset + 14), Glyph::ShieldCheck.code() as u16);
+        assert_eq!(u16_at(offset + 14), Glyph::PointerDown.code() as u16);
         assert_eq!(u16_at(offset + 20), Glyph::Back.code() as u16);
         assert_eq!(
             BYTES.as_chunks::<4>().0.iter().fold(0u32, |sum, chunk| {
@@ -195,6 +197,7 @@ mod tests {
             Glyph::Globe,
             Glyph::Layers,
             Glyph::ShieldCheck,
+            Glyph::PointerDown,
         ];
         const SIDE: u32 = 32;
         let viewport = Rectangle::with_size(Size::new(SIDE as f32, SIDE as f32));

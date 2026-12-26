@@ -94,6 +94,8 @@ pub enum Message {
     RememberDraftCategoryFolder,
     Start,
     Transfer(DownloadId, AttemptId, Notice),
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    NativeReceiptRecovered(DownloadId, Option<radiance_storage::NativePublication>),
     TransferBatch(DownloadId, AttemptId, Vec<Notice>),
     Filter(StatusFilter),
     Category(Option<Category>),
@@ -273,6 +275,8 @@ impl fmt::Debug for Message {
             Self::RememberDraftCategoryFolder => "RememberDraftCategoryFolder",
             Self::Start => "Start",
             Self::Transfer(..) => "Transfer",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::NativeReceiptRecovered(..) => "NativeReceiptRecovered",
             Self::TransferBatch(..) => "TransferBatch",
             Self::Filter(_) => "Filter",
             Self::Category(_) => "Category",
@@ -451,6 +455,10 @@ impl App {
             | Message::CancelScheduled(..)
             | Message::RetryScheduled(..)
             | Message::ScheduleTick) => return self.update_queue(message),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::NativeReceiptRecovered(id, publication) => {
+                return self.finish_native_recovery(id, publication);
+            }
             message @ (Message::ShowAdd
             | Message::CloseAdd
             | Message::MoveFormFocus(..)

@@ -9,6 +9,8 @@ pub(crate) mod completed_files;
 mod destination;
 mod history_projection;
 mod message;
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub(crate) mod native_download;
 mod notification_sounds;
 mod notifications;
 mod presentation;
@@ -167,6 +169,8 @@ pub struct Draft {
     browser_context: Option<radiance_http::BrowserRequestContext>,
     pub(crate) browser_filename: Option<String>,
     #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) native_offer: Option<radiance_desktop::browser_bridge::NativeDownloadOffer>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
     browser_origin: Option<radiance_desktop::browser_bridge::BrowserOrigin>,
     destination_probe: Option<destination::DestinationProbe>,
     clipboard_request: Option<u64>,
@@ -174,6 +178,17 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub(crate) fn native_size(&self) -> Option<u64> {
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        {
+            self.native_offer.as_ref().map(|offer| offer.total)
+        }
+        #[cfg(not(all(feature = "browser", target_os = "linux")))]
+        {
+            None
+        }
+    }
+
     pub(crate) fn is_browser_offer(&self) -> bool {
         self.browser_filename.is_some()
     }
@@ -193,6 +208,16 @@ impl Draft {
     }
 
     pub fn destination(&self) -> Option<Destination> {
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if let Some(offer) = self.native_offer.as_ref() {
+            if self.configured_destination && !Path::new(&self.destination).is_dir() {
+                return None;
+            }
+            return radiance_desktop::transfer::resolve_named_destination(
+                &offer.suggested,
+                &self.destination,
+            );
+        }
         // Paths taken from category/remembered-folder settings are always
         // directory choices, even if they vanish before the user clicks Start.
         if self.configured_destination && !self.destination.ends_with('/') {
@@ -202,6 +227,10 @@ impl Draft {
     }
 
     pub fn valid_url(&self) -> bool {
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if let Some(offer) = self.native_offer.as_ref() {
+            return offer.valid();
+        }
         crate::profile::sources::valid_url(self.url.trim())
     }
 
@@ -305,6 +334,12 @@ pub struct App {
     replacement_contexts: HashMap<DownloadId, radiance_http::BrowserRequestContext>,
     #[cfg(all(feature = "browser", target_os = "linux"))]
     browser_origins: HashMap<DownloadId, radiance_desktop::browser_bridge::BrowserOrigin>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    native_admission: Option<native_download::Admission>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    native_active: std::collections::HashSet<DownloadId>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    native_recovering: std::collections::HashSet<DownloadId>,
     pub settings: Option<Editor>,
     pub picker: Option<Picker>,
     browser_upload_result: Option<(u64, radiance_desktop::upload::UploadFiles)>,
@@ -486,6 +521,13 @@ impl App {
     }
 
     pub fn can_delete(&self) -> bool {
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if self
+            .selected
+            .is_some_and(|id| self.native_recovering.contains(&id))
+        {
+            return false;
+        }
         !self.other_modal()
             && (self.showing_progress.is_none() || self.showing_progress == self.selected)
             && self.selected_entry().is_some_and(|entry| {

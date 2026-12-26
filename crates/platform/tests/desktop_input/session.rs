@@ -178,6 +178,9 @@ impl Session {
             root,
         }
     }
+    pub(super) fn root(&self) -> &Path {
+        self.root.path()
+    }
     pub(super) fn process_identity(&self) -> (u32, &Path) {
         (self.child.id(), &self.executable)
     }

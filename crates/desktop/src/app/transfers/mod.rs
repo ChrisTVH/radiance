@@ -99,6 +99,10 @@ impl App {
     }
 
     pub(crate) fn shutdown_ready(&self) -> bool {
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if !self.native_recovering.is_empty() {
+            return false;
+        }
         self.shutdown_requested
             && !self.active()
             && self.worker.is_empty()
@@ -107,6 +111,14 @@ impl App {
     }
 
     pub(super) fn start(&mut self) -> Task<Message> {
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.native_offer.is_some())
+        {
+            return self.start_native();
+        }
         if self.shutdown_requested {
             return Task::none();
         }

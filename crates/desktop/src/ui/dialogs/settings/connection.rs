@@ -68,7 +68,13 @@ pub(super) fn connection<'a>(
             editor.values.speed_limit_enabled,
             Message::SettingsSpeedLimitEnabled(!editor.values.speed_limit_enabled),
             colors,
-        ),
+        )
+        .on_press_maybe((!editor.native_transfer_active).then_some(
+            Message::SettingsSpeedLimitEnabled(!editor.values.speed_limit_enabled)
+        )),
+        editor
+            .native_transfer_active
+            .then(|| info(catalog.connection_native_transfer_limit.clone())),
         number(
             ConnectionField::Speed,
             catalog.connection_speed_value.clone()
@@ -87,6 +93,10 @@ pub(super) fn connection<'a>(
             editor.values.quota_enabled,
             Message::SettingsQuotaEnabled(!editor.values.quota_enabled),
             colors,
+        )
+        .on_press_maybe(
+            (!editor.native_transfer_active)
+                .then_some(Message::SettingsQuotaEnabled(!editor.values.quota_enabled))
         ),
         row![
             number(

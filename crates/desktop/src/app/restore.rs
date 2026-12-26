@@ -295,6 +295,12 @@ impl App {
             replacement_contexts: HashMap::new(),
             #[cfg(all(feature = "browser", target_os = "linux"))]
             browser_origins: HashMap::new(),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            native_admission: None,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            native_active: Default::default(),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            native_recovering: Default::default(),
             settings: None,
             picker: None,
             browser_upload_result: None,

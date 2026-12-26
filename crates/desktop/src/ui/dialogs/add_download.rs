@@ -326,6 +326,8 @@ pub(super) fn add_form<'a>(
         catalog.dialog_add_checking_the_download.to_string()
     } else if draft.direct_busy {
         catalog.dialog_add_single_attempt_busy.to_string()
+    } else if draft.native_size().is_some() && initial_error.is_none() {
+        catalog.dialog_add_native_transfer_hint.to_string()
     } else if draft.single_attempt && initial_error.is_none() {
         catalog.dialog_add_single_attempt_hint.to_string()
     } else {
@@ -376,9 +378,13 @@ pub(super) fn add_form<'a>(
         )),
         if draft.direct_locked {
             Some(Element::from(
-                text(catalog.dialog_add_single_attempt.clone())
-                    .size(13)
-                    .color(color(colors.muted)),
+                text(if draft.native_size().is_some() {
+                    catalog.dialog_add_native_transfer.clone()
+                } else {
+                    catalog.dialog_add_single_attempt.clone()
+                })
+                .size(13)
+                .color(color(colors.muted)),
             ))
         } else if draft.direct_available
             && !draft.is_browser_offer()
@@ -445,9 +451,14 @@ pub(super) fn add_form<'a>(
                 .color(color(colors.action)),
             column![
                 marquee::ellipsized_label(name, 14.0, 20.0, None),
-                text(catalog.dialog_add_size_hint.clone())
-                    .size(13)
-                    .color(color(colors.muted)),
+                text(
+                    draft
+                        .native_size()
+                        .map(|size| language.format_byte_size(size, preferences.units))
+                        .unwrap_or_else(|| catalog.dialog_add_size_hint.to_string())
+                )
+                .size(13)
+                .color(color(colors.muted)),
             ]
             .spacing(3)
         ]
