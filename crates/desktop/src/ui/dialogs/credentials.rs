@@ -8,6 +8,7 @@ use crate::{
     profile::site_rules::SiteRule,
     ui::{
         components::hatched_rule,
+        interaction::{Role, Semantic, control},
         views::{HEADING, flat_scrollbar},
     },
 };
@@ -121,21 +122,26 @@ pub(crate) fn prompt<'a>(
         .width(Length::Fill);
         let remember = Message::SiteRememberSessionChanged(!prompt.remember_session);
         let remember_action = editable.then_some(remember.clone());
-        body = body.push(super::settings::focusable_button(
+        body = body.push(control(
             checkbox(
                 catalog.dialog_auth_remember_during_this_session.clone(),
                 prompt.remember_session,
                 remember,
                 colors,
-            )
-            .on_press_maybe(remember_action.clone()),
+            ),
             remember_action,
+            Semantic::new(
+                "site.credentials.remember-session",
+                Role::CheckBox,
+                catalog.dialog_auth_remember_during_this_session.as_ref(),
+            )
+            .checked(prompt.remember_session),
             colors,
         ));
         if prompt.can_save {
             let remember = Message::SiteRememberChanged(!prompt.remember);
             let remember_action = editable.then_some(remember.clone());
-            body = body.push(super::settings::focusable_button(
+            body = body.push(control(
                 checkbox(
                     catalog
                         .dialog_auth_save_password_in_the_system_keyring
@@ -143,18 +149,31 @@ pub(crate) fn prompt<'a>(
                     prompt.remember,
                     remember,
                     colors,
-                )
-                .on_press_maybe(remember_action.clone()),
+                ),
                 remember_action,
+                Semantic::new(
+                    "site.credentials.remember-keyring",
+                    Role::CheckBox,
+                    catalog
+                        .dialog_auth_save_password_in_the_system_keyring
+                        .as_ref(),
+                )
+                .checked(prompt.remember),
                 colors,
             ));
         }
         if prompt.has_saved {
-            body = body.push(
+            body = body.push(control(
                 dialog_button(catalog.dialog_auth_use_saved_password.clone(), colors)
-                    .width(Length::Fill)
-                    .on_press_maybe(editable.then_some(Message::UseSavedSiteCredentials)),
-            );
+                    .width(Length::Fill),
+                editable.then_some(Message::UseSavedSiteCredentials),
+                Semantic::new(
+                    "site.credentials.use-saved",
+                    Role::Button,
+                    catalog.dialog_auth_use_saved_password.as_ref(),
+                ),
+                colors,
+            ));
         }
         let info = if prompt.busy() {
             Some((
@@ -210,14 +229,35 @@ pub(crate) fn prompt<'a>(
         )
         .max_height((viewport.height - 76.0 - footer_height - 8.0).max(0.0));
         let footer = dialog_actions([
-            dialog_button(catalog.dismiss.clone(), colors).on_press(Message::CloseSiteCredentials),
-            dialog_button(catalog.dialog_auth_sign_in.clone(), colors)
-                .on_press_maybe(can_submit.then_some(Message::SubmitSiteCredentials)),
+            control(
+                dialog_button(catalog.dismiss.clone(), colors),
+                Some(Message::CloseSiteCredentials),
+                Semantic::new(
+                    "site.credentials.dismiss",
+                    Role::Button,
+                    catalog.dismiss.as_ref(),
+                ),
+                colors,
+            ),
+            control(
+                dialog_button(catalog.dialog_auth_sign_in.clone(), colors),
+                can_submit.then_some(Message::SubmitSiteCredentials),
+                Semantic::new(
+                    "site.credentials.submit",
+                    Role::Button,
+                    catalog.dialog_auth_sign_in.as_ref(),
+                ),
+                colors,
+            ),
         ]);
         modal_panel(
             column![body, footer].spacing(8).width(Length::Fill).into(),
             colors,
             480,
+            (
+                "dialog.site-credentials",
+                catalog.dialog_auth_sign_in_to_download.as_ref(),
+            ),
         )
     })
     .into()
@@ -252,15 +292,25 @@ pub(super) fn settings<'a>(
                 .color(color(colors.muted)),
         );
     }
-    for rule in rules {
+    for (index, rule) in rules.iter().enumerate() {
         content = content.push(hatched_rule(colors)).push(
             column![
                 scope(&rule.origin, &rule.realm, &rule.directory, catalog, colors),
                 text(catalog.dialog_auth_system_keyring.clone())
                     .size(13)
                     .color(color(colors.muted)),
-                dialog_button(catalog.dialog_auth_forget.clone(), colors)
-                    .on_press(Message::ForgetSiteCredentials(rule.id.clone())),
+                control(
+                    dialog_button(catalog.dialog_auth_forget.clone(), colors),
+                    Some(Message::ForgetSiteCredentials(rule.id.clone())),
+                    // The internal rule ID preserves the action's identity across
+                    // reordering; the public label reveals no site or account.
+                    Semantic::new(
+                        format!("site.credentials.forget.{}", rule.id),
+                        Role::Button,
+                        format!("{} ({})", catalog.dialog_auth_forget, index + 1),
+                    ),
+                    colors,
+                ),
             ]
             .spacing(5),
         );
@@ -273,7 +323,11 @@ mod tests {
     use super::*;
     use iced::{
         Event, Font, Point, Rectangle, Renderer, Size,
-        advanced::{Layout, Shell, clipboard, layout, mouse, renderer::Headless, widget::Tree},
+        advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            renderer::Headless,
+            widget::{Id, Operation, Tree, operation::Focusable},
+        },
         futures::FutureExt,
     };
     use radiance_desktop::theme::Appearance;
@@ -326,6 +380,40 @@ mod tests {
         }
         assert!(
             matches!(messages.as_slice(), [Message::ForgetSiteCredentials(id)] if id == "local-ref")
+        );
+        #[derive(Default)]
+        struct Metadata {
+            semantics: Vec<Semantic>,
+            focused: bool,
+        }
+        impl Operation for Metadata {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn custom(&mut self, _: Option<&Id>, _: Rectangle, payload: &mut dyn std::any::Any) {
+                if let Some(semantic) = payload.downcast_ref::<Semantic>() {
+                    self.semantics.push(semantic.clone());
+                }
+            }
+            fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+                self.focused |=
+                    id == Some(&Id::new("site.credentials.forget.local-ref")) && state.is_focused();
+            }
+        }
+        let mut metadata = Metadata::default();
+        widget.operate(&mut state, layout, &renderer, &mut metadata);
+        assert!(metadata.focused);
+        assert_eq!(metadata.semantics.len(), 1);
+        let semantic = &metadata.semantics[0];
+        assert_eq!(semantic.role, Role::Button);
+        assert!(!semantic.disabled);
+        assert_eq!(
+            semantic.name,
+            format!("{} (1)", Language::Spanish.catalog().dialog_auth_forget)
+        );
+        assert!(semantic.public_value.is_none());
+        assert!(
+            !semantic.name.contains("example.test") && !semantic.name.contains("local-account")
         );
     }
 }

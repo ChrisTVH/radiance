@@ -65,6 +65,9 @@ pub(super) struct Tab {
     hibernated: Cell<bool>,
     ticket: Cell<u64>,
     pub browser: RefCell<Option<Rc<Browser>>>,
+    source_document: Cell<u64>,
+    source_popup: Cell<bool>,
+    source_anchor: RefCell<Option<String>>,
     pub(super) suspended: RefCell<Option<SuspendedTab>>,
     last_activity: Cell<Instant>,
     interacted: Cell<bool>,
@@ -88,6 +91,39 @@ impl TabEntry for Tab {
 }
 
 impl Tab {
+    /// Invalidate before navigation replaces the document. Stop the old
+    /// GTK object's AccessibleId from matching even if the widget is reused.
+    fn revoke_source_document(&self, view: &webkit::WebView) {
+        self.source_anchor.take();
+        self.source_popup.set(false);
+        self.source_document
+            .set(self.source_document.get().saturating_add(1));
+        if std::env::var_os("GTK_A11Y").is_some_and(|v| v == "atspi") {
+            gtk::Builder::new().expose_object("radiance-web-unpublished", view);
+        }
+    }
+
+    /// The token is bound to this committed document, not any URI/page label.
+    fn publish_source_document(&self, view: &webkit::WebView) {
+        self.source_anchor.take();
+        if gtk::major_version() != 4
+            || gtk::minor_version() < 22
+            || matches!(self.source_document.get(), 0 | u64::MAX)
+            || !std::env::var_os("GTK_A11Y").is_some_and(|v| v == "atspi")
+        {
+            return;
+        }
+        let Ok(token) = radiance_platform::browser_source::fresh_view_token() else {
+            return;
+        };
+        gtk::Builder::new().expose_object(&token, view);
+        // The native source resolver separately reads AccessibleId via
+        // AT-SPI; GTK Buildable identity is not sufficient on its own.
+        if view.buildable_id().as_deref() == Some(token.as_str()) {
+            self.source_anchor.replace(Some(token));
+        }
+    }
+
     pub(super) fn cancel_pending_navigation(&self) {
         if self.pending_navigation.take().is_some() {
             self.ticket.set(self.ticket.get().wrapping_add(1));
@@ -256,6 +292,47 @@ impl Inner {
         self.navigate(tab.id, &origin.page);
         true
     }
+    pub(super) fn active_source_anchor(
+        &self,
+        window: &gtk::ApplicationWindow,
+    ) -> Option<super::SourceAnchor> {
+        let config = self.current()?;
+        if !config.enabled
+            || !config.visible
+            || config.blocked
+            || !self.direct_menu_presented.get()
+            || self.retiring.get()
+            || self.page_dialog.get()
+        {
+            return None;
+        }
+        let id = self.tabs.active()?;
+        let tab = self.tab(id)?;
+        if tab.source_popup.get() {
+            return None;
+        }
+        let token = tab.source_anchor.borrow().clone()?;
+        let browser = tab.browser.borrow().clone()?;
+        let view = browser.widget();
+        if !self.owns_view(id, view)
+            || !view.is_mapped()
+            || view.buildable_id().as_deref() != Some(token.as_str())
+        {
+            return None;
+        }
+        let bounds = view.compute_bounds(window)?;
+        let bounds = [bounds.x(), bounds.y(), bounds.width(), bounds.height()];
+        if !bounds.into_iter().all(f32::is_finite) || bounds[2] <= 0. || bounds[3] <= 0. {
+            return None;
+        }
+        Some(super::SourceAnchor {
+            tab: id,
+            document: tab.source_document.get(),
+            token,
+            bounds,
+        })
+    }
+
     pub(super) fn owns_view(&self, id: u64, view: &webkit::WebView) -> bool {
         self.tab(id).is_some_and(|tab| {
             tab.browser
@@ -338,6 +415,9 @@ impl Inner {
             hibernated: Default::default(),
             ticket: Cell::new(0),
             browser: Default::default(),
+            source_document: Cell::new(0),
+            source_popup: Cell::new(false),
+            source_anchor: Default::default(),
             suspended: Default::default(),
             last_activity: Cell::new(Instant::now()),
             interacted: Cell::new(false),
@@ -431,6 +511,7 @@ impl Inner {
             return;
         };
         if self.tabs.active() != Some(id) {
+            self.source_invalidated();
             self.ui.hide_status();
             self.cancel_upload(None);
         }
@@ -552,6 +633,7 @@ impl Inner {
     }
 
     pub(super) fn close_all(&self) {
+        self.source_invalidated();
         self.invalidate_selection();
         self.cancel_upload(None);
         self.pins_loaded_root.take();
@@ -576,6 +658,9 @@ impl Inner {
     }
 
     fn close_internal(self: &Rc<Self>, id: u64, hide_if_last: bool) {
+        if self.tabs.active() == Some(id) {
+            self.source_invalidated();
+        }
         let Some(removed) = self.tabs.remove(id) else {
             return;
         };

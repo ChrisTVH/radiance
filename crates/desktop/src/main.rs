@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "browser", target_os = "linux"))]
+mod accessibility;
 mod app;
 mod graphics;
 #[cfg(all(feature = "browser", target_os = "linux"))]

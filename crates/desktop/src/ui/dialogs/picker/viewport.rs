@@ -1,4 +1,5 @@
 mod events;
+mod focus;
 
 #[cfg(test)]
 mod tests;
@@ -8,6 +9,7 @@ use super::{SCROLL, border, label, msg, surface};
 use crate::{
     app::Message,
     color,
+    ui::interaction::{Role, Semantic, describe, describe_element_action},
     ui::picker::{Action, Entry, Hint, Layout, Picker},
     ui::views::flat_scrollbar,
 };
@@ -121,7 +123,8 @@ fn entry_viewport<'a>(
     } else {
         scroll
     };
-    EntryEvents::scroll(scroll.into(), grid, window, entry_hint)
+    let inner = EntryEvents::scroll(scroll.into(), grid, window.clone(), entry_hint);
+    focus::wrap(inner, picker, grid, window, language, colors)
 }
 
 fn entries<'a>(
@@ -137,9 +140,10 @@ fn entries<'a>(
         } else {
             language.catalog().dialog_picker_no_visible_items.as_ref()
         };
-        return container(text(status).size(15).color(color(colors.muted)))
-            .padding(12)
-            .into();
+        return describe(
+            container(text(status).size(15).color(color(colors.muted))).padding(12),
+            Semantic::new("picker.entries.status", Role::StaticText, status).parent(focus::ENTRIES),
+        );
     }
     // Use one keyed row per grid row so rebinding a row never mixes up its
     // MouseArea state. Every keyed child uses the same ordinary Column root.
@@ -157,7 +161,8 @@ fn entries<'a>(
         let to = (from + grid.columns).min(picker.page_len());
         let children = picker
             .page_slice(from..to)
-            .map(|entry| tile(entry, picker, language, colors));
+            .enumerate()
+            .map(|(index, entry)| tile(entry, from + index, picker, language, colors));
         let row = Row::with_children(children)
             .width(Length::Fill)
             .spacing(grid.gap);
@@ -180,6 +185,7 @@ fn entries<'a>(
 
 fn tile<'a>(
     entry: &'a Entry,
+    index: usize,
     picker: &'a Picker,
     language: &'a Language,
     colors: Colors,
@@ -189,6 +195,7 @@ fn tile<'a>(
     } else {
         language.catalog().dialog_picker_file.as_ref()
     };
+    let public_name = format!("{}, {kind}", entry.label());
     let selected = picker.is_selected(entry);
     let hint = Hint::Entry(entry.path.clone());
     let hovered = picker.hint.as_ref() == Some(&hint);
@@ -280,5 +287,17 @@ fn tile<'a>(
     } else {
         area
     };
-    area.into()
+    describe_element_action(
+        area,
+        Semantic::new(
+            focus::entry_id(picker.listing_generation, index),
+            Role::ListBoxOption,
+            public_name,
+        )
+        .parent(focus::ENTRIES)
+        .selected(selected),
+        picker
+            .ready()
+            .then(|| msg(Action::Select(entry.path.clone()))),
+    )
 }

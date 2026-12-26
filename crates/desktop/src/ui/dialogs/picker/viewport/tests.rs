@@ -179,3 +179,137 @@ fn small_wheel_motion_draws_without_rebuilding_picker_entries() {
             if *offset > 500.0)
     );
 }
+
+#[test]
+fn virtual_picker_keyboard_reveals_and_activates_only_the_current_entry() {
+    use crate::ui::interaction::{Role, Semantic};
+    use iced::{
+        Font,
+        advanced::{
+            clipboard,
+            renderer::Headless,
+            widget::{Id, Operation, operation::Focusable},
+        },
+        futures::FutureExt,
+        keyboard,
+    };
+    #[derive(Default)]
+    struct FocusRows {
+        stops: usize,
+        options: usize,
+    }
+    impl Operation for FocusRows {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, _: Rectangle, focus: &mut dyn Focusable) {
+            assert_eq!(id, Some(&Id::new("picker.entries")));
+            self.stops += 1;
+            focus.focus();
+        }
+        fn custom(&mut self, id: Option<&Id>, _: Rectangle, value: &mut dyn std::any::Any) {
+            if let Some(semantic) = value.downcast_ref::<Semantic>()
+                && semantic.role == Role::ListBoxOption
+            {
+                self.options += 1;
+                assert_eq!(id, Some(&semantic.id));
+                assert!(!format!("{:?}", semantic.id).contains("/fixture"));
+            }
+        }
+    }
+
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("headless software renderer");
+    let size = Size::new(540.0, 201.0);
+    let viewport = Rectangle::with_size(size);
+    let limits = layout::Limits::new(Size::ZERO, size);
+    let colors = *radiance_desktop::theme::Appearance::Dark.colors();
+    let language = Language::Spanish;
+    let mut picker = Picker::with_test_entries(168);
+    let last = picker.page_slice(167..168).next().unwrap().path.clone();
+    let press = |key, code| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            wayland_keyboard: None,
+            key: keyboard::Key::Named(key),
+            modified_key: keyboard::Key::Named(key),
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let mut messages = vec![];
+    for layout_mode in [Layout::List, Layout::Large] {
+        picker.layout = layout_mode;
+        picker.scroll_y.set(0.0);
+        let mut tree;
+        {
+            let mut view = entry_viewport(&picker, &language, colors, size);
+            tree = Tree::new(view.as_widget());
+            let widget = view.as_widget_mut();
+            let node = widget.layout(&mut tree, &renderer, &limits);
+            let mut focus = FocusRows::default();
+            widget.operate(&mut tree, WidgetLayout::new(&node), &renderer, &mut focus);
+            assert_eq!(focus.stops, 1);
+            assert!(focus.options < 168);
+            widget.update(
+                &mut tree,
+                &press(keyboard::key::Named::End, keyboard::key::Code::End),
+                WidgetLayout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert!(picker.scroll_y.get() > 500.0);
+            assert!(picker.selection().is_none());
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::Picker(Action::Scrolled { .. })]
+            ));
+        }
+        for message in messages.drain(..) {
+            if let Message::Picker(action) = message {
+                let _ = picker.apply(action);
+            }
+        }
+        {
+            let mut view = entry_viewport(&picker, &language, colors, size);
+            tree.diff(view.as_widget());
+            let widget = view.as_widget_mut();
+            let node = widget.layout(&mut tree, &renderer, &limits);
+            widget.update(
+                &mut tree,
+                &press(keyboard::key::Named::Space, keyboard::key::Code::Space),
+                WidgetLayout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert!(
+                matches!(messages.as_slice(), [Message::Picker(Action::Select(path))] if path == &last)
+            );
+            messages.clear();
+            widget.update(
+                &mut tree,
+                &press(keyboard::key::Named::Enter, keyboard::key::Code::Enter),
+                WidgetLayout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert!(
+                matches!(messages.as_slice(), [Message::Picker(Action::Enter(path))] if path == &last)
+            );
+            messages.clear();
+        }
+    }
+}

@@ -23,6 +23,8 @@ pub(in crate::host) enum Event {
     Hide,
     ManageProfiles,
     Menu(Menu),
+    KeyboardMenu(Menu, f32, bool),
+    FocusTab(u64),
     MenuStep(i8, bool),
     MenuChoose(bool),
     Anchor(f32),
@@ -57,6 +59,7 @@ pub(in crate::host) struct State {
     drafts: HashMap<u64, Draft>,
     restored: HashMap<u64, String>,
     pub(super) choice: Option<usize>,
+    menu_return: bool,
     icons: HashMap<u64, (Vec<u8>, image::Handle)>,
     pub(super) menu: Option<Menu>,
     pub(super) anchor: f32,
@@ -133,6 +136,8 @@ impl State {
         }
         if matches!(self.menu,Some(Menu::Tab(id)) if !has(id)) {
             self.menu = None;
+            self.choice = None;
+            self.menu_return = false;
         }
     }
     pub(super) fn icon(&self, id: u64) -> Option<image::Handle> {
@@ -173,6 +178,7 @@ impl State {
     pub(in crate::host) fn dismiss(&mut self) {
         self.menu = None;
         self.choice = None;
+        self.menu_return = false;
         self.hide_hover();
         self.warm = None;
     }
@@ -243,12 +249,33 @@ impl State {
                 self.hide_hover();
                 self.menu = Some(m);
                 self.choice = None;
+                self.menu_return = false;
                 None
+            }
+            Event::KeyboardMenu(menu, anchor, available) => {
+                let actions = menus::actions(menu, s, p, available);
+                if let Some(index) = menus::step(&actions, None, 1) {
+                    self.hide_hover();
+                    self.menu = Some(menu);
+                    self.anchor = anchor;
+                    self.choice = Some(index);
+                    self.menu_return = true;
+                    return (None, ui::focus::target(menus::item_id(menu, index, s, p)));
+                }
+                None
+            }
+            Event::FocusTab(id) if self.menu.is_none() && find(id).is_some() => {
+                // Manual tab activation: traversing the strip never wakes a
+                // suspended page or starts a cold WebKit session.
+                return (None, ui::focus::target(strip::tab_id(id)));
             }
             Event::MenuStep(step, available) => {
                 if let Some(menu) = self.menu {
                     let actions = menus::actions(menu, s, p, available);
                     self.choice = menus::step(&actions, self.choice, step);
+                    if let Some(index) = self.choice {
+                        return (None, ui::focus::target(menus::item_id(menu, index, s, p)));
+                    }
                 }
                 None
             }
@@ -268,7 +295,18 @@ impl State {
                 None
             }
             Event::Dismiss => {
+                let restore = if self.menu_return {
+                    self.menu.map(|menu| match menu {
+                        Menu::Tab(id) => strip::tab_id(id),
+                        Menu::Profiles => strip::ADD_TAB.to_owned(),
+                    })
+                } else {
+                    None
+                };
                 self.dismiss();
+                if let Some(target) = restore {
+                    return (None, ui::focus::target(target));
+                }
                 None
             }
             Event::Shortcut(a) => return self.shortcut(a, s, p),
@@ -328,7 +366,7 @@ impl State {
     pub(in crate::host) fn focus_address(s: &ChromeSnapshot) -> Task<Event> {
         if let Some(id) = s.active.filter(|id| s.tabs.iter().any(|t| t.id == *id)) {
             let id = input_id(id);
-            operation::focus(id.clone()).chain(operation::select_all(id))
+            ui::focus::target(id.clone()).chain(operation::select_all(id))
         } else {
             Task::none()
         }

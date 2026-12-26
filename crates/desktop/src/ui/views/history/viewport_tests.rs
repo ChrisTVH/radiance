@@ -537,3 +537,155 @@ fn wheel_scroll_keeps_the_full_extent_of_a_virtualized_history() {
         (count + 1) as f32 * ROW_STRIDE
     );
 }
+
+#[test]
+fn keyboard_history_reveals_a_virtual_row_without_selecting_until_activation() {
+    use crate::{
+        runtime::worker::{Demo, Engine},
+        ui::{
+            interaction::{Role, Semantic},
+            telemetry::Telemetry,
+        },
+    };
+    use iced::{
+        Event, Font, Rectangle, Renderer, Size,
+        advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            renderer::Headless,
+            widget::{Id, Operation, Tree, operation::Focusable},
+        },
+        futures::FutureExt,
+        keyboard,
+    };
+    use radiance_core::download::Download;
+
+    #[derive(Default)]
+    struct FocusRows {
+        focus: usize,
+        rows: usize,
+    }
+    impl Operation for FocusRows {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+            assert_eq!(id, Some(&Id::new("radiance.history.rows")));
+            self.focus += 1;
+            state.focus();
+        }
+        fn custom(&mut self, _: Option<&Id>, _: Rectangle, value: &mut dyn std::any::Any) {
+            if value
+                .downcast_ref::<Semantic>()
+                .is_some_and(|s| s.role == Role::Row)
+            {
+                self.rows += 1;
+            }
+        }
+    }
+
+    let press = |key, code| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            wayland_keyboard: None,
+            key: keyboard::Key::Named(key),
+            modified_key: keyboard::Key::Named(key),
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let mut app = App::with_profile(Engine::Demo(Demo::Complete), None);
+    app.entries.extend((1..=200).map(|id| Entry {
+        transfer:
+            Download::restore_history(DownloadId(id), 8, Some(8), None, State::Completed).unwrap(),
+        name: format!("fixture-{id:03}.zip"),
+        category: Category::Archive,
+        description: "Not an accessible filename".into(),
+        path: None,
+        retained: None,
+        telemetry: Telemetry::default(),
+        single_attempt: false,
+        category_override: None,
+    }));
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("headless software renderer");
+    let size = Size::new(850.0, 517.0);
+    let viewport = Rectangle::with_size(size);
+    let limits = layout::Limits::new(Size::ZERO, size);
+    let mut tree = Tree::empty();
+    let mut messages = Vec::new();
+    let visible = app.history_order();
+    let final_id = app.entries[*visible.last().unwrap()].transfer.id();
+    {
+        let mut element = history_viewport(
+            &app,
+            &visible,
+            &[],
+            app.language.catalog(),
+            app.appearance.palette(),
+            size.height,
+            false,
+        );
+        tree.diff(element.as_widget());
+        let widget = element.as_widget_mut();
+        let node = widget.layout(&mut tree, &renderer, &limits);
+        let mut inspect = FocusRows::default();
+        widget.operate(&mut tree, Layout::new(&node), &renderer, &mut inspect);
+        assert_eq!(inspect.focus, 1, "only the list is a Tab stop");
+        assert!(inspect.rows < VIRTUALIZE_AFTER);
+        widget.update(
+            &mut tree,
+            &press(keyboard::key::Named::End, keyboard::key::Code::End),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert!(app.history_scroll_y.get() > ROW_STRIDE * 100.0);
+        assert!(app.selected.is_none());
+        assert!(
+            messages
+                .iter()
+                .all(|message| matches!(message, Message::HistoryScrolled(_)))
+        );
+        assert!(!messages.is_empty());
+    }
+    for message in messages.drain(..) {
+        let _ = app.update(message);
+    }
+    {
+        let visible = app.history_order();
+        let mut element = history_viewport(
+            &app,
+            &visible,
+            &[],
+            app.language.catalog(),
+            app.appearance.palette(),
+            size.height,
+            false,
+        );
+        tree.diff(element.as_widget());
+        let widget = element.as_widget_mut();
+        let node = widget.layout(&mut tree, &renderer, &limits);
+        let mut inspect = FocusRows::default();
+        widget.operate(&mut tree, Layout::new(&node), &renderer, &mut inspect);
+        assert_eq!(inspect.focus, 1);
+        assert!(inspect.rows < VIRTUALIZE_AFTER);
+        widget.update(
+            &mut tree,
+            &press(keyboard::key::Named::Enter, keyboard::key::Code::Enter),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert!(matches!(&messages[..], [Message::Select(id)] if *id == final_id));
+    }
+}

@@ -301,6 +301,8 @@ pub struct App {
     pub filter: StatusFilter,
     pub category: Option<Category>,
     pub draft: Option<Draft>,
+    // Bind delayed keyboard dismissals to the modal instance that received them.
+    modal_serial: u64,
     pub(crate) schedule_editor: Option<schedule_time::ScheduleForm>,
     pub(crate) schedule_editor_invalid: bool,
     pub(crate) showing_scheduled: bool,
@@ -421,6 +423,61 @@ impl App {
 
     pub fn history_is_local(&self) -> bool {
         self.profile.is_some()
+    }
+
+    pub(crate) fn accessibility_scope(&self) -> (u8, Option<DownloadId>, u64) {
+        // Mirror the presentation's topmost layer, without copying its text
+        // or any credentials into the accessibility coordinator.
+        if self.shutdown_requested {
+            (0, None, 0)
+        } else if let Some(prompt) = &self.site_prompt {
+            (1, Some(prompt.id), 0)
+        } else if let Some(prompt) = &self.delete_prompt {
+            (2, Some(prompt.id), 0)
+        } else if let Some(prompt) = &self.replacement {
+            (3, Some(prompt.id), 0)
+        } else if let Some(picker) = &self.picker {
+            (
+                if picker.new_folder.is_some() { 12 } else { 4 },
+                None,
+                picker.listing_generation,
+            )
+        } else if self.dialog_draft().is_some() {
+            (
+                5,
+                self.showing_progress,
+                u64::from(self.schedule_editor.is_some()),
+            )
+        } else if self.showing_scheduled {
+            (6, None, 0)
+        } else if let Some(id) = self.showing_progress {
+            (7, Some(id), 0)
+        } else if self.showing_properties {
+            (8, self.selected, 0)
+        } else if let Some(settings) = &self.settings {
+            if let Some((slot, _)) = &settings.proxy_draft.authentication {
+                (11, None, *slot as u64)
+            } else if settings.page == SettingsPage::Browser {
+                let editor = &settings.browser_profiles;
+                // Profile form actions address the current draft. A switch to
+                // another opaque target must retire previous native controls
+                // even when the visible action labels have not changed.
+                if let Some(id) = editor.pending_delete {
+                    (13, None, id)
+                } else if let Some((id, _)) = &editor.draft {
+                    match id {
+                        Some(id) => (14, None, *id),
+                        None => (15, None, 0),
+                    }
+                } else {
+                    (9, None, settings.page as u64)
+                }
+            } else {
+                (9, None, settings.page as u64)
+            }
+        } else {
+            (10, self.selected, 0)
+        }
     }
 
     pub fn has_modal(&self) -> bool {

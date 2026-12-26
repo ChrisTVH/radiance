@@ -97,15 +97,21 @@ impl<M> Widget<M, Theme, Renderer> for SlidingHistory<'_, M> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        if !self.measure {
+        let Some(child) = layout.children().next() else {
             return;
+        };
+        if self.interactive {
+            self.content
+                .as_widget_mut()
+                .operate(&mut tree.children[0], child, renderer, operation);
+        } else if self.measure {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                child,
+                renderer,
+                &mut MeasureOnly(operation),
+            );
         }
-        self.content.as_widget_mut().operate(
-            &mut tree.children[0],
-            layout.children().next().expect("history"),
-            renderer,
-            operation,
-        );
     }
     fn update(
         &mut self,

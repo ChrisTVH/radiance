@@ -8,6 +8,7 @@ use crate::{
     app::Message,
     color,
     ui::components::hatched_rule,
+    ui::interaction::{Role, Semantic, control},
     ui::style::control_border,
     ui::telemetry::LaneSample,
     ui::views::{HEADING, control_style, flat_scrollbar},
@@ -120,6 +121,12 @@ fn progress_dialog<'a>(
             .wrapping(text::Wrapping::WordOrGlyph)
             .into()
     };
+    let mut track_semantic = Semantic::new(
+        "progress.track",
+        Role::ProgressBar,
+        catalog.dialog_progress_download_progress.as_ref(),
+    );
+    track_semantic.numeric_percent = amounts.percent().map(f64::from);
     let mut form = column![
         text(catalog.dialog_progress_download_progress.clone())
             .font(HEADING)
@@ -141,7 +148,7 @@ fn progress_dialog<'a>(
         ]
         .align_y(Alignment::Center)
         .spacing(12),
-        Element::new(Track { amounts, colors }),
+        crate::ui::interaction::describe(Element::new(Track { amounts, colors }), track_semantic),
         row![
             stat(
                 catalog.dialog_progress_file_size.clone(),
@@ -282,19 +289,18 @@ fn progress_dialog<'a>(
         }
         form = form.push(detail_content);
     }
-    let mut actions = row![
-        progress_button(
-            if snapshot.show_details {
-                catalog.dialog_progress_hide_details.clone()
-            } else {
-                catalog.dialog_progress_show_details.clone()
-            },
-            colors,
-            148.0,
-            compact,
-        )
-        .on_press(Message::ToggleProgressDetails),
-    ]
+    let details_label = if snapshot.show_details {
+        catalog.dialog_progress_hide_details.clone()
+    } else {
+        catalog.dialog_progress_show_details.clone()
+    };
+    let mut actions = row![control(
+        progress_button(details_label.clone(), colors, 148.0, compact),
+        Some(Message::ToggleProgressDetails),
+        Semantic::new("progress.details", Role::Button, details_label.as_ref())
+            .expanded(snapshot.show_details),
+        colors
+    ),]
     .spacing(5)
     .align_y(Alignment::Center);
     let action_width = 118.0;
@@ -311,52 +317,75 @@ fn progress_dialog<'a>(
         } else {
             (catalog.resume.clone(), Message::Resume)
         };
-        actions =
-            actions.push(progress_button(title, colors, action_width, compact).on_press(message));
+        actions = actions.push(control(
+            progress_button(title.clone(), colors, action_width, compact),
+            Some(message),
+            Semantic::new("progress.transfer", Role::Button, title.as_ref()),
+            colors,
+        ));
     }
     if snapshot.show_redownload {
-        actions = actions.push(
-            progress_button(
-                language.catalog().redownload_missing.clone(),
-                colors,
-                165.0,
-                compact,
-            )
-            .on_press_maybe(
-                snapshot
-                    .can_redownload
-                    .then_some(Message::RedownloadMissing),
+        actions = actions.push(control(
+            progress_button(catalog.redownload_missing.clone(), colors, 165.0, compact),
+            snapshot
+                .can_redownload
+                .then_some(Message::RedownloadMissing),
+            Semantic::new(
+                "progress.redownload",
+                Role::Button,
+                catalog.redownload_missing.as_ref(),
             ),
-        );
+            colors,
+        ));
     }
     if snapshot.can_change_link {
-        actions = actions.push(
+        actions = actions.push(control(
             progress_button(
                 catalog.dialog_progress_change_link.clone(),
                 colors,
                 action_width,
                 compact,
-            )
-            .on_press(Message::OfferReplacement),
-        );
+            ),
+            Some(Message::OfferReplacement),
+            Semantic::new(
+                "progress.replacement",
+                Role::Button,
+                catalog.dialog_progress_change_link.as_ref(),
+            ),
+            colors,
+        ));
     }
     if snapshot.can_cancel {
-        actions = actions.push(
+        actions = actions.push(control(
             progress_button(
                 catalog.dialog_manage_delete.clone(),
                 colors,
                 action_width,
                 compact,
-            )
-            .on_press(Message::ShowDelete),
-        );
+            ),
+            Some(Message::ShowDelete),
+            Semantic::new(
+                "progress.delete",
+                Role::Button,
+                catalog.dialog_manage_delete.as_ref(),
+            ),
+            colors,
+        ));
     }
-    actions = actions.push(
-        progress_button(catalog.dismiss.clone(), colors, action_width, compact)
-            .on_press(Message::CloseAdd),
-    );
+    actions = actions.push(control(
+        progress_button(catalog.dismiss.clone(), colors, action_width, compact),
+        Some(Message::CloseAdd),
+        Semantic::new("progress.close", Role::Button, catalog.dismiss.as_ref()),
+        colors,
+    ));
     let footer = actions.width(Length::Fill).wrap().align_x(Alignment::End);
-    progress_modal(form.into(), footer.into(), colors, compact)
+    progress_modal(
+        form.into(),
+        footer.into(),
+        colors,
+        compact,
+        catalog.dialog_progress_download_progress.as_ref(),
+    )
 }
 
 fn progress_button(
@@ -384,6 +413,7 @@ fn progress_modal<'a>(
     footer: Element<'a, Message>,
     colors: Colors,
     compact: bool,
+    title: &str,
 ) -> Element<'a, Message> {
     let body: Element<'_, Message> = if compact {
         // The footer measures first; only the report takes the remaining
@@ -413,11 +443,14 @@ fn progress_modal<'a>(
             snap: true,
             ..container::Style::default()
         });
-    container(panel)
-        .center(Length::Fill)
-        .padding(if compact { 10 } else { 16 })
-        .style(|_| container::Style::default().background(Color::from_rgba(0.0, 0.0, 0.0, 0.52)))
-        .into()
+    container(super::modal::dialog_panel(
+        panel,
+        ("dialog.progress", title),
+    ))
+    .center(Length::Fill)
+    .padding(if compact { 10 } else { 16 })
+    .style(|_| container::Style::default().background(Color::from_rgba(0.0, 0.0, 0.0, 0.52)))
+    .into()
 }
 
 fn stat(

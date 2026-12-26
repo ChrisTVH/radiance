@@ -26,20 +26,27 @@ pub(super) fn destination_input<'a>(
     language: &Language,
     colors: Colors,
 ) -> Element<'a, Message> {
-    super::editable_text(
-        Element::new(Marquee {
-            child: flat_input("", value, colors)
-                .id(super::DESTINATION_FIELD)
-                .on_input(Message::DestinationChanged)
-                .on_submit_maybe(submit)
-                .into(),
-            label: if value.is_empty() { placeholder } else { value }.to_owned(),
-            is_placeholder: value.is_empty(),
+    crate::ui::interaction::describe(
+        super::editable_text(
+            Element::new(Marquee {
+                child: flat_input("", value, colors)
+                    .id(super::DESTINATION_FIELD)
+                    .on_input(Message::DestinationChanged)
+                    .on_submit_maybe(submit)
+                    .into(),
+                label: if value.is_empty() { placeholder } else { value }.to_owned(),
+                is_placeholder: value.is_empty(),
+                colors,
+            }),
+            value,
+            language.catalog(),
             colors,
-        }),
-        value,
-        language.catalog(),
-        colors,
+        ),
+        crate::ui::interaction::Semantic::new(
+            super::DESTINATION_FIELD,
+            crate::ui::interaction::Role::TextInput,
+            placeholder,
+        ),
     )
 }
 

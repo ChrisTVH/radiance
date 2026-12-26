@@ -5,7 +5,10 @@ use crate::{
         schedule_time::{Recurrence, ScheduleForm},
     },
     color,
-    ui::views::control_style,
+    ui::{
+        interaction::{Role, Semantic, control},
+        views::control_style,
+    },
 };
 use iced::{
     Alignment, Element, Length,
@@ -33,19 +36,31 @@ pub(super) fn controls<'a>(
     colors: Colors,
 ) -> Element<'a, Message> {
     let month = month_name(form, language);
-    let nav = |label, delta| {
-        button(text(label).size(15))
-            .on_press(Message::ScheduleMonth(delta))
-            .style(move |_, status| control_style(colors, status, false))
+    let nav = |label, delta: i32, id| {
+        let absolute = form.year() * 12 + form.month() as i32 - 1 + delta;
+        let target_year = absolute.div_euclid(12);
+        let target_month = absolute.rem_euclid(12) as usize;
+        let valid = (1..=9998).contains(&target_year);
+        let name = format!(
+            "{label} {} {target_year}",
+            language.catalog().dialog_schedule_months[target_month].as_ref()
+        );
+        control(
+            button(text(label).size(15))
+                .style(move |_, status| control_style(colors, status, false)),
+            valid.then_some(Message::ScheduleMonth(delta)),
+            Semantic::new(id, Role::Button, name),
+            colors,
+        )
     };
     let mut calendar = column![
         row![
-            nav("‹", -1),
+            nav("‹", -1, "schedule.calendar.previous"),
             text(format!("{month} {}", form.year()))
                 .size(15)
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
-            nav("›", 1),
+            nav("›", 1, "schedule.calendar.next"),
         ]
         .spacing(5)
         .align_y(Alignment::Center)
@@ -70,13 +85,29 @@ pub(super) fn controls<'a>(
                 .filter(|&day| day <= form.days_in_month());
             let cell: Element<'_, Message> = if let Some(day) = day {
                 let selected = form.selected_day() == Some(day);
-                button(container(text(day.to_string()).size(13)).center(Length::Fill))
-                    .padding(0)
-                    .width(Length::Fill)
-                    .height(26)
-                    .style(move |_, status| control_style(colors, status, selected))
-                    .on_press(Message::ScheduleDay(day))
-                    .into()
+                control(
+                    button(container(text(day.to_string()).size(13)).center(Length::Fill))
+                        .padding(0)
+                        .width(Length::Fill)
+                        .height(26)
+                        .style(move |_, status| control_style(colors, status, selected)),
+                    Some(Message::ScheduleDay(day)),
+                    Semantic::new(
+                        format!(
+                            "schedule.calendar.day.{}-{}-{day}",
+                            form.year(),
+                            form.month()
+                        ),
+                        Role::RadioButton,
+                        format!(
+                            "{} {day} {month} {}",
+                            weekdays[weekday as usize].as_ref(),
+                            form.year()
+                        ),
+                    )
+                    .checked(selected),
+                    colors,
+                )
             } else {
                 Space::new().width(Length::Fill).height(26).into()
             };
@@ -85,21 +116,42 @@ pub(super) fn controls<'a>(
         calendar = calendar.push(line);
     }
 
-    let mut clock = row![clock_input(form.clock_text(), colors)]
-        .spacing(4)
-        .align_y(Alignment::Center);
+    let mut clock = row![crate::ui::interaction::describe(
+        clock_input(form.clock_text(), colors),
+        crate::ui::interaction::Semantic::new(
+            HOURS_FIELD,
+            crate::ui::interaction::Role::TextInput,
+            language
+                .catalog()
+                .dialog_schedule_choose_a_date_and_enter_a_valid_time
+                .as_ref(),
+        ),
+    )]
+    .spacing(4)
+    .align_y(Alignment::Center);
     if form.is_12_hour() {
         for (label, pm) in [
             (language.catalog().dialog_schedule_am.as_ref(), false),
             (language.catalog().dialog_schedule_pm.as_ref(), true),
         ] {
             let selected = form.is_pm() == pm;
-            clock = clock.push(
+            clock = clock.push(control(
                 button(text(label).size(13))
                     .padding([4, 3])
-                    .style(move |_, status| control_style(colors, status, selected))
-                    .on_press(Message::ScheduleMeridiem(pm)),
-            );
+                    .style(move |_, status| control_style(colors, status, selected)),
+                Some(Message::ScheduleMeridiem(pm)),
+                Semantic::new(
+                    if pm {
+                        "schedule.clock.pm"
+                    } else {
+                        "schedule.clock.am"
+                    },
+                    Role::RadioButton,
+                    label,
+                )
+                .checked(selected),
+                colors,
+            ));
         }
     }
 
@@ -107,12 +159,19 @@ pub(super) fn controls<'a>(
         .into_iter()
         .fold(row![].spacing(4), |row, option| {
             let selected = option == form.recurrence();
-            row.push(
+            row.push(control(
                 button(text(recurrence_label(option, language)).size(13))
                     .padding([4, 6])
-                    .style(move |_, status| control_style(colors, status, selected))
-                    .on_press(Message::ScheduleRecurrence(option)),
-            )
+                    .style(move |_, status| control_style(colors, status, selected)),
+                Some(Message::ScheduleRecurrence(option)),
+                Semantic::new(
+                    format!("schedule.recurrence.{option:?}"),
+                    Role::RadioButton,
+                    recurrence_label(option, language),
+                )
+                .checked(selected),
+                colors,
+            ))
         });
 
     column![
@@ -186,8 +245,16 @@ pub(super) fn selected<'a>(
         ))
         .size(13)
         .color(color(colors.muted)),
-        super::dialog_button(language.catalog().dialog_schedule_change.clone(), colors)
-            .on_press(Message::EditScheduleTime),
+        control(
+            super::dialog_button(language.catalog().dialog_schedule_change.clone(), colors),
+            Some(Message::EditScheduleTime),
+            Semantic::new(
+                "schedule.change",
+                Role::Button,
+                language.catalog().dialog_schedule_change.as_ref()
+            ),
+            colors
+        ),
     ]
     .spacing(4)
     .wrap()
@@ -256,12 +323,26 @@ fn editor_content<'a>(
         );
     }
 
-    let cancel = dialog_button(language.catalog().close.clone(), colors)
-        .on_press(Message::CancelScheduleTime)
-        .width(action_width);
-    let apply = dialog_button(language.catalog().dialog_schedule_apply.clone(), colors)
-        .on_press_maybe(form.valid_fields().then_some(Message::ApplyScheduleTime))
-        .width(action_width);
+    let cancel = control(
+        dialog_button(language.catalog().close.clone(), colors).width(action_width),
+        Some(Message::CancelScheduleTime),
+        Semantic::new(
+            "schedule.editor.cancel",
+            Role::Button,
+            language.catalog().close.as_ref(),
+        ),
+        colors,
+    );
+    let apply = control(
+        dialog_button(language.catalog().dialog_schedule_apply.clone(), colors).width(action_width),
+        form.valid_fields().then_some(Message::ApplyScheduleTime),
+        Semantic::new(
+            "schedule.editor.apply",
+            Role::Button,
+            language.catalog().dialog_schedule_apply.as_ref(),
+        ),
+        colors,
+    );
     let stacked = viewport.width < frame_inset + action_width * 2.0 + GAP;
     let footer_height = if stacked {
         ACTION_HEIGHT * 2.0 + GAP
@@ -291,6 +372,13 @@ fn editor_content<'a>(
         PANEL_WIDTH,
         panel_padding,
         window_padding,
+        (
+            "dialog.schedule-editor",
+            language
+                .catalog()
+                .dialog_schedule_schedule_download
+                .as_ref(),
+        ),
     )
 }
 
@@ -469,20 +557,50 @@ fn queue_content<'a>(
         if !active || awaits_credentials {
             let mut actions = Vec::new();
             if awaits_credentials {
-                actions.push(
-                    dialog_button(language.catalog().dialog_schedule_sign_in.clone(), colors)
-                        .on_press(Message::OpenSiteCredentials(id)),
-                );
+                actions.push(control(
+                    dialog_button(language.catalog().dialog_schedule_sign_in.clone(), colors),
+                    Some(Message::OpenSiteCredentials(id)),
+                    Semantic::new(
+                        format!("schedule.queue.{}.credentials", job.id),
+                        Role::Button,
+                        format!(
+                            "{} ({})",
+                            language.catalog().dialog_schedule_sign_in.as_ref(),
+                            index + 1
+                        ),
+                    ),
+                    colors,
+                ));
             } else if job.launched {
-                actions.push(
-                    dialog_button(language.catalog().browser_security_retry.clone(), colors)
-                        .on_press(Message::RetryScheduled(job.id)),
-                );
+                actions.push(control(
+                    dialog_button(language.catalog().browser_security_retry.clone(), colors),
+                    Some(Message::RetryScheduled(job.id)),
+                    Semantic::new(
+                        format!("schedule.queue.{}.retry", job.id),
+                        Role::Button,
+                        format!(
+                            "{} ({})",
+                            language.catalog().browser_security_retry.as_ref(),
+                            index + 1
+                        ),
+                    ),
+                    colors,
+                ));
             }
-            actions.push(
-                dialog_button(language.catalog().dialog_schedule_remove.clone(), colors)
-                    .on_press(Message::CancelScheduled(job.id)),
-            );
+            actions.push(control(
+                dialog_button(language.catalog().dialog_schedule_remove.clone(), colors),
+                Some(Message::CancelScheduled(job.id)),
+                Semantic::new(
+                    format!("schedule.queue.{}.remove", job.id),
+                    Role::Button,
+                    format!(
+                        "{} ({})",
+                        language.catalog().dialog_schedule_remove.as_ref(),
+                        index + 1
+                    ),
+                ),
+                colors,
+            ));
             item = item.push(dialog_actions(actions));
         }
         content = content.push(item);
@@ -500,15 +618,26 @@ fn queue_content<'a>(
             .style(flat_scrollbar(colors)),
     )
     .max_height(available.min(500.0));
-    let footer = container(
-        dialog_button(language.catalog().dismiss.clone(), colors).on_press(Message::CloseScheduled),
-    )
+    let footer = container(control(
+        dialog_button(language.catalog().dismiss.clone(), colors),
+        Some(Message::CloseScheduled),
+        Semantic::new(
+            "schedule.queue.close",
+            Role::Button,
+            language.catalog().dismiss.as_ref(),
+        ),
+        colors,
+    ))
     .align_x(Alignment::End)
     .width(Length::Fill);
     modal_panel(
         column![body, footer].spacing(FOOTER_GAP).into(),
         colors,
         570,
+        (
+            "dialog.schedule-queue",
+            language.catalog().dialog_schedule_download_queue.as_ref(),
+        ),
     )
 }
 
@@ -521,6 +650,83 @@ mod tests {
         futures::FutureExt,
     };
     use radiance_desktop::theme::Appearance;
+
+    #[test]
+    fn schedule_controls_export_real_actions_and_disable_invalid_apply() {
+        use crate::ui::interaction::{Activation, Semantic};
+        use iced::{
+            Rectangle,
+            advanced::{
+                Layout,
+                widget::{Id, Operation},
+            },
+        };
+
+        #[derive(Default)]
+        struct Scan {
+            nodes: Vec<Semantic>,
+            actions: Vec<Id>,
+        }
+        impl Operation for Scan {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn custom(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
+                if let Some(node) = state.downcast_ref::<Semantic>() {
+                    self.nodes.push(node.clone());
+                }
+                if state.is::<Activation<Message>>() {
+                    self.actions
+                        .push(id.expect("named schedule action").clone());
+                }
+            }
+        }
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("headless renderer");
+        let mut form = ScheduleForm::new(crate::app::schedule_time::ClockFormat::H12);
+        form.move_month(1);
+        assert!(!form.valid_fields());
+        let language = Language::English;
+        let mut element = editor(&form, false, &language, *Appearance::Dark.colors());
+        let mut tree = Tree::new(element.as_widget());
+        let widget = element.as_widget_mut();
+        let node = widget.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(950.0, 750.0)),
+        );
+        let mut scan = Scan::default();
+        widget.operate(&mut tree, Layout::new(&node), &renderer, &mut scan);
+        for id in [
+            "schedule.calendar.previous",
+            "schedule.calendar.next",
+            "schedule.clock.am",
+            "schedule.clock.pm",
+            "schedule.recurrence.Once",
+            "schedule.recurrence.Daily",
+            "schedule.recurrence.Weekly",
+            "schedule.editor.cancel",
+        ] {
+            let id = Id::new(id);
+            assert!(
+                scan.nodes
+                    .iter()
+                    .any(|node| node.id == id && !node.disabled && !node.name.is_empty())
+            );
+            assert!(scan.actions.contains(&id));
+        }
+        assert!(
+            scan.nodes
+                .iter()
+                .any(|node| node.id == Id::new("schedule.editor.apply") && node.disabled)
+        );
+        assert!(!scan.actions.contains(&Id::new("schedule.editor.apply")));
+        assert!(scan.nodes.iter().any(
+            |node| node.id == Id::new("schedule.recurrence.Once") && node.checked == Some(true)
+        ));
+    }
 
     #[test]
     fn queue_shrinks_for_two_items_and_keeps_close_reachable_in_a_small_window() {

@@ -140,6 +140,9 @@ impl Inner {
     }
 
     pub(super) fn attach(self: &Rc<Self>, tab: &Rc<Tab>, browser: Browser) {
+        if self.tabs.active() == Some(tab.id) {
+            self.source_invalidated();
+        }
         let browser = Rc::new(browser);
         tab.pin_main_response.set(None);
         tab.pin_committed_safe.set(false);
@@ -152,6 +155,7 @@ impl Inner {
             tab.show_pin(config.text_scale_millis);
         }
         let view = browser.widget();
+        tab.revoke_source_document(view);
         view.set_widget_name("radiance-browser-webview");
         view.set_hexpand(true);
         view.set_vexpand(true);
@@ -407,13 +411,19 @@ impl Inner {
                     return;
                 }
                 if event == webkit::LoadEvent::Started {
+                    t.revoke_source_document(view);
                     if p.tabs.active() == Some(id) {
+                        p.source_invalidated();
                         p.invalidate_selection();
                     }
                     t.pin_main_response.set(None);
                     t.pin_committed_safe.set(false);
                 }
                 if event == webkit::LoadEvent::Committed {
+                    t.revoke_source_document(view);
+                    if p.tabs.active() == Some(id) {
+                        p.source_invalidated();
+                    }
                     // Cache/history navigations may not have a response-policy
                     // event. Preserve the conservative history guard in that case.
                     t.pin_committed_safe.set(
@@ -432,11 +442,50 @@ impl Inner {
                     t.last_activity.set(Instant::now());
                 }
                 if event == webkit::LoadEvent::Finished {
+                    t.publish_source_document(view);
+                    if p.tabs.active() == Some(id) {
+                        p.source_invalidated();
+                    }
                     t.icon.update(view.favicon().as_ref(), false);
                     p.update_view(&t, false);
                     p.refresh_pin(&t);
                 }
                 p.update_view(&t, false);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_context_menu(move |view, _, _| {
+            if let Some(p) = weak.upgrade()
+                && let Some(tab) = p.tab(id)
+                && p.owns_view(id, view)
+                && !tab.source_popup.replace(true)
+                && p.tabs.active() == Some(id)
+            {
+                p.source_invalidated();
+            }
+            false // preserve the actual WebKit native menu and other handlers
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_context_menu_dismissed(move |view| {
+            if let Some(p) = weak.upgrade()
+                && let Some(tab) = p.tab(id)
+                && p.owns_view(id, view)
+                && tab.source_popup.replace(false)
+                && p.tabs.active() == Some(id)
+            {
+                p.source_invalidated();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        view.connect_web_process_terminated(move |view, _| {
+            if let Some(p) = weak.upgrade()
+                && let Some(tab) = p.tab(id)
+                && p.owns_view(id, view)
+            {
+                tab.revoke_source_document(view);
+                if p.tabs.active() == Some(id) {
+                    p.source_invalidated();
+                }
             }
         });
         let weak = Rc::downgrade(self);

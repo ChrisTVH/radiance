@@ -4,7 +4,11 @@ use super::{controls::dialog_button, marquee, modal::modal};
 use crate::{
     app::{Entry, Message},
     color,
-    ui::{components::hatched_rule, views::HEADING},
+    ui::{
+        components::hatched_rule,
+        interaction::{Role, Semantic, control},
+        views::HEADING,
+    },
 };
 use iced::{
     Alignment, Element, Length, Pixels,
@@ -80,6 +84,7 @@ pub fn properties(
     }
     let show_restart = entry.transfer.state()
         == radiance_core::download::State::Failed(radiance_core::download::Failure::SourceChanged);
+    let title = catalog.properties.clone();
     content = content.push(properties_actions(
         language,
         colors,
@@ -87,7 +92,11 @@ pub fn properties(
         show_restart,
         can_restart,
     ));
-    modal(content.into(), colors)
+    modal(
+        content.into(),
+        colors,
+        ("dialog.properties", title.as_ref()),
+    )
 }
 
 pub(super) fn properties_actions(
@@ -99,19 +108,42 @@ pub(super) fn properties_actions(
 ) -> Element<'static, Message> {
     let catalog = language.catalog();
     let mut buttons = row![
-        dialog_button(catalog.dialog_properties_view_progress.clone(), colors,)
-            .on_press(Message::ShowProgress),
-        dialog_button(catalog.copy_original_link.clone(), colors)
-            .on_press_maybe(can_copy.then_some(Message::CopyOriginalLink)),
+        control(
+            dialog_button(catalog.dialog_properties_view_progress.clone(), colors),
+            Some(Message::ShowProgress),
+            Semantic::new(
+                "properties.progress",
+                Role::Button,
+                catalog.dialog_properties_view_progress.as_ref()
+            ),
+            colors
+        ),
+        control(
+            dialog_button(catalog.copy_original_link.clone(), colors),
+            can_copy.then_some(Message::CopyOriginalLink),
+            Semantic::new(
+                "properties.copy-source",
+                Role::Button,
+                catalog.copy_original_link.as_ref()
+            ),
+            colors
+        ),
     ];
     if show_restart {
-        buttons = buttons.push(
-            dialog_button(catalog.restart.clone(), colors)
-                .on_press_maybe(can_restart.then_some(Message::RestartChanged)),
-        );
+        buttons = buttons.push(control(
+            dialog_button(catalog.restart.clone(), colors),
+            can_restart.then_some(Message::RestartChanged),
+            Semantic::new("properties.restart", Role::Button, catalog.restart.as_ref()),
+            colors,
+        ));
     }
     buttons
-        .push(dialog_button(catalog.dismiss.clone(), colors).on_press(Message::CloseAdd))
+        .push(control(
+            dialog_button(catalog.dismiss.clone(), colors),
+            Some(Message::CloseAdd),
+            Semantic::new("properties.close", Role::Button, catalog.dismiss.as_ref()),
+            colors,
+        ))
         .spacing(5)
         .width(Length::Fill)
         .wrap()

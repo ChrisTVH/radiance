@@ -2,7 +2,7 @@
 
 use super::{
     controls::{ACTION_HEIGHT, checkbox, dialog_actions, dialog_button, flat_input},
-    editable_text, marquee,
+    marquee,
     modal::{modal_panel_with_insets, modal_with_footer, modal_with_width},
     picker, picker_icons, schedule,
 };
@@ -12,6 +12,7 @@ use crate::{
     profile::{formats::Category, preferences::Preferences},
     ui::{
         components::hatched_rule,
+        interaction::{Role, Semantic, control},
         views::{HEADING, control_style, flat_scrollbar},
     },
 };
@@ -96,14 +97,24 @@ pub(super) fn add_form<'a>(
         .iter()
         .find(|choice| choice.category == draft.category)
         .cloned();
-    let categories = iced::widget::pick_list(choices, selected, |choice| {
-        Message::DraftCategory(choice.category)
-    })
-    .handle(picker_icons::handle())
-    .width(Length::Fill)
-    .text_size(15)
-    .style(move |_, status| picker::list_style(colors, status))
-    .menu_style(move |_| picker::menu_style(colors));
+    let category_value = selected.as_ref().map(|choice| choice.label.clone());
+    let categories = crate::ui::interaction::describe(
+        iced::widget::pick_list(choices, selected, |choice| {
+            Message::DraftCategory(choice.category)
+        })
+        .id("add.category")
+        .handle(picker_icons::handle())
+        .width(Length::Fill)
+        .text_size(15)
+        .style(move |_, status| picker::list_style(colors, status))
+        .menu_style(move |_| picker::menu_style(colors)),
+        Semantic::new(
+            "add.category",
+            Role::ComboBox,
+            catalog.dialog_add_category.as_ref(),
+        )
+        .public_value(category_value),
+    );
     let destination = preview.destination;
     let batch = draft
         .batch
@@ -141,11 +152,15 @@ pub(super) fn add_form<'a>(
         catalog.dialog_add_start_download.to_string()
     };
     let submit = if short {
-        button(text(submit_label).size(14).line_height(Pixels(18.0)))
-            .padding([5, 8])
-            .style(move |_, status| control_style(colors, status, false))
+        button(
+            text(submit_label.clone())
+                .size(14)
+                .line_height(Pixels(18.0)),
+        )
+        .padding([5, 8])
+        .style(move |_, status| control_style(colors, status, false))
     } else if batch.is_some() {
-        button(container(text(submit_label).size(15)).center_y(Length::Fill))
+        button(container(text(submit_label.clone()).size(15)).center_y(Length::Fill))
             .padding([0, 12])
             .width(Length::Shrink)
             .height(ACTION_HEIGHT)
@@ -159,8 +174,13 @@ pub(super) fn add_form<'a>(
             },
             colors,
         )
-    }
-    .on_press_maybe(submit_message.clone());
+    };
+    let submit = control(
+        submit,
+        submit_message.clone(),
+        Semantic::new("add.submit", Role::Button, submit_label),
+        colors,
+    );
     let cancel = if short {
         button(
             text(catalog.close.clone())
@@ -171,8 +191,13 @@ pub(super) fn add_form<'a>(
         .style(move |_, status| control_style(colors, status, false))
     } else {
         dialog_button(catalog.close.clone(), colors)
-    }
-    .on_press(Message::CloseAdd);
+    };
+    let cancel = control(
+        cancel,
+        Some(Message::CloseAdd),
+        Semantic::new("add.cancel", Role::Button, catalog.close.as_ref()),
+        colors,
+    );
     let hint = if batch.is_some() {
         if destination
             .as_ref()
@@ -197,10 +222,12 @@ pub(super) fn add_form<'a>(
             || catalog.dialog_add_automatic_file_name.to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-    let description = editable_text(
+    let description = super::described_input(
         flat_input(catalog.description.as_ref(), &draft.description, colors)
             .on_input(Message::DescriptionChanged)
             .on_submit_maybe(field_submit.clone()),
+        "add-download-description",
+        catalog.description.as_ref(),
         &draft.description,
         catalog,
         colors,
@@ -224,8 +251,16 @@ pub(super) fn add_form<'a>(
         &language,
         colors,
     );
-    let browse =
-        dialog_button(catalog.browse_folder.clone(), colors).on_press(Message::BrowseDestination);
+    let browse = control(
+        dialog_button(catalog.browse_folder.clone(), colors),
+        Some(Message::BrowseDestination),
+        Semantic::new(
+            "add.destination.browse",
+            Role::Button,
+            catalog.browse_folder.as_ref(),
+        ),
+        colors,
+    );
     let destination_field: Element<'_, Message> = if compact {
         column![destination_input, browse].spacing(5).into()
     } else {
@@ -250,11 +285,12 @@ pub(super) fn add_form<'a>(
             _ => catalog.dialog_add_invalid_download.to_string(),
         }
     });
-    let url = editable_text(
+    let url = super::described_input(
         flat_input(catalog.url.as_ref(), &draft.url, colors)
-            .id(URL_FIELD)
             .on_input(Message::UrlChanged)
             .on_submit_maybe(field_submit.clone()),
+        URL_FIELD,
+        catalog.url.as_ref(),
         &draft.url,
         catalog,
         colors,
@@ -274,14 +310,30 @@ pub(super) fn add_form<'a>(
                 &[("count", &summary.limited.to_string())],
             ));
         }
-        let add = button(text(catalog.dialog_add_add.clone()).size(14))
-            .padding([6, 8])
-            .style(move |_, status| control_style(colors, status, false))
-            .on_press_maybe((!content.trim().is_empty()).then_some(Message::BatchAddLink));
-        let paste = button(text(catalog.dialog_add_paste.clone()).size(14))
-            .padding([6, 8])
-            .style(move |_, status| control_style(colors, status, false))
-            .on_press(Message::BatchPaste);
+        let add = control(
+            button(text(catalog.dialog_add_add.clone()).size(14))
+                .padding([6, 8])
+                .style(move |_, status| control_style(colors, status, false)),
+            (!content.trim().is_empty()).then_some(Message::BatchAddLink),
+            Semantic::new(
+                "add.batch.add-link",
+                Role::Button,
+                catalog.dialog_add_add.as_ref(),
+            ),
+            colors,
+        );
+        let paste = control(
+            button(text(catalog.dialog_add_paste.clone()).size(14))
+                .padding([6, 8])
+                .style(move |_, status| control_style(colors, status, false)),
+            Some(Message::BatchPaste),
+            Semantic::new(
+                "add.batch.paste",
+                Role::Button,
+                catalog.dialog_add_paste.as_ref(),
+            ),
+            colors,
+        );
         let draft_field = flat_input(
             catalog.dialog_add_paste_or_type_links.as_ref(),
             content,
@@ -294,7 +346,14 @@ pub(super) fn add_form<'a>(
         .on_submit_maybe((!content.trim().is_empty()).then_some(Message::BatchAddLink));
         let mut fields = column![
             row![
-                super::text_context::batch_link_context(draft_field, content, catalog, colors),
+                crate::ui::interaction::describe(
+                    super::text_context::batch_link_context(draft_field, content, catalog, colors),
+                    Semantic::new(
+                        BATCH_LINK_FIELD,
+                        Role::TextInput,
+                        catalog.dialog_add_paste_or_type_links.as_ref()
+                    ),
+                ),
                 paste,
                 add
             ]
@@ -348,19 +407,21 @@ pub(super) fn add_form<'a>(
     )
     .width(Length::Fill)
     .height(Length::Fixed(if compact { 36. } else { 18. }));
+    let title = if batch.is_some() {
+        catalog.dialog_add_batch_downloads.clone()
+    } else if short && !draft.is_browser_offer() {
+        catalog.dialog_add_add_url.clone()
+    } else {
+        catalog.dialog_add_download_information.clone()
+    };
     let form = column![
-        text(if batch.is_some() {
-            catalog.dialog_add_batch_downloads.clone()
-        } else if short && !draft.is_browser_offer() {
-            catalog.dialog_add_add_url.clone()
-        } else {
-            catalog.dialog_add_download_information.clone()
-        })
-        .font(HEADING)
-        .size(if short { 20 } else { 28 })
-        .line_height(Pixels(if short { 24.0 } else { 34.0 })),
+        text(title.clone())
+            .font(HEADING)
+            .size(if short { 20 } else { 28 })
+            .line_height(Pixels(if short { 24.0 } else { 34.0 })),
         hatched_rule(colors),
-        draft.batch_available().then(|| checkbox(
+        draft.batch_available().then(|| add_checkbox(
+            "add.batch.toggle",
             catalog.dialog_add_add_multiple_links.clone(),
             batch.is_some(),
             Message::ToggleBatch,
@@ -391,22 +452,20 @@ pub(super) fn add_form<'a>(
             && draft.batch.is_none()
             && draft.schedule.is_none()
         {
-            Some(
-                checkbox(
-                    catalog.dialog_add_single_attempt.clone(),
-                    draft.single_attempt,
-                    Message::ToggleSingleAttempt,
-                    colors,
-                )
-                .into(),
-            )
+            Some(add_checkbox(
+                "add.single-attempt",
+                catalog.dialog_add_single_attempt.clone(),
+                draft.single_attempt,
+                Message::ToggleSingleAttempt,
+                colors,
+            ))
         } else {
             None
         },
         batch.is_none().then_some(status_slot),
         form_field(
             catalog.dialog_add_category.clone(),
-            categories.into(),
+            categories,
             colors,
             compact
         ),
@@ -427,7 +486,8 @@ pub(super) fn add_form<'a>(
                     .size(13)
                     .line_height(Pixels(18.0))
                     .color(color(colors.muted)),
-                checkbox(
+                add_checkbox(
+                    "add.remember-category-folder",
                     catalog
                         .dialog_add_remember_this_folder_for_the_category
                         .clone(),
@@ -465,7 +525,8 @@ pub(super) fn add_form<'a>(
         .spacing(8)
         .align_y(Alignment::Center)),
         if draft.schedule_available && !draft.single_attempt {
-            Some(checkbox(
+            Some(add_checkbox(
+                "add.schedule.toggle",
                 catalog.dialog_add_schedule_download.clone(),
                 draft.schedule.is_some(),
                 Message::ToggleSchedule,
@@ -516,6 +577,7 @@ pub(super) fn add_form<'a>(
             650,
             10,
             8,
+            ("dialog.add", title.as_ref()),
         );
     }
     // The row list's measured maximum, stacked fields and optional schedule
@@ -533,10 +595,30 @@ pub(super) fn add_form<'a>(
         viewport_height < 500.0 + rows * 28.0 + compact_fields + schedule + error
     });
     if pinned_footer {
-        modal_with_footer(form, actions, colors, 650)
+        modal_with_footer(form, actions, colors, 650, ("dialog.add", title.as_ref()))
     } else {
-        modal_with_width(column![form, actions].spacing(10).into(), colors, 650)
+        modal_with_width(
+            column![form, actions].spacing(10).into(),
+            colors,
+            650,
+            ("dialog.add", title.as_ref()),
+        )
     }
+}
+
+fn add_checkbox(
+    id: &'static str,
+    label: std::borrow::Cow<'static, str>,
+    checked: bool,
+    action: Message,
+    colors: Colors,
+) -> Element<'static, Message> {
+    control(
+        checkbox(label.clone(), checked, action.clone(), colors),
+        Some(action),
+        Semantic::new(id, Role::CheckBox, label.as_ref()).checked(checked),
+        colors,
+    )
 }
 
 /// Keep the request URL intact, but omit credentials, query and fragment in
@@ -563,12 +645,20 @@ fn batch_link_row(
     use iced::widget::{Tooltip, tooltip};
     let remove = language.catalog().dialog_add_remove_link.clone();
     let remove = Tooltip::new(
-        button(container(text("×").size(16)).center(Length::Fill))
-            .width(26)
-            .height(26)
-            .padding(0)
-            .style(move |_, status| control_style(colors, status, false))
-            .on_press(Message::RemoveBatchLink(id)),
+        control(
+            button(container(text("×").size(16)).center(Length::Fill))
+                .width(26)
+                .height(26)
+                .padding(0)
+                .style(move |_, status| control_style(colors, status, false)),
+            Some(Message::RemoveBatchLink(id)),
+            Semantic::new(
+                format!("add.batch.remove-link.{id}"),
+                Role::Button,
+                remove.as_ref(),
+            ),
+            colors,
+        ),
         container(text(remove).size(13)).padding([3, 6]),
         tooltip::Position::Top,
     );

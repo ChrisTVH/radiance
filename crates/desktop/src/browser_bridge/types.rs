@@ -321,6 +321,8 @@ pub use crate::upload::UploadFiles;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum HostCommand {
+    SourcePolicy(bool),
+    SourceQuery(super::source::SourceQuery),
     ChromeBootstrap(ChromeBootstrap),
     ChromeAction(ChromeActionRequest),
     NativeDownloadPolicy(bool),
@@ -358,6 +360,8 @@ pub enum HostCommand {
 
 #[derive(Serialize, Deserialize)]
 pub enum HostEvent {
+    SourceInvalidated(u64),
+    SourceReply(super::source::SourceReply),
     ChromeState(ChromeSnapshot),
     /// A replacement did not enter navigation; receipt follows in ChromeState.
     ChromeReplacementRejected {
@@ -475,6 +479,8 @@ impl std::fmt::Debug for HostEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // No arbitrary child-supplied text, pixels or clipboard data in diagnostics.
         f.write_str(match self {
+            Self::SourceInvalidated(_) => "SourceInvalidated",
+            Self::SourceReply(_) => "SourceReply([private])",
             Self::ChromeState(state) => return state.fmt(f),
             Self::ChromeReplacementRejected { .. } => "ChromeReplacementRejected",
             Self::ChromeFocusAddress => "ChromeFocusAddress",

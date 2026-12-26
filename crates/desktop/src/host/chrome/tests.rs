@@ -260,6 +260,196 @@ fn keyboard_menus_skip_disabled_entries_and_do_not_bypass_catalog_lock() {
 }
 
 #[test]
+fn chrome_operations_follow_visibility_and_keyboard_targets_are_local() {
+    use iced::{
+        Font, Pixels, Rectangle, Size,
+        advanced::{
+            Layout, Shell,
+            clipboard::Null,
+            layout::Limits,
+            mouse::Cursor,
+            renderer::Headless,
+            widget::{
+                Id, Operation, Tree,
+                operation::{Focusable, TextInput},
+            },
+        },
+        futures::FutureExt,
+        keyboard::{
+            Event::KeyPressed,
+            Key, Location, Modifiers,
+            key::{Named, Physical},
+        },
+    };
+
+    #[derive(Default)]
+    struct Scan {
+        focus: Option<Id>,
+        focusables: Vec<Id>,
+        nodes: Vec<Semantic>,
+        field_text: Vec<String>,
+    }
+
+    impl Operation for Scan {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn focusable(&mut self, id: Option<&Id>, _: Rectangle, widget: &mut dyn Focusable) {
+            if let Some(id) = id {
+                self.focusables.push(id.clone());
+                if self.focus.as_ref() == Some(id) {
+                    widget.focus();
+                }
+            }
+        }
+
+        fn text_input(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn TextInput) {
+            self.field_text.push(state.text().to_owned());
+        }
+
+        fn custom(&mut self, _: Option<&Id>, _: Rectangle, value: &mut dyn std::any::Any) {
+            if let Some(semantic) = value.downcast_ref::<Semantic>() {
+                self.nodes.push(semantic.clone());
+            }
+        }
+    }
+
+    let renderer = <iced::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .unwrap();
+    let snapshot = snapshot();
+    let profiles = ProfileCatalog::default();
+    let mut state = State::default();
+    let shortcuts = ShortcutSet::default();
+    let _ = state.update(
+        Event::Edit(1, "synthetic private draft".into()),
+        &snapshot,
+        &profiles,
+        None,
+    );
+    let v = View {
+        snapshot: &snapshot,
+        profiles: &profiles,
+        language: &Language::English,
+        colors: *radiance_desktop::theme::Appearance::Dark.colors(),
+        expanded: false,
+        native_mode: false,
+        native_available: true,
+        regular: true,
+        blocked: false,
+        ready: true,
+        catalog_available: true,
+        notice: None,
+        shortcuts: &shortcuts,
+        units: ByteUnits::Iec,
+        history_search: None,
+    };
+    let size = Size::new(950., 650.);
+    let limits = Limits::new(size, size);
+    {
+        let mut element = view(&state, v, None, std::convert::identity);
+        let mut tree = Tree::new(element.as_widget());
+        let layout = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut scan = Scan {
+            focus: Some(Id::from(strip::tab_id(1))),
+            ..Scan::default()
+        };
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&layout), &renderer, &mut scan);
+        let list = scan.nodes.iter().find(|s| s.role == Role::TabList).unwrap();
+        let tabs: Vec<_> = scan.nodes.iter().filter(|s| s.role == Role::Tab).collect();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].parent.as_ref(), Some(&list.id));
+        assert_eq!(tabs[0].selected, Some(true));
+        assert_eq!(tabs[1].selected, Some(false));
+        assert!(scan.nodes.iter().all(|s| s.role != Role::Region));
+        assert!(scan.nodes.iter().all(|s| !s.name.contains("private draft")));
+        let mut events = vec![];
+        let mut clipboard = Null;
+        for (key, modifiers) in [
+            (Named::ArrowRight, Modifiers::empty()),
+            (Named::F10, Modifiers::SHIFT),
+        ] {
+            let event = iced::Event::Keyboard(KeyPressed {
+                key: Key::Named(key),
+                modified_key: Key::Named(key),
+                physical_key: Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+                location: Location::Standard,
+                text: None,
+                modifiers,
+                repeat: false,
+                wayland_keyboard: None,
+            });
+            let mut shell = Shell::new(&mut events);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&layout),
+                Cursor::Unavailable,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &layout.bounds(),
+            );
+            assert!(shell.is_event_captured());
+        }
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Event::FocusTab(2),
+                Event::KeyboardMenu(state::Menu::Tab(1), _, true)
+            ]
+        ));
+    }
+    let inspect = |state: &State, v| {
+        let mut element = view(
+            state,
+            v,
+            Some(Space::new().width(Length::Fill).height(Length::Fill).into()),
+            std::convert::identity,
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let layout = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut scan = Scan::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&layout), &renderer, &mut scan);
+        scan
+    };
+    let scan = inspect(&state, v);
+    let region = scan.nodes.iter().find(|s| s.role == Role::Region).unwrap();
+    assert!(
+        !scan.focusables.contains(&region.id),
+        "no native focus in an empty region"
+    );
+    let _ = state.update(
+        Event::KeyboardMenu(state::Menu::Tab(1), 18., true),
+        &snapshot,
+        &profiles,
+        None,
+    );
+    let scan = inspect(&state, v);
+    assert!(
+        scan.nodes
+            .iter()
+            .all(|s| matches!(s.role, Role::Menu | Role::MenuItem))
+    );
+    assert!(scan.nodes.iter().any(|s| s.role == Role::Menu));
+    assert_eq!(scan.field_text, [""]);
+    let _ = state.update(Event::Dismiss, &snapshot, &profiles, None);
+    let scan = inspect(&state, View { blocked: true, ..v });
+    assert!(scan.nodes.is_empty() && scan.focusables.is_empty());
+    assert_eq!(scan.field_text, [""]);
+}
+
+#[test]
 fn genuine_navigation_invalidates_only_the_draft_for_that_document() {
     let mut state = State::default();
     let mut s = snapshot();

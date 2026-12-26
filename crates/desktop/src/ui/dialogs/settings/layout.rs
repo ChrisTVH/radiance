@@ -4,7 +4,7 @@ use super::{
     browser::browser,
     categories::categories,
     connection::connection,
-    controls::{back_button, focusable_button, step_button},
+    controls::{back_button, named_step_button},
     downloads::downloads,
     general::general,
     notifications::notifications,
@@ -12,8 +12,11 @@ use super::{
 use crate::{
     app::Message,
     color,
-    ui::components::hatched_rule,
     ui::views::{HEADING, control_style, flat_panel, flat_scrollbar},
+    ui::{
+        components::hatched_rule,
+        interaction::{Role, Semantic, control},
+    },
 };
 use iced::{
     Alignment, Element, Length, Pixels,
@@ -72,9 +75,15 @@ fn wide<'a>(
 ) -> Element<'a, Message> {
     let mut navigation = column![hatched_rule(colors)].spacing(if tight { 1 } else { 2 });
     for page in Page::ALL {
-        navigation = navigation.push(focusable_button(
+        navigation = navigation.push(control(
             navigation_button(page, editor.page == page, catalog, colors, tight),
             Some(Message::SettingsPage(page)),
+            Semantic::new(
+                format!("settings.page.{page:?}"),
+                Role::Button,
+                page.label(catalog).as_ref(),
+            )
+            .selected(editor.page == page),
             colors,
         ));
     }
@@ -135,20 +144,26 @@ fn compact<'a>(
         .iter()
         .position(|&page| page == editor.page)
         .unwrap_or_default();
-    let direction = |label, delta| {
+    let direction = |label, id, delta: usize| {
         let index = (current + delta) % Page::ALL.len();
-        step_button(label, Some(Message::SettingsPage(Page::ALL[index])), colors)
+        named_step_button(
+            label,
+            Page::ALL[index].label(catalog).as_ref(),
+            id,
+            Some(Message::SettingsPage(Page::ALL[index])),
+            colors,
+        )
     };
     let navigation = row![
         back_button(catalog, colors, true),
-        direction("‹", Page::ALL.len() - 1),
+        direction("‹", "settings.page.previous", Page::ALL.len() - 1),
         text(editor.page.label(catalog))
             .size(16)
             .line_height(Pixels(19.0))
             .wrapping(text::Wrapping::WordOrGlyph)
             .width(Length::Fill)
             .align_x(Alignment::Center),
-        direction("›", 1),
+        direction("›", "settings.page.next", 1),
     ]
     .spacing(4)
     .align_y(Alignment::Center);

@@ -5,7 +5,10 @@ use super::{
 use crate::{
     app::{App, Message, SortColumn},
     color,
-    ui::dialogs,
+    ui::{
+        dialogs,
+        interaction::{Role, Semantic, control, describe},
+    },
 };
 use iced::{
     Alignment, Element, Length, Pixels,
@@ -47,6 +50,13 @@ pub(super) fn search_and_sort<'a>(
             dialogs::text_context::Access::Editable
         },
     );
+    let mut metadata = Semantic::new(
+        super::super::HISTORY_SEARCH,
+        Role::SearchInput,
+        catalog.search.as_ref(),
+    );
+    metadata.disabled = app.has_modal();
+    let search = describe(search, metadata);
     // Compact mode already offers a sort picker above the table. At regular
     // width add it only when a sortable header is no longer available.
     if narrow || !has_hidden_sort_column(app.preferences.history_layout) {
@@ -131,9 +141,27 @@ pub(super) fn table_header(
                     colors.muted
                 }),
                 ..button::Style::default()
-            })
-            .on_press_maybe(key.filter(|_| !app.has_modal()).map(Message::Sort));
-        let heading = labeled_control(cell, label, tooltip::Position::Bottom, colors);
+            });
+        let id = format!("history.header.{index}");
+        let heading = if key.is_some() {
+            let action = key.filter(|_| !app.has_modal()).map(Message::Sort);
+            let semantic = Semantic::new(id, Role::ColumnHeader, label.as_str())
+                .selected(key == Some(app.sort));
+            labeled_control(
+                control(cell, action, semantic, colors),
+                label,
+                tooltip::Position::Bottom,
+                colors,
+            )
+        } else {
+            let metadata = Semantic::new(id, Role::ColumnHeader, label.as_str());
+            labeled_control(
+                describe(cell, metadata),
+                label,
+                tooltip::Position::Bottom,
+                colors,
+            )
+        };
         row = row.push(container(heading).width(column_width(index, narrow)));
     }
     container(row)

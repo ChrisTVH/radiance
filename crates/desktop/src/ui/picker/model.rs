@@ -13,6 +13,8 @@ use std::{
 };
 
 static NEXT_SCAN: AtomicU64 = AtomicU64::new(1);
+// A listing identity is process-unique, including across newly opened pickers.
+static NEXT_LISTING: AtomicU64 = AtomicU64::new(1);
 const PAGE_SIZE: usize = 168;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,7 +156,7 @@ impl Picker {
             hint: None,
             page: 0,
             scroll_y: Cell::new(0.0),
-            listing_generation: 0,
+            listing_generation: NEXT_LISTING.fetch_add(1, Ordering::Relaxed),
             history: vec![initial.clone()],
             position: 0,
             entries: Vec::new(),
@@ -413,7 +415,7 @@ impl Picker {
 
     fn reset_viewport(&mut self) {
         self.scroll_y.set(0.0);
-        self.listing_generation = self.listing_generation.wrapping_add(1);
+        self.listing_generation = NEXT_LISTING.fetch_add(1, Ordering::Relaxed);
         self.clear_entry_hint();
     }
 

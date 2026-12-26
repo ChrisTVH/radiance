@@ -10,6 +10,7 @@ use crate::{
     ui::{
         components::hatched_rule,
         dialogs::{dialog_button, flat_input, picker_icons},
+        interaction::{Role, Semantic, control, describe},
         style::{control_border, panel_pick_list, panel_pick_menu},
     },
 };
@@ -100,10 +101,21 @@ pub(super) fn browser<'a>(
     #[cfg(all(feature = "browser", target_os = "linux"))]
     {
         let enabled = editor.values.browser_enabled;
-        let toggle = super::super::checkbox(
-            catalog.browser_enabled.clone(),
-            enabled,
-            Message::SettingsBrowserEnabled(!enabled),
+        let action = Message::SettingsBrowserEnabled(!enabled);
+        let toggle = control(
+            super::super::checkbox(
+                catalog.browser_enabled.clone(),
+                enabled,
+                action.clone(),
+                colors,
+            ),
+            Some(action),
+            Semantic::new(
+                "settings.browser.enabled",
+                Role::CheckBox,
+                catalog.browser_enabled.as_ref(),
+            )
+            .checked(enabled),
             colors,
         );
         let mut options = column![
@@ -153,10 +165,20 @@ fn memory_saver(editor: &Editor, catalog: &Catalog, colors: Colors) -> Element<'
 
     let enabled = editor.values.browser_memory_saver;
     let mut controls = column![
-        super::super::checkbox(
-            catalog.browser_memory_saver.clone(),
-            enabled,
-            Message::SettingsBrowserMemorySaver(!enabled),
+        control(
+            super::super::checkbox(
+                catalog.browser_memory_saver.clone(),
+                enabled,
+                Message::SettingsBrowserMemorySaver(!enabled),
+                colors
+            ),
+            Some(Message::SettingsBrowserMemorySaver(!enabled)),
+            Semantic::new(
+                "settings.browser.memory.enabled",
+                Role::CheckBox,
+                catalog.browser_memory_saver.as_ref()
+            )
+            .checked(enabled),
             colors,
         ),
         text(catalog.browser_memory_saver_hint.clone())
@@ -181,10 +203,17 @@ fn memory_saver(editor: &Editor, catalog: &Catalog, colors: Colors) -> Element<'
                 catalog.browser_memory_maximum.clone(),
             ),
         ] {
-            modes = modes.push(item(
-                name,
-                mode == editor.values.browser_memory_mode,
-                Message::SettingsBrowserMemoryMode(mode),
+            let action = Message::SettingsBrowserMemoryMode(mode);
+            let selected = mode == editor.values.browser_memory_mode;
+            modes = modes.push(control(
+                item(name.clone(), selected, action.clone(), colors),
+                Some(action),
+                Semantic::new(
+                    format!("settings.browser.memory.{mode:?}"),
+                    Role::RadioButton,
+                    name.as_ref(),
+                )
+                .checked(selected),
                 colors,
             ));
         }
@@ -271,16 +300,29 @@ fn browser_profiles<'a>(
         .iter()
         .find(|choice| choice.id == profiles.default_id())
         .cloned();
-    let default_selection = pick_list(choices, selected, |choice| {
-        Message::SettingsBrowserProfile(ProfileAction::Default(choice.id))
-    })
-    .width(Length::Fill)
-    .text_size(14)
-    .text_line_height(iced::Pixels(18.0))
-    .padding([7, 8])
-    .handle(picker_icons::handle())
-    .style(move |_, status| panel_pick_list(colors, status))
-    .menu_style(move |_| panel_pick_menu(colors));
+    let public_value = profiles
+        .default_id()
+        .is_none()
+        .then(|| catalog.browser_no_profile.to_string());
+    let default_selection = describe(
+        pick_list(choices, selected, |choice| {
+            Message::SettingsBrowserProfile(ProfileAction::Default(choice.id))
+        })
+        .id(PROFILE_DEFAULT_SELECTOR)
+        .width(Length::Fill)
+        .text_size(14)
+        .text_line_height(iced::Pixels(18.0))
+        .padding([7, 8])
+        .handle(picker_icons::handle())
+        .style(move |_, status| panel_pick_list(colors, status))
+        .menu_style(move |_| panel_pick_menu(colors)),
+        Semantic::new(
+            PROFILE_DEFAULT_SELECTOR,
+            Role::ComboBox,
+            catalog.browser_default_profile.as_ref(),
+        )
+        .public_value(public_value),
+    );
     let mut content = column![
         heading(catalog.browser_profiles.clone()),
         message(catalog.browser_profiles_hint.clone()),
@@ -297,8 +339,23 @@ fn browser_profiles<'a>(
     if state.draft.is_none() && state.pending_delete.is_none() {
         content = content.extend(feedback().map(Into::into));
     }
-    for profile in profiles.profiles() {
+    for (index, profile) in profiles.profiles().iter().enumerate() {
         let id = profile.id();
+        let profile_action = |key, label: LocalizedText, message: ProfileAction| {
+            // Identify by the profile's opaque numeric ID; announce a
+            // localized action and visual ordinal, never a private profile name.
+            let message = action(message);
+            control(
+                item(label.clone(), false, message.clone(), colors),
+                Some(message),
+                Semantic::new(
+                    format!("settings.browser.profile.{id}.{key}"),
+                    Role::Button,
+                    format!("{} ({})", label.as_ref(), index + 1),
+                ),
+                colors,
+            )
+        };
         let title = row![
             profile_swatch(profile.color(), 8),
             text(profile.name())
@@ -321,17 +378,15 @@ fn browser_profiles<'a>(
                 .extend(feedback().map(Into::into))
                 .push(
                     row![
-                        item(
+                        profile_action(
+                            "cancel-delete",
                             catalog.close.clone(),
-                            false,
-                            action(ProfileAction::CancelDelete),
-                            colors
+                            ProfileAction::CancelDelete
                         ),
-                        item(
+                        profile_action(
+                            "confirm-delete",
                             catalog.browser_delete_profile.clone(),
-                            false,
-                            action(ProfileAction::ConfirmDelete(id)),
-                            colors
+                            ProfileAction::ConfirmDelete(id)
                         ),
                     ]
                     .spacing(4)
@@ -341,17 +396,15 @@ fn browser_profiles<'a>(
             profile_row = profile_row.push(
                 row![
                     summary,
-                    item(
+                    profile_action(
+                        "edit",
                         catalog.browser_edit_profile.clone(),
-                        false,
-                        action(ProfileAction::Edit(id)),
-                        colors
+                        ProfileAction::Edit(id)
                     ),
-                    item(
+                    profile_action(
+                        "delete",
                         catalog.browser_delete_profile.clone(),
-                        false,
-                        action(ProfileAction::Delete(id)),
-                        colors
+                        ProfileAction::Delete(id)
                     ),
                 ]
                 .spacing(4)
@@ -369,24 +422,33 @@ fn browser_profiles<'a>(
     }
 
     if let Some((id, draft)) = &state.draft {
-        let name = super::super::editable_text(
+        let name = super::super::described_input(
             flat_input(catalog.browser_profile_name.as_ref(), &draft.name, colors)
                 .on_input(|name| Message::SettingsBrowserProfile(ProfileAction::Name(name))),
+            "settings-browser-profile-name",
+            catalog.browser_profile_name.as_ref(),
             &draft.name,
             catalog,
             colors,
         );
         let modes = row(ProfileMode::ALL.into_iter().map(|mode| {
-            item(
-                match mode {
-                    ProfileMode::Ephemeral => catalog.browser_ephemeral.clone(),
-                    ProfileMode::Persistent => catalog.browser_persistent.clone(),
-                },
-                draft.mode == mode,
-                action(ProfileAction::Mode(mode)),
+            let label = match mode {
+                ProfileMode::Ephemeral => catalog.browser_ephemeral.clone(),
+                ProfileMode::Persistent => catalog.browser_persistent.clone(),
+            };
+            let message = action(ProfileAction::Mode(mode));
+            let selected = draft.mode == mode;
+            control(
+                item(label.clone(), selected, message.clone(), colors),
+                Some(message),
+                Semantic::new(
+                    format!("settings.browser.profile.editor.mode.{mode:?}"),
+                    Role::RadioButton,
+                    label.as_ref(),
+                )
+                .checked(selected),
                 colors,
             )
-            .into()
         }))
         .spacing(5)
         .wrap();
@@ -395,18 +457,34 @@ fn browser_profiles<'a>(
             .zip(catalog.browser_profile_colors.clone())
             .map(|(value, name)| {
                 let selected = draft.color == value;
-                let button = iced::widget::button(profile_color_label(value, name))
+                let button = iced::widget::button(profile_color_label(value, name.clone()))
                     .padding([5, 7])
-                    .style(move |_, state| profile_color_style(colors, state, selected))
-                    .on_press(action(ProfileAction::Color(value)));
-                button.into()
+                    .style(move |_, state| profile_color_style(colors, state, selected));
+                control(
+                    button,
+                    Some(action(ProfileAction::Color(value))),
+                    Semantic::new(
+                        format!("settings.browser.profile.editor.color.{value:?}"),
+                        Role::RadioButton,
+                        name.as_ref(),
+                    )
+                    .checked(selected),
+                    colors,
+                )
             }))
         .spacing(4)
         .wrap();
-        let save = dialog_button(catalog.browser_save_profile.clone(), colors).on_press_maybe(
+        let save = control(
+            dialog_button(catalog.browser_save_profile.clone(), colors),
             profiles
                 .valid_draft(*id, draft)
                 .then_some(action(ProfileAction::Save)),
+            Semantic::new(
+                "settings.browser.profile.editor.save",
+                Role::Button,
+                catalog.browser_save_profile.as_ref(),
+            ),
+            colors,
         );
         // The default selector already ends with a rule. Only add a second
         // separator when profile rows actually intervene before the editor.
@@ -439,8 +517,16 @@ fn browser_profiles<'a>(
             .push(color_options)
             .push(
                 row![
-                    dialog_button(catalog.close.clone(), colors)
-                        .on_press(action(ProfileAction::Cancel)),
+                    control(
+                        dialog_button(catalog.close.clone(), colors),
+                        Some(action(ProfileAction::Cancel)),
+                        Semantic::new(
+                            "settings.browser.profile.editor.cancel",
+                            Role::Button,
+                            catalog.close.as_ref()
+                        ),
+                        colors
+                    ),
                     save
                 ]
                 .spacing(5)
@@ -456,10 +542,16 @@ fn browser_profiles<'a>(
         }
         content = content.push(container(form).id(PROFILE_EDITOR));
     } else {
-        let add: Element<'static, Message> =
-            dialog_button(catalog.browser_add_profile.clone(), colors)
-                .on_press(action(ProfileAction::New))
-                .into();
+        let add = control(
+            dialog_button(catalog.browser_add_profile.clone(), colors),
+            Some(action(ProfileAction::New)),
+            Semantic::new(
+                "settings.browser.profile.new",
+                Role::Button,
+                catalog.browser_add_profile.as_ref(),
+            ),
+            colors,
+        );
         content = content.push(add);
     }
     content.into()

@@ -615,3 +615,105 @@ fn only_replacing_a_browser_owner_resets_its_editor_and_popup() {
     ));
     assert_eq!(f.clipboard.reads.get(), 0);
 }
+
+fn menu_key(
+    key: keyboard::key::Named,
+    code: keyboard::key::Code,
+    modifiers: keyboard::Modifiers,
+) -> Event {
+    Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(key),
+        modified_key: keyboard::Key::Named(key),
+        physical_key: keyboard::key::Physical::Code(code),
+        modifiers,
+        location: keyboard::Location::Standard,
+        text: None,
+        repeat: false,
+        wayland_keyboard: None,
+    })
+}
+
+#[test]
+fn keyboard_menu_opens_without_clipboard_read_and_owns_tab() {
+    use keyboard::{
+        Modifiers,
+        key::{Code, Named},
+    };
+
+    for paste in [PasteMode::SingleLine, PasteMode::ExplicitSingleLine(1)] {
+        let mut fixture = Fixture::with_value("", Access::Editable, paste);
+        fixture.clipboard.value = "pasted".to_owned();
+        editor_state_mut(&mut fixture.tree.children[0])
+            .unwrap()
+            .focus();
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        fixture.input.as_widget_mut().update(
+            &mut fixture.tree,
+            &menu_key(Named::F10, Code::F10, Modifiers::SHIFT),
+            Layout::new(&fixture.node),
+            mouse::Cursor::Unavailable,
+            &fixture.renderer,
+            &mut fixture.clipboard,
+            &mut shell,
+            &fixture.viewport,
+        );
+        assert!(shell.is_event_captured());
+        assert!(messages.is_empty());
+        assert_eq!(fixture.clipboard.reads.get(), 0);
+        let state = fixture.tree.state.downcast_ref::<State>();
+        assert!(state.anchor.is_some());
+        // Paste is the only enabled row; Tab must stay inside the menu.
+        assert!(state.keyboard_choice == Some(Action::Paste));
+
+        let mut overlay = fixture
+            .input
+            .as_widget_mut()
+            .overlay(
+                &mut fixture.tree,
+                Layout::new(&fixture.node),
+                &fixture.renderer,
+                &fixture.viewport,
+                Vector::ZERO,
+            )
+            .unwrap();
+        let node = overlay
+            .as_overlay_mut()
+            .layout(&fixture.renderer, fixture.viewport.size());
+        for event in [
+            menu_key(Named::Tab, Code::Tab, Modifiers::empty()),
+            menu_key(Named::Tab, Code::Tab, Modifiers::SHIFT),
+            menu_key(Named::Enter, Code::Enter, Modifiers::empty()),
+        ] {
+            let mut shell = Shell::new(&mut messages);
+            overlay.as_overlay_mut().update(
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &fixture.renderer,
+                &mut fixture.clipboard,
+                &mut shell,
+            );
+            assert!(shell.is_event_captured());
+        }
+        drop(overlay);
+        assert_eq!(fixture.clipboard.reads.get(), 1);
+        assert!(matches!(messages.as_slice(), [Message::Search(s)] if s == "pasted"));
+        assert!(fixture.tree.state.downcast_ref::<State>().anchor.is_none());
+        assert!(fixture.focused());
+    }
+}
+
+#[test]
+fn keyboard_menu_selection_skips_disabled_actions_in_both_directions() {
+    let actions = Actions {
+        paste: true,
+        select_all: true,
+        ..Actions::default()
+    };
+    assert!(actions.next(None, false) == Some(Action::Paste));
+    assert!(actions.next(None, true) == Some(Action::SelectAll));
+    assert!(actions.next(Some(Action::Paste), true) == Some(Action::SelectAll));
+    assert!(actions.next(Some(Action::SelectAll), false) == Some(Action::Paste));
+    assert!(Actions::default().next(None, false).is_none());
+}

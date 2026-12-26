@@ -4,11 +4,13 @@ mod connection;
 mod downloads;
 mod events;
 mod geometry;
+mod graft;
 mod keymap;
 mod lifecycle;
 mod native_download;
 mod presentation;
 mod selection;
+mod source;
 #[cfg(test)]
 mod tests;
 mod transition;
@@ -20,6 +22,7 @@ use self::{
     transition::PanelTransition,
 };
 use crate::{
+    accessibility::{self, Bridge as Accessibility},
     app::{App, BrowserPanelMode, Message},
     graphics::Backend,
     host::{
@@ -60,6 +63,7 @@ enum ReapOutcome {
 
 enum Msg {
     App(Message),
+    Accessibility(accessibility::Update<AccessibleIntent>),
     Chrome(ui_chrome::Event),
     ChromeLoaded(u64, Result<Vec<radiance_browser::PinnedTab>, ()>),
     NativePrepared(u64, u64, native_download::Prepared),
@@ -75,6 +79,26 @@ enum Msg {
     ),
     Deadline(u64),
     OpenBrowser(u64),
+    BrowserOpened(u64, Option<connection::Opened>),
+    SourceMeasured(source::Key, Option<iced::Rectangle>),
+    SourceReveal(source::Key),
+    SourceAnchor(
+        radiance_desktop::browser_bridge::SourceQuery,
+        Option<radiance_platform::accessibility::ForeignAnchor>,
+    ),
+    GraftBootstrapped(
+        radiance_desktop::browser_bridge::SourceQuery,
+        Option<graft::Bootstrap>,
+    ),
+    GraftEvent(radiance_desktop::browser_bridge::SourceQuery, graft::Event),
+    GraftAttached(radiance_desktop::browser_bridge::SourceQuery, bool),
+    GraftNativeRetired(radiance_desktop::browser_bridge::SourceQuery, bool),
+    GraftRetireDeadline(radiance_desktop::browser_bridge::SourceQuery),
+    SourceResolved(
+        radiance_desktop::browser_bridge::SourceQuery,
+        radiance_desktop::browser_bridge::SourceDocument,
+        Option<radiance_platform::browser_source::ResolvedSource>,
+    ),
     RetireTimeout(u64),
     Reaped(u64, ReapOutcome),
     CancelShutdown,
@@ -119,8 +143,66 @@ impl Default for Viewport {
     }
 }
 
+#[derive(Clone)]
+enum AccessibleIntent {
+    App(Message),
+    Chrome(ui_chrome::Event),
+    Lifecycle(LifecycleIntent),
+    DividerReset(surface::DividerReset),
+}
+
+#[derive(Clone, Copy)]
+enum LifecycleIntent {
+    RetryCleanup,
+    RetryChromePins,
+    RetryKeymap,
+    HideBrowser,
+    ExitAfterCleanupFailure,
+    CancelShutdown,
+}
+
+impl LifecycleIntent {
+    fn message(self) -> Msg {
+        match self {
+            Self::RetryCleanup => Msg::RetryCleanup,
+            Self::RetryChromePins => Msg::RetryChromePins,
+            Self::RetryKeymap => Msg::RetryKeymap,
+            Self::HideBrowser => Msg::App(Message::HideBrowser),
+            Self::ExitAfterCleanupFailure => Msg::ExitAfterCleanupFailure,
+            Self::CancelShutdown => Msg::CancelShutdown,
+        }
+    }
+}
+
+fn accessible_intent(state: &mut dyn std::any::Any) -> Option<AccessibleIntent> {
+    use crate::ui::interaction::Activation;
+    if let Some(action) = state.downcast_ref::<Activation<Message>>() {
+        Some(AccessibleIntent::App(action.0.clone()))
+    } else if let Some(action) = state.downcast_ref::<Activation<ui_chrome::Event>>() {
+        Some(AccessibleIntent::Chrome(action.0.clone()))
+    } else if let Some(action) = state.downcast_ref::<Activation<LifecycleIntent>>() {
+        Some(AccessibleIntent::Lifecycle(action.0))
+    } else {
+        state
+            .downcast_ref::<Activation<surface::DividerReset>>()
+            .map(|action| AccessibleIntent::DividerReset(action.0))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct AccessibilityScope {
+    dialog: (u8, Option<radiance_core::download::DownloadId>, u64),
+    panel: BrowserPanelMode,
+    phase: Phase,
+    transitioning: bool,
+    menu: bool,
+    active_tab: Option<u64>,
+}
+
 struct Desktop {
     app: App,
+    accessibility: Option<Accessibility>,
+    accessibility_window: Option<window::Id>,
     chrome: chrome::Chrome,
     phase: Phase,
     recovering: bool,
@@ -132,6 +214,9 @@ struct Desktop {
     surface_epoch: u64,
     frame_generation: u64,
     connection: Option<Connection>,
+    opening: bool,
+    opening_cancelled: bool,
+    source_view: source::SourceState,
     presentation: Presentation,
     transition: Option<PanelTransition>,
     cursor: String,
@@ -159,14 +244,23 @@ pub(crate) fn run(engine: Engine, backend: Backend, login: bool) -> iced::Result
             let mut app = App::new(engine);
             app.graphics = backend;
             let (app, task) = app.start_session(login);
-            (Desktop::new(app), task.map(Msg::App))
+            let mut desktop = Desktop::new(app);
+            desktop.accessibility = Some(Accessibility::new());
+            (desktop, task.map(Msg::App))
         },
         Desktop::update,
         view,
     )
     .font(ui::dialogs::picker_icons::BYTES)
     .subscription(|s: &Desktop| {
-        let app = s.app.subscription().map(Msg::App);
+        let app = iced::Subscription::batch([
+            s.app.subscription().map(Msg::App),
+            s.accessibility
+                .as_ref()
+                .map_or_else(iced::Subscription::none, |a| {
+                    a.subscription().map(Msg::Accessibility)
+                }),
+        ]);
         if s.transition
             .as_ref()
             .is_some_and(PanelTransition::animating)
@@ -185,6 +279,13 @@ pub(crate) fn run(engine: Engine, backend: Backend, login: bool) -> iced::Result
 }
 
 fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
+    accessibility::root_at(
+        desktop_view(s),
+        s.accessibility.as_ref().map(Accessibility::scope_epoch),
+    )
+}
+
+fn desktop_view(s: &Desktop) -> Element<'_, Msg> {
     if s.app.shutdown_requested {
         return shutdown_view(s);
     }
@@ -209,7 +310,9 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
             ui::views::base_view(&s.app).map(Msg::App),
             left_width,
             if shown { split_width } else { size.width },
-            transition.is_none() && mode != BrowserPanelMode::Expanded,
+            transition.is_none()
+                && mode != BrowserPanelMode::Expanded
+                && !s.chrome.state.menu_open(),
             transition.is_some() || mode != BrowserPanelMode::Expanded,
         );
         let divider: Element<'_, Msg> = if transition.is_some() {
@@ -217,8 +320,19 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
             surface::transition_divider(extent.min(divider_width), text_scale, colors)
                 .map(move |event| Msg::Surface(s.surface_epoch, event))
         } else if split {
-            surface::divider(size.width, text_scale, colors)
-                .map(move |event| Msg::Surface(s.surface_epoch, event))
+            surface::divider(
+                size.width,
+                s.divider_ratio,
+                text_scale,
+                colors,
+                s.app.language.catalog().browser_ui_resize_divider.as_ref(),
+                s.visible()
+                    && s.resume_geometry.is_none()
+                    && !s.app.has_modal()
+                    && !s.chrome.state.menu_open(),
+                s.surface_epoch,
+            )
+            .map(move |event| Msg::Surface(s.surface_epoch, event))
         } else {
             Space::new().width(0).into()
         };
@@ -227,9 +341,10 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
                 column![
                     text(s.browser_status()).size(15),
                     lifecycle_action(
+                        "browser.cleanup.retry",
                         s.app.language.catalog().browser_security_retry.clone(),
                         colors,
-                        || Msg::RetryCleanup
+                        LifecycleIntent::RetryCleanup,
                     ),
                 ]
                 .spacing(12),
@@ -301,9 +416,10 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
                         column![
                             text(s.chrome_notice().unwrap_or(s.browser_status())).size(15),
                             lifecycle_action(
+                                "browser.pins.retry",
                                 s.app.language.catalog().browser_security_retry.clone(),
                                 colors,
-                                || Msg::RetryChromePins,
+                                LifecycleIntent::RetryChromePins,
                             ),
                         ]
                         .spacing(12),
@@ -349,16 +465,22 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
 }
 
 fn lifecycle_action(
+    id: &'static str,
     label: std::borrow::Cow<'static, str>,
     colors: radiance_desktop::theme::Colors,
-    message: fn() -> Msg,
+    intent: LifecycleIntent,
 ) -> Element<'static, Msg> {
-    let control: Element<'static, ()> = button(text(label).size(15))
-        .padding([6, 10])
-        .style(move |_, status| ui::views::control_style(colors, status, false))
-        .on_press(())
-        .into();
-    control.map(move |()| message())
+    use crate::ui::interaction::{Role, Semantic, control};
+    let semantic = Semantic::new(id, Role::Button, label.as_ref());
+    control(
+        button(text(label).size(15))
+            .padding([6, 10])
+            .style(move |_, status| ui::views::control_style(colors, status, false)),
+        Some(intent),
+        semantic,
+        colors,
+    )
+    .map(LifecycleIntent::message)
 }
 
 fn keymap_failure_view(s: &Desktop) -> Element<'_, Msg> {
@@ -367,14 +489,20 @@ fn keymap_failure_view(s: &Desktop) -> Element<'_, Msg> {
     container(
         column![
             text(catalog.browser_keymap_failed.clone()).size(15),
-            lifecycle_action(catalog.browser_security_retry.clone(), colors, || {
-                Msg::RetryKeymap
-            }),
+            lifecycle_action(
+                "browser.keymap.retry",
+                catalog.browser_security_retry.clone(),
+                colors,
+                LifecycleIntent::RetryKeymap,
+            ),
             // Expanded mode hides the main toolbar and the native browser
             // controls. A persistent keymap failure must not trap the user.
-            lifecycle_action(catalog.browser_ui_hide_browser.clone(), colors, || {
-                Msg::App(Message::HideBrowser)
-            }),
+            lifecycle_action(
+                "browser.keymap.hide",
+                catalog.browser_ui_hide_browser.clone(),
+                colors,
+                LifecycleIntent::HideBrowser,
+            ),
         ]
         .spacing(12),
     )
@@ -394,21 +522,27 @@ fn shutdown_view(s: &Desktop) -> Element<'_, Msg> {
         Phase::CleanupFailed => catalog.shutdown_browser_cleanup_failed.as_ref(),
         _ => catalog.browser_waiting_for_exit.as_ref(),
     };
-    let action = |label, msg| lifecycle_action(label, colors, msg);
+    let action = |id, label, intent| lifecycle_action(id, label, colors, intent);
     let mut controls = Column::new().spacing(4);
     if s.phase == Phase::CleanupFailed {
-        controls = controls.push(action(catalog.browser_security_retry.clone(), || {
-            Msg::RetryCleanup
-        }));
+        controls = controls.push(action(
+            "shutdown.cleanup.retry",
+            catalog.browser_security_retry.clone(),
+            LifecycleIntent::RetryCleanup,
+        ));
         if s.app.shutdown_ready() {
-            controls = controls.push(action(catalog.shutdown_exit_anyway.clone(), || {
-                Msg::ExitAfterCleanupFailure
-            }));
+            controls = controls.push(action(
+                "shutdown.exit_anyway",
+                catalog.shutdown_exit_anyway.clone(),
+                LifecycleIntent::ExitAfterCleanupFailure,
+            ));
         }
     }
-    controls = controls.push(action(catalog.shutdown_cancel_exit.clone(), || {
-        Msg::CancelShutdown
-    }));
+    controls = controls.push(action(
+        "shutdown.cancel",
+        catalog.shutdown_cancel_exit.clone(),
+        LifecycleIntent::CancelShutdown,
+    ));
     container(
         column![
             text(&catalog.shutdown_title)
@@ -433,6 +567,8 @@ impl Desktop {
         let presentation = Presentation::streaming(app.graphics != Backend::Software);
         Self {
             app,
+            accessibility: None,
+            accessibility_window: None,
             chrome: Default::default(),
             phase: Phase::Light,
             recovering: false,
@@ -443,6 +579,9 @@ impl Desktop {
             surface_epoch: 0,
             frame_generation: 0,
             connection: None,
+            opening: false,
+            opening_cancelled: false,
+            source_view: source::SourceState::default(),
             presentation,
             transition: None,
             cursor: String::from("default"),
@@ -467,8 +606,118 @@ impl Desktop {
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         let was_shutting_down = self.app.shutdown_requested;
+        let active = self
+            .accessibility
+            .as_ref()
+            .is_some_and(Accessibility::active);
+        let scope = active.then(|| self.accessibility_scope());
+        let is_accessibility = matches!(&msg, Msg::Accessibility(_));
+        let relevant = !matches!(
+            &msg,
+            Msg::Accessibility(_)
+                | Msg::SourceMeasured(..)
+                | Msg::SourceReveal(..)
+                | Msg::SourceAnchor(..)
+                | Msg::SourceResolved(..)
+                | Msg::GraftBootstrapped(..)
+                | Msg::GraftEvent(..)
+                | Msg::GraftAttached(..)
+                | Msg::GraftNativeRetired(..)
+                | Msg::GraftRetireDeadline(..)
+                | Msg::App(Message::ThemeFrame(_))
+                | Msg::Input(_, Incoming::FrameAvailable)
+                | Msg::Surface(_, SurfaceEvent::FramePrepared { .. })
+                | Msg::FrameAllocated(..)
+                | Msg::TransitionFrame(_)
+                | Msg::Surface(
+                    _,
+                    SurfaceEvent::Input(
+                        BrowserInput::Pointer(_)
+                            | BrowserInput::RawKeyboardState { .. }
+                            | BrowserInput::Ime { .. }
+                    )
+                )
+                | Msg::Input(
+                    _,
+                    Incoming::Event(HostEvent::BrowserCursor(_) | HostEvent::BrowserIme(_))
+                )
+        ) && (!matches!(
+            &msg,
+            Msg::Input(_, Incoming::Event(HostEvent::NativeDownloadProgress { .. }))
+        ) || self.app.showing_progress.is_some());
+        let window_before = self.app.presentation_window();
+        let window_ready = match &msg {
+            Msg::App(Message::TrayWindowReady(id)) if Some(*id) == window_before => Some(*id),
+            _ => None,
+        };
+        let window_focus = if let Msg::App(Message::TrayWindow(id, event)) = &msg {
+            if Some(*id) == window_before {
+                match event {
+                    window::Event::Focused => Some(true),
+                    window::Event::Unfocused | window::Event::Closed => Some(false),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Geometry and window deactivation arrive before the replacement
+        // layout/IPC. Close the public lease now rather than waiting on scan.
+        let geometry_change = match &msg {
+            Msg::App(Message::TrayWindow(id, window::Event::Resized(_))) => {
+                Some(*id) == window_before
+            }
+            Msg::Surface(g, SurfaceEvent::Viewport { .. } | SurfaceEvent::Divider(_)) => {
+                *g == self.surface_epoch
+            }
+            Msg::Scale(g, seq, _) => *g == self.gen_id && *seq == self.viewport_seq,
+            _ => false,
+        };
+        if window_focus == Some(false) || geometry_change {
+            self.revoke_source_view();
+        } else if matches!(
+            &msg,
+            Msg::Surface(_, SurfaceEvent::Input(BrowserInput::Focus(false)))
+        ) {
+            self.blur_source_actions();
+        }
         let task = self.update_event(msg);
-        let task = Task::batch([task, self.sync_selection_bridge()]);
+        let window = self.app.presentation_window();
+        if window_before != window {
+            self.accessibility_window = None;
+        }
+        if let Some(ready) = window_ready.filter(|id| Some(*id) == window) {
+            self.accessibility_window = Some(ready);
+        }
+        let scope_changed = scope.is_some_and(|before| before != self.accessibility_scope());
+        if scope_changed || window_before != window || window_focus == Some(false) {
+            self.revoke_source_view();
+        }
+        let measure = if let Some(a) = &mut self.accessibility {
+            if let Some(focused) = window_focus {
+                a.set_window_focus(focused);
+            }
+            if window_before != window {
+                a.set_window_focus(false);
+            }
+            if scope_changed || window_before != window || window_focus == Some(false) {
+                a.revoke();
+            } else if relevant && !is_accessibility {
+                a.mark_dirty();
+            }
+            a.measure(
+                window.filter(|id| Some(*id) == self.accessibility_window),
+                self.app.preferences.text_size.factor(),
+                accessible_intent,
+            )
+            .map(Msg::Accessibility)
+        } else {
+            Task::none()
+        };
+        let task = Task::batch([task, measure]);
+        let task = Task::batch([task, self.sync_selection_bridge(), self.sync_source_view()]);
         if self.phase != Phase::Native || self.temporary_host {
             // A candidate from a retired or failed helper cannot authorize
             // capture in its successor, even if a GPU fallback is pending.
@@ -493,8 +742,22 @@ impl Desktop {
         task
     }
 
+    fn accessibility_scope(&self) -> AccessibilityScope {
+        AccessibilityScope {
+            dialog: self.app.accessibility_scope(),
+            panel: self.display_mode(),
+            phase: self.phase,
+            transitioning: self.transition.is_some(),
+            menu: self.chrome.state.menu_open(),
+            active_tab: self.chrome.snapshot.active,
+        }
+    }
+
     fn shutdown_ready(&self) -> bool {
-        self.app.shutdown_ready() && self.phase == Phase::Light && self.connection.is_none()
+        self.app.shutdown_ready()
+            && self.phase == Phase::Light
+            && self.connection.is_none()
+            && self.source_retirement_ready()
     }
 
     fn frame_completed(&mut self, task: Task<Msg>, failed: bool) -> Task<Msg> {
@@ -521,6 +784,36 @@ impl Desktop {
 
     fn update_event(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
+            Msg::Accessibility(event) => {
+                let Some(a) = &mut self.accessibility else {
+                    return Task::none();
+                };
+                let (task, command) = a.update(event, accessible_intent);
+                let task = task.map(Msg::Accessibility);
+                let command = match command {
+                    accessibility::Command::None => Task::none(),
+                    accessibility::Command::Focus(id) => ui::focus::target(id).chain(Task::done(
+                        Msg::Accessibility(accessibility::Update::Measure),
+                    )),
+                    accessibility::Command::Activate(AccessibleIntent::App(message)) => {
+                        a.mark_dirty();
+                        self.message(message)
+                    }
+                    accessibility::Command::Activate(AccessibleIntent::Chrome(event)) => {
+                        a.mark_dirty();
+                        self.chrome_event(event)
+                    }
+                    accessibility::Command::Activate(AccessibleIntent::Lifecycle(intent)) => {
+                        a.mark_dirty();
+                        self.update_event(intent.message())
+                    }
+                    accessibility::Command::Activate(AccessibleIntent::DividerReset(reset)) => {
+                        a.mark_dirty();
+                        self.update_event(Msg::Surface(reset.epoch, SurfaceEvent::Divider(0.5)))
+                    }
+                };
+                Task::batch([task, command])
+            }
             Msg::CancelShutdown if self.app.shutdown_requested => {
                 self.app.shutdown_requested = false;
                 self.app.browser_panel = BrowserPanelMode::Hidden;
@@ -537,7 +830,33 @@ impl Desktop {
             {
                 iced::exit()
             }
-            Msg::App(m) => self.message(m),
+            Msg::App(m) => {
+                let focus = matches!(m, Message::MoveFormFocus(_));
+                let task = self.message(m);
+                if focus
+                    && self
+                        .accessibility
+                        .as_ref()
+                        .is_some_and(Accessibility::active)
+                {
+                    task.chain(Task::done(Msg::Accessibility(
+                        accessibility::Update::Measure,
+                    )))
+                } else {
+                    task
+                }
+            }
+            Msg::SourceMeasured(key, bounds) => self.source_measured(key, bounds),
+            Msg::SourceReveal(key) => self.source_reveal(key),
+            Msg::SourceAnchor(query, anchor) => self.source_anchor_ready(query, anchor),
+            Msg::GraftBootstrapped(query, ready) => self.graft_bootstrapped(query, ready),
+            Msg::GraftEvent(query, event) => self.graft_event(query, event),
+            Msg::GraftAttached(query, ok) => self.graft_attached(query, ok),
+            Msg::GraftNativeRetired(query, ok) => self.graft_native_retired(query, ok),
+            Msg::GraftRetireDeadline(query) => self.graft_retire_deadline(query),
+            Msg::SourceResolved(query, document, result) => {
+                self.source_resolved(query, document, result)
+            }
             Msg::Chrome(event) => self.chrome_event(event),
             Msg::ChromeLoaded(serial, result) => self.finish_chrome_load(serial, result),
             Msg::ChromePinRemoved(serial, ok) => self.finish_chrome_pin(serial, ok),
@@ -624,6 +943,9 @@ impl Desktop {
             Msg::NativePublished(g, ticket, result) => self.native_published(g, ticket, result),
             Msg::NativeCleanup => Task::none(),
             Msg::OpenBrowser(g) if g == self.gen_id && self.can_open() => self.start(),
+            Msg::BrowserOpened(g, opened) if g == self.gen_id && self.opening => {
+                self.finish_open(opened)
+            }
             Msg::Deadline(g)
                 if g == self.gen_id
                     && (self.phase == Phase::Booting

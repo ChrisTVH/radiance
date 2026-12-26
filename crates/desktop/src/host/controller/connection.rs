@@ -167,6 +167,8 @@ fn receive_events(
     let _ = block_on(sink.send(Incoming::Disconnected));
 }
 
+pub(super) type Opened = (Connection, mpsc::Receiver<Incoming>);
+
 pub(super) struct Connection {
     /// A validated shell may own an accepted native download. EOF retires it
     /// without a two-second kill deadline; still reap it when it finishes.
@@ -176,6 +178,8 @@ pub(super) struct Connection {
     pub(super) native_policy_sent: Option<bool>,
     pub(super) last_native_offer: u64,
     metadata: Option<radiance_platform::browser_storage::NativeMetadataBoundary>,
+    source: Option<radiance_platform::browser_source::SourceBus>,
+    source_owner: Option<std::sync::mpsc::Sender<()>>,
     child: Option<Child>,
     pub(super) memory_source: Option<radiance_platform::browser::BrowserMemorySource>,
     control: Endpoint,
@@ -194,6 +198,8 @@ impl Connection {
                 native_policy_sent: Some(false),
                 last_native_offer: 0,
                 metadata: None,
+                source: None,
+                source_owner: None,
                 child: None,
                 memory_source: None,
                 control,
@@ -222,10 +228,34 @@ impl Connection {
         queue.items.drain(..).collect()
     }
 
-    pub(super) fn open(gpu: bool) -> io::Result<(Self, mpsc::Receiver<Incoming>)> {
+    /// Keep the spawning thread alive until the exact child and its source
+    /// processes are reaped; their Linux parent-death signal belongs to this
+    /// thread. Opening (including readiness timeout) never blocks Iced.
+    pub(super) fn begin_open(
+        gpu: bool,
+    ) -> iced::futures::channel::oneshot::Receiver<io::Result<Opened>> {
+        let (send, receive) = iced::futures::channel::oneshot::channel();
+        let (owner, lifetime) = std::sync::mpsc::channel::<()>();
+        let _ = thread::Builder::new()
+            .name("browser-source-owner".into())
+            .spawn(move || {
+                let opened = Self::open(gpu).map(move |(mut connection, events)| {
+                    connection.source_owner = Some(owner);
+                    (connection, events)
+                });
+                // A dropped task drops the unconfigured Connection as well; its
+                // existing Drop/reap closes the helper and source before releasing
+                // this thread. No authority or profile is given before acceptance.
+                let _ = send.send(opened);
+                let _ = lifetime.recv();
+            });
+        receive
+    }
+
+    fn open(gpu: bool) -> io::Result<Opened> {
         let host = radiance_platform::fs::trusted_sibling_executable("radiance-browser-host")?;
         let display = DisplaySocket::new()?;
-        let mut command = Command::new(host);
+        let mut command = Command::new(&host);
         command
             .arg("--stdio-private")
             .stderr(Stdio::inherit())
@@ -240,6 +270,16 @@ impl Connection {
         });
         if let Some(boundary) = &metadata {
             boundary.configure(&mut command);
+        }
+        let directory = display
+            .path()
+            .parent()
+            .ok_or_else(|| io::Error::other("missing private browser directory"))?;
+        let source = radiance_platform::browser_source::SourceBus::start(directory, &host).ok();
+        if let Some(source) = &source {
+            source.configure(&mut command);
+        } else {
+            radiance_platform::browser_source::configure_disabled(directory, &mut command)?;
         }
         let (
             child,
@@ -260,6 +300,8 @@ impl Connection {
             native_policy_sent: Some(false),
             last_native_offer: 0,
             metadata,
+            source,
+            source_owner: None,
             child: Some(child),
             memory_source,
             control,
@@ -302,6 +344,18 @@ impl Connection {
         }
         Ok((this, events))
     }
+    /// Broker acceptance must take this private address and live child PID
+    /// from the actual Connection, not an AT request or system registry.
+    pub(super) fn source_endpoint(
+        &mut self,
+    ) -> Option<(radiance_platform::browser_source::SourceEndpoint, u32)> {
+        let source = self.source.as_mut()?;
+        let child = self.child.as_mut()?;
+        if !source.alive() || !matches!(child.try_wait(), Ok(None)) {
+            return None;
+        }
+        Some((source.endpoint(), child.id()))
+    }
     pub(super) fn native_metadata_supported(&self) -> bool {
         self.metadata.is_some()
     }
@@ -320,6 +374,15 @@ impl Connection {
         let _ = release_frame(&self.outbox, &frame);
         Some(frame)
     }
+    pub(super) fn cancel_source_queries(&self) {
+        let mut queue = self.outbox.queue.lock().expect("browser outbox");
+        // SourceQuery carries no variable input bytes. If already in flight,
+        // revision/visibility checks at either endpoint reject the response.
+        queue
+            .items
+            .retain(|item| !matches!(item, HostCommand::SourceQuery(_)));
+    }
+
     pub(super) fn close_input(&self) {
         self.outbox.close();
         let _ = self.control.close_write();
@@ -345,9 +408,9 @@ impl Connection {
         let accepted = self.accepted;
         let display = self.display.take();
         let metadata = self.metadata.take();
+        let source = self.source.take();
+        let source_owner = self.source_owner.take();
         thread::spawn(move || {
-            let _display = display;
-            let _metadata = metadata;
             if !accepted {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {
@@ -363,9 +426,12 @@ impl Connection {
                     }
                 }
             }
-            if child.wait().is_ok()
-                && let Some(done) = done
-            {
+            let exited = child.wait().is_ok();
+            drop(source);
+            drop(metadata);
+            drop(display);
+            drop(source_owner);
+            if exited && let Some(done) = done {
                 let _ = done.send(());
             }
         });

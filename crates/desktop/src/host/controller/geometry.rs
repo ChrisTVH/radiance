@@ -349,6 +349,7 @@ impl Desktop {
                 return self.transport_failure();
             }
         }
+        self.revoke_source_view();
         if !self.send(HostCommand::Viewport {
             size,
             scale,
@@ -361,6 +362,7 @@ impl Desktop {
     }
 
     pub(super) fn new_frame_generation(&mut self, paint: bool) -> Task<Msg> {
+        self.revoke_source_view();
         let Some(generation) = self.frame_generation.checked_add(1) else {
             return self.transport_failure();
         };

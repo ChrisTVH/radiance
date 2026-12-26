@@ -26,6 +26,7 @@ impl Inner {
         if matches {
             let pending = self.upload.take().expect("pending upload");
             self.page_dialog.set(false);
+            self.source_invalidated();
             pending.request.cancel();
             (self.on_event)(super::PanelEvent::CancelUpload(pending.id));
         }
@@ -37,6 +38,7 @@ impl Inner {
         }
         let pending = self.upload.take().expect("pending upload");
         self.page_dialog.set(false);
+        self.source_invalidated();
         // The parent may still have the explorer modal open and the GTK panel
         // blocked. That is not an invalid session. Navigation or retirement is.
         let current = !self.retiring.get()
@@ -79,11 +81,13 @@ pub(super) fn install(view: &WebView, panel: &Rc<Inner>, id: u64) {
             request.cancel();
             return true;
         }
+        panel.source_invalidated();
         panel.invalidate_selection();
         let request_id = panel.next_upload.get();
         // Exhaustion must not alias an outstanding or previous request.
         let Some(next) = request_id.checked_add(1) else {
             panel.page_dialog.set(false);
+            panel.source_invalidated();
             request.cancel();
             return true;
         };
@@ -137,10 +141,12 @@ pub(super) fn install(view: &WebView, panel: &Rc<Inner>, id: u64) {
             && panel.owns_view(id, source)
             && !panel.page_dialog.replace(true)
         {
+            panel.source_invalidated();
             panel.invalidate_selection();
             // run_dialog only starts a print job when the user confirms.
             op.run_dialog(None::<&gtk::Window>);
             panel.page_dialog.set(false);
+            panel.source_invalidated();
         }
         true
     });

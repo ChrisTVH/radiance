@@ -144,18 +144,8 @@ impl App {
                 self.settings = None;
                 self.reset_notification_test();
             }
-            Message::MoveFormFocus(previous)
-                if self.draft.is_some()
-                    || self.showing_scheduled
-                    || self.settings.is_some()
-                    || self.replacement.is_some()
-                    || self.site_prompt.is_some() =>
-            {
-                return if previous {
-                    iced::widget::operation::focus_previous()
-                } else {
-                    iced::widget::operation::focus_next()
-                };
+            Message::MoveFormFocus(previous) if !self.shutdown_requested => {
+                return crate::ui::focus::step(previous);
             }
             Message::MoveFormFocus(_) => {}
             Message::UrlChanged(value) if self.schedule_editor.is_none() => {

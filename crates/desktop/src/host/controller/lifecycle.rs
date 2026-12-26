@@ -50,8 +50,32 @@ impl Desktop {
     }
     pub(super) fn reconcile(&mut self) -> Task<Msg> {
         self.invalidate_pending_chrome();
+        if !self.visible() || self.chrome.state.menu_open() {
+            self.revoke_source_view();
+        }
         let wants =
             self.app.browser_enabled() && self.app.browser_panel != BrowserPanelMode::Hidden;
+        // Opening stays accounted until its worker hands back the exact
+        // unconfigured child or an error. A Hide/Quit during this window
+        // irrevocably cancels that demand; never launch another helper yet.
+        if self.opening {
+            if !self.opening_cancelled
+                && (!wants
+                    || self.app.shutdown_requested
+                    || self.temporary_host != self.app.browser_temporary_session
+                    || (self.chrome.pending.is_none() && self.replacement_navigation.is_none()))
+            {
+                self.opening_cancelled = true;
+                self.cancel_cold_demand();
+                self.reset_chrome_host(true);
+                self.cancel_pending_upload();
+                self.presentation.clear();
+                self.last_config = None;
+                self.last_viewport = None;
+                self.resume_geometry = None;
+            }
+            return Task::none();
+        }
         match self.phase {
             Phase::Light if self.can_open() => Task::done(Msg::OpenBrowser(self.gen_id)),
             Phase::Light => self.sync_cold_chrome(),
@@ -186,7 +210,38 @@ impl Desktop {
             cfg!(feature = "browser-gpu") && self.app.preferences.browser_gpu && !self.gpu_failed;
         self.temporary_host = self.app.browser_temporary_session;
         self.phase = Phase::Booting;
-        let Ok((connection, events)) = Connection::open(self.gpu_active) else {
+        self.opening = true;
+        self.opening_cancelled = false;
+        let generation = self.gen_id;
+        let result = Connection::begin_open(self.gpu_active);
+        Task::future(async move {
+            Msg::BrowserOpened(generation, result.await.ok().and_then(Result::ok))
+        })
+    }
+
+    pub(super) fn finish_open(&mut self, opened: Option<connection::Opened>) -> Task<Msg> {
+        self.opening = false;
+        let cancelled = std::mem::take(&mut self.opening_cancelled)
+            || !self.app.browser_enabled()
+            || self.app.shutdown_requested
+            || self.temporary_host != self.app.browser_temporary_session
+            || !self.chrome_can_launch()
+            || self.app.browser_panel == BrowserPanelMode::Hidden
+            || (self.chrome.pending.is_none() && self.replacement_navigation.is_none());
+        if cancelled {
+            // No Configure or accepted native transfer has been sent. Reap
+            // without touching an unrelated protected profile.
+            if let Some((connection, events)) = opened {
+                drop(events);
+                self.connection = Some(connection);
+                return self.wait_for_exit(true);
+            }
+            self.phase = Phase::Light;
+            self.temporary_host = false;
+            self.gpu_active = false;
+            return self.reconcile();
+        }
+        let Some((connection, events)) = opened else {
             return self.restore(true, false);
         };
         self.connection = Some(connection);
@@ -219,6 +274,7 @@ impl Desktop {
         })
     }
     pub(super) fn transport_failure(&mut self) -> Task<Msg> {
+        self.revoke_source_view();
         if self.phase == Phase::Draining {
             // The reader may still deliver an accepted offer after the write half fails.
             if let Some(c) = &self.connection {
@@ -252,6 +308,7 @@ impl Desktop {
         self.retire_timeout()
     }
     pub(super) fn retire(&mut self) -> Task<Msg> {
+        self.revoke_source_view();
         self.cancel_pending_upload();
         self.phase = Phase::Retiring;
         self.presentation.clear();
@@ -274,6 +331,7 @@ impl Desktop {
         self.restore(self.recovering || self.phase != Phase::Retiring, false)
     }
     pub(super) fn wait_for_exit(&mut self, drained: bool) -> Task<Msg> {
+        self.revoke_source_view();
         self.keymap_probe.cancel();
         let Some(connection) = self.connection.take() else {
             self.app.browser_has_protected_host = false;
@@ -329,6 +387,7 @@ impl Desktop {
     }
 
     pub(super) fn restore(&mut self, failed: bool, drain: bool) -> Task<Msg> {
+        self.revoke_source_view();
         let fallback =
             failed && (self.phase != Phase::Retiring || self.gpu_failed) && self.degrade_gpu();
         self.gpu_active = false;

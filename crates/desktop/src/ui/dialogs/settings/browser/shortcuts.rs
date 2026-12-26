@@ -5,8 +5,9 @@ use crate::{
     ui::{
         dialogs::{
             controls::{ACTION_HEIGHT, ACTION_WIDTH},
-            editable_text, flat_input,
+            flat_input,
         },
+        interaction::{Role, Semantic, control},
         views::control_style,
     },
 };
@@ -22,7 +23,7 @@ use radiance_desktop::{
 
 use super::super::{
     Editor,
-    controls::{focusable_button, heading, label},
+    controls::{heading, label},
 };
 
 #[derive(Clone, Debug)]
@@ -103,13 +104,14 @@ pub(super) fn view<'a>(
             .width(Length::Fill)
             .wrapping(text::Wrapping::WordOrGlyph);
         let value = draft.binding(action);
-        let input = editable_text(
+        let input = super::super::super::described_input(
             flat_input(catalog.browser_shortcut_disabled.as_ref(), value, colors)
-                .id(field_id(action))
                 .width(Length::Fill)
                 .on_input(move |value| {
                     Message::SettingsBrowserShortcut(ShortcutEdit::Binding(action, value))
                 }),
+            field_id(action),
+            action_labels[action.index()].as_ref(),
             value,
             catalog,
             colors,
@@ -153,8 +155,18 @@ pub(super) fn view<'a>(
     }
     controls = controls.push(
         row![
-            action_button(catalog.browser_shortcuts_defaults.clone(), reset, colors),
-            action_button(catalog.browser_shortcuts_apply.clone(), apply, colors),
+            action_button(
+                "settings.browser.shortcuts.defaults",
+                catalog.browser_shortcuts_defaults.clone(),
+                reset,
+                colors
+            ),
+            action_button(
+                "settings.browser.shortcuts.apply",
+                catalog.browser_shortcuts_apply.clone(),
+                apply,
+                colors
+            ),
         ]
         .spacing(6)
         .wrap(),
@@ -168,13 +180,14 @@ pub(super) fn view<'a>(
 // Keep standard-sized buttons for built-in labels, but allow custom translations
 // to wrap to as many lines as needed inside the compact options scroller.
 fn action_button(
+    id: &'static str,
     label: LocalizedText,
     action: Option<Message>,
     colors: Colors,
 ) -> Element<'static, Message> {
     const LINE_HEIGHT: f32 = 20.0;
-    let control = button(
-        text(label)
+    let button = button(
+        text(label.clone())
             .size(15)
             .line_height(Pixels(LINE_HEIGHT))
             .width(Length::Fill)
@@ -183,7 +196,11 @@ fn action_button(
     )
     .width(ACTION_WIDTH)
     .padding([(ACTION_HEIGHT - LINE_HEIGHT) / 2.0, 0.0])
-    .style(move |_, state| control_style(colors, state, false))
-    .on_press_maybe(action.clone());
-    focusable_button(control, action, colors)
+    .style(move |_, state| control_style(colors, state, false));
+    control(
+        button,
+        action,
+        Semantic::new(id, Role::Button, label.as_ref()),
+        colors,
+    )
 }

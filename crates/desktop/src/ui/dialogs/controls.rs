@@ -51,9 +51,9 @@ pub(super) fn checkbox(
 }
 
 pub(super) fn dialog_actions<'a>(
-    actions: impl IntoIterator<Item = Button<'a, Message>>,
+    actions: impl IntoIterator<Item = impl Into<Element<'a, Message>>>,
 ) -> Element<'a, Message> {
-    row(actions.into_iter().map(Element::from))
+    row(actions.into_iter().map(Into::into))
         .spacing(8)
         .width(Length::Fill)
         .wrap()

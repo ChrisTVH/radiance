@@ -3,7 +3,10 @@ mod selection;
 use super::EventSink;
 use crate::panel::{BrowserPanel, PanelConfig, PanelEvent};
 use radiance_browser::gtk::{self, gio, glib, prelude::*};
-use radiance_desktop::browser_bridge::{BrowserInput, Config, HostCommand, HostEvent, ImeInput};
+use radiance_desktop::browser_bridge::{
+    BrowserInput, Config, HostCommand, HostEvent, ImeInput, SourceDocument, SourceQuery,
+    SourceReply,
+};
 use radiance_platform::offscreen::{Compositor, ImeInput as NativeIme, Input};
 use std::{
     cell::{Cell, RefCell},
@@ -29,6 +32,9 @@ pub(super) struct Host {
     last_frame_generation: Cell<u64>,
     paint_generation: Cell<Option<u64>>,
     paint_reported: Cell<bool>,
+    source_revision: Rc<Cell<u64>>,
+    source_tracking: Rc<Cell<bool>>,
+    source_last_request: Cell<u64>,
     paint_handler: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
 }
 impl Host {
@@ -55,10 +61,21 @@ impl Host {
             .default_width(config.size[0].clamp(1, 8192) as i32)
             .default_height(config.size[1].clamp(1, 8192) as i32)
             .build();
+        let source_revision = Rc::new(Cell::new(1));
+        let source_tracking = Rc::new(Cell::new(false));
         let panel = BrowserPanel::new(config.external_chrome, {
             let sink = sink.clone();
+            let source_revision = source_revision.clone();
+            let source_tracking = source_tracking.clone();
             move |event| {
                 sink.emit(match event {
+                    PanelEvent::SourceInvalidated => {
+                        let revision = bump_source_revision(&source_revision);
+                        if !source_tracking.get() {
+                            return;
+                        }
+                        HostEvent::SourceInvalidated(revision)
+                    }
                     PanelEvent::ChromeState(state) => HostEvent::ChromeState(state),
                     PanelEvent::ChromeFocusAddress => HostEvent::ChromeFocusAddress,
                     PanelEvent::ChromeReplacementRejected { serial } => {
@@ -117,6 +134,9 @@ impl Host {
             last_frame_generation: Cell::new(0),
             paint_generation: Cell::new(None),
             paint_reported: Cell::new(false),
+            source_revision,
+            source_tracking,
+            source_last_request: Cell::new(0),
             paint_handler: RefCell::new(None),
         });
         let weak = Rc::downgrade(&host);
@@ -146,6 +166,7 @@ impl Host {
         self.sink.emit(HostEvent::Ready);
     }
     fn configure(self: &Rc<Self>, c: Config) {
+        self.invalidate_source();
         if self.panel.external() != c.external_chrome {
             self.sink
                 .fail("Browser presentation mode changed unexpectedly.");
@@ -283,11 +304,67 @@ impl Host {
         self.window.queue_draw();
     }
 
+    /// Used by the jointly versioned, future anchor query after a fresh
+    /// presentation fence. Never expose a previous-frame layout.
+    pub(super) fn source_anchor(&self, generation: u64) -> Option<crate::panel::SourceAnchor> {
+        if !self.paint_visible()
+            || self.last_frame_generation.get() != generation
+            || self
+                .paint_generation
+                .get()
+                .is_some_and(|g| g != generation || !self.paint_reported.get())
+        {
+            return None;
+        }
+        self.panel.source_anchor(&self.window)
+    }
+    fn invalidate_source(&self) {
+        let revision = bump_source_revision(&self.source_revision);
+        if self.source_tracking.get() {
+            self.sink.emit(HostEvent::SourceInvalidated(revision));
+        }
+    }
+
+    fn source_policy(&self, active: bool) {
+        if self.source_tracking.replace(active) != active && active {
+            self.sink
+                .emit(HostEvent::SourceInvalidated(self.source_revision.get()));
+        }
+    }
+
+    fn reply_source(&self, query: SourceQuery) {
+        let revision = self.source_revision.get();
+        let document = if query.valid() && query.request > self.source_last_request.get() {
+            self.source_last_request.set(query.request);
+            if self.source_tracking.get() && query.revision == revision && revision != u64::MAX {
+                self.source_anchor(query.frame)
+                    .filter(|anchor| anchor.tab == query.tab)
+                    .map(|anchor| SourceDocument {
+                        document: anchor.document,
+                        token: anchor.token,
+                        bounds: anchor.bounds,
+                    })
+                    .filter(SourceDocument::valid)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.sink.emit(HostEvent::SourceReply(SourceReply {
+            query,
+            revision,
+            document,
+        }));
+    }
+
     pub(super) fn command(self: &Rc<Self>, cmd: HostCommand) {
         match cmd {
             HostCommand::Stop => self.owner_gone(),
             HostCommand::NativeDownloadCancel(ticket) => self.panel.cancel_native_download(ticket),
             _ if self.retired.get() => {}
+            HostCommand::SourcePolicy(active) => self.source_policy(active),
+            HostCommand::SourceQuery(query) => self.reply_source(query),
             HostCommand::NativeDownloadPolicy(enabled) => {
                 self.panel.native_download_policy(enabled)
             }
@@ -310,7 +387,10 @@ impl Host {
             }
             HostCommand::Configure(c) => self.configure(*c),
             HostCommand::Present | HostCommand::Conceal => {
-                self.presented.set(matches!(cmd, HostCommand::Present));
+                let shown = matches!(cmd, HostCommand::Present);
+                if self.presented.replace(shown) != shown {
+                    self.invalidate_source();
+                }
                 self.sync_visibility();
             }
             HostCommand::Viewport {
@@ -325,6 +405,7 @@ impl Host {
                 {
                     return;
                 }
+                self.invalidate_source();
                 self.compositor.resize(size, scale);
                 if !self.window.is_mapped() {
                     self.window.set_default_size(size[0] as i32, size[1] as i32);
@@ -337,6 +418,7 @@ impl Host {
                 if generation <= self.last_frame_generation.get() {
                     return;
                 }
+                self.invalidate_source();
                 self.last_frame_generation.set(generation);
                 self.disarm_paint();
                 self.paint_generation.set(None);
@@ -346,6 +428,7 @@ impl Host {
                 if generation <= self.last_frame_generation.get() {
                     return;
                 }
+                self.invalidate_source();
                 self.last_frame_generation.set(generation);
                 self.disarm_paint();
                 self.paint_generation.set(Some(generation));
@@ -501,6 +584,7 @@ impl Host {
         if self.retired.replace(true) {
             return;
         }
+        self.invalidate_source();
         self.paint_generation.set(None);
         self.sync_visibility();
         self.panel.retire();
@@ -561,6 +645,11 @@ impl Host {
         }
         false
     }
+}
+fn bump_source_revision(revision: &Cell<u64>) -> u64 {
+    let next = revision.get().saturating_add(1);
+    revision.set(next);
+    next
 }
 #[cfg(test)]
 #[path = "smoke.rs"]

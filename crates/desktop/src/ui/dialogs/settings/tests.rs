@@ -42,15 +42,25 @@ fn compact_graphics_keeps_back_and_scale_accessible_at_two_hundred_percent() {
 
         fn focusable(
             &mut self,
-            _id: Option<&iced::advanced::widget::Id>,
+            id: Option<&iced::advanced::widget::Id>,
             bounds: Rectangle,
             state: &mut dyn Focusable,
         ) {
-            // Back, previous section, next section, then the enabled "−".
-            if self.buttons.len() == 3 {
+            use iced::advanced::widget::Id;
+            // Only the four controls outside the backend options viewport.
+            // Backend radio controls themselves are now also keyboard targets.
+            let fixed = [
+                "settings.back",
+                "settings.page.previous",
+                "settings.page.next",
+                "settings.text-size.decrease",
+            ];
+            if id == Some(&Id::new("settings.text-size.decrease")) {
                 state.focus();
             }
-            self.buttons.push(bounds);
+            if fixed.iter().any(|name| id == Some(&Id::new(name))) {
+                self.buttons.push(bounds);
+            }
         }
 
         fn scrollable(

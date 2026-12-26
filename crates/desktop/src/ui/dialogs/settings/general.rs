@@ -5,7 +5,11 @@ use super::{
 use crate::{
     app::{Message, schedule_time::ClockFormat},
     color,
-    ui::{components::hatched_rule, dialogs::checkbox},
+    ui::{
+        components::hatched_rule,
+        dialogs::checkbox,
+        interaction::{Role, Semantic, control},
+    },
 };
 use iced::{
     Element,
@@ -53,34 +57,56 @@ pub(super) fn general<'a>(
         .enumerate()
         .skip(1)
         .map(|(index, label)| {
-            checkbox(
-                label.clone(),
-                layout.column(index),
-                Message::SettingsHistoryColumn(index, !layout.column(index)),
+            let checked = layout.column(index);
+            let action = Message::SettingsHistoryColumn(index, !checked);
+            control(
+                checkbox(label.clone(), checked, action.clone(), colors),
+                Some(action),
+                Semantic::new(
+                    format!("settings.history-column.{index}"),
+                    Role::CheckBox,
+                    label.as_ref(),
+                )
+                .checked(checked),
                 colors,
             )
-            .into()
         });
     let actions = crate::ui::views::toolbar_labels(catalog)
         .into_iter()
         .enumerate()
         .map(|(index, label)| {
-            checkbox(
-                label,
-                layout.action(index),
-                Message::SettingsToolbarAction(index, !layout.action(index)),
+            let checked = layout.action(index);
+            let action = Message::SettingsToolbarAction(index, !checked);
+            control(
+                checkbox(label.clone(), checked, action.clone(), colors),
+                Some(action),
+                Semantic::new(
+                    format!("settings.toolbar-action.{index}"),
+                    Role::CheckBox,
+                    label.as_ref(),
+                )
+                .checked(checked),
                 colors,
             )
-            .into()
         });
     let startup_message = |message| text(message).size(13).color(color(colors.muted));
     let mut startup = column![].spacing(5);
     if let Some(checked) = editor.autostart.checked() {
         startup = startup
-            .push(checkbox(
-                catalog.autostart_enabled.clone(),
-                checked,
-                Message::SettingsAutostart(!checked),
+            .push(control(
+                checkbox(
+                    catalog.autostart_enabled.clone(),
+                    checked,
+                    Message::SettingsAutostart(!checked),
+                    colors,
+                ),
+                Some(Message::SettingsAutostart(!checked)),
+                Semantic::new(
+                    "settings.autostart",
+                    Role::CheckBox,
+                    catalog.autostart_enabled.as_ref(),
+                )
+                .checked(checked),
                 colors,
             ))
             .push(startup_message(catalog.autostart_hint.clone()));
@@ -96,11 +122,20 @@ pub(super) fn general<'a>(
         hatched_rule(colors),
         heading(catalog.language.clone()),
         language_options(editor, catalog).view(width, colors),
-        item(
-            catalog.ui_settings_refresh_presentation.clone(),
-            false,
-            Message::RefreshPresentation,
-            colors
+        control(
+            item(
+                catalog.ui_settings_refresh_presentation.clone(),
+                false,
+                Message::RefreshPresentation,
+                colors
+            ),
+            Some(Message::RefreshPresentation),
+            Semantic::new(
+                "settings.language.refresh",
+                Role::Button,
+                catalog.ui_settings_refresh_presentation.as_ref()
+            ),
+            colors,
         ),
         hatched_rule(colors),
         heading(catalog.ui_settings_clock_format.clone()),
@@ -110,13 +145,19 @@ pub(super) fn general<'a>(
                 ClockFormat::H12 => catalog.ui_settings_clock_12h.clone(),
                 ClockFormat::H24 => catalog.ui_settings_clock_24h.clone(),
             };
-            item(
-                label,
-                editor.values.clock_format == format,
-                Message::SettingsClockFormat(format),
+            let selected = editor.values.clock_format == format;
+            let action = Message::SettingsClockFormat(format);
+            control(
+                item(label.clone(), selected, action.clone(), colors),
+                Some(action),
+                Semantic::new(
+                    format!("settings.clock-format.{}", format.id()),
+                    Role::RadioButton,
+                    label.as_ref(),
+                )
+                .checked(selected),
                 colors,
             )
-            .into()
         }))
         .spacing(5)
         .wrap(),
@@ -125,10 +166,22 @@ pub(super) fn general<'a>(
             .color(color(colors.muted)),
         hatched_rule(colors),
         heading(catalog.tray_settings.clone()),
-        checkbox(
-            catalog.tray_minimize_enabled.clone(),
-            editor.values.minimize_to_tray,
-            Message::SettingsMinimizeToTray(!editor.values.minimize_to_tray),
+        control(
+            checkbox(
+                catalog.tray_minimize_enabled.clone(),
+                editor.values.minimize_to_tray,
+                Message::SettingsMinimizeToTray(!editor.values.minimize_to_tray),
+                colors
+            ),
+            Some(Message::SettingsMinimizeToTray(
+                !editor.values.minimize_to_tray
+            )),
+            Semantic::new(
+                "settings.tray-minimize",
+                Role::CheckBox,
+                catalog.tray_minimize_enabled.as_ref()
+            )
+            .checked(editor.values.minimize_to_tray),
             colors,
         ),
         text(catalog.tray_fallback.clone())

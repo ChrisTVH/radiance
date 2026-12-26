@@ -1,4 +1,14 @@
 {
+  "accesskit_atspi_common-0.21.2": {
+    "archive": "49d8189d4f4ea662799d2ecfc5274643d6c00ae0537f3b117e59cb71674ebb0a",
+    "patch": "bddba4693d55d6649ea1f1c909baa70bb4137b4aa554313f9b8fc79de93192e0",
+    "tree": "fe23850b5318296136637277f3b7275f3b7ea1b3983cd07959028c15822fd8d1"
+  },
+  "accesskit_unix-0.24.2": {
+    "archive": "f3306042385f495780540ed0689c8caf3b976b13a6caccda93be9b745417060e",
+    "patch": "e582a38e8e0a4b7ef114672704a1166810db93d099aff65490c255a70c83d52e",
+    "tree": "6e37ae84aaa1b4fee2c0d05796190d76ec8d6075d4133940d91428fe3f918e7f"
+  },
   "iced_core-0.14.0": {
     "archive": "91ab1937d699403e7e69252ae743a902bcee9f4ab2052cc4c9a46fcf34729d85",
     "patch": "48a275aa91617c4708e5edc5dc7ed3ac1a9b8b3c349e89c585a2ac814e8c276e",
@@ -11,8 +21,8 @@
   },
   "iced_widget-0.14.2": {
     "archive": "b1596afa0d3109c2618e8bc12bae6c11d3064df8f95c42dfce570397dbe957ab",
-    "patch": "ab1d40e3864293ac03cc2318b9d25d720bb05b38d5013f0d085c07edf80f5698",
-    "tree": "8f6380b519d8fc136b6cd2ec9b751c570ead677dee20ef4688a74a5dec21f5ea"
+    "patch": "61dde36491654d632e910867e6af2bf66dfc8ab57adee71e48973ee66cd5d682",
+    "tree": "8a7d531ee754660153090bd6787a4261e42fc3edb15180f5f58381d2351591c8"
   },
   "iced_winit-0.14.1": {
     "archive": "7589888c8e951899cc688247a69933bb7a0511f0b4b2e122ac3fcd5dacb37f72",

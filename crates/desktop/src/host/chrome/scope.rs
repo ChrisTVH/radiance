@@ -4,7 +4,11 @@ use iced::{
     Event as IcedEvent, Rectangle, Renderer, Size, Theme, Vector,
     advanced::{
         Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
-        widget::{Id, Operation, Tree, operation::Focusable, tree},
+        widget::{
+            Id, Operation, Tree,
+            operation::{Focusable, Scrollable},
+            tree,
+        },
     },
     keyboard, mouse, touch,
 };
@@ -49,14 +53,40 @@ impl Operation for PageRect {
         }
     }
 }
-struct FieldFocus(Id, bool);
-impl Operation for FieldFocus {
+#[derive(Default)]
+struct Focused {
+    target: Option<(Id, Rectangle)>,
+    translation: Vector,
+    pending_scroll: Option<Vector>,
+}
+impl Operation for Focused {
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-        visit(self)
+        let previous = self.translation;
+        if let Some(translation) = self.pending_scroll.take() {
+            self.translation += translation;
+        }
+        visit(self);
+        self.translation = previous;
     }
-    fn focusable(&mut self, id: Option<&Id>, _: Rectangle, focus: &mut dyn Focusable) {
-        if id == Some(&self.0) {
-            self.1 = focus.is_focused();
+    fn scrollable(
+        &mut self,
+        _: Option<&Id>,
+        _: Rectangle,
+        _: Rectangle,
+        translation: Vector,
+        _: &mut dyn Scrollable,
+    ) {
+        self.pending_scroll = Some(translation);
+    }
+    fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, focus: &mut dyn Focusable) {
+        if self.target.is_none()
+            && focus.is_focused()
+            && let Some(id) = id
+        {
+            let mut bounds = bounds;
+            bounds.x -= self.translation.x;
+            bounds.y -= self.translation.y;
+            self.target = Some((id.clone(), bounds));
         }
     }
 }
@@ -80,6 +110,15 @@ impl<M> Widget<M, Theme, Renderer> for Scope<'_, M> {
         self.body.as_widget_mut().layout(&mut t.children[0], r, l)
     }
     fn operate(&mut self, t: &mut Tree, l: Layout<'_>, r: &Renderer, op: &mut dyn Operation) {
+        if self.v.blocked || self.menu {
+            self.body.as_widget_mut().operate(
+                &mut t.children[0],
+                l,
+                r,
+                &mut crate::host::surface::MeasureOnly(op),
+            );
+            return;
+        }
         self.body
             .as_widget_mut()
             .operate(&mut t.children[0], l, r, op);
@@ -137,22 +176,30 @@ impl<M> Widget<M, Theme, Renderer> for Scope<'_, M> {
             return;
         }
         if self.menu {
-            if let IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event {
+            if let IcedEvent::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+                ..
+            }) = event
+            {
                 use keyboard::key::Named;
                 let message = match key {
-                    keyboard::Key::Named(Named::Escape) => Some(Event::Dismiss),
+                    keyboard::Key::Named(Named::Escape) if !repeat => Some(Event::Dismiss),
                     keyboard::Key::Named(Named::ArrowDown) => {
                         Some(Event::MenuStep(1, self.v.catalog_available))
                     }
                     keyboard::Key::Named(Named::ArrowUp) => {
                         Some(Event::MenuStep(-1, self.v.catalog_available))
                     }
-                    keyboard::Key::Named(Named::Enter | Named::Space) => {
+                    keyboard::Key::Named(Named::Enter | Named::Space) if !repeat => {
                         Some(Event::MenuChoose(self.v.catalog_available))
                     }
                     _ => None,
                 };
-                if let Some(message) = message {
+                if modifiers.is_empty()
+                    && let Some(message) = message
+                {
                     shell.publish((self.emit)(message));
                 }
                 shell.capture_event();
@@ -182,26 +229,78 @@ impl<M> Widget<M, Theme, Renderer> for Scope<'_, M> {
             if matches!(key, keyboard::Key::Named(keyboard::key::Named::AltGraph)) {
                 focus.alt_graph = true;
             }
-            if !focus.alt_graph
-                && !shell.is_event_captured()
-                && let Some(a) =
-                    crate::host::surface::resolve_shortcut(self.v.shortcuts, key, *modifiers)
-            {
-                let editing = if let Some(id) = self.v.snapshot.active {
-                    let mut op = FieldFocus(Id::from(state::input_id(id)), false);
+            if !focus.alt_graph && !shell.is_event_captured() {
+                use keyboard::{Modifiers, key::Named};
+                let context = (matches!(key, keyboard::Key::Named(Named::ContextMenu))
+                    && modifiers.is_empty())
+                    || (matches!(key, keyboard::Key::Named(Named::F10))
+                        && *modifiers == Modifiers::SHIFT);
+                if matches!(key, keyboard::Key::Named(Named::Tab))
+                    && (modifiers.is_empty() || *modifiers == Modifiers::SHIFT)
+                {
+                    // Tab can place focus in the opposite Iced pane. A past click
+                    // in this pane must not keep its accelerators authoritative.
+                    focus.inside = false;
+                }
+                let move_tab = if modifiers.is_empty() {
+                    TabFocus::from_key(key)
+                } else {
+                    None
+                };
+                let accelerator =
+                    crate::host::surface::resolve_shortcut(self.v.shortcuts, key, *modifiers);
+                if context || move_tab.is_some() || accelerator.is_some() {
+                    let mut focused = Focused::default();
                     self.body
                         .as_widget_mut()
-                        .operate(&mut t.children[0], l, r, &mut op);
-                    op.1
-                } else {
-                    false
-                };
-                if focus.inside || editing {
-                    if !repeat {
-                        shell.publish((self.emit)(Event::Shortcut(a)));
+                        .operate(&mut t.children[0], l, r, &mut focused);
+                    let page = focused
+                        .target
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == Id::new(crate::host::surface::PAGE_FOCUS));
+                    // The real native surface handles its own shortcuts, text
+                    // composition and Tab order. Do not steal printable keys or
+                    // browser accelerators after keyboard focus enters it.
+                    if !page {
+                        let tabs = &self.v.snapshot.tabs;
+                        let focused_tab = if context || move_tab.is_some() {
+                            focused.target.as_ref().and_then(|(target, _)| {
+                                tabs.iter()
+                                    .position(|tab| *target == Id::from(strip::tab_id(tab.id)))
+                            })
+                        } else {
+                            None
+                        };
+                        let message = if context {
+                            focused.target.as_ref().and_then(|(target, bounds)| {
+                                let menu = if *target == Id::new(strip::ADD_TAB) {
+                                    state::Menu::Profiles
+                                } else {
+                                    state::Menu::Tab(tabs[focused_tab?].id)
+                                };
+                                Some(Event::KeyboardMenu(
+                                    menu,
+                                    bounds.x - l.bounds().x,
+                                    self.v.catalog_available,
+                                ))
+                            })
+                        } else if let (Some(direction), Some(index)) = (move_tab, focused_tab) {
+                            Some(Event::FocusTab(
+                                tabs[direction.target(index, tabs.len())].id,
+                            ))
+                        } else if focused.target.is_some() || focus.inside {
+                            accelerator.map(Event::Shortcut)
+                        } else {
+                            None
+                        };
+                        if let Some(message) = message {
+                            if !repeat || move_tab.is_some() {
+                                shell.publish((self.emit)(message));
+                            }
+                            shell.capture_event();
+                            return;
+                        }
                     }
-                    shell.capture_event();
-                    return;
                 }
             }
         }
@@ -256,5 +355,35 @@ impl<M> Widget<M, Theme, Renderer> for Scope<'_, M> {
         self.body
             .as_widget_mut()
             .overlay(&mut t.children[0], l, r, v, tr)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TabFocus {
+    Previous,
+    Next,
+    First,
+    Last,
+}
+
+impl TabFocus {
+    fn from_key(key: &keyboard::Key) -> Option<Self> {
+        use keyboard::key::Named;
+        Some(match key {
+            keyboard::Key::Named(Named::ArrowLeft) => Self::Previous,
+            keyboard::Key::Named(Named::ArrowRight) => Self::Next,
+            keyboard::Key::Named(Named::Home) => Self::First,
+            keyboard::Key::Named(Named::End) => Self::Last,
+            _ => return None,
+        })
+    }
+
+    fn target(self, index: usize, count: usize) -> usize {
+        match self {
+            Self::Previous => (index + count - 1) % count,
+            Self::Next => (index + 1) % count,
+            Self::First => 0,
+            Self::Last => count - 1,
+        }
     }
 }

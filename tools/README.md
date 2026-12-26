@@ -35,7 +35,7 @@ suites are not included in the tool packages.
 | Entry point | Purpose |
 | --- | --- |
 | [`bash/build/build-release.sh`](bash/build/build-release.sh) | Build and package the complete application from a clean Git checkout. |
-| [`python/build/prepare-input-deps.py`](python/build/prepare-input-deps.py) | Prepare the pinned input-library patches and configured native vault helper. |
+| [`python/build/prepare-input-deps.py`](python/build/prepare-input-deps.py) | Prepare the pinned input and accessibility library patches and configured native vault helper. |
 | [`python/build/cargo-artifacts.py`](python/build/cargo-artifacts.py) | Validate Cargo artifact messages, target ELF images, and runner configuration for the Bash build tools. |
 | [`bash/build/release-version.sh`](bash/build/release-version.sh) | Calculate the release version from Git history. |
 | [`bash/verification/test-linux-arm64.sh`](bash/verification/test-linux-arm64.sh) | Build and verify Linux ARM64 from the working tree. |
@@ -77,8 +77,8 @@ After cleaning or updating the checkout, run:
 tools/python/build/prepare-input-deps.py
 ```
 
-This tool requires Python 3 and GNU patch. It reconstructs the seven patched
-Iced, Winit and Smithay crates under the ignored `target/input-deps/` directory.
+This tool requires Python 3 and GNU patch. It reconstructs the pinned patched
+Iced, Winit, Smithay and AccessKit crates under the ignored `target/input-deps/` directory.
 It does not install anything, use the network or modify the Cargo registry.
 A normal `cargo clean` removes the generated sources along with other build
 outputs. Run the preparer again after cleaning or updating Radiance and before
@@ -95,7 +95,7 @@ Each original crate must be available in Cargo's registry cache or in one
 directory specified by `RADIANCE_INPUT_ARCHIVES` (absolute path). For a cold
 cache, outside the checkout use `cargo info --registry crates-io NAME@VERSION`
 for each [pinned crate](data/input-deps/manifest.json), or provide its original
-`NAME-VERSION.crate` archive from crates.io. Keeping a copy of these seven
+`NAME-VERSION.crate` archive from crates.io. Keeping a copy of these pinned
 archives allows a clean source snapshot to be prepared offline. The rest of
 Cargo's locked dependencies must also be cached for an offline build.
 

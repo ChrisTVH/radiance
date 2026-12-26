@@ -1,5 +1,6 @@
 //! Integrations with the user's Linux desktop session.
 
+pub mod accessibility;
 pub mod appearance;
 pub mod autostart;
 mod markup;

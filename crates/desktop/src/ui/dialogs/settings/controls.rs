@@ -1,19 +1,24 @@
+#[cfg(test)]
+use crate::color;
 use crate::{
     app::Message,
-    color,
     ui::{
-        style::control_border,
+        interaction::{Role, Semantic, control},
         views::{HEADING, control_style},
     },
 };
 use iced::{
-    Color, Element, Event, Length, Pixels, Rectangle, Renderer, Size, Theme,
+    Element, Length, Pixels,
+    widget::{Button, button, container, text},
+};
+#[cfg(test)]
+use iced::{
+    Event, Rectangle, Renderer, Theme,
     advanced::{
-        Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer,
-        widget::{Operation, Tree, operation::Focusable, tree},
+        Layout, Shell, layout, mouse,
+        widget::{Operation, Tree},
     },
     keyboard,
-    widget::{Button, button, container, text},
 };
 use radiance_desktop::{
     i18n::{Catalog, LocalizedText},
@@ -25,7 +30,7 @@ pub(super) fn back_button(
     colors: Colors,
     compact: bool,
 ) -> Element<'static, Message> {
-    focusable_button(
+    control(
         button(
             text(catalog.settings_back.clone())
                 .font(HEADING)
@@ -34,194 +39,33 @@ pub(super) fn back_button(
                 .wrapping(text::Wrapping::WordOrGlyph),
         )
         .padding([3, 10])
-        .style(move |_, state| control_style(colors, state, false))
-        .on_press(Message::CloseAdd),
+        .style(move |_, state| control_style(colors, state, false)),
         Some(Message::CloseAdd),
+        Semantic::new(
+            "settings.back",
+            Role::Button,
+            catalog.settings_back.as_ref(),
+        ),
         colors,
     )
 }
 
-pub(super) fn step_button(
+pub(super) fn named_step_button(
     label: &'static str,
+    name: &str,
+    id: &'static str,
     action: Option<Message>,
     colors: Colors,
 ) -> Element<'static, Message> {
-    focusable_button(
+    control(
         button(text(label).size(19))
             .padding([2, 9])
             .height(29)
-            .style(move |_, state| control_style(colors, state, false))
-            .on_press_maybe(action.clone()),
+            .style(move |_, state| control_style(colors, state, false)),
         action,
+        Semantic::new(id, Role::Button, name),
         colors,
     )
-}
-
-pub(in crate::ui::dialogs) fn focusable_button(
-    child: Button<'static, Message>,
-    action: Option<Message>,
-    colors: Colors,
-) -> Element<'static, Message> {
-    Element::new(FocusButton {
-        child: child.into(),
-        action,
-        outline: color(colors.bar),
-    })
-}
-
-struct FocusButton {
-    child: Element<'static, Message>,
-    action: Option<Message>,
-    outline: Color,
-}
-
-#[derive(Default)]
-struct FocusState(bool);
-
-impl Focusable for FocusState {
-    fn is_focused(&self) -> bool {
-        self.0
-    }
-    fn focus(&mut self) {
-        self.0 = true;
-    }
-    fn unfocus(&mut self) {
-        self.0 = false;
-    }
-}
-
-impl Widget<Message, Theme, Renderer> for FocusButton {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<FocusState>()
-    }
-    fn state(&self) -> tree::State {
-        tree::State::new(FocusState::default())
-    }
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(self.child.as_widget())]
-    }
-    fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_ref(&self.child));
-        if self.action.is_none() {
-            tree.state.downcast_mut::<FocusState>().unfocus();
-        }
-    }
-    fn size(&self) -> Size<Length> {
-        self.child.as_widget().size()
-    }
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        self.child
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
-    }
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        if self.action.is_some() {
-            operation.focusable(
-                None,
-                layout.bounds(),
-                tree.state.downcast_mut::<FocusState>(),
-            );
-        }
-        self.child
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
-    }
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        if !shell.is_event_captured()
-            && tree.state.downcast_ref::<FocusState>().is_focused()
-            && viewport.intersects(&layout.bounds())
-            && let Some(action) = &self.action
-            && matches!(
-                event,
-                Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space),
-                    repeat: false, modifiers, ..
-                }) if modifiers.is_empty()
-            )
-        {
-            shell.capture_event();
-            shell.publish(action.clone());
-            return;
-        }
-        self.child.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
-    }
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        self.child.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
-        if tree.state.downcast_ref::<FocusState>().is_focused() {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: layout.bounds(),
-                    border: control_border(self.outline, 1.0),
-                    snap: true,
-                    ..renderer::Quad::default()
-                },
-                Color::TRANSPARENT,
-            );
-        }
-    }
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &Renderer,
-    ) -> mouse::Interaction {
-        self.child.as_widget().mouse_interaction(
-            &tree.children[0],
-            layout,
-            cursor,
-            viewport,
-            renderer,
-        )
-    }
 }
 
 pub(super) fn heading(value: impl Into<LocalizedText>) -> iced::widget::Text<'static> {
@@ -350,9 +194,20 @@ pub(super) fn resource_choices(
             .style({
                 let selected = *selected;
                 move |_, state| control_style(colors, state, selected)
-            })
-            .on_press(message.clone());
-            column = column.push(focusable_button(button, Some(message.clone()), colors));
+            });
+            let id = match message {
+                Message::SettingsLanguage(Some(id)) => format!("settings.language.{}", id.as_ref()),
+                Message::SettingsLanguage(None) => "settings.language.system".to_owned(),
+                Message::SettingsTheme(Some(id)) => format!("settings.theme.{}", id.as_ref()),
+                Message::SettingsTheme(None) => "settings.theme.system".to_owned(),
+                _ => unreachable!("resource choices must carry language or theme identity"),
+            };
+            column = column.push(control(
+                button,
+                Some(message.clone()),
+                Semantic::new(id, Role::RadioButton, label.as_ref()).checked(*selected),
+                colors,
+            ));
         }
         result = result.push(column);
     }

@@ -6,9 +6,9 @@ use crate::{
         dialogs::{
             flat_input,
             picker_icons::Glyph,
-            settings::focusable_button,
             text_context::{Access, text_context},
         },
+        interaction::{Role, Semantic, control, describe},
         style::control_border,
         views::control_style,
     },
@@ -39,20 +39,30 @@ pub(super) fn username_field(
         .id(USERNAME_FIELD)
         .on_input_maybe(editable.then_some(Message::SiteUsernameChanged))
         .on_submit_maybe(editable.then_some(Message::SiteFocusPassword));
-    text_context(
-        Element::new(CredentialInput {
-            inner: input.into(),
-            password: false,
-            notify_site_focus: true,
-        }),
-        username,
-        catalog,
-        colors,
-        if editable {
-            Access::Editable
-        } else {
-            Access::ReadOnly
-        },
+    let mut semantic = Semantic::new(
+        USERNAME_FIELD,
+        Role::TextInput,
+        catalog.dialog_auth_username.as_ref(),
+    );
+    semantic.disabled = !editable;
+    describe(
+        text_context(
+            Element::new(CredentialInput {
+                inner: input.into(),
+                password: false,
+                notify_site_focus: true,
+                editable,
+            }),
+            username,
+            catalog,
+            colors,
+            if editable {
+                Access::Editable
+            } else {
+                Access::ReadOnly
+            },
+        ),
+        semantic,
     )
 }
 
@@ -82,35 +92,49 @@ pub(super) fn field(
         catalog.dialog_auth_show_password.clone()
     };
     let action = editable.then_some(Message::ToggleSitePassword);
-    let toggle = focusable_button(
+    let toggle = control(
         button(container(glyph.text(18.0).color(color(colors.action))).center(Length::Fill))
             .width(ACTION_WIDTH)
             .height(ACTION_WIDTH)
             .padding(0)
-            .style(move |_, state| control_style(colors, state, false))
-            .on_press_maybe(action.clone()),
+            .style(move |_, state| control_style(colors, state, false)),
         action,
+        Semantic::new(
+            "site.credentials.password-visibility",
+            Role::Button,
+            hint.as_ref(),
+        ),
         colors,
     );
     let toggle = Tooltip::new(toggle, text(hint).size(13), tooltip::Position::Left)
         .gap(5.0)
         .padding(6.0)
         .style(move |_| password_hint_style(colors));
+    let mut semantic = Semantic::new(
+        PASSWORD_FIELD,
+        Role::PasswordInput,
+        catalog.dialog_auth_password.as_ref(),
+    );
+    semantic.disabled = !editable;
     stack![
-        text_context(
-            Element::new(CredentialInput {
-                inner: input.into(),
-                password: true,
-                notify_site_focus: true,
-            }),
-            password,
-            catalog,
-            colors,
-            if editable {
-                Access::Private
-            } else {
-                Access::PrivateReadOnly
-            },
+        describe(
+            text_context(
+                Element::new(CredentialInput {
+                    inner: input.into(),
+                    password: true,
+                    notify_site_focus: true,
+                    editable,
+                }),
+                password,
+                catalog,
+                colors,
+                if editable {
+                    Access::Private
+                } else {
+                    Access::PrivateReadOnly
+                },
+            ),
+            semantic,
         ),
         container(toggle)
             .width(Length::Fill)
@@ -143,6 +167,7 @@ struct CredentialInput<'a> {
     inner: Element<'a, Message>,
     password: bool,
     notify_site_focus: bool,
+    editable: bool,
 }
 
 /// Prevent an editor from copying or cutting a credential to the clipboard.
@@ -157,6 +182,7 @@ pub(crate) fn private_field<'a>(
             inner: input.into(),
             password: true,
             notify_site_focus: false,
+            editable: true,
         }),
         value,
         catalog,
@@ -186,6 +212,14 @@ impl Widget<Message, Theme, Renderer> for CredentialInput<'_> {
 
     fn diff(&self, tree: &mut Tree) {
         tree.diff_children(std::slice::from_ref(&self.inner));
+        if !self.editable {
+            // A busy prompt cannot retain the old editor's keyboard focus.
+            // This child is always the actual Iced TextInput.
+            type State = iced::widget::text_input::State<
+                <Renderer as iced::advanced::text::Renderer>::Paragraph,
+            >;
+            tree.children[0].state.downcast_mut::<State>().unfocus();
+        }
     }
 
     fn layout(
@@ -206,9 +240,11 @@ impl Widget<Message, Theme, Renderer> for CredentialInput<'_> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        self.inner
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+        if self.editable {
+            self.inner
+                .as_widget_mut()
+                .operate(&mut tree.children[0], layout, renderer, operation);
+        }
     }
 
     fn update(
@@ -315,13 +351,13 @@ mod tests {
     };
     use radiance_desktop::theme::Appearance;
 
-    struct FocusLast;
-    impl Operation for FocusLast {
+    struct FocusVisibility;
+    impl Operation for FocusVisibility {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
             operate(self);
         }
         fn focusable(&mut self, id: Option<&Id>, _bounds: Rectangle, focus: &mut dyn Focusable) {
-            if id.is_none() {
+            if id == Some(&Id::new("site.credentials.password-visibility")) {
                 focus.focus();
             } else {
                 focus.unfocus();
@@ -489,7 +525,7 @@ mod tests {
                 );
             }
             assert!(matches!(messages.as_slice(), [Message::ToggleSitePassword]));
-            widget.operate(&mut tree, layout, &renderer, &mut FocusLast);
+            widget.operate(&mut tree, layout, &renderer, &mut FocusVisibility);
             messages.clear();
             widget.update(
                 &mut tree,
@@ -588,6 +624,110 @@ mod tests {
             let mut focused = Focused::default();
             widget.operate(&mut tree, layout, &renderer, &mut focused);
             assert_eq!(focused.0, vec![Id::new(id)]);
+        }
+    }
+
+    #[test]
+    fn password_role_and_public_name_survive_reveal_without_exporting_credentials() {
+        #[derive(Default)]
+        struct Metadata {
+            fields: Vec<Semantic>,
+            focused: Vec<Id>,
+        }
+        impl Operation for Metadata {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn custom(&mut self, _: Option<&Id>, _: Rectangle, payload: &mut dyn std::any::Any) {
+                if let Some(semantic) = payload.downcast_ref::<Semantic>() {
+                    self.fields.push(semantic.clone());
+                }
+            }
+            fn focusable(&mut self, id: Option<&Id>, _: Rectangle, focus: &mut dyn Focusable) {
+                if focus.is_focused()
+                    && let Some(id) = id
+                {
+                    self.focused.push(id.clone());
+                }
+            }
+        }
+        let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("CPU renderer");
+        let colors = *Appearance::Dark.colors();
+        let catalog = radiance_desktop::i18n::Language::Spanish.catalog();
+        for (revealed, editable) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut form: Element<'_, Message> = iced::widget::column![
+                username_field("secret-fixture-user", editable, catalog, colors),
+                field(
+                    "secret-fixture-password",
+                    revealed,
+                    editable,
+                    editable,
+                    catalog,
+                    colors
+                ),
+            ]
+            .into();
+            let mut tree = Tree::new(form.as_widget());
+            let widget = form.as_widget_mut();
+            let node = widget.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(360.0, 120.0)),
+            );
+            let layout = Layout::new(&node);
+            let mut focus =
+                iced::advanced::widget::operation::focusable::focus::<()>(Id::new(PASSWORD_FIELD));
+            widget.operate(&mut tree, layout, &renderer, &mut focus);
+            let mut metadata = Metadata::default();
+            widget.operate(&mut tree, layout, &renderer, &mut metadata);
+            assert_eq!(
+                metadata.focused,
+                if editable {
+                    vec![Id::new(PASSWORD_FIELD)]
+                } else {
+                    vec![]
+                }
+            );
+            for (id, role, name) in [
+                (
+                    USERNAME_FIELD,
+                    Role::TextInput,
+                    catalog.dialog_auth_username.as_ref(),
+                ),
+                (
+                    PASSWORD_FIELD,
+                    Role::PasswordInput,
+                    catalog.dialog_auth_password.as_ref(),
+                ),
+                (
+                    "site.credentials.password-visibility",
+                    Role::Button,
+                    if revealed {
+                        catalog.dialog_auth_hide_password.as_ref()
+                    } else {
+                        catalog.dialog_auth_show_password.as_ref()
+                    },
+                ),
+            ] {
+                let field = metadata
+                    .fields
+                    .iter()
+                    .find(|field| field.id == Id::new(id))
+                    .expect("field metadata");
+                assert_eq!(field.role, role);
+                assert_eq!(field.name, name);
+                assert_eq!(field.disabled, !editable);
+                assert!(field.public_value.is_none());
+            }
+            assert!(
+                metadata
+                    .fields
+                    .iter()
+                    .all(|field| !field.name.contains("secret-fixture"))
+            );
         }
     }
 

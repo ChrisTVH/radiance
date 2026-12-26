@@ -57,6 +57,7 @@ pub(crate) struct PanelConfig {
 
 #[derive(Debug)]
 pub(crate) enum PanelEvent {
+    SourceInvalidated,
     Hide,
     LastTabClosed,
     ChromeState(radiance_desktop::browser_bridge::ChromeSnapshot),
@@ -71,6 +72,16 @@ pub(crate) enum PanelEvent {
     CancelUpload(u64),
     ExpandToggle,
     ManageProfiles,
+}
+
+/// A private source anchor; this type must not be logged or publicly
+/// serialized. Parent wire generation and broker publication epoch are
+/// separate from the document identity.
+pub(crate) struct SourceAnchor {
+    pub tab: u64,
+    pub document: u64,
+    pub token: String,
+    pub bounds: [f32; 4],
 }
 
 pub(crate) struct BrowserPanel(Rc<Inner>);
@@ -110,6 +121,10 @@ struct Inner {
     on_event: Box<dyn Fn(PanelEvent)>,
 }
 impl BrowserPanel {
+    pub(crate) fn source_anchor(&self, window: &gtk::ApplicationWindow) -> Option<SourceAnchor> {
+        self.0.active_source_anchor(window)
+    }
+
     pub(crate) fn open_replacement(&self, origin: radiance_desktop::browser_bridge::BrowserOrigin) {
         // The unnumbered command belongs only to legacy diagnostic chrome.
         if self.0.ui.controls.is_some() {
@@ -587,6 +602,10 @@ impl Inner {
         if let Some(native) = &self.ui.controls {
             native.address.set_uri(None, "");
         }
+    }
+
+    fn source_invalidated(&self) {
+        (self.on_event)(PanelEvent::SourceInvalidated);
     }
 
     fn invalidate_selection(&self) {

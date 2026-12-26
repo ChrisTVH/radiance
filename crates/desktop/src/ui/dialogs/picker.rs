@@ -9,6 +9,7 @@ use crate::{
     color,
     profile::formats::Category,
     ui::{
+        interaction::{Role, Semantic},
         picker::{Action, Picker, Problem, Purpose, display},
         style::control_border,
     },
@@ -23,6 +24,30 @@ use std::{fmt, path::PathBuf};
 pub const NAME_FIELD: &str = "destination-picker-filename";
 pub const NEW_FOLDER_FIELD: &str = "destination-picker-new-folder";
 pub const SCROLL: &str = "destination-picker-entries";
+const RECENT_PICKLIST: &str = "picker.recent-locations";
+const TYPE_PICKLIST: &str = "picker.file-types";
+
+fn recent_metadata(language: &Language) -> Semantic {
+    Semantic::new(
+        RECENT_PICKLIST,
+        Role::ComboBox,
+        language.catalog().dialog_picker_recent_locations.as_ref(),
+    )
+}
+
+fn file_type_metadata(picker: &Picker, language: &Language) -> Semantic {
+    let catalog = language.catalog();
+    let value = picker.filter.map_or_else(
+        || catalog.dialog_picker_all_formats.to_string(),
+        |category| catalog.categories[category.index() + 1].to_string(),
+    );
+    Semantic::new(
+        TYPE_PICKLIST,
+        Role::ComboBox,
+        catalog.dialog_picker_file_type.as_ref(),
+    )
+    .public_value(Some(value))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Place(PathBuf);
@@ -104,6 +129,7 @@ fn recent_path(
         None::<Place>,
         |place| msg(Action::Recent(place.0)),
     )
+    .id(RECENT_PICKLIST)
     .placeholder(display(picker.current.as_os_str()))
     .handle(picker_icons::handle())
     .text_size(14)
@@ -135,6 +161,7 @@ fn file_type(
     pick_list(options, selected, |choice| {
         msg(Action::Filter(choice.category))
     })
+    .id(TYPE_PICKLIST)
     .text_size(14)
     .handle(picker_icons::handle())
     .style(move |_, status| list_style(colors, status))

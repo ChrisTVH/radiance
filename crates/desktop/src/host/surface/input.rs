@@ -86,6 +86,9 @@ impl State {
         }
     }
     fn set_focus(&mut self, focus: bool, shell: &mut Shell<'_, SurfaceEvent>) {
+        if std::mem::take(&mut self.keyboard_focus) {
+            shell.request_redraw();
+        }
         self.focused = focus;
         self.sync_focus(shell);
     }

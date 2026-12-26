@@ -11,7 +11,7 @@ clipboard-fixture = ["offscreen"] # synthetic outer clipboard owner and receive 
 offscreen = ["dep:wayland-client", "dep:smithay", "dep:tempfile", "dep:rustix", "rustix/event", "rustix/net", "rustix/process"]
 offscreen-gpu = ["offscreen", "dep:radiance-gpu-context", "smithay/renderer_gl"]
 locale = []
-desktop = ["locale", "dep:rustix", "dep:tokio", "dep:zbus"]
+desktop = ["locale", "dep:rustix", "dep:tokio", "dep:zbus", "dep:accesskit", "dep:accesskit_unix"]
 browser-storage = ["dep:tokio", "dep:zbus", "dep:ring", "dep:zeroize", "dep:tempfile"]
 browser = ["browser-storage", "dep:webkit6", "dep:gtk4", "dep:url"]
 
@@ -21,6 +21,8 @@ wayland-client = { version = "=0.31.15", optional = true }
 smithay = { version = "=0.7.1", default-features = false, features = ["desktop", "wayland_frontend", "renderer_pixman"], optional = true }
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"], optional = true }
 tokio = { version = "=1.54.2", default-features = false, features = ["macros", "rt", "sync", "time"], optional = true }
+accesskit = { version = "=0.25.2", optional = true }
+accesskit_unix = { version = "=0.24.2", default-features = false, features = ["tokio"], optional = true }
 zbus = { version = "=6.8.0", default-features = false, features = ["tokio", "proxy", "service"], optional = true }
 webkit6 = { version = "=0.6.1", optional = true }
 # webkit6 0.6.1 references the accessibility interface gated by gtk4 0.11.5.

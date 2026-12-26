@@ -3,7 +3,6 @@ mod address_preview;
 mod controls;
 mod geometry;
 pub(super) use geometry::{page_size, regular};
-#[cfg(test)]
 pub(super) use scope::PAGE;
 mod home;
 mod menus;
@@ -13,7 +12,13 @@ mod strip;
 #[cfg(test)]
 mod tests;
 
-use crate::{color, ui};
+use crate::{
+    color,
+    ui::{
+        self,
+        interaction::{Role, Semantic, describe},
+    },
+};
 use iced::{
     Alignment, Element, Length, Task,
     widget::{
@@ -68,6 +73,16 @@ pub(super) fn view<'a, M: 'a>(
     let header = column![strip::header(state, v), controls::hatch(v.colors)]
         .spacing(u32::from(metrics.hatch_gap));
     let inner: Element<'a, M> = if let Some(page) = page {
+        // This is the Iced-owned region only. WebKit's document has its own
+        // semantic source and is not represented by this frame widget.
+        let page = describe(
+            page,
+            Semantic::new(
+                crate::host::surface::PAGE_FOCUS,
+                Role::Region,
+                v.language.catalog().browser_ui_window_title.as_ref(),
+            ),
+        );
         let page = container(page)
             .id(scope::PAGE)
             .width(Length::Fill)

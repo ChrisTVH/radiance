@@ -1,0 +1,105 @@
+diff -ruN original/src/node.rs patched/src/node.rs
+--- original/src/node.rs	2026-12-26 12:55:58.314283065 -0400
++++ patched/src/node.rs	2026-12-26 12:56:32.398570462 -0400
+@@ -339,6 +339,14 @@
+         if state.is_busy() {
+             atspi_state.insert(State::Busy);
+         }
++        if let Some(expanded) = state.data().is_expanded() {
++            atspi_state.insert(State::Expandable);
++            atspi_state.insert(if expanded {
++                State::Expanded
++            } else {
++                State::Collapsed
++            });
++        }
+         if state.is_modal() {
+             atspi_state.insert(State::Modal);
+         }
+@@ -2063,3 +2071,86 @@
+     pub role: AtspiRole,
+     pub states: StateSet,
+ }
++
++#[cfg(test)]
++mod expanded_state_tests {
++    use super::*;
++    use accesskit::{Node, TreeInfo, TreeUpdate};
++
++    fn state(role: Role, disabled: bool, expanded: Option<bool>) -> StateSet {
++        let mut node = Node::new(role);
++        if disabled {
++            node.set_disabled();
++        }
++        if let Some(expanded) = expanded {
++            node.set_expanded(expanded);
++        }
++        let tree = Tree::new(
++            TreeUpdate {
++                nodes: vec![(NodeId(1), node)],
++                tree: Some(TreeInfo::new(NodeId(1))),
++                tree_id: TreeId::ROOT,
++                focus: NodeId(1),
++            },
++            true,
++        );
++        NodeWrapper(&tree.state().root()).state(true)
++    }
++
++    #[test]
++    fn no_expanded_property_does_not_invent_disclosure_states() {
++        for role in [Role::ComboBox, Role::Button] {
++            for disabled in [false, true] {
++                let states = state(role, disabled, None);
++                assert!(!states.contains(State::Expandable));
++                assert!(!states.contains(State::Expanded));
++                assert!(!states.contains(State::Collapsed));
++            }
++        }
++    }
++
++    #[test]
++    fn explicit_open_and_closed_states_preserve_other_role_and_disabled_states() {
++        for role in [Role::ComboBox, Role::Button] {
++            for disabled in [false, true] {
++                let baseline = state(role, disabled, None);
++                let open = state(role, disabled, Some(true));
++                let closed = state(role, disabled, Some(false));
++                assert_eq!(
++                    open,
++                    baseline | StateSet::new(State::Expandable | State::Expanded)
++                );
++                assert_eq!(
++                    closed,
++                    baseline | StateSet::new(State::Expandable | State::Collapsed)
++                );
++                assert_eq!(
++                    open.contains(State::Enabled),
++                    baseline.contains(State::Enabled)
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn state_differences_match_disclosure_event_transitions() {
++        let absent = state(Role::ComboBox, false, None);
++        let open = state(Role::ComboBox, false, Some(true));
++        let closed = state(Role::ComboBox, false, Some(false));
++        // StateChanged uses the same symmetric difference of old and new
++        // state sets. Check the bit transitions, including no false event
++        // for Expandable when merely opening or closing.
++        assert_eq!(
++            open ^ closed,
++            StateSet::new(State::Expanded | State::Collapsed)
++        );
++        assert_eq!(
++            absent ^ open,
++            StateSet::new(State::Expandable | State::Expanded)
++        );
++        assert_eq!(
++            absent ^ closed,
++            StateSet::new(State::Expandable | State::Collapsed)
++        );
++    }
++}

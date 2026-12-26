@@ -242,6 +242,61 @@ fn the_browser_setting_immediately_hides_the_panel_and_blocks_reopening() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn profile_form_scope_binds_current_opaque_target_not_private_name() {
+    use radiance_browser::ProfileDraft;
+    let mut app = App::with_profile(Engine::Demo(crate::runtime::worker::Demo::Complete), None);
+    let mut settings = Editor::new(app.preferences.clone(), app.graphics, Category::Archive);
+    settings.page = SettingsPage::Browser;
+    app.settings = Some(settings);
+    let base = app.accessibility_scope();
+    let draft = |id| Some((id, ProfileDraft::default()));
+    app.settings.as_mut().unwrap().browser_profiles.draft = draft(None);
+    let new = app.accessibility_scope();
+    app.settings.as_mut().unwrap().browser_profiles.draft = draft(Some(7));
+    let first = app.accessibility_scope();
+    app.settings
+        .as_mut()
+        .unwrap()
+        .browser_profiles
+        .draft
+        .as_mut()
+        .unwrap()
+        .1
+        .name = "Private fixture name".into();
+    assert_eq!(first, app.accessibility_scope());
+    app.settings.as_mut().unwrap().browser_profiles.draft = draft(Some(8));
+    let second = app.accessibility_scope();
+    {
+        let editor = &mut app.settings.as_mut().unwrap().browser_profiles;
+        editor.draft = None;
+        editor.pending_delete = Some(7);
+    }
+    let delete_first = app.accessibility_scope();
+    app.settings
+        .as_mut()
+        .unwrap()
+        .browser_profiles
+        .pending_delete = Some(8);
+    let delete_second = app.accessibility_scope();
+    let scopes = [base, new, first, second, delete_first, delete_second];
+    assert_eq!(
+        scopes
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        scopes.len()
+    );
+    app.settings.as_mut().unwrap().page = SettingsPage::General;
+    let general = app.accessibility_scope();
+    app.settings
+        .as_mut()
+        .unwrap()
+        .browser_profiles
+        .pending_delete = None;
+    assert_eq!(general, app.accessibility_scope());
+}
+
 #[cfg(all(feature = "browser", target_os = "linux"))]
 #[test]
 fn browser_memory_saver_applies_immediately_and_remembers_its_level() {

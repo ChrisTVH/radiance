@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::interaction::{Role, Semantic, control};
 use iced::widget::column;
 pub(super) fn download_view<'a>(
     app: &'a App,
@@ -69,10 +70,20 @@ pub(super) fn download_layout<'a>(
     let scheduled: Element<'static, Message> = if app.schedule_queue.is_empty() {
         Space::new().width(0).into()
     } else {
-        action(catalog.ui_views_schedule_queue.clone(), colors, false)
-            .padding(if narrow { [2, 4] } else { [6, 10] })
-            .on_press_maybe((!app.has_modal()).then_some(Message::ShowScheduled))
-            .into()
+        control(
+            action(catalog.ui_views_schedule_queue.clone(), colors, false).padding(if narrow {
+                [2, 4]
+            } else {
+                [6, 10]
+            }),
+            (!app.has_modal()).then_some(Message::ShowScheduled),
+            Semantic::new(
+                "history.schedule-queue",
+                Role::Button,
+                catalog.ui_views_schedule_queue.as_ref(),
+            ),
+            colors,
+        )
     };
     #[cfg(all(feature = "browser", target_os = "linux"))]
     let waiting = app.replacement_waiting.is_some();
@@ -87,10 +98,20 @@ pub(super) fn download_layout<'a>(
     let status = waiting_status.as_deref().unwrap_or(status);
     #[cfg(all(feature = "browser", target_os = "linux"))]
     let cancel: Element<'_, Message> = if waiting {
-        action(catalog.close.clone(), colors, false)
-            .padding(if narrow { [2, 4] } else { [6, 10] })
-            .on_press_maybe((!app.has_modal()).then_some(Message::CancelBrowserReplacement))
-            .into()
+        control(
+            action(catalog.close.clone(), colors, false).padding(if narrow {
+                [2, 4]
+            } else {
+                [6, 10]
+            }),
+            (!app.has_modal()).then_some(Message::CancelBrowserReplacement),
+            Semantic::new(
+                "history.cancel-replacement",
+                Role::Button,
+                catalog.close.as_ref(),
+            ),
+            colors,
+        )
     } else {
         Space::new().width(0).into()
     };
@@ -111,9 +132,16 @@ pub(super) fn download_layout<'a>(
             }),
         cancel,
         scheduled,
-        action(catalog.settings.clone(), colors, false)
-            .padding(if narrow { [2, 6] } else { [6, 10] })
-            .on_press_maybe((!app.has_modal()).then_some(Message::Preferences)),
+        control(
+            action(catalog.settings.clone(), colors, false).padding(if narrow {
+                [2, 6]
+            } else {
+                [6, 10]
+            }),
+            (!app.has_modal()).then_some(Message::Preferences),
+            Semantic::new("history.settings", Role::Button, catalog.settings.as_ref()),
+            colors
+        ),
     ]
     .spacing(if narrow { 3 } else { 12 })
     .align_y(Alignment::Center);

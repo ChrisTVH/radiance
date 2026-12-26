@@ -176,6 +176,7 @@ struct State {
     owner: Option<u64>,
     anchor: Option<Point>,
     hovered: Option<Action>,
+    keyboard_choice: Option<Action>,
     actions: Actions,
     modifiers: keyboard::Modifiers,
 }
@@ -196,6 +197,27 @@ impl Actions {
             Action::Paste => self.paste,
             Action::SelectAll => self.select_all,
         }
+    }
+
+    /// Step through enabled entries without inspecting the clipboard.
+    fn next(&self, current: Option<Action>, previous: bool) -> Option<Action> {
+        let count = Action::ALL.len();
+        let start = current
+            .and_then(|action| {
+                Action::ALL
+                    .iter()
+                    .position(|candidate| *candidate == action)
+            })
+            .unwrap_or_else(|| if previous { 0 } else { count - 1 });
+        (1..=count).find_map(|step| {
+            let index = if previous {
+                (start + count - step) % count
+            } else {
+                (start + step) % count
+            };
+            let action = Action::ALL[index];
+            self.enabled(action).then_some(action)
+        })
     }
 }
 

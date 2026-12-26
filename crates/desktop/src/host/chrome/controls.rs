@@ -1,6 +1,6 @@
 //! Shared square controls and the editable page address.
 use super::*;
-use crate::ui::{dialogs::picker_icons::Glyph, style::control_border};
+use crate::ui::{dialogs::picker_icons::Glyph, interaction::control, style::control_border};
 use iced::widget::{text_input, tooltip};
 use radiance_desktop::theme::Rgb;
 
@@ -25,6 +25,7 @@ pub(super) fn field<'a>(
 ) -> Element<'a, Event> {
     let c = v.colors;
     let id = tab.id;
+    let field_id = state::input_id(id);
     let control = text_input(
         if show_prompt {
             v.language.catalog().browser_ui_address_prompt.as_ref()
@@ -33,7 +34,7 @@ pub(super) fn field<'a>(
         },
         state.draft(tab),
     )
-    .id(state::input_id(id))
+    .id(field_id.clone())
     .padding(if home {
         let compact = if v.expanded {
             !v.regular
@@ -75,15 +76,24 @@ pub(super) fn field<'a>(
     } else {
         address_preview::wrap(control, &tab.uri, state.draft(tab), c)
     };
-    if v.blocked {
-        return control;
-    }
-    crate::ui::dialogs::text_context::browser_address_context(
-        tab.id,
+    let control = if v.blocked {
+        control
+    } else {
+        crate::ui::dialogs::text_context::browser_address_context(
+            tab.id,
+            control,
+            state.draft(tab),
+            v.language.catalog(),
+            c,
+        )
+    };
+    describe(
         control,
-        state.draft(tab),
-        v.language.catalog(),
-        c,
+        Semantic::new(
+            field_id,
+            Role::TextInput,
+            v.language.catalog().browser_ui_address_prompt.as_ref(),
+        ),
     )
 }
 pub(super) fn hint<'a>(
@@ -105,27 +115,36 @@ pub(super) fn hint<'a>(
 pub(super) fn square<'a>(
     icon: impl Into<Element<'a, Event>>,
     width: f32,
-    msg: Option<Event>,
+    action: Option<Event>,
+    semantic: Semantic,
     c: Colors,
 ) -> Element<'a, Event> {
-    button(container(icon).center(Length::Fill))
-        .width(width)
-        .height(u32::from(geometry::TOOLBAR_HEIGHT))
-        .padding(0)
-        .on_press_maybe(msg)
-        .style(move |_, s| ui::views::control_style(c, s, false))
-        .into()
+    control(
+        button(container(icon).center(Length::Fill))
+            .width(width)
+            .height(u32::from(geometry::TOOLBAR_HEIGHT))
+            .padding(0)
+            .style(move |_, s| ui::views::control_style(c, s, false)),
+        action,
+        semantic,
+        c,
+    )
 }
 pub(super) fn toolbar<'a>(state: &'a State, v: View<'a>, tab: &'a ChromeTab) -> Element<'a, Event> {
     let c = v.colors;
     let l = v.language.catalog();
     let id = tab.id;
-    let button = |glyph: Glyph, enabled, action, label| {
+    let button = |glyph: Glyph, enabled, action, control: &'static str, label: &'a str| {
         hint(
             square(
                 glyph.text(16.),
                 34.,
                 (enabled && !v.blocked).then_some(Event::Action(action)),
+                Semantic::new(
+                    format!("radiance-browser-{control}-{id}"),
+                    Role::Button,
+                    label,
+                ),
                 c,
             ),
             label,
@@ -136,12 +155,14 @@ pub(super) fn toolbar<'a>(state: &'a State, v: View<'a>, tab: &'a ChromeTab) -> 
         Glyph::Back,
         tab.can_back,
         ChromeAction::Back(id),
+        "back",
         l.browser_ui_navigate_back.as_ref(),
     );
     let forward = button(
         Glyph::Forward,
         tab.can_forward,
         ChromeAction::Forward(id),
+        "forward",
         l.browser_ui_navigate_forward.as_ref(),
     );
     let reload = if tab.loading {
@@ -150,6 +171,11 @@ pub(super) fn toolbar<'a>(state: &'a State, v: View<'a>, tab: &'a ChromeTab) -> 
                 text("×").size(19),
                 34.,
                 (!v.blocked).then_some(Event::Action(ChromeAction::Stop(id))),
+                Semantic::new(
+                    format!("radiance-browser-stop-{id}"),
+                    Role::Button,
+                    l.proxy_cancel.as_ref(),
+                ),
                 c,
             ),
             l.proxy_cancel.as_ref(),
@@ -160,6 +186,7 @@ pub(super) fn toolbar<'a>(state: &'a State, v: View<'a>, tab: &'a ChromeTab) -> 
             Glyph::Refresh,
             true,
             ChromeAction::Reload(id),
+            "reload",
             l.browser_ui_reload.as_ref(),
         )
     };

@@ -67,6 +67,31 @@ impl Probe {
     }
 }
 
+/// Only physical inputs that can move or activate focus. No text, clipboard,
+/// keymap payload, mouse motion, wheel or repeated render event is inspected.
+fn native_focus_hint_input(
+    command: &HostCommand,
+    raw_identity: Option<[u64; 3]>,
+    editing: bool,
+) -> bool {
+    fn navigation(code: u32, editing: bool) -> bool {
+        // Linux evdev: Escape, Tab, Enter and keypad Enter can leave or
+        // activate an editor; Space and movement keys are focus hints
+        // only outside a known text editor. Both edges are coalesced.
+        matches!(code, 1 | 15 | 28 | 96) || (!editing && matches!(code, 57 | 102..=109))
+    }
+    match command {
+        HostCommand::Input(BrowserInput::RawKey { code, identity, .. }) => {
+            raw_identity == Some(*identity) && navigation(*code, editing)
+        }
+        HostCommand::Input(BrowserInput::Key { code, .. }) => {
+            raw_identity.is_none() && navigation(*code, editing)
+        }
+        HostCommand::Input(BrowserInput::Button { button: 1, .. }) => true,
+        _ => false,
+    }
+}
+
 impl Desktop {
     pub(super) fn refresh_keymap(&mut self) -> Task<Msg> {
         let Some(token) = self.keymap_probe.next.checked_add(1) else {
@@ -270,10 +295,21 @@ impl Desktop {
             }
             return Task::none();
         }
+        let mut focus_hint = false;
         for command in queued {
+            focus_hint |= native_focus_hint_input(
+                &command,
+                self.keymap_probe.raw_identity,
+                self.ime.is_some(),
+            );
             if !self.send(command) {
                 return self.transport_failure();
             }
+        }
+        // Commands have now been dispatched in their original order after
+        // the current map ACK; this is a hint, not a native input ACK.
+        if focus_hint {
+            self.notify_source_focus_input();
         }
         Task::none()
     }
@@ -314,8 +350,20 @@ impl Desktop {
             }
             return Task::none();
         }
+        let focus_hint = self.browser_focused
+            && self.native_input_ready()
+            && native_focus_hint_input(
+                &command,
+                self.keymap_probe.raw_identity,
+                self.ime.is_some(),
+            );
         if !self.send(command) {
             return self.transport_failure();
+        }
+        // Send first. The source worker independently checks actual native
+        // focus after a bounded coalesced delay; this never replays input.
+        if focus_hint {
+            self.notify_source_focus_input();
         }
         Task::none()
     }
@@ -345,6 +393,77 @@ impl Desktop {
 mod tests {
     use super::*;
     use radiance_desktop::browser_bridge::ImeInput;
+
+    #[test]
+    fn focus_hints_are_only_current_physical_navigation_or_primary_click() {
+        let identity = [1, 2, 3];
+        let raw = |code, pressed| {
+            HostCommand::Input(BrowserInput::RawKey {
+                code,
+                pressed,
+                identity,
+                sequence: 7,
+                masks: [0; 4],
+            })
+        };
+        let legacy = |code, pressed| HostCommand::Input(BrowserInput::Key { code, pressed });
+        for code in [1, 15, 28, 57, 96, 102, 103, 104, 105, 106, 107, 108, 109] {
+            for pressed in [true, false] {
+                assert!(native_focus_hint_input(
+                    &raw(code, pressed),
+                    Some(identity),
+                    false
+                ));
+                assert!(native_focus_hint_input(&legacy(code, pressed), None, false));
+                assert!(!native_focus_hint_input(
+                    &raw(code, pressed),
+                    Some([1, 2, 4]),
+                    false
+                ));
+                assert!(!native_focus_hint_input(
+                    &legacy(code, pressed),
+                    Some(identity),
+                    false
+                ));
+            }
+        }
+        for code in [57, 102, 103, 104, 105, 106, 107, 108, 109] {
+            assert!(!native_focus_hint_input(
+                &raw(code, true),
+                Some(identity),
+                true
+            ));
+        }
+        assert!(native_focus_hint_input(
+            &raw(15, true),
+            Some(identity),
+            true
+        ));
+        for code in [2, 16, 30, 42, 54, 56, 110] {
+            assert!(!native_focus_hint_input(
+                &raw(code, true),
+                Some(identity),
+                false
+            ));
+            assert!(!native_focus_hint_input(&legacy(code, false), None, false));
+        }
+        for pressed in [true, false] {
+            let left = HostCommand::Input(BrowserInput::Button { button: 1, pressed });
+            assert!(native_focus_hint_input(&left, Some(identity), false));
+            let right = HostCommand::Input(BrowserInput::Button { button: 3, pressed });
+            assert!(!native_focus_hint_input(&right, Some(identity), false));
+        }
+        assert!(!native_focus_hint_input(
+            &HostCommand::Input(BrowserInput::Pointer(Some([5., 5.]))),
+            Some(identity),
+            false
+        ));
+        assert!(!native_focus_hint_input(
+            &HostCommand::Input(BrowserInput::Focus(true)),
+            Some(identity),
+            false
+        ));
+    }
 
     #[test]
     fn delayed_input_is_bounded_and_keeps_button_and_key_order() {

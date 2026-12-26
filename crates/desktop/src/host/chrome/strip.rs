@@ -1,12 +1,19 @@
 //! Tab strip, noninteractive hover cards, and scoped tab/profile menus.
 use super::*;
-use crate::ui::dialogs::picker_icons::Glyph;
+use crate::ui::{dialogs::picker_icons::Glyph, interaction::control};
 use iced::widget::column;
 use iced::widget::{Row, image, scrollable, tooltip};
 use radiance_desktop::browser_chrome::labels::{document_title, domain, safe_label};
 use radiance_desktop::i18n::render;
 use radiance_platform::browser::BrowserMemory;
 use state::Menu;
+
+pub(super) const ADD_TAB: &str = "radiance-browser-add-tab";
+const TAB_LIST: &str = "radiance-browser-tab-list";
+
+pub(super) fn tab_id(id: u64) -> String {
+    format!("radiance-browser-tab-{id}")
+}
 
 pub(super) fn header<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
     let c = v.colors;
@@ -37,6 +44,8 @@ pub(super) fn header<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
                 && v.catalog_available
                 && tabs.len() < radiance_desktop::browser_bridge::CHROME_TAB_LIMIT)
                 .then_some(Event::Action(ChromeAction::Add(v.profiles.default_id()))),
+            Semantic::new(ADD_TAB, Role::Button, l.browser_ui_new_tab.as_ref())
+                .expanded(state.menu == Some(Menu::Profiles)),
             c,
         );
         let add: Element<_> = if v.blocked {
@@ -47,11 +56,19 @@ pub(super) fn header<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
                 .into()
         };
         strip = strip.push(controls::hint(add, l.browser_ui_new_tab_hint.as_ref(), c));
-        let tabs = scrollable(strip)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new().width(3).scroller_width(3),
-            ))
-            .width(Length::Fill);
+        let tabs = describe(
+            scrollable(strip)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(3).scroller_width(3),
+                ))
+                .width(Length::Fill),
+            Semantic::new(TAB_LIST, Role::TabList, l.browser_ui_navigation.as_ref()),
+        );
+        let expand_label = if v.expanded {
+            l.browser_ui_exit_full_view.as_ref()
+        } else {
+            l.browser_ui_open_full_view.as_ref()
+        };
         let expand = controls::hint(
             controls::square(
                 (if v.expanded {
@@ -62,13 +79,11 @@ pub(super) fn header<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
                 .text(24.),
                 34.,
                 (!v.blocked).then_some(Event::ToggleExpanded),
+                Semantic::new("radiance-browser-expand", Role::Button, expand_label)
+                    .expanded(v.expanded),
                 c,
             ),
-            if v.expanded {
-                l.browser_ui_exit_full_view.as_ref()
-            } else {
-                l.browser_ui_open_full_view.as_ref()
-            },
+            expand_label,
             c,
         );
         let close = controls::hint(
@@ -76,11 +91,23 @@ pub(super) fn header<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
                 Glyph::Sidebar.text(24.),
                 34.,
                 (!v.blocked).then_some(Event::Hide),
+                Semantic::new(
+                    "radiance-browser-hide",
+                    Role::Button,
+                    l.browser_ui_hide_browser.as_ref(),
+                ),
                 c,
             ),
             l.browser_ui_hide_browser.as_ref(),
             c,
         );
+        let mode_label = if !v.native_available {
+            l.browser_ui_native_mode_unavailable.as_ref()
+        } else if v.native_mode {
+            l.browser_ui_native_mode_disable.as_ref()
+        } else {
+            l.browser_ui_native_mode_enable.as_ref()
+        };
         let mode = controls::hint(
             controls::square(
                 Glyph::PointerDown.text(24.).color(color(if v.native_mode {
@@ -90,15 +117,10 @@ pub(super) fn header<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
                 })),
                 34.,
                 (!v.blocked && v.native_available).then_some(Event::ToggleNativeMode),
+                Semantic::new("radiance-browser-download-mode", Role::Button, mode_label),
                 c,
             ),
-            if !v.native_available {
-                l.browser_ui_native_mode_unavailable.as_ref()
-            } else if v.native_mode {
-                l.browser_ui_native_mode_disable.as_ref()
-            } else {
-                l.browser_ui_native_mode_enable.as_ref()
-            },
+            mode_label,
             c,
         );
         row![tabs, mode, expand, close]
@@ -161,23 +183,34 @@ fn tab_button<'a>(
             .map(|_| Event::Dismiss),
         );
     }
-    let select = button(
-        container(line)
-            .center_y(Length::Fill)
-            .center_x(Length::Fill),
-    )
-    .padding([0, 6])
-    .width(Length::Fill)
-    .height(u32::from(geometry::TOOLBAR_HEIGHT))
-    .clip(true)
-    .on_press_maybe((!v.blocked).then_some(Event::Action(ChromeAction::Select(t.id))))
-    .style(move |_, s| ui::views::control_style(c, s, false));
+    let select = control(
+        button(
+            container(line)
+                .center_y(Length::Fill)
+                .center_x(Length::Fill),
+        )
+        .padding([0, 6])
+        .width(Length::Fill)
+        .height(u32::from(geometry::TOOLBAR_HEIGHT))
+        .clip(true)
+        .style(move |_, s| ui::views::control_style(c, s, false)),
+        (!v.blocked).then_some(Event::Action(ChromeAction::Select(t.id))),
+        Semantic::new(tab_id(t.id), Role::Tab, title.clone())
+            .parent(TAB_LIST)
+            .selected(selected),
+        c,
+    );
     let mut body = row![select].align_y(Alignment::Center);
     if !pinned {
         body = body.push(controls::square(
             text("×").size(16),
             34.,
             (!v.blocked).then_some(Event::Action(ChromeAction::Close(t.id))),
+            Semantic::new(
+                format!("radiance-browser-close-tab-{}", t.id),
+                Role::Button,
+                format!("{}: {title}", l.browser_ui_close_tab.as_ref()),
+            ),
             c,
         ));
     }

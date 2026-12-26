@@ -13,3 +13,10 @@ pub mod webview;
 
 #[cfg(feature = "offscreen")]
 pub mod offscreen;
+
+#[cfg(all(
+    feature = "browser-storage",
+    feature = "desktop",
+    feature = "offscreen"
+))]
+pub mod source_bus;

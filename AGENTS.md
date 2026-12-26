@@ -10,8 +10,8 @@ These rules apply throughout the repository.
 - `crates/storage`: persistent formats, partial files, publication, and recovery. Keep policy and operation ordering here; delegate native primitives to `radiance-platform::fs`.
 - `crates/browser`: browser sessions, filter subscriptions, and content-blocking policy. Delegate native WebView operations to `radiance-platform`; keep the desktop host and download engine independent.
 - `crates/presentation`: translations, localized formatting, semantic themes, and source templates. Keep Iced, GTK, browser filter policy, and preferences in their consumers.
-- `crates/desktop`: the Iced UI, preferences, scheduling, and application coordination. Own Iced presentation primitives, including browser frame presentation. Access native integrations through the platform API.
-- `crates/platform`: native implementations and their dependencies, including the private browser compositor, native buffer validation, and backend selection. It must not depend on its consumers or on Iced. `storage` uses the filesystem primitives without enabling the `desktop` feature.
+- `crates/desktop`: the Iced UI, preferences, scheduling, and application coordination. Own Iced presentation primitives, including browser frame presentation, keyboard focus, and public widget semantics. Access native integrations through the platform API.
+- `crates/platform`: native implementations and their dependencies, including the private browser compositor, native buffer validation, backend selection, and native accessibility publication. It must not depend on its consumers or on Iced. `storage` uses the filesystem primitives without enabling the `desktop` feature.
 - `crates/gpu-context`: the narrow native boundary for GPU context initialization and hardware capability checks. Keep driver-specific unsafe operations isolated here, document their safety invariants, and expose only checked interfaces. Do not add application policy, Iced rendering, WebKit session handling, or compositor lifecycle logic.
 
 ## Platform: operating system → responsibility
@@ -34,6 +34,8 @@ These rules apply throughout the repository.
 ## Desktop control geometry
 
 - Use the shared geometry in `crates/desktop/src/ui/style.rs` for square corners on Radiance controls. Use the shared border or adapt a stock widget style instead of setting the radius locally. Use snapped frames where a thin outline needs to remain sharp in the software renderer. Native window decorations belong to the system.
+- Give actionable controls stable semantic identities, localized names, accurate availability, and the same authority for pointer, keyboard, and assistive actions. Obtain geometry from the live layout and revoke covered or replaced scopes before publishing another tree. Keep private input values out of accessibility metadata.
+- Keep the Iced semantic tree and the browser document's native accessibility source separate. The desktop controller owns the active document and painted geometry; the platform owns authenticated AT-SPI publication and source isolation. Do not copy a private source object reference into the public tree, invent unsupported native semantics, or initiate browser work merely because assistive technology connects.
 
 ## Changes, data, and validation
 

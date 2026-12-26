@@ -231,7 +231,10 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Menu<'_, '_, M> {
                 color(self.colors.panel),
             );
         }
-        let active = self.active_row(bounds, cursor);
+        let active = self
+            .state
+            .keyboard_choice
+            .or_else(|| self.active_row(bounds, cursor));
         for (action, row) in Self::rows(bounds) {
             let height = row.height;
             let enabled = self.state.actions.enabled(action);
@@ -298,8 +301,9 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Menu<'_, '_, M> {
                 } else {
                     self.active_row(layout.bounds(), cursor)
                 };
-                if self.state.hovered != row {
+                if self.state.hovered != row || self.state.keyboard_choice.take().is_some() {
                     self.state.hovered = row;
+                    self.state.keyboard_choice = None;
                     shell.request_redraw();
                 }
                 return;
@@ -317,18 +321,57 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Menu<'_, '_, M> {
             Event::Mouse(mouse::Event::ButtonPressed(_))
             | Event::Mouse(mouse::Event::WheelScrolled { .. })
             | Event::Window(iced::window::Event::Unfocused) => {}
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                ..
-            }) => shell.capture_event(),
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 self.state.modifiers = *modifiers;
                 return;
             }
-            Event::Keyboard(_) | Event::InputMethod(_)
-                if matches!(self.paste, PasteMode::ExplicitSingleLine(_)) =>
-            {
-                // Configured browser accelerators must not run behind an address menu.
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+                ..
+            }) => {
+                use keyboard::{Key, Modifiers, key::Named};
+                // The visible menu owns keyboard navigation. Do not let Tab,
+                // unbound keys or accelerators reach another control.
+                shell.capture_event();
+                match (key, *modifiers) {
+                    (Key::Named(Named::Escape), mods) if mods.is_empty() => {}
+                    (Key::Named(Named::ArrowDown | Named::ArrowUp | Named::Tab), mods)
+                        if mods.is_empty()
+                            || (key == &Key::Named(Named::Tab) && mods == Modifiers::SHIFT) =>
+                    {
+                        let previous = key == &Key::Named(Named::ArrowUp) || mods.shift();
+                        self.state.keyboard_choice = self
+                            .state
+                            .actions
+                            .next(self.state.keyboard_choice.or(self.state.hovered), previous);
+                        shell.request_redraw();
+                        return;
+                    }
+                    (Key::Named(Named::Home | Named::End), mods) if mods.is_empty() => {
+                        self.state.keyboard_choice = self
+                            .state
+                            .actions
+                            .next(None, key == &Key::Named(Named::End));
+                        shell.request_redraw();
+                        return;
+                    }
+                    (Key::Named(Named::Enter | Named::Space), mods)
+                        if mods.is_empty() && !repeat =>
+                    {
+                        if let Some(action) = self.state.keyboard_choice.or(self.state.hovered)
+                            && self.state.actions.enabled(action)
+                        {
+                            self.dispatch(action, renderer, clipboard, shell);
+                        } else {
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+            }
+            Event::Keyboard(_) | Event::InputMethod(_) => {
                 shell.capture_event();
                 return;
             }
@@ -336,6 +379,7 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for Menu<'_, '_, M> {
         }
         self.state.anchor = None;
         self.state.hovered = None;
+        self.state.keyboard_choice = None;
         shell.request_redraw();
     }
 

@@ -47,6 +47,13 @@ impl<M> Widget<M, Theme, Renderer> for TextContext<'_, M> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        if tree.state.downcast_ref::<State>().anchor.is_some() {
+            operation.custom(
+                None,
+                layout.bounds(),
+                &mut crate::ui::interaction::SemanticCover,
+            );
+        }
         self.input
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -115,12 +122,29 @@ impl<M> Widget<M, Theme, Renderer> for TextContext<'_, M> {
                 _ => {}
             }
         }
-        if matches!(
+        let mouse_anchor = matches!(
             event,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
-        ) && let Some(position) = cursor.position_over(layout.bounds())
-            && viewport.contains(position)
-        {
+        )
+        .then(|| cursor.position_over(layout.bounds()))
+        .flatten()
+        .filter(|position| viewport.contains(*position));
+        let keyboard_open = !shell.is_event_captured()
+            && matches!(
+                event,
+                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, repeat: false, .. })
+                    if (key == &keyboard::Key::Named(keyboard::key::Named::F10)
+                        && *modifiers == keyboard::Modifiers::SHIFT)
+                    || (key == &keyboard::Key::Named(keyboard::key::Named::ContextMenu)
+                        && modifiers.is_empty())
+            )
+            && editor_tree(&tree.children[0])
+                .is_some_and(|tree| tree.state.downcast_ref::<EditorState>().is_focused());
+        let keyboard_anchor = keyboard_open
+            .then(|| layout.bounds().intersection(viewport))
+            .flatten()
+            .map(|bounds| Point::new(bounds.x, bounds.y + bounds.height));
+        if let Some(position) = mouse_anchor.or(keyboard_anchor) {
             state.anchor = Some(position);
             state.hovered = None;
             let editor =
@@ -135,9 +159,17 @@ impl<M> Widget<M, Theme, Renderer> for TextContext<'_, M> {
                 cut: can_copy && self.access.can_edit(),
                 paste: self.access.can_edit()
                     && editor.is_some()
-                    && (matches!(self.paste, PasteMode::ExplicitSingleLine(_))
+                    // A keyboard menu opens without reading the system
+                    // clipboard. Its Paste entry validates on activation.
+                    && (keyboard_open
+                        || matches!(self.paste, PasteMode::ExplicitSingleLine(_))
                         || self.paste.read(input_clipboard).is_some()),
                 select_all: self.has_text && editor.is_some(),
+            };
+            state.keyboard_choice = if keyboard_open {
+                state.actions.next(None, false)
+            } else {
+                None
             };
             shell.invalidate_layout();
             shell.capture_event();

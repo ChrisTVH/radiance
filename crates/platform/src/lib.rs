@@ -17,8 +17,15 @@ pub use linux::locale;
 #[cfg(feature = "desktop")]
 pub use linux::{
     dirs, process, proxy,
-    session::{appearance, autostart, notifications, site_secrets, tray},
+    session::{accessibility, appearance, autostart, notifications, site_secrets, tray},
 };
 
 #[cfg(feature = "offscreen")]
 pub use linux::browser::offscreen;
+
+#[cfg(all(
+    feature = "browser-storage",
+    feature = "desktop",
+    feature = "offscreen"
+))]
+pub use linux::browser::source_bus as browser_source;

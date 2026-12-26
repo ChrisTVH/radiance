@@ -47,3 +47,20 @@ pub(crate) fn editable_text<'a>(
         text_context::Access::Editable,
     )
 }
+
+/// Describe a normal editable field by its public label, never by its content.
+pub(crate) fn described_input<'a>(
+    input: iced::widget::TextInput<'a, crate::app::Message>,
+    id: impl Into<iced::advanced::widget::Id>,
+    name: &str,
+    value: &str,
+    catalog: &radiance_desktop::i18n::Catalog,
+    colors: radiance_desktop::theme::Colors,
+) -> iced::Element<'a, crate::app::Message> {
+    use crate::ui::interaction::{Role, Semantic, describe};
+    let id = id.into();
+    describe(
+        editable_text(input.id(id.clone()), value, catalog, colors),
+        Semantic::new(id, Role::TextInput, name),
+    )
+}

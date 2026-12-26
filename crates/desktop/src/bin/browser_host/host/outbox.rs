@@ -30,6 +30,7 @@ fn cost(event: &HostEvent) -> usize {
             s.len()
         }
         HostEvent::ChromeState(snapshot) => snapshot.byte_cost(),
+        HostEvent::SourceReply(reply) => reply.document.as_ref().map_or(0, |doc| doc.token.len()),
         HostEvent::DownloadOffer(offer) => offer.byte_cost(),
         HostEvent::NativeDownloadOffer(offer) => offer.suggested.len() + offer.host.len(),
         HostEvent::DirectDownloadIntent(intent) => intent.byte_cost(),
@@ -72,6 +73,21 @@ impl EventSink {
         match &event {
             // Only the newest private owner can ever be superseded; retained
             // notifications carry metadata only and never selection bytes.
+            // A source invalidation subsumes previous revisions and replies
+            // that have not yet been written. This avoids promoting a stale
+            // anchor under load and bounds resize-driven queue work.
+            HostEvent::SourceInvalidated(revision) => {
+                state.events.retain(|entry| {
+                    !matches!(
+                        entry,
+                        HostEvent::SourceInvalidated(old) if old <= revision
+                    ) && !matches!(
+                        entry,
+                        HostEvent::SourceReply(reply) if reply.revision < *revision
+                    )
+                });
+                state.bytes = state.events.iter().map(cost).sum();
+            }
             HostEvent::PrimaryOwner { .. } => state
                 .events
                 .retain(|e| !matches!(e, HostEvent::PrimaryOwner { .. })),

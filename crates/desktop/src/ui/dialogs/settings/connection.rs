@@ -1,6 +1,6 @@
 use super::{
     Concurrency, ConnectionField, Editor,
-    controls::{heading, item, step_button},
+    controls::{heading, item, named_step_button},
     proxy,
 };
 use crate::{
@@ -10,6 +10,7 @@ use crate::{
     ui::{
         components::hatched_rule,
         dialogs::{checkbox, flat_input},
+        interaction::{Role, Semantic, control},
     },
 };
 use iced::{
@@ -31,11 +32,17 @@ pub(super) fn connection<'a>(
     let invalid = |label: LocalizedText| text(label).size(13).color(color(colors.error));
     let number = |field: ConnectionField, label: LocalizedText| {
         column![
-            text(label).size(14),
-            super::super::editable_text(
+            text(label.clone()).size(14),
+            super::super::described_input(
                 flat_input("", &editor.connection_draft[field as usize], colors)
                     .width(150)
                     .on_input(move |value| Message::SettingsConnectionNumber(field, value)),
+                match field {
+                    ConnectionField::Speed => "settings-speed-limit",
+                    ConnectionField::QuotaAmount => "settings-quota-amount",
+                    ConnectionField::QuotaHours => "settings-quota-hours",
+                },
+                label.as_ref(),
                 &editor.connection_draft[field as usize],
                 catalog,
                 colors,
@@ -51,27 +58,49 @@ pub(super) fn connection<'a>(
     };
     let mut limits = row![].spacing(5);
     for limit in ConnectionLimit::OPTIONS {
-        limits = limits.push(
+        let action = Message::SettingsConnections(limit);
+        limits = limits.push(control(
             item(
                 limit.get().to_string(),
                 editor.values.max_connections == limit,
-                Message::SettingsConnections(limit),
+                action.clone(),
                 colors,
             )
             .width(42),
-        );
+            Some(action),
+            Semantic::new(
+                format!("settings.connection.limit.{}", limit.get()),
+                Role::RadioButton,
+                format!(
+                    "{}: {}",
+                    catalog.ui_settings_connections_per_file.as_ref(),
+                    limit.get()
+                ),
+            )
+            .checked(editor.values.max_connections == limit),
+            colors,
+        ));
     }
     let mut speed = column![
         heading(catalog.connection_speed.clone()),
-        checkbox(
-            catalog.connection_speed_enabled.clone(),
-            editor.values.speed_limit_enabled,
-            Message::SettingsSpeedLimitEnabled(!editor.values.speed_limit_enabled),
+        control(
+            checkbox(
+                catalog.connection_speed_enabled.clone(),
+                editor.values.speed_limit_enabled,
+                Message::SettingsSpeedLimitEnabled(!editor.values.speed_limit_enabled),
+                colors
+            ),
+            (!editor.native_transfer_active).then_some(Message::SettingsSpeedLimitEnabled(
+                !editor.values.speed_limit_enabled
+            )),
+            Semantic::new(
+                "settings.connection.speed.enabled",
+                Role::CheckBox,
+                catalog.connection_speed_enabled.as_ref()
+            )
+            .checked(editor.values.speed_limit_enabled),
             colors,
-        )
-        .on_press_maybe((!editor.native_transfer_active).then_some(
-            Message::SettingsSpeedLimitEnabled(!editor.values.speed_limit_enabled)
-        )),
+        ),
         editor
             .native_transfer_active
             .then(|| info(catalog.connection_native_transfer_limit.clone())),
@@ -88,15 +117,22 @@ pub(super) fn connection<'a>(
 
     let mut quota = column![
         heading(catalog.connection_quota.clone()),
-        checkbox(
-            catalog.connection_quota_enabled.clone(),
-            editor.values.quota_enabled,
-            Message::SettingsQuotaEnabled(!editor.values.quota_enabled),
-            colors,
-        )
-        .on_press_maybe(
+        control(
+            checkbox(
+                catalog.connection_quota_enabled.clone(),
+                editor.values.quota_enabled,
+                Message::SettingsQuotaEnabled(!editor.values.quota_enabled),
+                colors
+            ),
             (!editor.native_transfer_active)
-                .then_some(Message::SettingsQuotaEnabled(!editor.values.quota_enabled))
+                .then_some(Message::SettingsQuotaEnabled(!editor.values.quota_enabled)),
+            Semantic::new(
+                "settings.connection.quota.enabled",
+                Role::CheckBox,
+                catalog.connection_quota_enabled.as_ref()
+            )
+            .checked(editor.values.quota_enabled),
+            colors,
         ),
         row![
             number(
@@ -110,10 +146,20 @@ pub(super) fn connection<'a>(
         ]
         .spacing(10)
         .wrap(),
-        checkbox(
-            catalog.connection_quota_warn.clone(),
-            editor.values.quota_warn,
-            Message::SettingsQuotaWarning(!editor.values.quota_warn),
+        control(
+            checkbox(
+                catalog.connection_quota_warn.clone(),
+                editor.values.quota_warn,
+                Message::SettingsQuotaWarning(!editor.values.quota_warn),
+                colors
+            ),
+            Some(Message::SettingsQuotaWarning(!editor.values.quota_warn)),
+            Semantic::new(
+                "settings.connection.quota.warning",
+                Role::CheckBox,
+                catalog.connection_quota_warn.as_ref()
+            )
+            .checked(editor.values.quota_warn),
             colors,
         ),
         info(catalog.connection_quota_hint.clone()),
@@ -125,16 +171,40 @@ pub(super) fn connection<'a>(
 
     let concurrency = |label: LocalizedText, limit, value: u8| {
         let update = |value| Message::SettingsConcurrency(limit, value);
+        let (decrease, increase) = match limit {
+            Concurrency::Global => (
+                "settings.connection.global.decrease",
+                "settings.connection.global.increase",
+            ),
+            Concurrency::Host => (
+                "settings.connection.host.decrease",
+                "settings.connection.host.increase",
+            ),
+            Concurrency::Queue => (
+                "settings.connection.queue.decrease",
+                "settings.connection.queue.increase",
+            ),
+        };
+        let decrease_label = format!("{} − ({value})", label.as_ref());
+        let increase_label = format!("{} + ({value})", label.as_ref());
         column![
             text(label).size(14),
             row![
-                step_button("−", (value > 1).then(|| update(value - 1)), colors),
+                named_step_button(
+                    "−",
+                    &decrease_label,
+                    decrease,
+                    (value > 1).then(|| update(value - 1)),
+                    colors
+                ),
                 text(value.to_string())
                     .size(15)
                     .width(26)
                     .align_x(Alignment::Center),
-                step_button(
+                named_step_button(
                     "+",
+                    &increase_label,
+                    increase,
                     (value < MAX_ACTIVE_DOWNLOADS).then(|| update(value + 1)),
                     colors
                 ),

@@ -1,0 +1,1458 @@
+diff -ruN original/src/adapter.rs patched/src/adapter.rs
+--- original/src/adapter.rs	2006-07-23 21:21:28.000000000 -0400
++++ patched/src/adapter.rs	2026-12-26 13:20:07.885294854 -0400
+@@ -3,7 +3,8 @@
+ // the LICENSE-APACHE file) or the MIT license (found in
+ // the LICENSE-MIT file), at your option.
+ 
+-use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, Rect, TreeUpdate};
++use crate::{ForeignAnchor, ForeignChildAddress, foreign::ForeignRetireReply};
++use accesskit::{ActionHandler, ActivationHandler, DeactivationHandler, NodeId, Rect, TreeUpdate};
+ use accesskit_atspi_common::{
+     ActionHandlerNoMut, ActionHandlerWrapper, Adapter as AdapterImpl, AdapterCallback, CacheEvent,
+     Event, FullNodeId, PlatformNode, WindowBounds, next_adapter_id,
+@@ -163,6 +164,75 @@
+         let _ = self.messages.send(message);
+     }
+ 
++    fn enqueue_foreign(&self, message: Message) -> bool {
++        #[cfg(not(feature = "tokio"))]
++        {
++            self.messages.try_send(message).is_ok()
++        }
++        #[cfg(feature = "tokio")]
++        {
++            self.messages.send(message).is_ok()
++        }
++    }
++
++    /// Request the public identity of a real registered leaf in the root tree.
++    /// Returns false when inactive, otherwise the callback runs on the Unix
++    /// event worker (not the UI thread). Do not block that worker or reenter it.
++    pub fn prepare_foreign_anchor(
++        &self,
++        anchor: NodeId,
++        epoch: u64,
++        callback: impl FnOnce(Option<ForeignAnchor>) + Send + 'static,
++    ) -> bool {
++        if epoch == 0 {
++            return false;
++        }
++        let tree_index = match &*self.state.lock().unwrap() {
++            AdapterState::Active(adapter) => u128::from(adapter.root_id()) as u64,
++            _ => return false,
++        };
++        let full_id = ((anchor.0 as u128) << 64) | u128::from(tree_index);
++        let path = format!("/org/a11y/atspi/accessible/{}/{full_id}", self.id);
++        self.enqueue_foreign(Message::PrepareForeign {
++            adapter_id: self.id,
++            path,
++            epoch,
++            callback: Box::new(callback),
++        })
++    }
++
++    /// Attach a broker-public reference after the broker has exported its
++    /// real root with this token's Parent, GetApplication and index 0. The
++    /// caller must verify those remote contracts; no source bus/path accepted.
++    pub fn attach_foreign_child(
++        &self,
++        anchor: &ForeignAnchor,
++        child: ForeignChildAddress,
++        callback: impl FnOnce(bool) + Send + 'static,
++    ) -> bool {
++        if anchor.node.adapter_id() != self.id || !anchor.is_live() {
++            return false;
++        }
++        self.enqueue_foreign(Message::AttachForeign {
++            anchor: anchor.clone(),
++            child,
++            callback: Box::new(callback),
++        })
++    }
++
++    /// Stop returning the reference immediately; structural detach events are
++    /// sent by the Unix worker. The broker must revoke its public objects first.
++    pub fn revoke_foreign_child(&self, anchor: &ForeignAnchor) -> bool {
++        if anchor.node.adapter_id() != self.id {
++            return false;
++        }
++        anchor.revoke();
++        self.enqueue_foreign(Message::DetachForeign {
++            anchor: anchor.clone(),
++            callback: None,
++        })
++    }
++
+     /// Set the bounds of the top-level window. The outer bounds contain any
+     /// window decoration and borders.
+     ///
+@@ -244,6 +314,21 @@
+ }
+ 
+ pub(crate) enum Message {
++    PrepareForeign {
++        adapter_id: usize,
++        path: String,
++        epoch: u64,
++        callback: Box<dyn FnOnce(Option<ForeignAnchor>) + Send>,
++    },
++    AttachForeign {
++        anchor: ForeignAnchor,
++        child: ForeignChildAddress,
++        callback: Box<dyn FnOnce(bool) + Send>,
++    },
++    DetachForeign {
++        anchor: ForeignAnchor,
++        callback: Option<ForeignRetireReply>,
++    },
+     AddAdapter {
+         id: usize,
+         activation_handler: Box<dyn ActivationHandler + Send>,
+diff -ruN original/src/atspi/bus.rs patched/src/atspi/bus.rs
+--- original/src/atspi/bus.rs	2006-07-23 21:21:28.000000000 -0400
++++ patched/src/atspi/bus.rs	2026-12-26 13:18:36.067218183 -0400
+@@ -4,6 +4,10 @@
+ // the LICENSE-MIT file), at your option.
+ 
+ use crate::{
++    ForeignAnchor, ForeignChildAddress, ForeignPublicBus, ForeignPublicRef, foreign::ForeignBook,
++};
++use crate::{adapter::Message, context::get_or_init_messages};
++use crate::{
+     atspi::{ObjectId, cache_path, interfaces::*},
+     context::get_or_init_app_context,
+     executor::{Executor, Task},
+@@ -17,10 +21,15 @@
+     events::EventBodyBorrowed,
+     proxy::{bus::BusProxy, socket::SocketProxy},
+ };
++#[cfg(not(feature = "tokio"))]
++use futures_util::StreamExt;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::{
+     env::var,
+-    sync::{Arc, OnceLock},
++    sync::{Arc, Mutex, OnceLock},
+ };
++#[cfg(feature = "tokio")]
++use tokio_stream::StreamExt;
+ use zbus::{
+     Address, Connection, Result,
+     connection::Builder,
+@@ -30,22 +39,27 @@
+ 
+ pub(crate) struct Bus {
+     conn: Connection,
++    address: Address,
+     _task: Task<()>,
+     socket_proxy: SocketProxy<'static>,
+     desktop: Arc<OnceLock<ObjectRefOwned>>,
++    foreign: ForeignBook,
++    owner_watch_alive: Arc<AtomicBool>,
++    owner_watch: Mutex<Option<Task<()>>>,
++    executor: Executor<'static>,
+ }
+ 
+ impl Bus {
+     pub(crate) async fn new(
+         session_bus: &Connection,
+-        executor: &Executor<'_>,
++        executor: &Executor<'static>,
+     ) -> zbus::Result<Self> {
+         let address = match var("AT_SPI_BUS_ADDRESS") {
+             Ok(address) if !address.is_empty() => address,
+             _ => BusProxy::new(session_bus).await?.get_address().await?,
+         };
+         let address: Address = address.as_str().try_into()?;
+-        let conn = Builder::address(address)?
++        let conn = Builder::address(address.clone())?
+             .internal_executor(false)
+             .build()
+             .await?;
+@@ -61,14 +75,98 @@
+         let socket_proxy = SocketProxy::new(&conn).await?;
+         let mut bus = Bus {
+             conn,
++            address,
+             _task,
+             socket_proxy,
+             desktop: Arc::new(OnceLock::new()),
++            foreign: ForeignBook::default(),
++            owner_watch_alive: Arc::new(AtomicBool::new(false)),
++            owner_watch: Mutex::new(None),
++            executor: executor.clone(),
+         };
+         bus.register_root_node().await?;
+         Ok(bus)
+     }
+ 
++    async fn start_owner_watch(
++        conn: &Connection,
++        executor: &Executor<'_>,
++        foreign: &ForeignBook,
++        alive: &Arc<AtomicBool>,
++    ) -> Option<Task<()>> {
++        let proxy = zbus::fdo::DBusProxy::new(conn).await.ok()?;
++        let mut stream = proxy
++            .receive_name_owner_changed_with_args(&[(2, "")])
++            .await
++            .ok()?;
++        let book = foreign.clone();
++        let alive = alive.clone();
++        alive.store(true, Ordering::Release);
++        Some(executor.spawn(
++            async move {
++                let send_detaches = |tokens: Vec<ForeignAnchor>| {
++                    let messages = get_or_init_messages();
++                    for anchor in tokens {
++                        #[cfg(not(feature = "tokio"))]
++                        let _ = messages.try_send(Message::DetachForeign {
++                            anchor,
++                            callback: None,
++                        });
++                        #[cfg(feature = "tokio")]
++                        let _ = messages.send(Message::DetachForeign {
++                            anchor,
++                            callback: None,
++                        });
++                    }
++                };
++                // Keep the proxy for the lifetime of its signal subscription.
++                let _proxy = proxy;
++                while let Some(signal) = stream.next().await {
++                    let Ok(args) = signal.args() else {
++                        continue;
++                    };
++                    let name = args.name().as_str();
++                    if name.starts_with(':') && args.new_owner().is_none() {
++                        send_detaches(book.revoke_owner(Some(name)));
++                    }
++                }
++                alive.store(false, Ordering::Release);
++                send_detaches(book.revoke_owner(None));
++            },
++            "accesskit_foreign_owner_watch",
++        ))
++    }
++
++    // Only the serialized Bus message worker calls these methods. A plain
++    // Iced/AT-SPI application has no owner-change subscription or source
++    // credentials query; the book starts empty (HashMap allocates no buckets).
++    async fn ensure_owner_watch(&self) -> bool {
++        if self.owner_watch_alive.load(Ordering::Acquire)
++            && self.owner_watch.lock().unwrap().is_some()
++        {
++            return true;
++        }
++        self.owner_watch.lock().unwrap().take();
++        // No mutex guard held during the trusted daemon subscription.
++        let watch = Self::start_owner_watch(
++            &self.conn,
++            &self.executor,
++            &self.foreign,
++            &self.owner_watch_alive,
++        )
++        .await;
++        let active = watch.is_some();
++        *self.owner_watch.lock().unwrap() = watch;
++        active
++    }
++
++    fn stop_owner_watch_if_unused(&self) {
++        if !self.foreign.has_tokens() {
++            self.owner_watch_alive.store(false, Ordering::Release);
++            self.owner_watch.lock().unwrap().take();
++        }
++    }
++
+     fn unique_name(&self) -> &OwnedUniqueName {
+         self.conn.unique_name().unwrap()
+     }
+@@ -109,7 +207,8 @@
+                         self.unique_name().to_owned(),
+                         node,
+                         Arc::clone(&self.desktop),
+-                    ),
++                    )
++                    .with_foreign(self.foreign.clone()),
+                 )
+                 .await?;
+         }
+@@ -127,7 +226,7 @@
+         if new_interfaces.contains(Interface::Accessible) {
+             self.register_interface(
+                 &path,
+-                NodeAccessibleInterface::new(bus_name.clone(), node.clone()),
++                NodeAccessibleInterface::new(bus_name.clone(), node.clone(), self.foreign.clone()),
+             )
+             .await?;
+         }
+@@ -138,7 +237,7 @@
+         if new_interfaces.contains(Interface::Component) {
+             self.register_interface(
+                 &path,
+-                ComponentInterface::new(bus_name.clone(), node.clone()),
++                ComponentInterface::new(bus_name.clone(), node.clone(), self.foreign.clone()),
+             )
+             .await?;
+         }
+@@ -180,6 +279,187 @@
+         Ok(())
+     }
+ 
++    /// Obtain the exact public parent and application references from the
++    /// registered local interface rather than constructing a fake root.
++    pub(crate) async fn prepare_foreign(
++        &self,
++        adapter_id: usize,
++        path: &str,
++        epoch: u64,
++    ) -> Result<Option<ForeignAnchor>> {
++        let Ok(iface) = self
++            .conn
++            .object_server()
++            .interface::<_, NodeAccessibleInterface>(path)
++            .await
++        else {
++            return Ok(None);
++        };
++        let node = iface.get().await.platform_node();
++        if node.adapter_id() != adapter_id
++            || node.child_count().ok() != Some(0)
++            || !node
++                .role()
++                .is_ok_and(|r| matches!(r, atspi::Role::Panel | atspi::Role::Embedded))
++            || !node
++                .interfaces()
++                .is_ok_and(|i| i.contains(Interface::Component))
++        {
++            return Ok(None);
++        }
++        let parent =
++            ForeignPublicRef::new(self.unique_name().clone(), ObjectId::from(&node).path());
++        let application = ForeignPublicRef::new(self.unique_name().clone(), ObjectId::Root.path());
++        let Some(public_bus) = self.foreign_public_bus().await else {
++            return Ok(None);
++        };
++        let token = ForeignAnchor::new(node, epoch, parent, application, public_bus);
++        if !self.ensure_owner_watch().await {
++            return Ok(None);
++        }
++        let prepared = self.foreign.prepare(&token).then_some(token);
++        if prepared.is_none() {
++            self.stop_owner_watch_if_unused();
++        }
++        Ok(prepared)
++    }
++
++    // Lazy: ordinary AT-SPI clients never request this attestation. Use
++    // the very address selected for this established public connection,
++    // never re-read the environment or consult a remote page. Limit the
++    // cross-version reconnection to a direct local Unix transport.
++    async fn foreign_public_bus(&self) -> Option<ForeignPublicBus> {
++        use zbus::address::{Transport, transport::UnixSocket};
++        let Transport::Unix(unix) = self.address.transport() else {
++            return None;
++        };
++        match unix.path() {
++            UnixSocket::File(path) if path.is_absolute() => (),
++            #[cfg(target_os = "linux")]
++            UnixSocket::Abstract(name) if !name.is_empty() => (),
++            _ => return None,
++        }
++        let daemon = zbus::fdo::DBusProxy::new(&self.conn).await.ok()?;
++        let id = daemon.get_id().await.ok()?;
++        let owner = self.unique_name();
++        let credentials = daemon.get_connection_credentials(owner.into()).await.ok()?;
++        let pid = credentials.process_id()?;
++        let uid = credentials.unix_user_id()?;
++        if pid != std::process::id() {
++            return None;
++        }
++        let guid = self.conn.server_guid();
++        let address = self.address.clone().set_guid(guid.clone()).ok()?;
++        Some(ForeignPublicBus::new(
++            address.to_string(),
++            guid.as_str().to_owned(),
++            id.as_str().to_owned(),
++            owner.clone(),
++            pid,
++            uid,
++        ))
++    }
++
++    // Verify the connection on the actual public bus daemon, not on a
++    // source/private bus. This never calls the broker itself or retains any
++    // registry/adapter lock across an await.
++    async fn trusted_broker(&self, child: &ForeignChildAddress) -> bool {
++        let Ok(daemon) = zbus::fdo::DBusProxy::new(&self.conn).await else {
++            return false;
++        };
++        let Ok(mine) = daemon
++            .get_connection_credentials(self.unique_name().into())
++            .await
++        else {
++            return false;
++        };
++        let Ok(peer) = daemon
++            .get_connection_credentials(child.owner().into())
++            .await
++        else {
++            return false;
++        };
++        mine.unix_user_id().is_some()
++            && mine.unix_user_id() == peer.unix_user_id()
++            && peer.process_id() == Some(child.broker_pid())
++    }
++
++    pub(crate) async fn attach_foreign(
++        &self,
++        token: &ForeignAnchor,
++        child: ForeignChildAddress,
++    ) -> Result<bool> {
++        if token.application.owner() != self.unique_name().as_str()
++            || !self.owner_watch_alive.load(Ordering::Acquire)
++            || !token.is_live()
++            || !child.valid_for(token)
++            || token.node.child_count().ok() != Some(0)
++            || !token
++                .node
++                .role()
++                .is_ok_and(|r| matches!(r, atspi::Role::Panel | atspi::Role::Embedded))
++            || !self.trusted_broker(&child).await
++            || token.node.child_count().ok() != Some(0)
++            || !self.foreign.attach(token, child.clone())
++        {
++            return Ok(false);
++        }
++        // The watched owner may have disappeared between credentials and
++        // insertion into the book. Check the daemon again after insertion.
++        let still_owned = match zbus::fdo::DBusProxy::new(&self.conn).await {
++            Ok(daemon) => daemon
++                .name_has_owner(child.owner().into())
++                .await
++                .unwrap_or(false),
++            Err(_) => false,
++        };
++        if !still_owned || !self.owner_watch_alive.load(Ordering::Acquire) || !token.is_live() {
++            self.detach_foreign(token).await?;
++            return Ok(false);
++        }
++        self.emit_foreign_change(token, &child, true).await?;
++        Ok(token.is_live())
++    }
++
++    pub(crate) async fn detach_foreign(&self, token: &ForeignAnchor) -> Result<()> {
++        if let Some(child) = self.foreign.detach(token) {
++            self.emit_foreign_change(token, &child, false).await?;
++        }
++        self.stop_owner_watch_if_unused();
++        Ok(())
++    }
++
++    pub(crate) async fn remove_foreign_adapter(&self, adapter_id: usize) -> Result<()> {
++        if let Some(token) = self.foreign.adapter_token(adapter_id) {
++            self.detach_foreign(&token).await?;
++        }
++        self.foreign.remove_adapter(adapter_id);
++        self.stop_owner_watch_if_unused();
++        Ok(())
++    }
++
++    async fn emit_foreign_change(
++        &self,
++        token: &ForeignAnchor,
++        child: &ForeignChildAddress,
++        attached: bool,
++    ) -> Result<()> {
++        let mut body = EventBodyBorrowed::default();
++        body.kind = if attached { "add" } else { "remove" };
++        body.detail1 = if attached { 0 } else { -1 };
++        body.any_data = child.to_address().into();
++        self.emit_event(
++            ObjectId::from(&token.node),
++            "org.a11y.atspi.Event.Object",
++            "ChildrenChanged",
++            body,
++        )
++        .await?;
++        // Refresh the local anchor cache after structural event, not remove
++        // the still-existing parent or pretend the foreign tree is local.
++        self.emit_cache_add(token.node.clone()).await
++    }
++
+     async fn register_interface<T>(&self, path: &str, interface: T) -> Result<bool>
+     where
+         T: zbus::object_server::Interface,
+@@ -203,6 +483,9 @@
+         }
+         .path();
+         if old_interfaces.contains(Interface::Accessible) {
++            if let Some(token) = self.foreign.token_for(adapter_id, node_id) {
++                self.detach_foreign(&token).await?;
++            }
+             self.unregister_interface::<NodeAccessibleInterface>(&path)
+                 .await?;
+         }
+@@ -439,7 +722,7 @@
+     }
+ 
+     pub(crate) async fn emit_cache_add(&self, node: PlatformNode) -> Result<()> {
+-        let Ok(item) = cache_item_for_node(self.unique_name().inner(), &node) else {
++        let Ok(item) = cache_item_for_node(self.unique_name().inner(), &node, &self.foreign) else {
+             return Ok(());
+         };
+         self.emit_cache_signal("AddAccessible", &item).await
+@@ -502,6 +785,12 @@
+     }
+ }
+ 
++impl Drop for Bus {
++    fn drop(&mut self) {
++        self.foreign.revoke_all();
++    }
++}
++
+ pub(crate) fn zbus_error_is_unrecoverable(error: &zbus::Error) -> bool {
+     matches!(
+         error,
+diff -ruN original/src/atspi/interfaces/accessible.rs patched/src/atspi/interfaces/accessible.rs
+--- original/src/atspi/interfaces/accessible.rs	2006-07-23 21:21:28.000000000 -0400
++++ patched/src/atspi/interfaces/accessible.rs	2026-12-26 12:44:43.405809660 -0400
+@@ -14,15 +14,35 @@
+ 
+ use super::map_root_error;
+ use crate::atspi::{ObjectId, OwnedObjectAddress};
++use crate::foreign::ForeignBook;
+ 
+ pub(crate) struct NodeAccessibleInterface {
+     bus_name: OwnedUniqueName,
+     node: PlatformNode,
++    foreign: ForeignBook,
+ }
+ 
+ impl NodeAccessibleInterface {
+-    pub fn new(bus_name: OwnedUniqueName, node: PlatformNode) -> Self {
+-        Self { bus_name, node }
++    pub fn new(bus_name: OwnedUniqueName, node: PlatformNode, foreign: ForeignBook) -> Self {
++        Self {
++            bus_name,
++            node,
++            foreign,
++        }
++    }
++
++    pub(crate) fn platform_node(&self) -> PlatformNode {
++        self.node.clone()
++    }
++
++    fn foreign_leaf(&self) -> fdo::Result<Option<OwnedObjectAddress>> {
++        let Some(child) = self.foreign.child(self.node.adapter_id(), self.node.id()) else {
++            return Ok(None);
++        };
++        if self.node.child_count().map_err(self.map_error())? != 0 {
++            return Ok(None);
++        }
++        Ok(Some(child.to_address()))
+     }
+ 
+     fn map_error(&self) -> impl '_ + FnOnce(accesskit_atspi_common::Error) -> fdo::Error {
+@@ -58,7 +78,12 @@
+ 
+     #[zbus(property)]
+     fn child_count(&self) -> fdo::Result<i32> {
+-        self.node.child_count().map_err(self.map_error())
++        let count = self.node.child_count().map_err(self.map_error())?;
++        Ok(if count == 0 && self.foreign_leaf()?.is_some() {
++            1
++        } else {
++            count
++        })
+     }
+ 
+     #[zbus(property)]
+@@ -83,11 +108,17 @@
+                 adapter: self.node.adapter_id(),
+                 node: child,
+             });
++        if child.is_none() && index == 0 {
++            if let Some(foreign) = self.foreign_leaf()? {
++                return Ok((foreign,));
++            }
++        }
+         Ok(super::optional_object_address(&self.bus_name, child))
+     }
+ 
+     fn get_children(&self) -> fdo::Result<Vec<OwnedObjectAddress>> {
+-        self.node
++        let mut children: Vec<OwnedObjectAddress> = self
++            .node
+             .map_children(|child| {
+                 ObjectId::Node {
+                     adapter: self.node.adapter_id(),
+@@ -95,7 +126,13 @@
+                 }
+                 .to_address(self.bus_name.inner())
+             })
+-            .map_err(self.map_error())
++            .map_err(self.map_error())?;
++        if children.is_empty() {
++            if let Some(foreign) = self.foreign_leaf()? {
++                children.push(foreign);
++            }
++        }
++        Ok(children)
+     }
+ 
+     fn get_index_in_parent(&self) -> fdo::Result<i32> {
+@@ -244,3 +281,40 @@
+         self.root.interfaces()
+     }
+ }
++
++#[cfg(test)]
++mod foreign_tests {
++    use super::*;
++    use crate::foreign::test_support::*;
++    #[test]
++    fn real_leaf_child_getters_agree_and_revoke_immediately() {
++        let (_adapter, root, node) = fixture();
++        let book = ForeignBook::default();
++        let token = token(node.clone(), 1);
++        let iface = NodeAccessibleInterface::new(owner(), node, book.clone());
++        assert_eq!(iface.child_count().unwrap(), 0);
++        assert!(iface.get_children().unwrap().is_empty());
++        assert_eq!(
++            iface.parent().unwrap(),
++            ObjectId::from(&root).to_address(owner().inner())
++        );
++        assert_eq!(
++            iface.get_application().0,
++            ObjectId::Root.to_address(owner().inner())
++        );
++        assert!(book.prepare(&token) && book.attach(&token, child(1)));
++        assert_eq!(iface.child_count().unwrap(), 1);
++        assert_eq!(
++            iface.get_child_at_index(0).unwrap().0,
++            child(1).to_address()
++        );
++        assert_eq!(iface.get_children().unwrap(), vec![child(1).to_address()]);
++        token.revoke();
++        assert_eq!(iface.child_count().unwrap(), 0);
++        assert!(iface.get_children().unwrap().is_empty());
++        assert_eq!(
++            iface.get_child_at_index(0).unwrap().0,
++            OwnedObjectAddress::null()
++        );
++    }
++}
+diff -ruN original/src/atspi/interfaces/cache.rs patched/src/atspi/interfaces/cache.rs
+--- original/src/atspi/interfaces/cache.rs	2006-07-23 21:21:28.000000000 -0400
++++ patched/src/atspi/interfaces/cache.rs	2026-12-26 12:43:41.965389702 -0400
+@@ -13,6 +13,7 @@
+ 
+ use super::map_root_error;
+ use crate::atspi::ObjectId;
++use crate::foreign::ForeignBook;
+ 
+ pub(crate) fn object_ref(bus_name: &UniqueName, id: ObjectId) -> ObjectRefOwned {
+     ObjectRef::new_owned(bus_name.to_owned(), id.path())
+@@ -21,11 +22,12 @@
+ pub(crate) fn cache_item_for_node(
+     bus_name: &UniqueName,
+     node: &PlatformNode,
++    foreign: &ForeignBook,
+ ) -> Result<CacheItem, Error> {
+-    Ok(cache_item(bus_name, node.cache_node()?))
++    Ok(cache_item(bus_name, node.cache_node()?, foreign))
+ }
+ 
+-fn cache_item(bus_name: &UniqueName, node: CacheNode) -> CacheItem {
++fn cache_item(bus_name: &UniqueName, node: CacheNode, foreign: &ForeignBook) -> CacheItem {
+     let parent = match node.parent {
+         NodeIdOrRoot::Root => ObjectId::Root,
+         NodeIdOrRoot::Node(node_id) => ObjectId::Node {
+@@ -44,7 +46,11 @@
+         app: object_ref(bus_name, ObjectId::Root),
+         parent: object_ref(bus_name, parent),
+         index: node.index_in_parent,
+-        children: node.child_count,
++        children: if node.child_count == 0 && foreign.child(node.adapter_id, node.id).is_some() {
++            1
++        } else {
++            node.child_count
++        },
+         ifaces: node.interfaces,
+         short_name: node.name,
+         role: node.role,
+@@ -76,6 +82,7 @@
+     bus_name: OwnedUniqueName,
+     root: PlatformRoot,
+     desktop: Arc<OnceLock<ObjectRefOwned>>,
++    foreign: ForeignBook,
+ }
+ 
+ impl CacheInterface {
+@@ -88,14 +95,19 @@
+             bus_name,
+             root,
+             desktop,
++            foreign: ForeignBook::default(),
+         }
+     }
++    pub(crate) fn with_foreign(mut self, foreign: ForeignBook) -> Self {
++        self.foreign = foreign;
++        self
++    }
+ 
+     fn items(&self) -> Result<Vec<CacheItem>, Error> {
+         let bus_name = self.bus_name.inner();
+         let descendants: Vec<CacheItem> = self
+             .root
+-            .map_descendant_cache_nodes(|node| cache_item(bus_name, node))?;
++            .map_descendant_cache_nodes(|node| cache_item(bus_name, node, &self.foreign))?;
+ 
+         let desktop = self.desktop.get().cloned().unwrap_or_default();
+         let mut items = Vec::with_capacity(descendants.len() + 1);
+@@ -309,3 +321,29 @@
+         assert_eq!(window_indices, vec![0, 1]);
+     }
+ }
++
++#[cfg(test)]
++mod foreign_tests {
++    use super::*;
++    use crate::foreign::test_support::*;
++    #[test]
++    fn cache_anchor_count_tracks_reference_but_does_not_copy_native_tree() {
++        let (adapter, _root, node) = fixture();
++        let book = ForeignBook::default();
++        let token = token(node.clone(), 1);
++        let iface =
++            CacheInterface::new(owner(), adapter.platform_root(), Arc::new(OnceLock::new()))
++                .with_foreign(book.clone());
++        let anchor = object_ref(owner().inner(), ObjectId::from(&node));
++        let count = || {
++            let items = iface.items().unwrap();
++            assert_eq!(items.len(), 3); // Application, window, anchor only.
++            items.iter().find(|i| i.object == anchor).unwrap().children
++        };
++        assert_eq!(count(), 0);
++        assert!(book.prepare(&token) && book.attach(&token, child(1)));
++        assert_eq!(count(), 1);
++        token.revoke();
++        assert_eq!(count(), 0);
++    }
++}
+diff -ruN original/src/atspi/interfaces/component.rs patched/src/atspi/interfaces/component.rs
+--- original/src/atspi/interfaces/component.rs	2006-07-23 21:21:28.000000000 -0400
++++ patched/src/atspi/interfaces/component.rs	2026-12-26 12:44:43.350601037 -0400
+@@ -8,15 +8,21 @@
+ use zbus::{fdo, interface, names::OwnedUniqueName};
+ 
+ use crate::atspi::{ObjectId, OwnedObjectAddress};
++use crate::foreign::ForeignBook;
+ 
+ pub(crate) struct ComponentInterface {
+     bus_name: OwnedUniqueName,
+     node: PlatformNode,
++    foreign: ForeignBook,
+ }
+ 
+ impl ComponentInterface {
+-    pub fn new(bus_name: OwnedUniqueName, node: PlatformNode) -> Self {
+-        Self { bus_name, node }
++    pub fn new(bus_name: OwnedUniqueName, node: PlatformNode, foreign: ForeignBook) -> Self {
++        Self {
++            bus_name,
++            node,
++            foreign,
++        }
+     }
+ 
+     fn map_error(&self) -> impl '_ + FnOnce(accesskit_atspi_common::Error) -> fdo::Error {
+@@ -38,14 +44,23 @@
+         y: i32,
+         coord_type: CoordType,
+     ) -> fdo::Result<(OwnedObjectAddress,)> {
+-        let accessible = self
++        let native_hit = self
+             .node
+             .accessible_at_point(x, y, coord_type)
+-            .map_err(self.map_error())?
+-            .map(|node| ObjectId::Node {
+-                adapter: self.node.adapter_id(),
+-                node,
+-            });
++            .map_err(self.map_error())?;
++        // The broker owns its root's deeper hit-test. No blocking external
++        // calls from the AccessKit adapter. Do not promise SCREEN on Wayland.
++        if coord_type != CoordType::Screen {
++            if let Some(hit) = native_hit {
++                if let Some(child) = self.foreign.hit(self.node.adapter_id(), hit) {
++                    return Ok((child.to_address(),));
++                }
++            }
++        }
++        let accessible = native_hit.map(|node| ObjectId::Node {
++            adapter: self.node.adapter_id(),
++            node,
++        });
+         Ok(super::optional_object_address(&self.bus_name, accessible))
+     }
+ 
+@@ -74,3 +89,47 @@
+             .map_err(self.map_error())
+     }
+ }
++
++#[cfg(test)]
++mod foreign_tests {
++    use super::*;
++    use crate::foreign::test_support::*;
++    #[test]
++    fn actual_anchor_hit_routes_to_broker_without_remote_call() {
++        let (_adapter, root, node) = fixture();
++        let book = ForeignBook::default();
++        let token = token(node.clone(), 1);
++        let local = ObjectId::from(&node).to_address(owner().inner());
++        let iface = ComponentInterface::new(owner(), root, book.clone());
++        assert_eq!(
++            iface
++                .get_accessible_at_point(380, 100, CoordType::Window)
++                .unwrap()
++                .0,
++            local
++        );
++        assert!(book.prepare(&token) && book.attach(&token, child(1)));
++        assert_eq!(
++            iface
++                .get_accessible_at_point(380, 100, CoordType::Window)
++                .unwrap()
++                .0,
++            child(1).to_address()
++        );
++        assert_ne!(
++            iface
++                .get_accessible_at_point(100, 50, CoordType::Window)
++                .unwrap()
++                .0,
++            child(1).to_address()
++        );
++        token.revoke();
++        assert_eq!(
++            iface
++                .get_accessible_at_point(380, 100, CoordType::Window)
++                .unwrap()
++                .0,
++            local
++        );
++    }
++}
+diff -ruN original/src/context.rs patched/src/context.rs
+--- original/src/context.rs	2006-07-23 21:21:28.000000000 -0400
++++ patched/src/context.rs	2026-12-26 13:20:07.885994443 -0400
+@@ -142,7 +142,7 @@
+ async fn bus_after_status_change(
+     change: Option<PropertyChanged<'_, bool>>,
+     session_bus: &Connection,
+-    executor: &Executor<'_>,
++    executor: &Executor<'static>,
+ ) -> zbus::Result<Option<Bus>> {
+     let enabled = match change {
+         Some(change) => change.get().await?,
+@@ -167,7 +167,7 @@
+ }
+ 
+ async fn run_event_loop(
+-    executor: &Executor<'_>,
++    executor: &Executor<'static>,
+     session_bus: Connection,
+     rx: Receiver<Message>,
+ ) -> zbus::Result<()> {
+@@ -216,6 +216,39 @@
+     message: Message,
+ ) -> zbus::Result<()> {
+     match message {
++        Message::PrepareForeign {
++            adapter_id,
++            path,
++            epoch,
++            callback,
++        } => {
++            let value = match atspi_bus {
++                Some(bus) => bus.prepare_foreign(adapter_id, &path, epoch).await?,
++                None => None,
++            };
++            callback(value);
++        }
++        Message::AttachForeign {
++            anchor,
++            child,
++            callback,
++        } => {
++            let attached = match atspi_bus {
++                Some(bus) => bus.attach_foreign(&anchor, child).await?,
++                None => false,
++            };
++            callback(attached);
++        }
++        Message::DetachForeign { anchor, callback } => {
++            let result = match atspi_bus {
++                Some(bus) => bus.detach_foreign(&anchor).await,
++                None => Ok(()),
++            };
++            if let Some(callback) = callback {
++                callback.complete(result.is_ok());
++            }
++            result?;
++        }
+         Message::AddAdapter {
+             id,
+             activation_handler,
+@@ -239,6 +272,9 @@
+             }
+         }
+         Message::RemoveAdapter { id } => {
++            if let Some(bus) = atspi_bus {
++                bus.remove_foreign_adapter(id).await?;
++            }
+             if let Ok(index) = adapters.binary_search_by(|entry| entry.id.cmp(&id)) {
+                 adapters.remove(index);
+             }
+diff -ruN original/src/foreign.rs patched/src/foreign.rs
+--- original/src/foreign.rs	1969-12-31 19:30:00.000000000 -0430
++++ patched/src/foreign.rs	2026-12-26 13:20:36.146019423 -0400
+@@ -0,0 +1,519 @@
++//! Narrow prototype hook: one externally hosted accessibility child under a
++//! real, otherwise leaf AccessKit node. No generic D-Bus forwarding.
++use crate::{adapter::Message, atspi::OwnedObjectAddress, context::get_or_init_messages};
++use accesskit_atspi_common::{FullNodeId, PlatformNode};
++use std::{
++    collections::HashMap,
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicBool, Ordering},
++    },
++};
++use zbus::{names::OwnedUniqueName, zvariant::OwnedObjectPath};
++
++/// Public object reference, never an address of a source/private connection.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ForeignPublicRef {
++    owner: OwnedUniqueName,
++    path: OwnedObjectPath,
++}
++impl ForeignPublicRef {
++    pub(crate) fn new(owner: OwnedUniqueName, path: OwnedObjectPath) -> Self {
++        Self { owner, path }
++    }
++    pub fn owner(&self) -> &str {
++        self.owner.as_str()
++    }
++    pub fn path(&self) -> &str {
++        self.path.as_str()
++    }
++    pub(crate) fn to_address(&self) -> OwnedObjectAddress {
++        OwnedObjectAddress::new(self.owner.inner(), self.path.clone())
++    }
++}
++
++/// A broker-owned public endpoint. Only the reserved bridge namespace is
++/// admitted; raw WebKit/GTK source paths are not representable here.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ForeignChildAddress {
++    public: ForeignPublicRef,
++    epoch: u64,
++    broker_pid: u32,
++}
++impl ForeignChildAddress {
++    /// `broker_pid` must come from the trusted broker owner (a just-spawned
++    /// child or std::process::id for an in-process broker), never a document.
++    pub fn new(owner: &str, path: &str, broker_pid: u32) -> Option<Self> {
++        if path.len() > 128 || owner.len() > 255 {
++            return None;
++        }
++        let tail = path.strip_prefix("/org/a11y/radiance/bridge/")?;
++        let (epoch, node) = tail.split_once('/')?;
++        let epoch: u64 = epoch.strip_prefix('e')?.parse().ok()?;
++        let node: u64 = node.strip_prefix('n')?.parse().ok()?;
++        if broker_pid == 0 || epoch == 0 || node == 0 || tail != format!("e{epoch}/n{node}") {
++            return None;
++        }
++        Some(Self {
++            public: ForeignPublicRef::new(
++                OwnedUniqueName::try_from(owner.to_owned()).ok()?,
++                OwnedObjectPath::try_from(path.to_owned()).ok()?,
++            ),
++            epoch,
++            broker_pid,
++        })
++    }
++    pub fn public_ref(&self) -> &ForeignPublicRef {
++        &self.public
++    }
++    pub(crate) fn owner(&self) -> &OwnedUniqueName {
++        &self.public.owner
++    }
++    pub(crate) fn broker_pid(&self) -> u32 {
++        self.broker_pid
++    }
++    pub(crate) fn valid_for(&self, token: &ForeignAnchor) -> bool {
++        self.public.owner() != token.parent.owner() && self.epoch == token.epoch
++    }
++    pub(crate) fn to_address(&self) -> OwnedObjectAddress {
++        self.public.to_address()
++    }
++}
++
++/// Attestation derived from the actual public AT-SPI connection. This is
++/// not a document/source connection or a process environment lookup.
++#[derive(Clone)]
++pub struct ForeignPublicBus {
++    address: String,
++    server_guid: String,
++    bus_id: String,
++    owner: OwnedUniqueName,
++    pid: u32,
++    uid: u32,
++}
++
++impl ForeignPublicBus {
++    pub(crate) fn new(
++        address: String,
++        server_guid: String,
++        bus_id: String,
++        owner: OwnedUniqueName,
++        pid: u32,
++        uid: u32,
++    ) -> Self {
++        Self {
++            address,
++            server_guid,
++            bus_id,
++            owner,
++            pid,
++            uid,
++        }
++    }
++
++    pub fn address(&self) -> &str {
++        &self.address
++    }
++
++    pub fn server_guid(&self) -> &str {
++        &self.server_guid
++    }
++
++    pub fn bus_id(&self) -> &str {
++        &self.bus_id
++    }
++
++    pub fn owner(&self) -> &str {
++        self.owner.as_str()
++    }
++
++    pub fn pid(&self) -> u32 {
++        self.pid
++    }
++
++    pub fn uid(&self) -> u32 {
++        self.uid
++    }
++}
++
++// Ensure failed enqueue, worker shutdown and failed detach all acknowledge
++// failure even when the worker never takes the queued message.
++pub(crate) struct ForeignRetireReply(Option<Box<dyn FnOnce(bool) + Send>>);
++
++impl ForeignRetireReply {
++    pub(crate) fn complete(mut self, ok: bool) {
++        if let Some(callback) = self.0.take() {
++            callback(ok);
++        }
++    }
++}
++
++impl Drop for ForeignRetireReply {
++    fn drop(&mut self) {
++        if let Some(callback) = self.0.take() {
++            callback(false);
++        }
++    }
++}
++
++/// Opaque authorization token issued only for a registered, root-tree leaf.
++/// The owning application must ask its broker to revoke exported descendants
++/// *before* revoking this anchor or removing it from its AccessKit tree.
++#[derive(Clone)]
++pub struct ForeignAnchor {
++    pub(crate) node: PlatformNode,
++    pub(crate) epoch: u64,
++    pub(crate) parent: ForeignPublicRef,
++    pub(crate) application: ForeignPublicRef,
++    public_bus: Arc<ForeignPublicBus>,
++    live: Arc<AtomicBool>,
++}
++impl ForeignAnchor {
++    pub(crate) fn new(
++        node: PlatformNode,
++        epoch: u64,
++        parent: ForeignPublicRef,
++        application: ForeignPublicRef,
++        public_bus: ForeignPublicBus,
++    ) -> Self {
++        Self {
++            node,
++            epoch,
++            parent,
++            application,
++            public_bus: Arc::new(public_bus),
++            live: Arc::new(AtomicBool::new(true)),
++        }
++    }
++    pub fn parent(&self) -> &ForeignPublicRef {
++        &self.parent
++    }
++    pub fn application(&self) -> &ForeignPublicRef {
++        &self.application
++    }
++    pub fn public_bus(&self) -> &ForeignPublicBus {
++        &self.public_bus
++    }
++
++    /// Synchronously revoke this opaque token and queue structural detach.
++    /// Completion acknowledges actual native detach/cache work or an absent
++    /// public bus; false means the message could not be serviced. A caller
++    /// may invoke this from an asynchronous prepare/attach callback without
++    /// reentering the event worker: it only invalidates and enqueues.
++    pub fn retire(&self, callback: impl FnOnce(bool) + Send + 'static) -> bool {
++        self.revoke();
++        let message = Message::DetachForeign {
++            anchor: self.clone(),
++            callback: Some(ForeignRetireReply(Some(Box::new(callback)))),
++        };
++        let messages = get_or_init_messages();
++        #[cfg(not(feature = "tokio"))]
++        let queued = messages.try_send(message).is_ok();
++        #[cfg(feature = "tokio")]
++        let queued = messages.send(message).is_ok();
++        queued
++    }
++
++    pub fn epoch(&self) -> u64 {
++        self.epoch
++    }
++    pub fn is_live(&self) -> bool {
++        self.live.load(Ordering::Acquire)
++    }
++    pub(crate) fn revoke(&self) {
++        self.live.store(false, Ordering::Release);
++    }
++    fn same(&self, other: &Self) -> bool {
++        Arc::ptr_eq(&self.live, &other.live)
++    }
++}
++
++/// One slot per Adapter, rooted in the current public Bus instance. Retain
++/// watermark across detach; invalidate outstanding tokens on bus/adapter drop.
++#[derive(Default)]
++struct Slot {
++    epoch: u64,
++    token: Option<ForeignAnchor>,
++    child: Option<ForeignChildAddress>,
++}
++#[derive(Clone, Default)]
++pub(crate) struct ForeignBook(Arc<Mutex<HashMap<usize, Slot>>>);
++impl ForeignBook {
++    pub(crate) fn prepare(&self, token: &ForeignAnchor) -> bool {
++        let mut slots = self.0.lock().unwrap();
++        let slot = slots.entry(token.node.adapter_id()).or_default();
++        if token.epoch == 0 || token.epoch <= slot.epoch || slot.token.is_some() {
++            return false;
++        }
++        slot.epoch = token.epoch;
++        slot.token = Some(token.clone());
++        true
++    }
++    pub(crate) fn attach(&self, token: &ForeignAnchor, child: ForeignChildAddress) -> bool {
++        let mut slots = self.0.lock().unwrap();
++        let Some(slot) = slots.get_mut(&token.node.adapter_id()) else {
++            return false;
++        };
++        if !token.is_live()
++            || !slot.token.as_ref().is_some_and(|t| t.same(token))
++            || slot.child.is_some()
++            || !child.valid_for(token)
++        {
++            return false;
++        }
++        slot.child = Some(child);
++        true
++    }
++    pub(crate) fn child(&self, adapter: usize, node: FullNodeId) -> Option<ForeignChildAddress> {
++        let slots = self.0.lock().unwrap();
++        let slot = slots.get(&adapter)?;
++        let token = slot.token.as_ref()?;
++        (token.is_live() && token.node.id() == node)
++            .then(|| slot.child.clone())
++            .flatten()
++    }
++    // A hit must still land on a local leaf, even if the application failed to
++    // revoke an outstanding publication before changing its tree. Keep the
++    // platform tree lock separate from this book mutex.
++    pub(crate) fn hit(&self, adapter: usize, node: FullNodeId) -> Option<ForeignChildAddress> {
++        let (token, child) = {
++            let slots = self.0.lock().unwrap();
++            let slot = slots.get(&adapter)?;
++            let token = slot.token.as_ref()?;
++            if token.node.id() != node || !token.is_live() {
++                return None;
++            }
++            (token.clone(), slot.child.clone()?)
++        };
++        (token.node.child_count().ok() == Some(0) && token.is_live()).then_some(child)
++    }
++
++    pub(crate) fn detach(&self, token: &ForeignAnchor) -> Option<ForeignChildAddress> {
++        let mut slots = self.0.lock().unwrap();
++        let slot = slots.get_mut(&token.node.adapter_id())?;
++        if !slot.token.as_ref().is_some_and(|t| t.same(token)) {
++            return None;
++        }
++        token.revoke();
++        slot.token.take();
++        slot.child.take()
++    }
++    pub(crate) fn token_for(&self, adapter: usize, node: FullNodeId) -> Option<ForeignAnchor> {
++        let slots = self.0.lock().unwrap();
++        slots
++            .get(&adapter)?
++            .token
++            .as_ref()
++            .filter(|t| t.node.id() == node)
++            .cloned()
++    }
++    pub(crate) fn has_tokens(&self) -> bool {
++        self.0
++            .lock()
++            .unwrap()
++            .values()
++            .any(|slot| slot.token.is_some())
++    }
++
++    pub(crate) fn adapter_token(&self, adapter: usize) -> Option<ForeignAnchor> {
++        self.0.lock().unwrap().get(&adapter)?.token.clone()
++    }
++    /// Called by the daemon NameOwnerChanged watcher; mark before the
++    /// serialized worker sends the detach event so lookups fail closed.
++    pub(crate) fn revoke_owner(&self, owner: Option<&str>) -> Vec<ForeignAnchor> {
++        let slots = self.0.lock().unwrap();
++        slots
++            .values()
++            .filter_map(|slot| {
++                let token = slot.token.as_ref()?;
++                let child = slot.child.as_ref()?;
++                if token.is_live() && owner.is_none_or(|name| child.owner().as_str() == name) {
++                    token.revoke();
++                    Some(token.clone())
++                } else {
++                    None
++                }
++            })
++            .collect()
++    }
++
++    pub(crate) fn remove_adapter(&self, adapter: usize) {
++        if let Some(token) = self
++            .0
++            .lock()
++            .unwrap()
++            .remove(&adapter)
++            .and_then(|s| s.token)
++        {
++            token.revoke();
++        }
++    }
++    pub(crate) fn revoke_all(&self) {
++        let mut slots = self.0.lock().unwrap();
++        for token in slots.values().filter_map(|s| s.token.as_ref()) {
++            token.revoke();
++        }
++        slots.clear();
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod test_support {
++    use super::*;
++    use crate::atspi::ObjectId;
++    use accesskit::{
++        ActionHandler, ActionRequest, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate,
++    };
++    use accesskit_atspi_common::{Adapter, AdapterCallback, AppContext, Event, WindowBounds};
++    use atspi::InterfaceSet;
++    struct NoActions;
++    impl ActionHandler for NoActions {
++        fn do_action(&mut self, _: ActionRequest) {}
++    }
++    struct NoCallback;
++    impl AdapterCallback for NoCallback {
++        fn register_interfaces(&self, _: &Adapter, _: FullNodeId, _: InterfaceSet) {}
++        fn unregister_interfaces(&self, _: &Adapter, _: FullNodeId, _: InterfaceSet) {}
++        fn emit_event(&self, _: &Adapter, _: Event) {}
++    }
++    pub(crate) fn fixture() -> (Adapter, PlatformNode, PlatformNode) {
++        let mut root = Node::new(Role::Window);
++        root.set_children(vec![NodeId(7)]);
++        root.set_bounds(Rect::new(0., 0., 800., 600.));
++        let mut anchor = Node::new(Role::WebView);
++        anchor.set_bounds(Rect::new(300., 80., 750., 560.));
++        let update = TreeUpdate {
++            nodes: vec![(NodeId(1), root), (NodeId(7), anchor)],
++            tree: Some(TreeInfo::new(NodeId(1))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(7),
++        };
++        let context = AppContext::new(None);
++        let bounds = Rect::new(0., 0., 800., 600.);
++        let adapter = Adapter::new(
++            &context,
++            NoCallback,
++            update,
++            true,
++            WindowBounds::new(bounds, bounds),
++            NoActions,
++        );
++        let root = adapter.platform_node(adapter.root_id());
++        let anchor = adapter.platform_node(root.child_at_index(0).unwrap().unwrap());
++        (adapter, root, anchor)
++    }
++    pub(crate) fn owner() -> OwnedUniqueName {
++        OwnedUniqueName::try_from(":1.1").unwrap()
++    }
++    pub(crate) fn token(anchor: PlatformNode, epoch: u64) -> ForeignAnchor {
++        ForeignAnchor::new(
++            anchor.clone(),
++            epoch,
++            ForeignPublicRef::new(owner(), ObjectId::from(&anchor).path()),
++            ForeignPublicRef::new(owner(), ObjectId::Root.path()),
++            ForeignPublicBus::new(
++                "unix:path=/fixture/atspi,guid=0123456789abcdef0123456789abcdef".into(),
++                "0123456789abcdef0123456789abcdef".into(),
++                "fedcba9876543210fedcba9876543210".into(),
++                owner(),
++                42,
++                1000,
++            ),
++        )
++    }
++    pub(crate) fn child(epoch: u64) -> ForeignChildAddress {
++        ForeignChildAddress::new(
++            ":1.2",
++            &format!("/org/a11y/radiance/bridge/e{epoch}/n1"),
++            77,
++        )
++        .unwrap()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::test_support::*;
++    use super::*;
++    #[test]
++    fn attested_bus_ref_and_retirement_callback_are_typed() {
++        let (_adapter, _root, node) = fixture();
++        let anchor = token(node, 12);
++        let bus = anchor.public_bus();
++        assert_eq!(bus.owner(), anchor.parent().owner());
++        assert_eq!(bus.owner(), anchor.application().owner());
++        assert_eq!(bus.pid(), 42);
++        assert_eq!(bus.uid(), 1000);
++        assert_ne!(bus.server_guid(), bus.bus_id());
++        assert!(bus.address().contains(bus.server_guid()));
++        let (tx, rx) = std::sync::mpsc::channel();
++        let reply = ForeignRetireReply(Some(Box::new(move |ok| {
++            let _ = tx.send(ok);
++        })));
++        drop(reply);
++        assert!(!rx.recv().unwrap());
++        assert!(rx.try_recv().is_err());
++        let (tx, rx) = std::sync::mpsc::channel();
++        ForeignRetireReply(Some(Box::new(move |ok| {
++            let _ = tx.send(ok);
++        })))
++        .complete(true);
++        assert!(rx.recv().unwrap());
++        assert!(rx.try_recv().is_err());
++    }
++
++    #[test]
++    fn only_explicit_canonical_public_broker_refs() {
++        for path in [
++            "/org/a11y/webkit/accessible/root",
++            "/org/a11y/atspi/accessible/root",
++            "/org/a11y/radiance/bridge/e0/n1",
++            "/org/a11y/radiance/bridge/e01/n1",
++            "/org/a11y/radiance/bridge/e1/n0",
++            "/org/a11y/radiance/bridge/e1/n1/extra",
++        ] {
++            assert!(ForeignChildAddress::new(":1.2", path, 77).is_none());
++        }
++        assert!(
++            ForeignChildAddress::new("org.some.Service", "/org/a11y/radiance/bridge/e1/n1", 77)
++                .is_none()
++        );
++        assert!(ForeignChildAddress::new(":1.2", "/org/a11y/radiance/bridge/e1/n1", 0).is_none());
++        assert_eq!(child(1).broker_pid(), 77);
++    }
++    #[test]
++    fn synchronous_revoke_and_epoch_watermark() {
++        let (_adapter, _root, anchor) = fixture();
++        let book = ForeignBook::default();
++        let t = token(anchor.clone(), 1);
++        assert!(book.prepare(&t));
++        assert!(!book.prepare(&token(anchor.clone(), 2)));
++        assert!(!book.attach(&t, child(2)));
++        assert!(book.attach(&t, child(1)));
++        assert_eq!(book.child(anchor.adapter_id(), anchor.id()), Some(child(1)));
++        t.revoke();
++        assert!(book.child(anchor.adapter_id(), anchor.id()).is_none());
++        assert!(!book.attach(&t, child(1)));
++        assert_eq!(book.detach(&t), Some(child(1)));
++        assert!(!book.prepare(&token(anchor.clone(), 1)));
++        let next = token(anchor.clone(), 2);
++        assert!(book.prepare(&next));
++        assert!(book.attach(&next, child(2)));
++        assert!(book.detach(&t).is_none());
++        assert!(next.is_live());
++        book.revoke_all();
++        assert!(!next.is_live());
++    }
++    #[test]
++    fn no_foreign_link_under_other_node_or_adapter() {
++        let (_adapter, root, anchor) = fixture();
++        let book = ForeignBook::default();
++        let t = token(anchor.clone(), 1);
++        assert!(book.prepare(&t) && book.attach(&t, child(1)));
++        assert!(book.child(root.adapter_id(), root.id()).is_none());
++        assert!(book.child(anchor.adapter_id() + 1, anchor.id()).is_none());
++        book.remove_adapter(anchor.adapter_id());
++        assert!(!t.is_live());
++        assert!(book.child(anchor.adapter_id(), anchor.id()).is_none());
++    }
++}
+diff -ruN original/src/lib.rs patched/src/lib.rs
+--- original/src/lib.rs	2006-07-23 21:21:28.000000000 -0400
++++ patched/src/lib.rs	2026-12-26 13:18:35.981657032 -0400
+@@ -22,6 +22,8 @@
+ mod atspi;
+ mod context;
+ mod executor;
++mod foreign;
+ mod util;
+ 
+ pub use adapter::Adapter;
++pub use foreign::{ForeignAnchor, ForeignChildAddress, ForeignPublicBus, ForeignPublicRef};

@@ -1,14 +1,16 @@
 use super::{
     Editor,
-    controls::{
-        ResourceGroups, choice, focusable_button, heading, item, resource_order, step_button,
-    },
+    controls::{ResourceGroups, choice, heading, item, named_step_button, resource_order},
 };
 use crate::{
     app::Message,
     color,
     graphics::{Backend, TextSize},
-    ui::{components::hatched_rule, views::control_style},
+    ui::{
+        components::hatched_rule,
+        interaction::{Role, Semantic, control},
+        views::control_style,
+    },
 };
 use iced::{
     Alignment, Element, Length, Pixels,
@@ -64,11 +66,20 @@ pub(super) fn theme<'a>(
     column![
         heading(catalog.theme.clone()),
         theme_options(editor, catalog).view(width, colors),
-        item(
-            catalog.ui_settings_refresh_presentation.clone(),
-            false,
-            Message::RefreshPresentation,
-            colors
+        control(
+            item(
+                catalog.ui_settings_refresh_presentation.clone(),
+                false,
+                Message::RefreshPresentation,
+                colors
+            ),
+            Some(Message::RefreshPresentation),
+            Semantic::new(
+                "settings.theme.refresh",
+                Role::Button,
+                catalog.ui_settings_refresh_presentation.as_ref()
+            ),
+            colors,
         ),
     ]
     .spacing(5)
@@ -83,10 +94,18 @@ pub(super) fn graphics<'a>(
 ) -> Element<'a, Message> {
     let mut options = column![].spacing(3);
     for backend in Backend::ALL {
-        options = options.push(choice(
-            backend.label(catalog),
-            editor.values.graphics == backend,
-            Message::SettingsGraphics(backend),
+        let label = backend.label(catalog);
+        let selected = editor.values.graphics == backend;
+        let action = Message::SettingsGraphics(backend);
+        options = options.push(control(
+            choice(label.clone(), selected, action.clone(), colors),
+            Some(action),
+            Semantic::new(
+                format!("settings.graphics.{}", backend.id()),
+                Role::RadioButton,
+                label.as_ref(),
+            )
+            .checked(selected),
             colors,
         ));
     }
@@ -146,14 +165,26 @@ pub(super) fn text_size_controls(
             .copied()
             .map(Message::SettingsTextSize);
         row![
-            step_button("−", previous, colors),
+            named_step_button(
+                "−",
+                &format!("{} −", catalog.text_size.as_ref()),
+                "settings.text-size.decrease",
+                previous,
+                colors
+            ),
             text(selected.label(catalog))
                 .size(15)
                 .line_height(Pixels(18.0))
                 .wrapping(text::Wrapping::WordOrGlyph)
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
-            step_button("+", next, colors),
+            named_step_button(
+                "+",
+                &format!("{} +", catalog.text_size.as_ref()),
+                "settings.text-size.increase",
+                next,
+                colors
+            ),
         ]
         .spacing(4)
         .align_y(Alignment::Center)
@@ -162,7 +193,7 @@ pub(super) fn text_size_controls(
         let mut choices = row![].spacing(3);
         for size in TextSize::ALL {
             let action = Message::SettingsTextSize(size);
-            choices = choices.push(focusable_button(
+            choices = choices.push(control(
                 button(
                     text(size.label(catalog))
                         .size(15)
@@ -170,9 +201,14 @@ pub(super) fn text_size_controls(
                         .wrapping(text::Wrapping::WordOrGlyph),
                 )
                 .padding([4, 8])
-                .style(move |_, state| control_style(colors, state, size == selected))
-                .on_press(action.clone()),
+                .style(move |_, state| control_style(colors, state, size == selected)),
                 Some(action),
+                Semantic::new(
+                    format!("settings.text-size.{size:?}"),
+                    Role::RadioButton,
+                    size.label(catalog).as_ref(),
+                )
+                .checked(size == selected),
                 colors,
             ));
         }

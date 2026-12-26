@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::interaction::{Role, Semantic};
 pub(in crate::ui) fn short_label(value: &str) -> Element<'static, Message> {
     dialogs::marquee::history_cell(dialogs::marquee::history_cell_text(value))
 }
@@ -103,9 +104,21 @@ pub(super) fn icon_control(
         .width(width)
         .height(height)
         .padding(0)
-        .style(move |_, state| control_style(colors, state, selected))
-        .on_press_maybe(message);
-    labeled_control(control, label, position, colors)
+        .style(move |_, state| control_style(colors, state, selected));
+    let mut semantic = Semantic::new(
+        format!("history.icon.{}", glyph as u8),
+        Role::Button,
+        label.as_str(),
+    );
+    if matches!(placement, IconPlacement::Rail) {
+        semantic.selected = Some(selected);
+    }
+    labeled_control(
+        crate::ui::interaction::control(control, message, semantic, colors),
+        label,
+        position,
+        colors,
+    )
 }
 
 pub(super) fn labeled_control(

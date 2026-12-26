@@ -78,6 +78,7 @@ pub enum Message {
     ScheduleLabels(u64, Vec<(u64, String)>),
     ScheduleNameChecked(u64, Option<String>),
     CloseAdd,
+    DismissModal(u64, (u8, Option<DownloadId>, u64)),
     BrowseDestination,
     BrowseCategory,
     BrowsePartialDirectory,
@@ -259,6 +260,7 @@ impl fmt::Debug for Message {
             Self::ScheduleLabels(..) => "ScheduleLabels",
             Self::ScheduleNameChecked(..) => "ScheduleNameChecked",
             Self::CloseAdd => "CloseAdd",
+            Self::DismissModal(..) => "DismissModal",
             Self::BrowseDestination => "BrowseDestination",
             Self::BrowseCategory => "BrowseCategory",
             Self::BrowsePartialDirectory => "BrowsePartialDirectory",
@@ -381,13 +383,37 @@ impl fmt::Debug for Message {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FocusShortcut {
+    Dismiss,
+    Move(bool),
+}
+
 impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // A subscription event may arrive after its modal has closed. Never
+        // reinterpret that keyboard dismissal as an action on the new view.
+        let message = match message {
+            Message::DismissModal(serial, scope)
+                if self.has_modal()
+                    && serial == self.modal_serial
+                    && scope == self.accessibility_scope() =>
+            {
+                Message::CloseAdd
+            }
+            Message::DismissModal(..) => return Task::none(),
+            message => message,
+        };
         #[cfg(all(feature = "browser", target_os = "linux"))]
         if self.cancel_browser_read_for_message(&message) {
             return Task::none();
         }
+        let previous = self.has_modal().then(|| self.accessibility_scope());
         let task = self.dispatch(message);
+        let current = self.has_modal().then(|| self.accessibility_scope());
+        if previous != current {
+            self.modal_serial = self.modal_serial.wrapping_add(1);
+        }
         #[cfg(all(feature = "browser", target_os = "linux"))]
         self.validate_browser_read_intent();
         self.update_tray_activity();
@@ -396,6 +422,7 @@ impl App {
 
     fn dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::DismissModal(..) => return Task::none(),
             Message::RefreshPresentation => return self.refresh_presentation(),
             Message::PresentationLoaded(generation, resources) => {
                 return self.apply_presentation(generation, resources);
@@ -616,21 +643,28 @@ impl App {
         Task::none()
     }
 
-    pub(crate) fn modal_shortcut(
+    fn focus_shortcut(
         event: iced::Event,
         state: iced::event::Status,
-    ) -> Option<Message> {
+        modal_open: bool,
+    ) -> Option<FocusShortcut> {
+        if state != iced::event::Status::Ignored {
+            return None;
+        }
         match event {
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                modifiers,
+                repeat: false,
                 ..
-            }) if state == iced::event::Status::Ignored => Some(Message::CloseAdd),
+            }) if modal_open && modifiers.is_empty() => Some(FocusShortcut::Dismiss),
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Tab),
                 modifiers,
+                repeat: false,
                 ..
-            }) if state == iced::event::Status::Ignored => {
-                Some(Message::MoveFormFocus(modifiers.shift()))
+            }) if modifiers.is_empty() || modifiers == keyboard::Modifiers::SHIFT => {
+                Some(FocusShortcut::Move(modifiers.shift()))
             }
             _ => None,
         }
@@ -646,10 +680,33 @@ impl App {
         let completed_files = self.completed_file_monitor();
         let tray = self.tray_subscription();
         let schedule = self.schedule_timer();
+        let focus = if self.shutdown_requested {
+            Subscription::none()
+        } else if self.has_modal() {
+            iced::event::listen_with(|event, state, _| Self::focus_shortcut(event, state, true))
+                .with((self.modal_serial, self.accessibility_scope()))
+                .map(|((serial, scope), shortcut)| match shortcut {
+                    FocusShortcut::Dismiss => Message::DismissModal(serial, scope),
+                    FocusShortcut::Move(previous) => Message::MoveFormFocus(previous),
+                })
+        } else {
+            iced::event::listen_with(|event, state, _| {
+                match Self::focus_shortcut(event, state, false) {
+                    Some(FocusShortcut::Move(previous)) => Some(Message::MoveFormFocus(previous)),
+                    _ => None,
+                }
+            })
+        };
         if !self.has_modal() {
-            return Subscription::batch([animation, progress, completed_files, tray, schedule]);
+            return Subscription::batch([
+                animation,
+                progress,
+                completed_files,
+                tray,
+                schedule,
+                focus,
+            ]);
         }
-        let modal = iced::event::listen_with(|event, state, _| Self::modal_shortcut(event, state));
         let graphics_notice = self
             .settings
             .as_ref()
@@ -661,12 +718,111 @@ impl App {
             });
         Subscription::batch([
             animation,
-            modal,
+            focus,
             progress,
             completed_files,
             graphics_notice,
             tray,
             schedule,
         ])
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use iced::{Event, event::Status};
+    use keyboard::{
+        Key, Modifiers,
+        key::{Code, Named, Physical},
+    };
+
+    fn press(key: Named, code: Code, modifiers: Modifiers, repeat: bool) -> Event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(key),
+            modified_key: Key::Named(key),
+            physical_key: Physical::Code(code),
+            modifiers,
+            location: keyboard::Location::Standard,
+            text: None,
+            repeat,
+            wayland_keyboard: None,
+        })
+    }
+
+    #[test]
+    fn traversal_requires_an_unconsumed_tab_with_only_optional_shift() {
+        for modal in [false, true] {
+            for (modifiers, previous) in [(Modifiers::empty(), false), (Modifiers::SHIFT, true)] {
+                let event = press(Named::Tab, Code::Tab, modifiers, false);
+                assert!(matches!(
+                    App::focus_shortcut(event.clone(), Status::Ignored, modal),
+                    Some(FocusShortcut::Move(actual)) if previous == actual
+                ));
+                assert!(App::focus_shortcut(event, Status::Captured, modal).is_none());
+            }
+            for modifiers in [
+                Modifiers::CTRL,
+                Modifiers::ALT,
+                Modifiers::LOGO,
+                Modifiers::CTRL | Modifiers::SHIFT,
+            ] {
+                assert!(
+                    App::focus_shortcut(
+                        press(Named::Tab, Code::Tab, modifiers, false),
+                        Status::Ignored,
+                        modal
+                    )
+                    .is_none()
+                );
+            }
+            assert!(
+                App::focus_shortcut(
+                    press(Named::Tab, Code::Tab, Modifiers::empty(), true),
+                    Status::Ignored,
+                    modal
+                )
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn stale_escape_does_not_close_a_reopened_add_form() {
+        use crate::runtime::worker::{Demo, Engine};
+        let mut app = App::with_profile(Engine::Demo(Demo::Complete), None);
+        let _ = app.update(Message::ShowAdd);
+        let serial = app.modal_serial;
+        let scope = app.accessibility_scope();
+        let _ = app.update(Message::CloseAdd);
+        let _ = app.update(Message::ShowAdd);
+        assert_eq!(scope, app.accessibility_scope());
+        assert_ne!(serial, app.modal_serial);
+        let _ = app.update(Message::DismissModal(serial, scope));
+        assert!(app.draft.is_some());
+        let _ = app.update(Message::DismissModal(
+            app.modal_serial,
+            app.accessibility_scope(),
+        ));
+        assert!(app.draft.is_none());
+    }
+
+    #[test]
+    fn escape_dismisses_only_an_open_modal_when_unconsumed() {
+        let escape = press(Named::Escape, Code::Escape, Modifiers::empty(), false);
+        assert!(matches!(
+            App::focus_shortcut(escape.clone(), Status::Ignored, true),
+            Some(FocusShortcut::Dismiss)
+        ));
+        assert!(App::focus_shortcut(escape.clone(), Status::Ignored, false).is_none());
+        assert!(App::focus_shortcut(escape, Status::Captured, true).is_none());
+        assert!(
+            App::focus_shortcut(
+                press(Named::Escape, Code::Escape, Modifiers::SHIFT, false),
+                Status::Ignored,
+                true,
+            )
+            .is_none()
+        );
     }
 }

@@ -1,12 +1,13 @@
 //! A separate proxy-authentication modal. Only the draft holds editable secrets.
 
-use super::{ProxyAction, ProxySlot, focusable_button};
+use super::{ProxyAction, ProxySlot};
 use crate::{
     app::Message,
     color,
     ui::{
         components::hatched_rule,
         dialogs::{credentials::private_field, flat_input, modal_panel},
+        interaction::{Role, Semantic, control, describe},
         views::{HEADING, control_style, flat_scrollbar},
     },
 };
@@ -14,10 +15,14 @@ use iced::{
     Alignment, Element, Length, Pixels,
     widget::{button, column, row, scrollable, text},
 };
-use radiance_desktop::{i18n::Catalog, theme::Colors};
+use radiance_desktop::{
+    i18n::{Catalog, LocalizedText},
+    theme::Colors,
+};
 use radiance_http::ProxyCredentials;
 
 pub(crate) const USERNAME_FIELD: &str = "proxy-credential-user";
+const PASSWORD_FIELD: &str = "proxy-credential-password";
 
 #[derive(Clone, Default)]
 pub(crate) struct AuthDraft {
@@ -46,37 +51,52 @@ pub(in crate::ui::dialogs::settings) fn dialog<'a>(
         .valid()
         .is_some()
         .then_some(Message::SettingsProxy(ProxyAction::CredentialsDone));
-    let action = |label, message: Option<Message>| {
-        focusable_button(
-            button(text(label).size(14).line_height(Pixels(20.0)))
+    let action = |id: &'static str, label: LocalizedText, message: Option<Message>| {
+        control(
+            button(text(label.clone()).size(14).line_height(Pixels(20.0)))
                 .padding([7, 12])
-                .style(move |_, state| control_style(colors, state, false))
-                .on_press_maybe(message.clone()),
+                .style(move |_, state| control_style(colors, state, false)),
             message,
+            Semantic::new(id, Role::Button, label.as_ref()),
             colors,
         )
     };
     let body = column![
-        text(caption).font(HEADING).size(25),
+        text(caption.clone()).font(HEADING).size(25),
         hatched_rule(colors),
         text(catalog.proxy_username.clone()).size(14),
-        private_field(
-            flat_input(catalog.proxy_username.as_ref(), &draft.username, colors)
-                .id(USERNAME_FIELD)
-                .on_input(|value| Message::SettingsProxy(ProxyAction::Username(value))),
-            &draft.username,
-            catalog,
-            colors,
+        describe(
+            private_field(
+                flat_input(catalog.proxy_username.as_ref(), &draft.username, colors)
+                    .id(USERNAME_FIELD)
+                    .on_input(|value| Message::SettingsProxy(ProxyAction::Username(value))),
+                &draft.username,
+                catalog,
+                colors,
+            ),
+            Semantic::new(
+                USERNAME_FIELD,
+                Role::TextInput,
+                catalog.proxy_username.as_ref()
+            ),
         ),
         text(catalog.proxy_password.clone()).size(14),
-        private_field(
-            flat_input(catalog.proxy_password.as_ref(), &draft.password, colors)
-                .secure(true)
-                .on_submit_maybe(done.clone())
-                .on_input(|value| Message::SettingsProxy(ProxyAction::Password(value))),
-            &draft.password,
-            catalog,
-            colors,
+        describe(
+            private_field(
+                flat_input(catalog.proxy_password.as_ref(), &draft.password, colors)
+                    .id(PASSWORD_FIELD)
+                    .secure(true)
+                    .on_submit_maybe(done.clone())
+                    .on_input(|value| Message::SettingsProxy(ProxyAction::Password(value))),
+                &draft.password,
+                catalog,
+                colors,
+            ),
+            Semantic::new(
+                PASSWORD_FIELD,
+                Role::PasswordInput,
+                catalog.proxy_password.as_ref()
+            ),
         ),
         text(catalog.proxy_session_only.clone())
             .size(13)
@@ -88,14 +108,20 @@ pub(in crate::ui::dialogs::settings) fn dialog<'a>(
     .spacing(7);
     let footer = row![
         action(
+            "proxy.credentials.cancel",
             catalog.proxy_cancel.clone(),
             Some(Message::SettingsProxy(ProxyAction::CredentialsCancel))
         ),
         action(
+            "proxy.credentials.disable",
             catalog.proxy_auth_disable.clone(),
             Some(Message::SettingsProxy(ProxyAction::CredentialsDisable))
         ),
-        action(catalog.proxy_auth_done.clone(), done),
+        action(
+            "proxy.credentials.done",
+            catalog.proxy_auth_done.clone(),
+            done
+        ),
     ]
     .spacing(8)
     .width(Length::Fill)
@@ -115,6 +141,7 @@ pub(in crate::ui::dialogs::settings) fn dialog<'a>(
             .into(),
         colors,
         500,
+        ("dialog.proxy-credentials", caption.as_ref()),
     )
 }
 

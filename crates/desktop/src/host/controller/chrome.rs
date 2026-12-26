@@ -792,6 +792,7 @@ impl Desktop {
     }
 
     pub(super) fn revoke_page_input(&mut self) -> Task<Msg> {
+        self.revoke_source_view();
         let cancel = self.cancel_selection(true);
         self.surface_epoch = self.surface_epoch.wrapping_add(1);
         self.keymap_probe.cancel();

@@ -2382,3 +2382,22 @@ fn raw_map_ack_is_bound_to_the_current_grant_and_live_changes_cannot_overtake_in
             .is_empty()
     );
 }
+
+#[test]
+fn cancelled_background_launch_reaps_without_configuring_or_replacing_profile() {
+    let mut state = open_demo();
+    state.phase = Phase::Booting;
+    state.opening = true;
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Hidden;
+    let _ = state.reconcile();
+    assert!(state.opening_cancelled);
+    assert_eq!(state.phase, Phase::Booting);
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    let (_send, events) = iced::futures::channel::mpsc::channel(1);
+    let _ = state.finish_open(Some((connection, events)));
+    assert!(!state.opening);
+    assert!(!state.app.browser_has_protected_host);
+    assert!(!state.app.browser_has_temporary_host);
+    assert!(state.connection.is_none());
+}

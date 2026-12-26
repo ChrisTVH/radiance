@@ -4,6 +4,8 @@ use super::*;
 impl Desktop {
     pub(super) fn native(&mut self, event: HostEvent) -> Task<Msg> {
         match event {
+            HostEvent::SourceInvalidated(revision) => self.source_invalidated(revision),
+            HostEvent::SourceReply(reply) => self.source_reply(reply),
             HostEvent::Ready if self.phase == Phase::Booting => {
                 if let Some(c) = &mut self.connection {
                     c.accepted = true;

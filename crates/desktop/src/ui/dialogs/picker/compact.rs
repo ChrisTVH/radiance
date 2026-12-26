@@ -6,6 +6,7 @@ use super::{
 use crate::{
     app::Message,
     color,
+    ui::interaction::{Role, Semantic, control},
     ui::picker::{Action, Layout, Picker},
     ui::views::{HEADING, control_style},
 };
@@ -36,33 +37,55 @@ pub(super) fn view<'a>(
     if let Some(name) = &picker.new_folder {
         contents = contents.push(
             row![
-                super::super::text_context::text_context(
-                    super::super::flat_input(
-                        language.catalog().dialog_picker_folder_name.as_ref(),
+                crate::ui::interaction::describe(
+                    super::super::text_context::text_context(
+                        super::super::flat_input(
+                            language.catalog().dialog_picker_folder_name.as_ref(),
+                            name,
+                            colors
+                        )
+                        .padding([4, 6])
+                        .id(NEW_FOLDER_FIELD)
+                        .on_input_maybe(
+                            (!picker.busy()).then_some(|value| msg(Action::FolderName(value)))
+                        )
+                        .on_submit_maybe((!picker.busy()).then_some(msg(Action::Create))),
                         name,
-                        colors
-                    )
-                    .padding([4, 6])
-                    .id(NEW_FOLDER_FIELD)
-                    .on_input_maybe(
-                        (!picker.busy()).then_some(|value| msg(Action::FolderName(value)))
-                    )
-                    .on_submit_maybe((!picker.busy()).then_some(msg(Action::Create))),
-                    name,
-                    language.catalog(),
-                    colors,
-                    if picker.busy() {
-                        super::super::text_context::Access::ReadOnly
-                    } else {
-                        super::super::text_context::Access::Editable
-                    },
+                        language.catalog(),
+                        colors,
+                        if picker.busy() {
+                            super::super::text_context::Access::ReadOnly
+                        } else {
+                            super::super::text_context::Access::Editable
+                        },
+                    ),
+                    crate::ui::interaction::Semantic::new(
+                        NEW_FOLDER_FIELD,
+                        crate::ui::interaction::Role::TextInput,
+                        language.catalog().dialog_picker_folder_name.as_ref()
+                    ),
                 ),
-                compact_button(language.catalog().dialog_picker_create.as_ref(), colors)
-                    .width(65)
-                    .on_press_maybe((!picker.busy()).then_some(msg(Action::Create))),
-                compact_button(language.catalog().close.as_ref(), colors)
-                    .width(75)
-                    .on_press_maybe((!picker.busy()).then_some(msg(Action::CancelFolder))),
+                control(
+                    compact_button(language.catalog().dialog_picker_create.as_ref(), colors)
+                        .width(65),
+                    (!picker.busy()).then_some(msg(Action::Create)),
+                    Semantic::new(
+                        "picker.folder.create",
+                        Role::Button,
+                        language.catalog().dialog_picker_create.as_ref()
+                    ),
+                    colors
+                ),
+                control(
+                    compact_button(language.catalog().close.as_ref(), colors).width(75),
+                    (!picker.busy()).then_some(msg(Action::CancelFolder)),
+                    Semantic::new(
+                        "picker.folder.cancel",
+                        Role::Button,
+                        language.catalog().close.as_ref()
+                    ),
+                    colors
+                ),
             ]
             .spacing(4)
             .align_y(Alignment::Center),
@@ -70,25 +93,27 @@ pub(super) fn view<'a>(
     } else if picker.purpose.shows_types() {
         contents = contents.push(
             row![
-                super::super::editable_text(
+                super::super::described_input(
                     super::super::flat_input(
                         language.catalog().dialog_picker_automatic_name.as_ref(),
                         &picker.filename,
                         colors,
                     )
                     .padding([4, 6])
-                    .id(NAME_FIELD)
                     .on_input(|value| msg(Action::Name(value)))
                     .on_submit_maybe(picker.ready().then_some(msg(Action::Confirm))),
+                    NAME_FIELD,
+                    language.catalog().dialog_picker_file_name.as_ref(),
                     &picker.filename,
                     language.catalog(),
                     colors,
                 ),
-                container(
+                container(crate::ui::interaction::describe(
                     file_type(picker, language, colors)
                         .padding([4, 5])
-                        .width(Length::Fill)
-                )
+                        .width(Length::Fill),
+                    super::file_type_metadata(picker, language),
+                ))
                 .width(123)
                 .clip(true),
             ]
@@ -130,11 +155,14 @@ pub(super) fn view<'a>(
             background: Some(color(colors.panel).into()),
             ..surface(colors)
         });
-    container(panel)
-        .center(Length::Fill)
-        .padding(5)
-        .style(|_| container::Style::default().background(Color::from_rgba(0.0, 0.0, 0.0, 0.52)))
-        .into()
+    container(super::super::modal::dialog_panel(
+        panel,
+        ("dialog.picker", picker_title(picker.purpose, language)),
+    ))
+    .center(Length::Fill)
+    .padding(5)
+    .style(|_| container::Style::default().background(Color::from_rgba(0.0, 0.0, 0.0, 0.52)))
+    .into()
 }
 
 fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Element<'a, Message> {
@@ -145,6 +173,7 @@ fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
     };
     row![
         icon(
+            "picker.back",
             Glyph::Back,
             language.catalog().dialog_picker_back.as_ref(),
             picker.can_back().then_some(Action::Back),
@@ -152,6 +181,7 @@ fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
             colors
         ),
         icon(
+            "picker.forward",
             Glyph::Forward,
             language.catalog().dialog_picker_forward.as_ref(),
             picker.can_forward().then_some(Action::Forward),
@@ -159,6 +189,7 @@ fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
             colors
         ),
         icon(
+            "picker.up",
             Glyph::Up,
             language.catalog().dialog_picker_parent_folder.as_ref(),
             (!picker.busy() && picker.current.parent().is_some()).then_some(Action::Up),
@@ -166,6 +197,7 @@ fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
             colors
         ),
         icon(
+            "picker.new-folder",
             Glyph::NewFolder,
             language.catalog().dialog_picker_new_folder.as_ref(),
             picker.can_create_folder().then_some(Action::NewFolder),
@@ -173,6 +205,7 @@ fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
             colors
         ),
         icon(
+            "picker.layout.list",
             Glyph::List,
             language.catalog().dialog_picker_list.as_ref(),
             Some(Action::View(Layout::List)),
@@ -180,6 +213,7 @@ fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
             colors
         ),
         icon(
+            "picker.layout.small",
             Glyph::Small,
             language.catalog().dialog_picker_small_icons.as_ref(),
             Some(Action::View(Layout::Small)),
@@ -187,6 +221,7 @@ fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
             colors
         ),
         icon(
+            "picker.layout.large",
             Glyph::Large,
             language.catalog().dialog_picker_large_icons.as_ref(),
             Some(Action::View(Layout::Large)),
@@ -194,6 +229,7 @@ fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
             colors
         ),
         icon(
+            "picker.refresh",
             Glyph::Refresh,
             language.catalog().dialog_picker_refresh.as_ref(),
             (!picker.busy()).then_some(Action::Refresh),
@@ -201,6 +237,7 @@ fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
             colors
         ),
         icon(
+            "picker.hidden",
             glyph,
             language.catalog().dialog_picker_show_hidden.as_ref(),
             Some(Action::Hidden),
@@ -214,25 +251,31 @@ fn toolbar<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
 }
 
 fn location<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Element<'a, Message> {
-    let path = container(recent_path(picker, colors).padding([4, 7]))
-        .clip(true)
-        .width(Length::Fill);
+    let path = container(crate::ui::interaction::describe(
+        recent_path(picker, colors).padding([4, 7]),
+        super::recent_metadata(language),
+    ))
+    .clip(true)
+    .width(Length::Fill);
     let mut location = row![path].spacing(4).align_y(Alignment::Center);
     if picker.purpose.uploads() {
         location = location.push(text(super::upload_count(picker, language)).size(13));
     }
     let pages = picker.pages();
     if pages > 1 {
-        let page =
-            |glyph, title, action| container(icon(glyph, title, action, false, colors)).width(30);
+        let page = |id, glyph, title, action| {
+            container(icon(id, glyph, title, action, false, colors)).width(30)
+        };
         location = location
             .push(page(
+                "picker.page.previous",
                 Glyph::Back,
                 language.catalog().dialog_picker_previous_page.as_ref(),
                 (picker.page > 0).then_some(Action::Page(false)),
             ))
             .push(text(format!("{} / {pages}", picker.page + 1)).size(13))
             .push(page(
+                "picker.page.next",
                 Glyph::Forward,
                 language.catalog().dialog_picker_next_page.as_ref(),
                 (picker.page + 1 < pages).then_some(Action::Page(true)),
@@ -248,10 +291,32 @@ fn actions<'a>(picker: &Picker, language: &'a Language, colors: Colors) -> Eleme
         .map(|entry| msg(Action::Enter(entry.path.clone())));
     let confirm = confirm_label(picker.purpose, language);
     row![
-        compact_button(language.catalog().dialog_picker_open.as_ref(), colors).on_press_maybe(open),
-        compact_button(language.catalog().close.as_ref(), colors).on_press(Message::CloseAdd),
-        compact_button(confirm, colors)
-            .on_press_maybe(picker.can_confirm().then_some(msg(Action::Confirm))),
+        control(
+            compact_button(language.catalog().dialog_picker_open.as_ref(), colors),
+            open,
+            Semantic::new(
+                "picker.open",
+                Role::Button,
+                language.catalog().dialog_picker_open.as_ref()
+            ),
+            colors
+        ),
+        control(
+            compact_button(language.catalog().close.as_ref(), colors),
+            Some(Message::CloseAdd),
+            Semantic::new(
+                "picker.close",
+                Role::Button,
+                language.catalog().close.as_ref()
+            ),
+            colors
+        ),
+        control(
+            compact_button(confirm, colors),
+            picker.can_confirm().then_some(msg(Action::Confirm)),
+            Semantic::new("picker.confirm", Role::Button, confirm),
+            colors
+        ),
     ]
     .width(Length::Fill)
     .spacing(4)
@@ -271,19 +336,31 @@ fn compact_button<'a>(label: &'a str, colors: Colors) -> Button<'a, Message> {
 }
 
 fn icon(
+    id: &'static str,
     glyph: Glyph,
     label: &str,
     action: Option<Action>,
     active: bool,
     colors: Colors,
 ) -> Element<'static, Message> {
+    let semantic = if id.starts_with("picker.layout.") {
+        Semantic::new(id, Role::RadioButton, label).checked(active)
+    } else if id == "picker.hidden" {
+        Semantic::new(id, Role::CheckBox, label).checked(matches!(glyph, Glyph::Checked))
+    } else {
+        Semantic::new(id, Role::Button, label)
+    };
     tooltip(
-        button(container(glyph.text(18.0)).center(Length::Fill))
-            .width(Length::Fill)
-            .height(28)
-            .padding(0)
-            .on_press_maybe(action.map(msg))
-            .style(move |_, status| control_style(colors, status, active)),
+        control(
+            button(container(glyph.text(18.0)).center(Length::Fill))
+                .width(Length::Fill)
+                .height(28)
+                .padding(0)
+                .style(move |_, status| control_style(colors, status, active)),
+            action.map(msg),
+            semantic,
+            colors,
+        ),
         text(label.to_owned()).size(13),
         tooltip::Position::Bottom,
     )

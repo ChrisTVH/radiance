@@ -18,6 +18,7 @@ fn rejects_wrong_version_without_accepting_commands() {
         b"RadianceGUI\0\x12",
         b"RadianceGUI\0\x13",
         b"RadianceGUI\0\x14",
+        b"RadianceGUI\0\x15",
     ] {
         let mut buf = greeting.to_vec();
         buf.extend_from_slice(&command);
@@ -440,3 +441,77 @@ fn selection_packets_are_bounded_and_redacted() {
 }
 
 mod chrome;
+
+#[test]
+fn private_source_messages_round_trip_and_reject_stale_or_malformed_anchors() {
+    let query = SourceQuery {
+        host: 1,
+        request: 2,
+        tab: 3,
+        frame: 4,
+        revision: 5,
+    };
+    let doc = SourceDocument {
+        document: 6,
+        token: format!("radiance-web-source-{}", "a".repeat(32)),
+        bounds: [1., 2., 300., 400.],
+    };
+    let mut wire = Vec::new();
+    write_command(&mut wire, &HostCommand::SourceQuery(query)).unwrap();
+    assert!(matches!(read_command(wire.as_slice()), Ok(HostCommand::SourceQuery(q)) if q == query));
+    let reply = SourceReply {
+        query,
+        revision: 5,
+        document: Some(doc.clone()),
+    };
+    wire.clear();
+    write_event(&mut wire, &HostEvent::SourceReply(reply.clone())).unwrap();
+    assert!(matches!(read_event(wire.as_slice()), Ok(HostEvent::SourceReply(r)) if r == reply));
+    assert!(!format!("{reply:?}").contains(&doc.token));
+    for invalid in [
+        SourceReply {
+            revision: 6,
+            ..reply.clone()
+        },
+        SourceReply {
+            document: Some(SourceDocument {
+                token: "https://example.invalid/secret".into(),
+                ..doc.clone()
+            }),
+            ..reply.clone()
+        },
+        SourceReply {
+            document: Some(SourceDocument {
+                bounds: [0., 0., f32::INFINITY, 1.],
+                ..doc.clone()
+            }),
+            ..reply.clone()
+        },
+        SourceReply {
+            document: Some(SourceDocument {
+                bounds: [8190., 0., 10., 1.],
+                ..doc.clone()
+            }),
+            ..reply.clone()
+        },
+    ] {
+        assert!(write_event(Vec::new(), &HostEvent::SourceReply(invalid)).is_err());
+    }
+    let rejected = SourceReply {
+        query,
+        revision: 6,
+        document: None,
+    };
+    assert!(write_event(Vec::new(), &HostEvent::SourceReply(rejected)).is_ok());
+    assert!(
+        write_command(
+            Vec::new(),
+            &HostCommand::SourceQuery(SourceQuery {
+                request: 0,
+                ..query
+            })
+        )
+        .is_err()
+    );
+    assert!(write_event(Vec::new(), &HostEvent::SourceInvalidated(0)).is_err());
+}

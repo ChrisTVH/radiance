@@ -18,6 +18,9 @@ Third-party browser components:
 - gocryptfs — MIT (https://github.com/rfjakob/gocryptfs). Distributed as a separate executable with its own upstream license and dependency notices.
 - Smithay — MIT (https://github.com/Smithay/smithay).
 
+Third-party desktop accessibility components:
+- AccessKit 0.25.2, accesskit_unix 0.24.2 and accesskit_atspi_common 0.21.2 — AccessKit contributors (https://github.com/AccessKit/accesskit), MIT OR Apache-2.0.
+
 Smithay — MIT license
 ---------------------
 MIT License

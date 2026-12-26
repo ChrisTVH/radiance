@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui::interaction::{Role, Semantic, control, describe};
 use iced::widget::column;
 pub(crate) fn toolbar_labels(catalog: &Catalog) -> [radiance_desktop::i18n::LocalizedText; 4] {
     [
@@ -48,15 +49,24 @@ fn toolbar_actions(
                     .padding([2, 5])
                     .style(move |_, state| control_style(colors, state, false))
             } else {
-                action(label, colors, false)
+                action(label.clone(), colors, false)
             };
-            buttons.push(button.on_press_maybe(message).into());
+            buttons.push(control(
+                button,
+                message,
+                Semantic::new(
+                    format!("history.toolbar.{index}"),
+                    Role::Button,
+                    label.as_ref(),
+                ),
+                colors,
+            ));
         } else if message.is_some() {
             hidden.push(CompactChoice(index, label));
         }
     }
     if !hidden.is_empty() {
-        buttons.push(
+        buttons.push(describe(
             pick_list(
                 hidden,
                 None::<CompactChoice<usize, radiance_desktop::i18n::LocalizedText>>,
@@ -67,6 +77,7 @@ fn toolbar_actions(
                     _ => Message::ShowProperties,
                 },
             )
+            .id("history.toolbar.more")
             .placeholder(catalog.ui_views_more.to_string())
             .text_size(15)
             .style(move |_, status| panel_pick_list(colors, status))
@@ -77,9 +88,13 @@ fn toolbar_actions(
                 Length::FillPortion(1)
             } else {
                 Length::Shrink
-            })
-            .into(),
-        );
+            }),
+            Semantic::new(
+                "history.toolbar.more",
+                Role::ComboBox,
+                catalog.ui_views_more.as_ref(),
+            ),
+        ));
     }
     buttons
 }

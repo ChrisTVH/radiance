@@ -11,6 +11,7 @@ use crate::{
     ui::{
         components::hatched_rule,
         dialogs::{checkbox, dialog_button, flat_input},
+        interaction::{Role, Semantic, control},
     },
 };
 use iced::{
@@ -29,10 +30,18 @@ pub(super) fn categories<'a>(
 ) -> Element<'a, Message> {
     let mut categories = row![].spacing(3);
     for category in Category::ALL {
-        categories = categories.push(item(
-            catalog.categories[category.index() + 1].clone(),
-            category == editor.active,
-            Message::EditCategory(category),
+        let label = &catalog.categories[category.index() + 1];
+        let selected = category == editor.active;
+        let action = Message::EditCategory(category);
+        categories = categories.push(control(
+            item(label.clone(), selected, action.clone(), colors),
+            Some(action),
+            Semantic::new(
+                format!("settings.category.{}", category.index()),
+                Role::RadioButton,
+                label.as_ref(),
+            )
+            .checked(selected),
             colors,
         ));
     }
@@ -47,31 +56,54 @@ pub(super) fn categories<'a>(
             .line_height(Pixels(19.0))
             .color(color(colors.muted)),
         label(catalog.category_extensions.clone()),
-        super::super::editable_text(
+        super::super::described_input(
             flat_input(catalog.extensions_hint.as_ref(), &rule.extensions, colors)
                 .on_input(Message::CategoryExtensions),
+            "settings-category-extensions",
+            catalog.category_extensions.as_ref(),
             &rule.extensions,
             catalog,
             colors
         ),
         label(catalog.category_folder.clone()),
         row![
-            super::super::editable_text(
+            super::super::described_input(
                 flat_input(catalog.category_folder.as_ref(), &rule.folder, colors)
                     .on_input(Message::CategoryFolder),
+                "settings-category-folder",
+                catalog.category_folder.as_ref(),
                 &rule.folder,
                 catalog,
                 colors
             ),
-            dialog_button(catalog.browse_folder.clone(), colors).on_press(Message::BrowseCategory),
+            control(
+                dialog_button(catalog.browse_folder.clone(), colors),
+                Some(Message::BrowseCategory),
+                Semantic::new(
+                    "settings.category.browse",
+                    Role::Button,
+                    catalog.browse_folder.as_ref()
+                ),
+                colors
+            ),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
-        checkbox(
-            catalog.category_default.clone(),
-            editor.values.default == editor.active,
-            Message::CategoryDefault,
-            colors
+        control(
+            checkbox(
+                catalog.category_default.clone(),
+                editor.values.default == editor.active,
+                Message::CategoryDefault,
+                colors
+            ),
+            Some(Message::CategoryDefault),
+            Semantic::new(
+                "settings.category.default",
+                Role::CheckBox,
+                catalog.category_default.as_ref()
+            )
+            .checked(editor.values.default == editor.active),
+            colors,
         ),
     ]
     .spacing(7)

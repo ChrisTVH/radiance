@@ -6,6 +6,8 @@ mod ime;
 mod input;
 mod keymap;
 mod loading;
+mod measurement;
+pub(in crate::host) use measurement::MeasureOnly;
 mod raw_keyboard;
 mod selection;
 pub(crate) use selection::Candidate as SelectionCandidate;
@@ -14,12 +16,12 @@ pub(in crate::host) use shortcuts::resolve as resolve_shortcut;
 mod sliding;
 pub(crate) use sliding::{sliding_history, transition_divider};
 
-pub(crate) use divider::{divider, split_width};
+pub(crate) use divider::{DividerReset, divider, split_width};
 use iced::{
     ContentFit, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme,
     advanced::{
         Clipboard, Layout, Shell, Widget, clipboard, layout, mouse, renderer,
-        widget::{Operation, Tree, operation::Focusable, tree},
+        widget::{Id, Operation, Tree, operation::Focusable, tree},
     },
     keyboard, window,
 };
@@ -29,6 +31,8 @@ use radiance_desktop::{
     theme::Colors,
 };
 use std::time::Instant;
+
+pub(in crate::host) const PAGE_FOCUS: &str = "radiance-browser-page";
 
 #[derive(Debug, Clone)]
 pub(crate) enum SurfaceEvent {
@@ -59,6 +63,7 @@ fn safe_scale(scale: f32) -> f32 {
         1.0
     }
 }
+
 pub(crate) struct FrameView<'a> {
     pub allocation: Option<&'a DisplayedFrame>,
     pub pending: Option<&'a StreamFrame>,
@@ -111,6 +116,7 @@ struct State {
     size: Option<[u32; 2]>,
     reported_frame: Option<u64>,
     focused: bool,
+    keyboard_focus: bool,
     reported_focus: bool,
     ime: ime::Session,
     pointer: Option<[f32; 2]>,
@@ -129,9 +135,11 @@ impl Focusable for State {
     }
     fn focus(&mut self) {
         self.focused = true;
+        self.keyboard_focus = true;
     }
     fn unfocus(&mut self) {
         self.focused = false;
+        self.keyboard_focus = false;
     }
 }
 impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
@@ -155,7 +163,11 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
         operation: &mut dyn Operation,
     ) {
         if self.frame.transition.is_none() && self.frame.interactive {
-            operation.focusable(None, layout.bounds(), tree.state.downcast_mut::<State>());
+            operation.focusable(
+                Some(&Id::new(PAGE_FOCUS)),
+                layout.bounds(),
+                tree.state.downcast_mut::<State>(),
+            );
         }
     }
     fn update(
@@ -179,6 +191,7 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
                 raw_snapshot,
                 generation: Some(self.generation),
                 focused: self.frame.restore_focus,
+                keyboard_focus: self.frame.restore_focus && state.keyboard_focus,
                 ..Default::default()
             };
         }
@@ -267,7 +280,7 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
     }
     fn draw(
         &self,
-        _: &Tree,
+        tree: &Tree,
         r: &mut Renderer,
         _: &Theme,
         _: &renderer::Style,
@@ -376,6 +389,20 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
             };
             r.with_layer(clipped, |r| frame.draw(r, rect, clipped, opacity));
         }
+        let state = tree.state.downcast_ref::<State>();
+        if self.frame.interactive && state.focused && state.keyboard_focus {
+            r.with_layer(clipped, |r| {
+                r.fill_quad(
+                    renderer::Quad {
+                        bounds: layout.bounds(),
+                        border: crate::ui::style::control_border(crate::color(self.colors.bar), 1.),
+                        snap: true,
+                        ..renderer::Quad::default()
+                    },
+                    iced::Color::TRANSPARENT,
+                );
+            });
+        }
     }
     fn mouse_interaction(
         &self,
@@ -420,5 +447,96 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
             "zoom-out" => ZoomOut,
             _ => Idle,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::{
+        Color, Font, Pixels,
+        advanced::{Renderer as _, renderer::Headless},
+        futures::FutureExt,
+    };
+
+    #[test]
+    fn page_draws_a_focus_outline_only_for_keyboard_or_assistive_focus() {
+        let mut renderer =
+            <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+                .now_or_never()
+                .flatten()
+                .unwrap();
+        let shortcuts = ShortcutSet::default();
+        let mut element = view(
+            FrameView {
+                allocation: None,
+                pending: None,
+                measure: true,
+                interactive: true,
+                ime_authority: None,
+                shortcuts: &shortcuts,
+                restore_focus: false,
+                revealed_at: None,
+                loading_label: "",
+                transition: None,
+            },
+            "",
+            None,
+            1.,
+            Colors {
+                background: [0, 0, 0],
+                bar: [255, 0, 0],
+                ..*radiance_desktop::theme::Appearance::Dark.colors()
+            },
+            1,
+        );
+        let viewport = Rectangle::with_size(Size::new(128., 96.));
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(viewport.size(), viewport.size()),
+        );
+        let layout = Layout::new(&node);
+        let draw = |element: &Element<'_, SurfaceEvent>, renderer: &mut Renderer, tree: &Tree| {
+            renderer.reset(viewport);
+            element.as_widget().draw(
+                tree,
+                renderer,
+                &Theme::Dark,
+                &renderer::Style {
+                    text_color: Color::WHITE,
+                },
+                layout,
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            renderer.screenshot(Size::new(128u32, 96u32), 1., Color::TRANSPARENT)
+        };
+        let idle = draw(&element, &mut renderer, &tree);
+        tree.state.downcast_mut::<State>().focus();
+        let keyboard = draw(&element, &mut renderer, &tree);
+        assert!(
+            keyboard
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] > 200 && p[1] < 50)
+        );
+        assert_ne!(idle, keyboard);
+
+        let mut events = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            layout,
+            mouse::Cursor::Available(Point::new(64., 48.)),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut events),
+            &viewport,
+        );
+        assert!(tree.state.downcast_ref::<State>().is_focused());
+        assert_eq!(draw(&element, &mut renderer, &tree), idle);
     }
 }

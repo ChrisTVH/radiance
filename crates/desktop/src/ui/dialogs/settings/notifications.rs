@@ -1,7 +1,4 @@
-use super::{
-    Editor,
-    controls::{focusable_button, heading},
-};
+use super::{Editor, controls::heading};
 use crate::{
     app::Message,
     color,
@@ -9,6 +6,7 @@ use crate::{
     runtime::notifications::{NotificationKind, PreviewResult},
     ui::{
         dialogs::{checkbox, disclosure},
+        interaction::{Role, Semantic, control},
         style::{control_border, control_frame},
         views::{control_style, line},
     },
@@ -89,6 +87,7 @@ pub(super) fn notifications(
         );
     }
     footer = footer.push(action_button(
+        "settings.notifications.test".to_owned(),
         catalog.notification_test.clone(),
         Some(Message::TestNotification),
         colors,
@@ -161,10 +160,17 @@ fn event(
         editor.values.notifications[kind.index()]
     };
     let toggle = Message::SettingsNotification(kind, !enabled);
+    let toggle_semantic = Semantic::new(
+        format!("settings.notifications.{kind:?}.enabled"),
+        Role::CheckBox,
+        name.as_ref(),
+    )
+    .checked(enabled);
     if !editor.notification_sounds_available {
-        return focusable_button(
+        return control(
             checkbox(name, enabled, toggle.clone(), colors),
             Some(toggle),
+            toggle_semantic,
             colors,
         );
     }
@@ -182,9 +188,10 @@ fn event(
         choice_label(selected, catalog).into_owned()
     };
     let toggle = tooltip(
-        focusable_button(
+        control(
             checkbox("", enabled, toggle.clone(), colors),
             Some(toggle),
+            toggle_semantic,
             colors,
         ),
         text(catalog.notification_toggle_hint.clone()).size(13),
@@ -192,7 +199,7 @@ fn event(
     )
     .padding(5)
     .style(move |_| tooltip_surface(colors));
-    let title = text(name)
+    let title = text(name.clone())
         .size(14)
         .color(color(colors.text))
         .wrapping(text::Wrapping::WordOrGlyph);
@@ -221,7 +228,7 @@ fn event(
     let expand = (!editor.notification_sound_busy).then_some(show);
     let header = row![
         toggle,
-        focusable_button(
+        control(
             button(
                 row![labels, disclosure(expanded)]
                     .spacing(10)
@@ -229,9 +236,14 @@ fn event(
             )
             .padding([5, 7])
             .width(Length::Fill)
-            .style(move |_, state| control_style(colors, state, false))
-            .on_press_maybe(expand.clone()),
+            .style(move |_, state| control_style(colors, state, false)),
             expand,
+            Semantic::new(
+                format!("settings.notifications.{kind:?}.editor"),
+                Role::Button,
+                name.as_ref()
+            )
+            .expanded(expanded),
             colors,
         )
     ]
@@ -271,7 +283,7 @@ fn sound_controls(
     let open = editor.sound_editor.choices_open;
     let available = !editor.notification_sound_busy;
     let toggle = available.then_some(Message::ToggleNotificationSoundChoices(kind));
-    let choice = focusable_button(
+    let choice = control(
         button(
             row![
                 text(choice_label(selected, catalog))
@@ -285,9 +297,18 @@ fn sound_controls(
         )
         .width(178)
         .padding([4, 8])
-        .style(move |_, state| outlined_button(colors, state, open))
-        .on_press_maybe(toggle.clone()),
+        .style(move |_, state| outlined_button(colors, state, open)),
         toggle,
+        Semantic::new(
+            format!("settings.notifications.{kind:?}.sound"),
+            Role::Button,
+            format!(
+                "{}: {}",
+                catalog.notification_sound_label.as_ref(),
+                choice_label(selected, catalog).as_ref()
+            ),
+        )
+        .expanded(open),
         colors,
     );
     let top = row![
@@ -296,6 +317,7 @@ fn sound_controls(
             .color(color(colors.muted)),
         choice,
         action_button(
+            format!("settings.notifications.{kind:?}.preview"),
             catalog.notification_sound_test.clone(),
             (available && selected != Choice::Silent)
                 .then_some(Message::TestNotificationSound(kind)),
@@ -364,13 +386,18 @@ fn sound_choices(
     let mut list = column![].spacing(2);
     for option in options {
         let change = available.then_some(Message::SettingsNotificationSound(kind, option));
-        list = list.push(focusable_button(
+        list = list.push(control(
             button(text(choice_label(option, catalog)).size(14))
                 .padding([5, 8])
                 .width(Length::Fill)
-                .style(move |_, state| control_style(colors, state, selected == option))
-                .on_press_maybe(change.clone()),
+                .style(move |_, state| control_style(colors, state, selected == option)),
             change,
+            Semantic::new(
+                format!("settings.notifications.{kind:?}.choice.{option:?}"),
+                Role::RadioButton,
+                choice_label(option, catalog).as_ref(),
+            )
+            .checked(selected == option),
             colors,
         ));
     }
@@ -378,6 +405,7 @@ fn sound_choices(
         container(
             column![
                 action_button(
+                    format!("settings.notifications.{kind:?}.browse"),
                     catalog.notification_sound_browse.clone(),
                     available.then_some(Message::BrowseNotificationSound(kind)),
                     colors,
@@ -434,16 +462,21 @@ fn outlined_button(colors: Colors, state: button::Status, open: bool) -> button:
 }
 
 fn action_button(
+    id: String,
     label: LocalizedText,
     action: Option<Message>,
     colors: Colors,
 ) -> Element<'static, Message> {
-    focusable_button(
-        button(text(label).size(13).wrapping(text::Wrapping::WordOrGlyph))
-            .padding([6, 10])
-            .style(move |_, state| outlined_button(colors, state, false))
-            .on_press_maybe(action.clone()),
+    control(
+        button(
+            text(label.clone())
+                .size(13)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .padding([6, 10])
+        .style(move |_, state| outlined_button(colors, state, false)),
         action,
+        Semantic::new(id, Role::Button, label.as_ref()),
         colors,
     )
 }

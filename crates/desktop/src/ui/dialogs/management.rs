@@ -7,6 +7,7 @@ use crate::{
     app::{Message, ReplacementPrompt, RestartReason},
     color,
     ui::components::hatched_rule,
+    ui::interaction::{Role, Semantic, control},
     ui::views::HEADING,
 };
 use iced::{
@@ -59,22 +60,32 @@ pub fn delete<'a>(
                 .color(color(colors.error)),
         );
     }
+    let delete_label = if busy {
+        catalog.dialog_manage_deleting.clone()
+    } else {
+        catalog.dialog_manage_delete.clone()
+    };
     modal(
         form.push(dialog_actions([
-            dialog_button(language.catalog().close.clone(), colors)
-                .on_press_maybe((!busy).then_some(Message::CloseAdd)),
-            dialog_button(
-                if busy {
-                    catalog.dialog_manage_deleting.clone()
-                } else {
-                    catalog.dialog_manage_delete.clone()
-                },
+            control(
+                dialog_button(catalog.close.clone(), colors),
+                (!busy).then_some(Message::CloseAdd),
+                Semantic::new("delete.cancel", Role::Button, catalog.close.as_ref()),
                 colors,
-            )
-            .on_press_maybe((!busy).then_some(Message::DeleteConfirmed)),
+            ),
+            control(
+                dialog_button(delete_label.clone(), colors),
+                (!busy).then_some(Message::DeleteConfirmed),
+                Semantic::new("delete.confirm", Role::Button, delete_label.as_ref()),
+                colors,
+            ),
         ]))
         .into(),
         colors,
+        (
+            "dialog.delete",
+            catalog.dialog_manage_delete_download.as_ref(),
+        ),
     )
 }
 
@@ -107,17 +118,18 @@ fn replacement_view<'a>(
     let submit = (!prompt.url.trim().is_empty()).then_some(Message::SubmitReplacement);
     let restart = prompt.restart_reason;
     let captured = prompt.browser_suggested.is_some() && restart.is_none();
+    let title = if restart.is_some() {
+        catalog.dialog_manage_restart_title.clone()
+    } else if captured {
+        catalog.dialog_manage_new_link_captured.clone()
+    } else {
+        catalog.dialog_manage_update_download_link.clone()
+    };
     let mut form = column![
-        text(if restart.is_some() {
-            catalog.dialog_manage_restart_title.clone()
-        } else if captured {
-            catalog.dialog_manage_new_link_captured.clone()
-        } else {
-            catalog.dialog_manage_update_download_link.clone()
-        })
-        .font(HEADING)
-        .size(if short_window { 22 } else { 28 })
-        .line_height(Pixels(if short_window { 28.0 } else { 34.0 })),
+        text(title.clone())
+            .font(HEADING)
+            .size(if short_window { 22 } else { 28 })
+            .line_height(Pixels(if short_window { 28.0 } else { 34.0 })),
         hatched_rule(colors),
         ellipsized_label(display_text(&prompt.name), 16.0, 20.0, None),
         text(match restart {
@@ -130,19 +142,20 @@ fn replacement_view<'a>(
         })
         .size(14)
         .line_height(Pixels(20.0)),
-        super::editable_text(
+        super::described_input(
             flat_input(
                 catalog.dialog_manage_new_download_link.as_ref(),
                 &prompt.url,
                 colors
             )
-            .id(REPLACEMENT_FIELD)
             .on_input(Message::ReplacementChanged)
             .on_submit_maybe(if restart.is_some() {
                 None
             } else {
                 submit.clone()
             }),
+            REPLACEMENT_FIELD,
+            catalog.dialog_manage_new_download_link.as_ref(),
             &prompt.url,
             catalog,
             colors,
@@ -197,41 +210,59 @@ fn replacement_view<'a>(
                     .color(color(colors.error)),
             );
         }
-        form = form.push(
+        form = form.push(control(
             fitted_dialog_button(
                 catalog.dialog_manage_find_new_link_in_browser.clone(),
                 colors,
-            )
-            .on_press_maybe(
-                (!prompt.browser_catalog_loading).then_some(Message::BrowseReplacement),
             ),
-        );
+            (!prompt.browser_catalog_loading).then_some(Message::BrowseReplacement),
+            Semantic::new(
+                "replacement.browse",
+                Role::Button,
+                catalog.dialog_manage_find_new_link_in_browser.as_ref(),
+            ),
+            colors,
+        ));
     }
     let _ = browser_enabled;
+    let cancel_label = if restart.is_some() {
+        catalog.dialog_manage_keep_progress.clone()
+    } else {
+        catalog.close.clone()
+    };
+    let submit_label = if restart.is_some() {
+        catalog.dialog_manage_restart_action.clone()
+    } else {
+        catalog.dialog_manage_continue.clone()
+    };
     let actions = dialog_actions([
-        fitted_dialog_button(
-            if restart.is_some() {
-                catalog.dialog_manage_keep_progress.clone()
-            } else {
-                language.catalog().close.clone()
-            },
+        control(
+            fitted_dialog_button(cancel_label.clone(), colors),
+            Some(Message::CloseAdd),
+            Semantic::new("replacement.cancel", Role::Button, cancel_label.as_ref()),
             colors,
-        )
-        .on_press(Message::CloseAdd),
-        fitted_dialog_button(
-            if restart.is_some() {
-                catalog.dialog_manage_restart_action.clone()
-            } else {
-                catalog.dialog_manage_continue.clone()
-            },
+        ),
+        control(
+            fitted_dialog_button(submit_label.clone(), colors),
+            submit,
+            Semantic::new("replacement.confirm", Role::Button, submit_label.as_ref()),
             colors,
-        )
-        .on_press_maybe(submit),
+        ),
     ]);
     if short_window {
-        modal_with_footer(form.into(), actions, colors, 570)
+        modal_with_footer(
+            form.into(),
+            actions,
+            colors,
+            570,
+            ("dialog.replacement", title.as_ref()),
+        )
     } else {
-        modal(form.push(actions).into(), colors)
+        modal(
+            form.push(actions).into(),
+            colors,
+            ("dialog.replacement", title.as_ref()),
+        )
     }
 }
 

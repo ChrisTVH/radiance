@@ -1,12 +1,16 @@
 //! Optional browser compositor selection, separate from the desktop renderer.
-use crate::{app::Message, color};
+use crate::{
+    app::Message,
+    color,
+    ui::interaction::{Role, Semantic, control},
+};
 use iced::{
     Element, Length, Pixels,
     widget::{column, container, text},
 };
 use radiance_desktop::{i18n::Catalog, theme::Colors};
 
-use super::super::{Editor, controls::focusable_button};
+use super::super::Editor;
 
 const GPU_SECTION: &str = "radiance.browser-gpu.section";
 
@@ -19,7 +23,7 @@ pub(super) fn view(
     let action = Message::SettingsBrowserGpu(!enabled);
     container(
         column![
-            focusable_button(
+            control(
                 crate::ui::dialogs::controls::checkbox(
                     catalog.browser_gpu.clone(),
                     enabled,
@@ -27,6 +31,12 @@ pub(super) fn view(
                     colors,
                 ),
                 Some(action),
+                Semantic::new(
+                    "settings.browser.gpu",
+                    Role::CheckBox,
+                    catalog.browser_gpu.as_ref()
+                )
+                .checked(enabled),
                 colors,
             ),
             text(catalog.browser_gpu_hint.clone())

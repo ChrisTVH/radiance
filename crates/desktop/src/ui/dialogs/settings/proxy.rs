@@ -9,7 +9,7 @@ pub(crate) use draft::ProxyDraft;
 
 use super::{
     Editor,
-    controls::{focusable_button, heading, item},
+    controls::{heading, item},
 };
 use crate::{
     app::Message,
@@ -18,6 +18,7 @@ use crate::{
     ui::{
         components::hatched_rule,
         dialogs::{checkbox, dialog_button, flat_input},
+        interaction::{Role, Semantic, control},
     },
 };
 use draft::RouteDraft;
@@ -133,9 +134,15 @@ pub(super) fn view<'a>(
     .into_iter()
     .fold(row![].spacing(5), |row, (mode, caption)| {
         let message = Message::SettingsProxy(ProxyAction::Mode(mode));
-        row.push(focusable_button(
-            item(caption, draft.mode == mode, message.clone(), colors),
+        row.push(control(
+            item(caption.clone(), draft.mode == mode, message.clone(), colors),
             Some(message),
+            Semantic::new(
+                format!("settings.proxy.mode.{mode:?}"),
+                Role::RadioButton,
+                caption.as_ref(),
+            )
+            .checked(draft.mode == mode),
             colors,
         ))
     })
@@ -160,29 +167,30 @@ pub(super) fn view<'a>(
 
     match draft.mode {
         ProxyMode::Manual => {
+            let traffic = |https: bool, enabled: bool, label: &'static str| {
+                let action = Message::SettingsProxy(ProxyAction::Traffic {
+                    https,
+                    enabled: !enabled,
+                });
+                control(
+                    checkbox(label, enabled, action.clone(), colors),
+                    Some(action),
+                    Semantic::new(
+                        format!("settings.proxy.traffic.{label}"),
+                        Role::CheckBox,
+                        format!("{}: {label}", catalog.proxy_route_scope.as_ref()),
+                    )
+                    .checked(enabled),
+                    colors,
+                )
+            };
             section = section
                 .push(route(&draft.shared, ProxySlot::Shared, catalog, colors))
                 .push(text(catalog.proxy_route_scope.clone()).size(14))
                 .push(
                     row![
-                        checkbox(
-                            "HTTP",
-                            draft.shared_http,
-                            Message::SettingsProxy(ProxyAction::Traffic {
-                                https: false,
-                                enabled: !draft.shared_http
-                            }),
-                            colors
-                        ),
-                        checkbox(
-                            "HTTPS",
-                            draft.shared_https,
-                            Message::SettingsProxy(ProxyAction::Traffic {
-                                https: true,
-                                enabled: !draft.shared_https
-                            }),
-                            colors
-                        ),
+                        traffic(false, draft.shared_http, "HTTP"),
+                        traffic(true, draft.shared_https, "HTTPS"),
                     ]
                     .spacing(12)
                     .wrap(),
@@ -205,13 +213,18 @@ pub(super) fn view<'a>(
                     catalog.proxy_https_route.clone(),
                 ),
             ] {
-                let toggle: Element<'static, Message> = checkbox(
-                    label,
-                    entry.enabled,
-                    Message::SettingsProxy(ProxyAction::Route(slot, !entry.enabled)),
+                let action = Message::SettingsProxy(ProxyAction::Route(slot, !entry.enabled));
+                let toggle = control(
+                    checkbox(label.clone(), entry.enabled, action.clone(), colors),
+                    Some(action),
+                    Semantic::new(
+                        format!("{}.enabled", slot.form_id()),
+                        Role::CheckBox,
+                        label.as_ref(),
+                    )
+                    .checked(entry.enabled),
                     colors,
-                )
-                .into();
+                );
                 section = section.push(hatched_rule(colors)).push(toggle);
                 if entry.enabled {
                     section = section.push(route(entry, slot, catalog, colors));
@@ -224,10 +237,12 @@ pub(super) fn view<'a>(
         ProxyMode::Pac => {
             section = section
                 .push(text(catalog.proxy_pac_url.clone()).size(14))
-                .push(super::super::editable_text(
+                .push(super::super::described_input(
                     flat_input("https://proxy.example/routing.pac", &draft.pac_url, colors)
                         .width(Length::Fill)
                         .on_input(|url| Message::SettingsProxy(ProxyAction::PacUrl(url))),
+                    "settings-proxy-pac-url",
+                    catalog.proxy_pac_url.as_ref(),
                     &draft.pac_url,
                     catalog,
                     colors,
@@ -253,9 +268,14 @@ pub(super) fn view<'a>(
         section = section.push(info(catalog.proxy_pending.clone(), colors));
         let apply = can_apply.then_some(Message::SettingsProxy(ProxyAction::Apply));
         section = section.push(
-            container(focusable_button(
-                dialog_button(catalog.proxy_apply.clone(), colors).on_press_maybe(apply.clone()),
+            container(control(
+                dialog_button(catalog.proxy_apply.clone(), colors),
                 apply,
+                Semantic::new(
+                    "settings.proxy.apply",
+                    Role::Button,
+                    catalog.proxy_apply.as_ref(),
+                ),
                 colors,
             ))
             .id(super::scroll::PROXY_APPLY),
@@ -276,13 +296,24 @@ fn route<'a>(
     catalog: &Catalog,
     colors: Colors,
 ) -> Element<'a, Message> {
+    let route_label = |label: &str| match slot {
+        ProxySlot::Shared => label.to_owned(),
+        ProxySlot::Http => format!("{}: {label}", catalog.proxy_http_route.as_ref()),
+        ProxySlot::Https => format!("{}: {label}", catalog.proxy_https_route.as_ref()),
+    };
     let types = [ProxyKind::Http, ProxyKind::Https, ProxyKind::Socks5]
         .into_iter()
         .fold(row![].spacing(5), |row, kind| {
             let message = Message::SettingsProxy(ProxyAction::Kind(slot, kind));
-            row.push(focusable_button(
+            row.push(control(
                 item(kind.label(), draft.kind == kind, message.clone(), colors),
                 Some(message),
+                Semantic::new(
+                    format!("{}.kind.{kind:?}", slot.form_id()),
+                    Role::RadioButton,
+                    route_label(kind.label()),
+                )
+                .checked(draft.kind == kind),
                 colors,
             ))
         })
@@ -307,26 +338,35 @@ fn route<'a>(
         text(catalog.proxy_type.clone()).size(14),
         types,
         text(catalog.proxy_host.clone()).size(14),
-        super::super::editable_text(
+        super::super::described_input(
             flat_input("proxy.example", &draft.host, colors)
                 .width(Length::Fill)
                 .on_input(move |value| Message::SettingsProxy(ProxyAction::Host(slot, value))),
+            format!("{}.host", slot.form_id()),
+            &route_label(catalog.proxy_host.as_ref()),
             &draft.host,
             catalog,
             colors,
         ),
         text(catalog.proxy_port.clone()).size(14),
-        super::super::editable_text(
+        super::super::described_input(
             flat_input(draft.kind.default_port(), &draft.port, colors)
                 .width(115)
                 .on_input(move |value| Message::SettingsProxy(ProxyAction::Port(slot, value))),
+            format!("{}.port", slot.form_id()),
+            &route_label(catalog.proxy_port.as_ref()),
             &draft.port,
             catalog,
             colors,
         ),
-        focusable_button(
-            item(auth_label, false, auth.clone(), colors),
+        control(
+            item(auth_label.clone(), false, auth.clone(), colors),
             Some(auth),
+            Semantic::new(
+                format!("{}.credentials", slot.form_id()),
+                Role::Button,
+                route_label(auth_label.as_ref())
+            ),
             colors
         ),
         info(auth_status, colors),

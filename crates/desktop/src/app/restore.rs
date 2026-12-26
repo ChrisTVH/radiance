@@ -262,6 +262,7 @@ impl App {
             filter: StatusFilter::All,
             category: None,
             draft: None,
+            modal_serial: 0,
             schedule_editor: None,
             schedule_editor_invalid: false,
             showing_scheduled: false,
