@@ -38,6 +38,69 @@ impl Inner {
         }
     }
 
+    pub(super) fn restore_suspended(self: &Rc<Self>, tab: &Rc<Tab>) {
+        if !self.enabled() || !self.catalog_available() || tab.pending_navigation.get().is_some() {
+            return;
+        }
+        let Some(key) = self.filter_key() else {
+            return;
+        };
+        let id = tab.id;
+        let generation = self.generation.get();
+        let epoch = self.catalog_epoch.get();
+        let ticket = tab.ticket.get().wrapping_add(1);
+        tab.ticket.set(ticket);
+        let pending = external::PendingNavigation::new(self, tab, ticket);
+        let weak = Rc::downgrade(self);
+        self.spawn_work(async move {
+            let _pending = pending;
+            let Some(panel) = weak.upgrade() else {
+                return;
+            };
+            let current = || {
+                panel.enabled()
+                    && panel.catalog_available()
+                    && panel.catalog_epoch.get() == epoch
+                    && panel.work_is_current(generation, &key)
+                    && panel.tabs.active() == Some(id)
+                    && panel.tab(id).is_some_and(|tab| tab.ticket.get() == ticket)
+            };
+            let _gate = panel.gate.lock().await;
+            if !current() {
+                return;
+            }
+            // The suspended session may still be protected by a previous
+            // region. Install the authorized group before restoring history.
+            if panel.protection(&key, generation).await.is_err() {
+                if current() {
+                    panel
+                        .notice(|catalog| catalog.browser_ui_navigation_protection_failed.as_ref());
+                }
+                return;
+            }
+            if !current() {
+                return;
+            }
+            let Some(tab) = panel.tab(id) else {
+                return;
+            };
+            let restored = tab
+                .suspended
+                .borrow()
+                .as_ref()
+                .and_then(SuspendedTab::restore);
+            if let Some(browser) = restored {
+                tab.suspended.take();
+                panel.attach(&tab, browser);
+                if let Some(browser) = tab.browser.borrow().as_ref() {
+                    browser.load_restored_page();
+                }
+            } else {
+                panel.notice(|catalog| catalog.browser_ui_restore_tab_failed.as_ref());
+            }
+        });
+    }
+
     pub(in crate::panel) fn sweep_memory(&self, now: Instant) -> usize {
         let Some(timeout) = self
             .current()
@@ -62,11 +125,18 @@ impl Inner {
             let Some(snapshot) = browser.suspend() else {
                 continue;
             };
+            if let Some(uri) = browser.widget().uri() {
+                tab.set_home_draft(&uri);
+            }
             tab.suspended.replace(Some(snapshot));
             tab.browser.take();
+            tab.chrome_cache.take();
             tab.icon.set_loading(false);
             tab.page.remove(browser.widget());
             count += 1;
+        }
+        if count != 0 {
+            self.chrome_changed();
         }
         count
     }

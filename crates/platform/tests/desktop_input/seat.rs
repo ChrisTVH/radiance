@@ -1,5 +1,5 @@
 //! Drive the outer native seat; commands move through the same paths as user input.
-use super::{SIZE, WAIT, frame::Frame};
+use super::{WAIT, frame::Frame};
 use radiance_platform::offscreen::{
     Compositor, DisplaySocket, Event, ImeInput, ImeSpec, Input, RawKey, RawKeyboardState,
 };
@@ -36,7 +36,7 @@ impl Replica {
 }
 
 impl Seat {
-    pub(super) fn start(socket: &DisplaySocket, vulkan: bool) -> Self {
+    pub(super) fn start(socket: &DisplaySocket, vulkan: bool, size: [u32; 2]) -> Self {
         let frame = Arc::new(Mutex::new(Frame::default()));
         let (ime_tx, ime) = mpsc::channel();
         let (clipboard_tx, clipboard) = mpsc::channel();
@@ -96,7 +96,7 @@ impl Seat {
             assert!(!vulkan, "Vulkan fixture needs the GPU compositor");
             Compositor::start
         };
-        let compositor = start(socket.path(), SIZE, callback).unwrap();
+        let compositor = start(socket.path(), size, callback).unwrap();
         let seat = Seat {
             compositor,
             frame,
@@ -245,17 +245,40 @@ impl Seat {
     }
     #[cfg(feature = "clipboard-fixture")]
     pub(super) fn caret_change(&self, previous: &ImeSpec) -> ImeSpec {
+        self.caret_change_after("text edit", previous)
+    }
+
+    #[cfg(feature = "clipboard-fixture")]
+    pub(super) fn caret_change_after(&self, label: &str, previous: &ImeSpec) -> ImeSpec {
         let deadline = Instant::now() + WAIT;
+        // Keep bounded, non-content protocol diagnostics on failure. A newer
+        // generation, disable, or unchanged rectangle still fails as before.
+        let mut recent = std::collections::VecDeque::new();
         loop {
-            if let Some(spec) = self
+            match self
                 .ime
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("actual GTK caret moves after text is applied")
-                && !spec.secure
-                && spec.generation == previous.generation
-                && spec.cursor[..2] != previous.cursor[..2]
             {
-                return spec;
+                Ok(Some(spec))
+                    if !spec.secure
+                        && spec.generation == previous.generation
+                        && spec.cursor[..2] != previous.cursor[..2] =>
+                {
+                    return spec;
+                }
+                Ok(spec) => {
+                    if recent.len() == 8 {
+                        recent.pop_front();
+                    }
+                    recent.push_back(spec.map(|s| (s.generation, s.cursor, s.secure)));
+                }
+                Err(error) => {
+                    self.capture("failure");
+                    panic!(
+                        "caret did not move after {label}: {error}; prior generation={}, cursor={:?}, observed={recent:?}",
+                        previous.generation, previous.cursor
+                    );
+                }
             }
         }
     }
@@ -271,11 +294,26 @@ impl Seat {
     pub(super) fn compose(&self, generation: u64, input: ImeInput) {
         self.compositor.input(Input::Ime { generation, input });
     }
+    pub(super) fn move_pointer(&self, point: [f32; 2]) {
+        self.compositor.input(Input::Pointer(Some(point)));
+    }
     pub(super) fn click(&self, point: [f32; 2]) {
         self.compositor.input(Input::Pointer(Some(point)));
         for pressed in [true, false] {
             self.compositor.input(Input::Button { button: 1, pressed });
         }
+    }
+    pub(super) fn drag(&self, from: [f32; 2], to: [f32; 2]) {
+        self.move_pointer(from);
+        self.compositor.input(Input::Button {
+            button: 1,
+            pressed: true,
+        });
+        self.move_pointer(to);
+        self.compositor.input(Input::Button {
+            button: 1,
+            pressed: false,
+        });
     }
     pub(super) fn key(&self, code: u32) {
         for pressed in [true, false] {
@@ -373,7 +411,39 @@ impl Seat {
             }
         }
     }
-    pub(super) fn resize_shortcut(&self, label: &str) {
+    /// Sibling Iced text fields share a Wayland text-input instance and
+    /// moving between them need not reset the protocol generation. Require
+    /// an actual disable/enable boundary before requesting a fresh spec.
+    pub(super) fn blur_then_focus(&self, blur: [f32; 2], point: [f32; 2]) -> u64 {
+        self.ime.try_iter().for_each(drop);
+        self.click(blur);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if self
+                .ime
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("click outside text controls disables outer IME")
+                .is_none()
+            {
+                break;
+            }
+        }
+        self.focus_field(point)
+    }
+    /// A resize of an Iced widget may keep the active Wayland text-input
+    /// instance. Consume explicit updates without assuming a reset; reject
+    /// a final disabled or secure state. The caller must prove the supplied
+    /// generation with a real composition and exact read-back.
+    pub(super) fn current_ime_generation(&self, previous: u64) -> u64 {
+        self.ime
+            .try_iter()
+            .last()
+            .map_or(Some(previous), |spec| {
+                spec.filter(|s| !s.secure).map(|s| s.generation)
+            })
+            .expect("text field still owns IME")
+    }
+    pub(super) fn resize_shortcut(&self, label: &str) -> u64 {
         self.ime.try_iter().for_each(drop);
         self.key(87); // F11
         let deadline = Instant::now() + WAIT;
@@ -384,7 +454,7 @@ impl Seat {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
                 Ok(None) => disabled = true,
-                Ok(Some(spec)) if disabled && !spec.secure => return,
+                Ok(Some(spec)) if disabled && !spec.secure => return spec.generation,
                 Ok(Some(_)) => {}
                 Err(error) => {
                     self.capture("failure");
@@ -492,9 +562,6 @@ impl Seat {
             );
             thread::sleep(Duration::from_millis(10));
         }
-    }
-    pub(super) fn move_pointer(&self, point: [f32; 2]) {
-        self.compositor.input(Input::Pointer(Some(point)));
     }
     pub(super) fn button_at(&self, button: u16, point: [f32; 2]) {
         self.compositor.input(Input::Pointer(Some(point)));

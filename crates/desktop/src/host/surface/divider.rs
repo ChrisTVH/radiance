@@ -3,6 +3,11 @@
 use super::*;
 use iced::advanced::Renderer as _;
 
+const HISTORY_MIN_WIDTH: f32 = 408.;
+const BROWSER_COMPACT_MIN_WIDTH: f32 = 220.;
+const BROWSER_MIN_WIDTH: f32 = 670.;
+const BROWSER_COMPACT_FRACTION: f32 = 0.35;
+
 pub(crate) fn split_width(total: f32, ratio: f32, text_scale: f32) -> f32 {
     if !total.is_finite() || total <= 0.0 {
         return 0.;
@@ -14,8 +19,12 @@ pub(crate) fn split_width(total: f32, ratio: f32, text_scale: f32) -> f32 {
     } else {
         0.5
     };
-    let left = 408. / scale;
-    let right = 220. / scale;
+    let left = HISTORY_MIN_WIDTH / scale;
+    // Keep the regular navigation chrome at its reference minimum on
+    // wide windows. On smaller windows retain room to adjust both panes,
+    // without forcing the default centered split into an asymmetrical one.
+    let right = (usable * BROWSER_COMPACT_FRACTION)
+        .clamp(BROWSER_COMPACT_MIN_WIDTH / scale, BROWSER_MIN_WIDTH / scale);
     if usable < left + right {
         // Keep both panes usable if the monitor cannot accommodate both minima.
         return usable * (left / (left + right));
@@ -161,10 +170,29 @@ mod tests {
         assert_eq!(split_width(1110., 0.5, 1.), 552.);
         assert_eq!(split_width(1110., -2., 1.), 408.);
         assert_eq!(split_width(555., -2., 2.) * 2., 408.);
-        assert_eq!(split_width(1110., 2., 1.), 884.);
+        assert!((split_width(1110., 2., 1.) - 717.6).abs() < 0.001);
+        assert_eq!(split_width(1920., 2., 1.).round(), 1244.);
+        assert_eq!(split_width(2560., 2., 1.), 1884.);
+        assert_eq!(split_width(1280., 2., 2.) * 2., 1884.);
         assert_eq!(split_width(1110., f32::NAN, 1.), 552.);
-        for width in [0., 1., 5., 300., 600.] {
-            assert!((0.0..=width).contains(&split_width(width, 0.5, 1.)));
+        for scale in [0.75, 1., 1.25, 1.5, 2.] {
+            for width in [0., 1., 5., 300., 600., 800., 1112., 1920., 2560.] {
+                let total = width / scale;
+                let usable = (total - divider_width(scale)).max(0.);
+                let min = split_width(total, 0., scale);
+                let max = split_width(total, 1., scale);
+                let center = split_width(total, 0.5, scale);
+                assert!(0. <= min && min <= center && center <= max && max <= usable);
+                if width >= 800. {
+                    assert!((min * scale - HISTORY_MIN_WIDTH).abs() < 0.01);
+                    let right = (usable * BROWSER_COMPACT_FRACTION)
+                        .clamp(BROWSER_COMPACT_MIN_WIDTH / scale, BROWSER_MIN_WIDTH / scale);
+                    assert!((usable - max - right).abs() < 0.001);
+                }
+                if width >= 1112. {
+                    assert!((center - usable / 2.).abs() < 0.001);
+                }
+            }
         }
     }
 }

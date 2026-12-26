@@ -64,7 +64,7 @@ impl Widget<Message, Theme, Renderer> for FramePump {
     }
 }
 
-const HEIGHT: u32 = 5;
+pub(crate) const HATCH_HEIGHT: u32 = 5;
 const PERIOD: u32 = 6;
 const WEIGHT: u32 = 2;
 
@@ -76,7 +76,7 @@ struct Hatch(Color);
 
 impl Widget<Message, Theme, Renderer> for Hatch {
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fixed(HEIGHT as f32))
+        Size::new(Length::Fill, Length::Fixed(HATCH_HEIGHT as f32))
     }
 
     fn layout(
@@ -85,7 +85,7 @@ impl Widget<Message, Theme, Renderer> for Hatch {
         _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        layout::atomic(limits, Length::Fill, Length::Fixed(HEIGHT as f32))
+        layout::atomic(limits, Length::Fill, Length::Fixed(HATCH_HEIGHT as f32))
     }
 
     fn draw(
@@ -104,11 +104,11 @@ impl Widget<Message, Theme, Renderer> for Hatch {
         };
         let first = ((visible.x - bounds.x).floor() as u32 / PERIOD) * PERIOD;
         let last = (visible.x + visible.width - bounds.x).ceil() as u32;
-        let height = (bounds.height.ceil() as u32).min(HEIGHT);
+        let height = (bounds.height.ceil() as u32).min(HATCH_HEIGHT);
         for tile in (first..last).step_by(PERIOD as usize) {
             let tile = tile as f32;
             let motif = Rectangle {
-                x: bounds.x + tile + (HEIGHT - 1) as f32 - height as f32,
+                x: bounds.x + tile + (HATCH_HEIGHT - 1) as f32 - height as f32,
                 y: bounds.y,
                 width: height as f32 + WEIGHT as f32 + 1.0,
                 height: height as f32,
@@ -119,7 +119,7 @@ impl Widget<Message, Theme, Renderer> for Hatch {
             let center = clip.center();
             let projection = (center.x - bounds.x) + (center.y - bounds.y);
             let span = clip.width.max(clip.height);
-            let midpoint = tile + HEIGHT as f32 + (WEIGHT as f32 - 1.0) / 2.0;
+            let midpoint = tile + HATCH_HEIGHT as f32 + (WEIGHT as f32 - 1.0) / 2.0;
             let seam = 0.5 + (midpoint - projection) / span;
             let half_width = WEIGHT as f32 / (2.0 * span);
             let edge = 0.04 / span;
@@ -145,7 +145,7 @@ impl Widget<Message, Theme, Renderer> for Hatch {
                 // finite projection may not contain both transitions.
                 for row in 0..height {
                     let strut = Rectangle {
-                        x: bounds.x + tile + (HEIGHT - 1 - row) as f32,
+                        x: bounds.x + tile + (HATCH_HEIGHT - 1 - row) as f32,
                         y: bounds.y + row as f32,
                         width: WEIGHT as f32,
                         height: 1.0,
@@ -169,7 +169,7 @@ impl Widget<Message, Theme, Renderer> for Hatch {
 // Reference pattern for the renderer tests.
 #[cfg(test)]
 fn hatch_runs(row: u32, first_tile: u32, end: u32) -> impl Iterator<Item = (u32, u32)> {
-    let phase = HEIGHT - 1 - row;
+    let phase = HATCH_HEIGHT - 1 - row;
     (first_tile..end)
         .step_by(PERIOD as usize)
         .map(move |tile| tile + phase)
@@ -192,7 +192,7 @@ mod tests {
         let mut element = Element::new(Hatch(Color::WHITE));
         let widget = element.as_widget_mut();
         let mut tree = Tree::new(&*widget);
-        let size = Size::new(93, HEIGHT);
+        let size = Size::new(93, HATCH_HEIGHT);
         let logical = Size::new(size.width as f32, size.height as f32);
         let node = widget.layout(
             &mut tree,
@@ -215,7 +215,7 @@ mod tests {
             &viewport,
         );
         let rgba = renderer.screenshot(size, 1.0, Color::BLACK);
-        for y in 0..HEIGHT {
+        for y in 0..HATCH_HEIGHT {
             let runs: Vec<_> = hatch_runs(y, 0, size.width).collect();
             for x in 0..size.width {
                 let drawn = (13..86).contains(&x)

@@ -42,7 +42,7 @@ fn key_name(key: &keyboard::Key) -> Option<&str> {
     }
 }
 
-fn resolve(
+pub(in crate::host) fn resolve(
     bindings: &ShortcutSet,
     key: &keyboard::Key,
     modifiers: keyboard::Modifiers,

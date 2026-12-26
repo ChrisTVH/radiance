@@ -26,6 +26,11 @@ impl Frame {
         ymin: u32,
         ymax: u32,
     ) -> Option<[u32; 4]> {
+        self.exact_field_bounds(xmin, xmax, ymin, ymax)
+            .or_else(|| self.blended_field_bounds(xmin, xmax, ymin, ymax))
+    }
+
+    fn exact_field_bounds(&self, xmin: u32, xmax: u32, ymin: u32, ymax: u32) -> Option<[u32; 4]> {
         // The reproducible dark theme uses these two border colours. Require
         // four straight edges, rather than assuming a particular font metric.
         let near = |a: [u8; 3], b: [u8; 3]| a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 16);
@@ -55,6 +60,100 @@ impl Frame {
                         && (vertical(start) || vertical(start.saturating_sub(1)))
                         && (vertical(end) || (end + 1 < self.width && vertical(end + 1)))
                     {
+                        return Some([start, y, end, bottom]);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Iced can split a focused border across two neighboring pixels when
+    /// the input is fractionally centered. Recognize palette blends, but
+    /// still require a closed, contrasting rectangle with the field fill.
+    fn blended_field_bounds(&self, xmin: u32, xmax: u32, ymin: u32, ymax: u32) -> Option<[u32; 4]> {
+        const PANEL: [u8; 3] = [40, 33, 39];
+        const FIELD: [u8; 3] = [30, 24, 28];
+        const BORDERS: [[u8; 3]; 2] = [[90, 77, 86], [139, 176, 192]];
+        let near = |a: [u8; 3], b: [u8; 3], tolerance| {
+            a.into_iter()
+                .zip(b)
+                .all(|(a, b)| a.abs_diff(b) <= tolerance)
+        };
+        // The stronger pixel of an antialiased one-pixel line covers at
+        // least roughly half the pixel. Match its hue to the actual border.
+        let edge = |rgb: [u8; 3], border: [u8; 3]| {
+            if rgb.iter().zip(PANEL).all(|(a, b)| a.abs_diff(b) < 17) {
+                return false;
+            }
+            [PANEL, FIELD].into_iter().any(|bg| {
+                let alpha = (f32::from(rgb[1]) - f32::from(bg[1]))
+                    / (f32::from(border[1]) - f32::from(bg[1]));
+                (0.30..=1.07).contains(&alpha)
+                    && (0..3).all(|i| {
+                        (f32::from(bg[i]) + alpha * (f32::from(border[i]) - f32::from(bg[i]))
+                            - f32::from(rgb[i]))
+                        .abs()
+                            <= 5.
+                    })
+            })
+        };
+        let xmax = xmax.min(self.width.saturating_sub(2));
+        let ymin = ymin.max(2);
+        let ymax = ymax.min(self.height.saturating_sub(50));
+        for y in ymin..ymax {
+            for border in BORDERS {
+                let mut x = xmin.max(2);
+                while x < xmax {
+                    let first = self.pixel(x, y);
+                    if !edge(first, border) {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    let aligned =
+                        |xx| edge(self.pixel(xx, y), border) && near(self.pixel(xx, y), first, 8);
+                    while x < xmax {
+                        if aligned(x) {
+                            x += 1;
+                        } else if x + 1 < xmax && aligned(x + 1) {
+                            // Tile boundaries can cover one isolated pixel.
+                            x += 2;
+                        } else {
+                            break;
+                        }
+                    }
+                    if x - start < 100 {
+                        continue;
+                    }
+                    let end = x - 1;
+                    // The matching run can omit the two mixed corner
+                    // pixels. Sample adjacent columns to locate each side.
+                    let check_vertical = |x: u32, bottom: u32| {
+                        (y + 2..bottom.saturating_sub(1)).all(|yy| edge(self.pixel(x, yy), border))
+                    };
+                    for bottom in y + 20..=(y + 90).min(self.height.saturating_sub(3)) {
+                        if end - start < (bottom - y) * 2
+                            || !(start + 2..end - 1).all(|xx| edge(self.pixel(xx, bottom), border))
+                        {
+                            continue;
+                        }
+                        if !(start.saturating_sub(2)..=start + 2)
+                            .any(|xx| check_vertical(xx, bottom))
+                            || !(end.saturating_sub(2)..=(end + 2).min(self.width - 1))
+                                .any(|xx| check_vertical(xx, bottom))
+                        {
+                            continue;
+                        }
+                        // Text/caret/selection can cover part of the input.
+                        // A background row next to the edge remains plain,
+                        // unlike a tab underline or an unrelated panel.
+                        if !(start + 4..end - 3).step_by(5).all(|xx| {
+                            near(self.pixel(xx, y + 3), FIELD, 5)
+                                && near(self.pixel(xx, bottom - 3), FIELD, 5)
+                        }) {
+                            continue;
+                        }
                         return Some([start, y, end, bottom]);
                     }
                 }
@@ -123,5 +222,58 @@ impl Frame {
             ppm.extend_from_slice(&pixel[..3]);
         }
         fs::write(PathBuf::from(dir).join(format!("{name}.ppm")), ppm).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Frame;
+
+    #[test]
+    fn blended_field_requires_closed_edges_and_dark_fill() {
+        for (height, scale) in [(24, 1), (48, 2)] {
+            let width = 300 * scale;
+            let mut frame = Frame {
+                width,
+                height: 160,
+                rgba: [40, 33, 39, 255].repeat((width * 160) as usize),
+            };
+            let (left, top, right, bottom) = (23, 16, width - 23, 16 + height);
+            let row = |f: &mut Frame, x: u32, y: u32, color: [u8; 3]| {
+                f.rgba[((y * f.width + x) * 4) as usize..((y * f.width + x) * 4 + 3) as usize]
+                    .copy_from_slice(&color);
+            };
+            for y in top..=bottom {
+                for x in left..=right {
+                    row(
+                        &mut frame,
+                        x,
+                        y,
+                        if y == top || y == bottom {
+                            [99, 120, 131]
+                        } else if x == left || x == right {
+                            [139, 176, 192]
+                        } else {
+                            [30, 24, 28]
+                        },
+                    );
+                }
+            }
+            // Independent tile seam in an otherwise continuous border.
+            row(&mut frame, width / 2, top, [40, 33, 39]);
+            let rect = frame
+                .field_bounds(0, width, 0, 130)
+                .expect("blended field at both text scales");
+            assert!((left..=left + 2).contains(&rect[0]));
+            assert_eq!(rect[1], top);
+            assert_eq!(rect[3], bottom);
+            for y in top..=bottom {
+                row(&mut frame, right, y, [40, 33, 39]);
+            }
+            assert!(
+                frame.field_bounds(0, width, 0, 130).is_none(),
+                "open side is not a field"
+            );
+        }
     }
 }

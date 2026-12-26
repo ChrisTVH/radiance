@@ -36,6 +36,26 @@ pub(super) enum ResumeGeometry {
 }
 
 impl Desktop {
+    pub(super) fn measure_chrome_history(&mut self) -> Task<Msg> {
+        if !self.panel_visible()
+            || self.app.browser_panel != BrowserPanelMode::Split
+            || self.chrome_needs_page()
+        {
+            return Task::none();
+        }
+        self.viewport_seq = self.viewport_seq.wrapping_add(1);
+        let generation = self.gen_id;
+        let seq = self.viewport_seq;
+        let scale = self.app.preferences.text_size.factor();
+        iced_runtime::task::widget(HistorySearch::default()).map(move |result| {
+            Msg::HistorySearch(
+                generation,
+                seq,
+                result.map(|(w, c)| ((w as f32 * scale).round() as i32, c)),
+            )
+        })
+    }
+
     pub(super) fn suspend_geometry(&mut self) {
         if !matches!(self.resume_geometry, Some(ResumeGeometry::Covered)) {
             self.viewport_seq = self.viewport_seq.wrapping_add(1);
@@ -80,6 +100,7 @@ impl Desktop {
         Task::batch([
             resized,
             self.reconcile(),
+            self.flush_chrome_demand(),
             self.flush_replacement_navigation(),
         ])
     }
@@ -104,6 +125,11 @@ impl Desktop {
     }
 
     pub(super) fn measured_search(&mut self, search: Option<(i32, bool)>) -> Task<Msg> {
+        if self.app.browser_panel == BrowserPanelMode::Split {
+            self.chrome
+                .state
+                .measure_history_search(search, self.app.preferences.text_size.factor());
+        }
         if let Some(ResumeGeometry::Measuring {
             viewport,
             need_search,
@@ -125,10 +151,11 @@ impl Desktop {
             SurfaceEvent::Viewport {
                 size,
                 history_search,
-            } if self.visible() => {
+            } if self.visible() && self.chrome_needs_page() => {
                 if size.contains(&0) || size.iter().any(|n| *n > 8192) {
                     return Task::none();
                 }
+                self.chrome.measured_page = true;
                 let mut viewport = self.viewport;
                 viewport.size = size;
                 let split = self.app.browser_panel == BrowserPanelMode::Split;
@@ -172,7 +199,13 @@ impl Desktop {
                 } else {
                     Task::none()
                 };
-                Task::batch([task, query, search])
+                Task::batch([
+                    task,
+                    query,
+                    search,
+                    self.flush_chrome_demand(),
+                    self.flush_replacement_navigation(),
+                ])
             }
             SurfaceEvent::SelectionInput { input, candidate } => {
                 self.selection_input(input, candidate)
@@ -180,6 +213,8 @@ impl Desktop {
             SurfaceEvent::Input(input)
                 if self.phase == Phase::Native
                     && self.visible()
+                    && self.chrome.active_page()
+                    && !self.chrome.state.menu_open()
                     && self.resume_geometry.is_none()
                     && self.presentation.matches_viewport()
                     && self.transition.is_none() =>
@@ -255,6 +290,7 @@ impl Desktop {
             SurfaceEvent::Shortcut(action)
                 if self.phase == Phase::Native
                     && self.visible()
+                    && !self.chrome.state.menu_open()
                     && self.browser_focused
                     && self.resume_geometry.is_none()
                     && self.presentation.matches_viewport()
@@ -270,7 +306,7 @@ impl Desktop {
                     && self.transition.is_none() =>
             {
                 self.divider_ratio = ratio.clamp(0., 1.);
-                Task::none()
+                self.measure_chrome_history()
             }
             _ => Task::none(),
         }
@@ -289,13 +325,22 @@ impl Desktop {
             scale,
             history_search,
         } = self.viewport;
+        if self
+            .last_viewport
+            .is_some_and(|old| old.size == size && old.scale == scale)
+        {
+            // The history search belongs to permanent Iced chrome. A late
+            // measurement must neither resize the page-only helper nor retire
+            // input or frame authority. Modal resume still explicitly requests
+            // a fresh frame after Configure unblocks the helper.
+            self.last_viewport = Some(self.viewport);
+            return Task::none();
+        }
         let was_current = self.presentation.matches_viewport();
         self.presentation
             .expect_size(radiance_platform::offscreen::frame_size(size, scale));
         if was_current {
-            // Even an equal-size viewport can move controls (history-search
-            // layout). A retained image can depict the previous coordinates.
-            // Release held input before changing the native viewport.
+            // Release held input before changing the native page viewport.
             self.surface_epoch = self.surface_epoch.wrapping_add(1);
             self.keymap_probe.cancel();
             self.browser_focused = false;
@@ -311,11 +356,8 @@ impl Desktop {
         }) {
             return self.transport_failure();
         }
-        let same_geometry = self
-            .last_viewport
-            .is_some_and(|old| old.size == size && old.scale == scale);
         self.last_viewport = Some(self.viewport);
-        self.new_frame_generation(same_geometry)
+        self.new_frame_generation(false)
     }
 
     pub(super) fn new_frame_generation(&mut self, paint: bool) -> Task<Msg> {

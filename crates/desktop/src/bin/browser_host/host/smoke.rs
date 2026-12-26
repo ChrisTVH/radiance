@@ -46,7 +46,8 @@ mod keyring;
 fn isolated(name: &str) -> bool {
     if matches!(
         name,
-        "profile_release::native_persistent_upload_chooser_releases_profile"
+        "external_chrome::active_pin_seed_stays_dormant_until_selected"
+            | "profile_release::native_persistent_upload_chooser_releases_profile"
             | "pinned::pinned_tabs_hibernate_restore_and_open_blank"
             | "hover_card::tab_hover_card_shows_domain_and_shared_memory_without_restoring_pin"
     ) {
@@ -58,6 +59,10 @@ fn isolated(name: &str) -> bool {
     let socket = DisplaySocket::new().unwrap();
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     configure_test(&mut cmd, &socket);
+    if name.starts_with("external_chrome::") {
+        cmd.env("GSETTINGS_BACKEND", "memory")
+            .env("XDG_RUNTIME_DIR", socket.path().parent().unwrap());
+    }
     if name == "accessibility::concealed_pane_hides_semantics_without_unmapping" {
         // GTK's in-process test accessibility backend requires no AT-SPI bus.
         cmd.env("GTK_A11Y", "test").env("G_DEBUG", "fatal-warnings");
@@ -208,6 +213,7 @@ struct Fixture {
     startup_requests: Arc<AtomicUsize>,
     popup_requests: Arc<AtomicUsize>,
     raw_subframe_requests: Arc<AtomicUsize>,
+    raw_main_requests: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
     file_server: Option<thread::JoinHandle<()>>,
@@ -281,6 +287,8 @@ impl Fixture {
         let popup_count = popup_requests.clone();
         let raw_subframe_requests = Arc::new(AtomicUsize::new(0));
         let raw_subframe_count = raw_subframe_requests.clone();
+        let raw_main_requests = Arc::new(AtomicUsize::new(0));
+        let raw_main_count = raw_main_requests.clone();
         let server = thread::spawn(move || {
             const HTML: &str = r#"<!doctype html>
 <html><head><title>Radiance Wayland fixture</title><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -488,6 +496,8 @@ button{padding:8px 12px;background:#176e8b;color:white;border:0;border-radius:4p
                             {
                                 if request.starts_with(b"GET /raw-download-subframe.bin ") {
                                     raw_subframe_count.fetch_add(1, Ordering::SeqCst);
+                                } else {
+                                    raw_main_count.fetch_add(1, Ordering::SeqCst);
                                 }
                                 // Deliberately omit Content-Disposition: the server
                                 // relies on the browser's unsupported-MIME policy.
@@ -520,6 +530,7 @@ button{padding:8px 12px;background:#176e8b;color:white;border:0;border-radius:4p
             startup_requests,
             popup_requests,
             raw_subframe_requests,
+            raw_main_requests,
             stopped,
             server: Some(server),
             file_server: Some(file_server),
@@ -968,6 +979,7 @@ fn exercise_filter_snapshot(navigate_immediately: bool) {
     let first_key = initial.content_key();
     let fixture = Fixture::new();
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -1297,6 +1309,7 @@ fn tab_underline_layout_keeps_selection_and_geometry() {
     .collect();
     profiles.set_default(Some(ids[0]));
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -1463,6 +1476,7 @@ fn tab_context_menu_preserves_active_tab() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -1582,6 +1596,7 @@ fn new_tab_welcome_and_footer_fit_native_panes() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -1719,6 +1734,7 @@ fn new_tab_context_selects_profiles_and_manage_settings() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -1980,6 +1996,7 @@ fn address_preview_preserves_full_uri_and_native_editing() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -2217,6 +2234,7 @@ fn offscreen_panel_frames_input_and_native_sessions() {
         .register(None::<&gio::Cancellable>)
         .expect("register isolated application");
     let mut cfg = Config {
+        external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -2619,6 +2637,7 @@ fn persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry(
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -2794,6 +2813,7 @@ fn tab_icons_and_loading_keep_native_geometry() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -2957,6 +2977,7 @@ fn tab_titles_follow_radiance_palette_when_unfocused() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -3053,6 +3074,7 @@ fn native_emoji_picker_uses_radiance_palette_and_inserts_text() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -3177,6 +3199,7 @@ fn full_view_scrollbars_keep_positive_geometry() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -3272,6 +3295,7 @@ fn focus_and_frame_lifecycle_during_appearance_changes() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -3394,6 +3418,7 @@ fn saturated_host_acknowledges_retirement_while_a_native_download_is_pending() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let config = Config {
+        external_chrome: false,
         language: radiance_desktop::i18n::Language::English,
         filter_region: bridge::FilterRegion::English,
         units: Default::default(),
@@ -3527,6 +3552,7 @@ fn external_download_handoff() {
         &application,
         sink.clone(),
         Config {
+            external_chrome: false,
             language: radiance_desktop::i18n::Language::Spanish,
             filter_region: bridge::FilterRegion::Spanish,
             units: Default::default(),
@@ -3814,6 +3840,7 @@ fn native_upload_chooser_returns_only_confirmed_files() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -4289,5 +4316,7 @@ mod filter_fixture {
     ));
 }
 
+#[path = "smoke/external_chrome.rs"]
+mod external_chrome;
 #[path = "smoke/separators.rs"]
 mod separators;

@@ -6,14 +6,33 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+/// Navigate from an already-visible Home to a synthetic, fully rendered page.
+/// Confirm the exact address before pressing Enter: a failed clipboard pass
+/// must never be converted into a network search.
+pub(super) fn open_form(seat: &super::Seat, home: [f32; 2]) -> [f32; 2] {
+    seat.click(home);
+    seat.shortcut(30);
+    let (url, fixture) = serve();
+    seat.paste(&url);
+    seat.copy(&url);
+    seat.key(28);
+    let point = seat.wait("loopback form rendered by WebKit", |f| {
+        f.marker([255, 0, 255])
+    });
+    fixture.join().unwrap();
+    point
+}
 pub(super) fn serve() -> (String, thread::JoinHandle<()>) {
-    serve_page(false)
+    serve_page(false, None)
 }
 #[cfg(feature = "clipboard-fixture")]
 pub(super) fn serve_selection() -> (String, thread::JoinHandle<()>) {
-    serve_page(true)
+    serve_page(true, None)
 }
-fn serve_page(selection: bool) -> (String, thread::JoinHandle<()>) {
+pub(super) fn serve_visual(html: &'static str) -> (String, thread::JoinHandle<()>) {
+    serve_page(false, Some(html))
+}
+fn serve_page(selection: bool, custom: Option<&'static str>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -33,7 +52,9 @@ fn serve_page(selection: bool) -> (String, thread::JoinHandle<()>) {
                         request.extend_from_slice(&chunk[..n]);
                     }
                     assert!(request.starts_with(b"GET / HTTP/"));
-                    let html = if selection {
+                    let html = if let Some(custom) = custom {
+                        custom
+                    } else if selection {
                         r##"<!doctype html><meta charset=utf-8><title>Selection fixture</title>
                     <style>body{background:#173c56;margin:0}
                     input{position:absolute;top:45%;left:20%;width:60%;height:42px;background:#ff00ff}

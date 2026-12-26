@@ -6,20 +6,33 @@ impl Desktop {
         if self.phase != Phase::Native
             || !self.visible()
             || self.resume_geometry.is_some()
-            || self.presentation.requires_fresh_frame()
+            || !self.chrome.acknowledged
+            || !self.chrome.measured_page
+            || (self.chrome.active_page() && self.presentation.requires_fresh_frame())
             || self.app.replacement_waiting.is_none()
             || !self.app.browser_catalog_available()
             || self.temporary_host
-            || (self.gpu_active && self.presentation.frame().is_none())
+            || self
+                .last_config
+                .as_ref()
+                .is_none_or(|config| config.blocked || !config.visible)
         {
             return Task::none();
         }
-        if let Some(origin) = self.replacement_navigation.take()
-            && !self.send(HostCommand::OpenReplacement(origin.clone()))
-        {
-            // The queue rejected the command, so no native navigation occurred.
-            self.replacement_navigation = Some(origin);
-            return self.transport_failure();
+        if let Some(origin) = self.replacement_navigation.take() {
+            let Some(serial) = self.chrome.last_sent_action.checked_add(1) else {
+                return self.transport_failure();
+            };
+            if !self.send(HostCommand::ChromeReplacement {
+                serial,
+                origin: origin.clone(),
+            }) {
+                // The queue rejected the command, so no native navigation occurred.
+                self.replacement_navigation = Some(origin);
+                return self.transport_failure();
+            }
+            self.chrome.last_sent_action = serial;
+            self.chrome.replacement_pending = Some(serial);
         }
         Task::none()
     }

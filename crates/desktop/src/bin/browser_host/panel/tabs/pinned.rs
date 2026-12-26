@@ -8,12 +8,14 @@ impl Tab {
     }
 
     pub(super) fn show_pin(&self, scale: u16) {
+        self.chrome_cache.take();
+        let Some(native) = &self.strip_ui else { return };
         let pinned = self.is_pinned();
-        self.title.set_visible(!pinned);
-        self.close.set_visible(!pinned);
+        native.title.set_visible(!pinned);
+        native.close.set_visible(!pinned);
         // Center the icon-only child inside the button's minimum width
         // without requesting extra horizontal space from the tab strip.
-        if let Some(content) = self.activate.child() {
+        if let Some(content) = native.activate.child() {
             content.set_halign(if pinned {
                 gtk::Align::Center
             } else {
@@ -22,22 +24,25 @@ impl Tab {
         }
         self.icon.scale(scale, pinned);
         if pinned {
-            self.strip.add_css_class("pinned-tab");
+            native.strip.add_css_class("pinned-tab");
         } else {
-            self.strip.remove_css_class("pinned-tab");
+            native.strip.remove_css_class("pinned-tab");
         }
         if self.hibernated.get() {
-            self.strip.add_css_class("hibernated-tab");
+            native.strip.add_css_class("hibernated-tab");
         } else {
-            self.strip.remove_css_class("hibernated-tab");
+            native.strip.remove_css_class("hibernated-tab");
         }
         if let Some(pin) = self.pin.borrow().as_ref() {
-            self.activate
+            native
+                .activate
                 .update_property(&[gtk::accessible::Property::Label(&labels::safe_label(
                     &pin.page.title,
                 ))]);
         } else {
-            self.activate.reset_property(gtk::AccessibleProperty::Label);
+            native
+                .activate
+                .reset_property(gtk::AccessibleProperty::Label);
         }
     }
 
@@ -57,7 +62,7 @@ impl Tab {
             return None;
         }
         let mut title = String::new();
-        for ch in self.title.text().chars().filter(|c| !c.is_control()) {
+        for ch in self.title.borrow().chars().filter(|c| !c.is_control()) {
             if title.len() + ch.len_utf8() > 512 {
                 break;
             }
@@ -93,21 +98,31 @@ impl Tab {
 impl Inner {
     pub(super) fn reorder_tabs(&self) {
         let tabs = self.tabs.reorder_pins();
+        self.chrome_changed();
+        let Some(native) = &self.ui.controls else {
+            return;
+        };
         let mut previous: Option<&gtk::Box> = None;
         for tab in tabs.iter() {
-            self.ui.tabs.reorder_child_after(&tab.segment, previous);
-            previous = Some(&tab.segment);
+            native
+                .tabs
+                .reorder_child_after(&tab.native().segment, previous);
+            previous = Some(&tab.native().segment);
         }
         self.sync_tab_separators();
     }
 
     pub(super) fn sync_tab_separators(&self) {
+        if self.ui.controls.is_none() {
+            return;
+        };
         let tabs = self.tabs.entries();
         for (index, tab) in tabs.iter().enumerate() {
             let between_pins =
                 tab.is_pinned() && tabs.get(index + 1).is_some_and(|next| next.is_pinned());
-            tab.separator.set_visible(!between_pins);
-            tab.separator
+            tab.native().separator.set_visible(!between_pins);
+            tab.native()
+                .separator
                 .set_opacity(if self.tabs.active() == Some(tab.id) {
                     0.0
                 } else {
@@ -272,6 +287,7 @@ impl Inner {
         if let Some(c) = self.current() {
             tab.show_pin(c.text_scale_millis);
         }
+        self.chrome_changed();
         self.sync_memory_timer();
         self.notice(|catalog| catalog.browser_ui_tab_hibernated.as_ref());
     }
@@ -311,7 +327,7 @@ impl Inner {
                 &config.language,
                 false,
             );
-            tab.title.set_text(&labels::safe_label(&pin.page.title));
+            tab.set_title(&labels::safe_label(&pin.page.title));
             tab.set_home_draft(&pin.page.url);
             tab.icon.restore(pin.page.icon.as_deref());
             tab.pin.replace(Some(pin));

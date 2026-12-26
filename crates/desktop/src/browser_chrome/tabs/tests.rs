@@ -127,3 +127,39 @@ fn restoration_is_demand_driven_and_fails_closed_without_catalog() {
     assert_eq!(restore_demand(false, true, true, true), SuspendedPage);
     assert_eq!(restore_demand(true, false, false, true), None);
 }
+
+#[test]
+fn bootstrap_uses_exact_reordered_ids_and_consumes_the_whole_high_water() {
+    let tabs = TabInventory::<Entry>::default();
+    for (ids, next) in [
+        (&[0, 1][..], 4),
+        (&[1, 1], 3),
+        (&[4, 2], 4),
+        (&[1, 2], u64::MAX),
+    ] {
+        assert!(tabs.bootstrap_reservations(ids, next).is_none());
+    }
+    let reservations = tabs.bootstrap_reservations(&[11, 3, 8], 23).unwrap();
+    assert_eq!(
+        reservations.iter().map(|r| r.id()).collect::<Vec<_>>(),
+        [11, 3, 8]
+    );
+    for r in reservations {
+        if r.id() == 3 {
+            continue;
+        }
+        let entry = Rc::new(Entry {
+            id: r.id(),
+            pin: Cell::new(None),
+            dormant: Cell::new(false),
+        });
+        r.insert(entry);
+    }
+    assert_eq!(ids(&tabs.drain()), [11, 8]);
+    assert!(tabs.bootstrap_reservations(&[2], 3).is_none());
+    assert_eq!(tabs.reserve().id(), 23);
+    let empty = TabInventory::<Entry>::default();
+    assert!(empty.bootstrap_reservations(&[], 1).unwrap().is_empty());
+    assert!(empty.bootstrap_reservations(&[], 1).is_none());
+    assert_eq!(empty.reserve().id(), 1);
+}

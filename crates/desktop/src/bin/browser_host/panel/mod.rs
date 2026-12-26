@@ -58,6 +58,9 @@ pub(crate) struct PanelConfig {
 pub(crate) enum PanelEvent {
     Hide,
     LastTabClosed,
+    ChromeState(radiance_desktop::browser_bridge::ChromeSnapshot),
+    ChromeFocusAddress,
+    ChromeReplacementRejected { serial: u64 },
     DownloadOffer(radiance_desktop::browser_bridge::DownloadOffer),
     DirectDownloadIntent(radiance_desktop::browser_bridge::DirectDownloadIntent),
     ChooseUpload { id: u64, multiple: bool },
@@ -69,6 +72,7 @@ pub(crate) enum PanelEvent {
 pub(crate) struct BrowserPanel(Rc<Inner>);
 struct Inner {
     ui: Chrome,
+    chrome_state: tabs::external::Publisher,
     config: RefCell<Option<PanelConfig>>,
     tabs: TabInventory<Tab>,
     sessions: tabs::sessions::NamedSessions,
@@ -83,6 +87,8 @@ struct Inner {
     generation: Cell<u64>,
     catalog_epoch: Cell<u64>,
     direct_menu_epoch: Cell<u64>,
+    #[cfg(test)]
+    detached_navigation_denials: Cell<u64>,
     selection_scope_changed: RefCell<Option<Box<dyn Fn()>>>,
     direct_menu_presented: Cell<bool>,
     direct_menu_focused: Cell<bool>,
@@ -100,12 +106,16 @@ struct Inner {
 }
 impl BrowserPanel {
     pub(crate) fn open_replacement(&self, origin: radiance_desktop::browser_bridge::BrowserOrigin) {
-        self.0.open_replacement(origin);
+        // The unnumbered command belongs only to legacy diagnostic chrome.
+        if self.0.ui.controls.is_some() {
+            self.0.open_replacement(origin);
+        }
     }
 
-    pub(crate) fn new(on_event: impl Fn(PanelEvent) + 'static) -> Self {
-        let panel = Rc::new(Inner {
-            ui: Chrome::new(),
+    pub(crate) fn new(external: bool, on_event: impl Fn(PanelEvent) + 'static) -> Self {
+        let panel = Rc::new_cyclic(|weak| Inner {
+            ui: Chrome::new(external),
+            chrome_state: tabs::external::Publisher::new(weak.clone()),
             config: Default::default(),
             tabs: Default::default(),
             sessions: Default::default(),
@@ -120,6 +130,8 @@ impl BrowserPanel {
             generation: Cell::new(0),
             catalog_epoch: Cell::new(0),
             direct_menu_epoch: Cell::new(0),
+            #[cfg(test)]
+            detached_navigation_denials: Cell::new(0),
             selection_scope_changed: RefCell::new(None),
             direct_menu_presented: Cell::new(false),
             direct_menu_focused: Cell::new(false),
@@ -135,6 +147,16 @@ impl BrowserPanel {
             next_upload: Cell::new(1),
             on_event: Box::new(on_event),
         });
+        if external {
+            let weak = Rc::downgrade(&panel);
+            panel.ui.status.connect_visible_notify(move |_| {
+                if let Some(p) = weak.upgrade() {
+                    p.chrome_changed();
+                }
+            });
+            return Self(panel);
+        }
+        let native = panel.ui.controls.as_ref().expect("native controls");
         let bind = |button: &gtk::Button, f: fn(&Rc<Inner>)| {
             let weak = Rc::downgrade(&panel);
             button.connect_clicked(move |_| {
@@ -145,21 +167,19 @@ impl BrowserPanel {
                 }
             });
         };
-        bind(&panel.ui.add, |p| {
+        bind(&native.add, |p| {
             if let Some(c) = p.current() {
                 p.add_tab(c.profiles.default_id());
             }
         });
         panel.bind_profile_menu();
-        bind(&panel.ui.hide, |p| (p.on_event)(PanelEvent::Hide));
-        bind(&panel.ui.resize, |p| (p.on_event)(PanelEvent::ExpandToggle));
-        bind(&panel.ui.back, |p| p.web_action(tabs::WebAction::Back));
-        bind(&panel.ui.forward, |p| {
-            p.web_action(tabs::WebAction::Forward)
-        });
-        bind(&panel.ui.reload, |p| p.web_action(tabs::WebAction::Reload));
+        bind(&native.hide, |p| (p.on_event)(PanelEvent::Hide));
+        bind(&native.resize, |p| (p.on_event)(PanelEvent::ExpandToggle));
+        bind(&native.back, |p| p.web_action(tabs::WebAction::Back));
+        bind(&native.forward, |p| p.web_action(tabs::WebAction::Forward));
+        bind(&native.reload, |p| p.web_action(tabs::WebAction::Reload));
         let weak = Rc::downgrade(&panel);
-        panel.ui.address.entry.connect_activate(move |entry| {
+        native.address.entry.connect_activate(move |entry| {
             if let Some(p) = weak.upgrade()
                 && let Some(id) = p.tabs.active()
             {
@@ -184,7 +204,9 @@ impl BrowserPanel {
     }
 
     pub(crate) fn shortcut(&self, action: radiance_browser::ShortcutAction) {
-        self.0.shortcut(action);
+        if self.0.ui.controls.is_some() || self.0.chrome_state.ready() {
+            self.0.shortcut(action);
+        }
     }
 
     pub(crate) fn retire(&self) {
@@ -230,7 +252,9 @@ impl BrowserPanel {
     pub(crate) fn connect_geometry(&self, on_resize: impl Fn() + 'static) {
         // The full-width hatch also observes browser-only resizes, when the
         // Iced pane is hidden and its allocation cannot notify the host.
-        self.0.ui.hatch.connect_resize(move |_, _, _| on_resize());
+        if let Some(native) = &self.0.ui.controls {
+            native.hatch.connect_resize(move |_, _, _| on_resize());
+        }
     }
     pub(crate) fn set_regular_layout(&self, regular: bool) {
         let ui = &self.0.ui;
@@ -245,6 +269,10 @@ impl BrowserPanel {
     #[cfg(test)]
     pub(crate) fn refresh_filters_for_test(&self) {
         self.0.refresh_filters_for_test();
+    }
+    #[cfg(test)]
+    pub(crate) fn detached_navigation_denials_for_test(&self) -> u64 {
+        self.0.detached_navigation_denials.get()
     }
     #[cfg(test)]
     pub(crate) fn installed_content_for_test(&self) -> Option<radiance_browser::FilterContentKey> {
@@ -312,6 +340,15 @@ impl BrowserPanel {
                 || old.catalog_available != config.catalog_available
         }) {
             panel.invalidate_direct_menu();
+        }
+        // Revocation is a transition, not just a sampled state: an old
+        // queued page request cannot wake up again after a brief modal.
+        if panel.ui.controls.is_none()
+            && (!config.enabled || !config.visible || config.blocked || !config.catalog_available)
+        {
+            for tab in panel.tabs.entries().iter() {
+                tab.cancel_pending_navigation();
+            }
         }
         let previous_generation = panel.generation.get();
         if previous.as_ref().is_none_or(|old| {
@@ -405,16 +442,17 @@ impl BrowserPanel {
                 tab.labels(&config.language, panel.ready.borrow().is_some());
             }
         }
-        if scale_changed
+        if (scale_changed
             || config.blocked
             || !config.enabled
             || !config.visible
             || !config.catalog_available
             || previous
                 .as_ref()
-                .is_none_or(|c| c.profiles != config.profiles || c.language != config.language)
+                .is_none_or(|c| c.profiles != config.profiles || c.language != config.language))
+            && let Some(native) = &panel.ui.controls
         {
-            panel.ui.profile_menu.popdown();
+            native.profile_menu.popdown();
         }
         if previous
             .as_ref()
@@ -430,23 +468,29 @@ impl BrowserPanel {
             panel.reconcile_profiles(&config);
         }
         panel.sync_memory_timer();
-        if panel.enabled() && config.catalog_available {
+        if panel.ui.controls.is_some() && panel.enabled() && config.catalog_available {
             panel.restore_pins();
         }
-        if panel.enabled() && config.catalog_available && panel.tabs.active().is_none() {
+        if panel.ui.controls.is_some()
+            && panel.enabled()
+            && config.catalog_available
+            && panel.tabs.active().is_none()
+        {
             panel.add_tab(config.profiles.default_id());
         }
+        panel.chrome_changed();
         // Prepare the first filter group as soon as the browser becomes
         // available, without creating a WebView for the blank home tab.
         // Appearance, geometry and unrelated profile changes must not queue
         // duplicate preparations while the initial worker is still running.
-        if previous.as_ref().is_none_or(|old| {
-            !old.enabled
-                || !old.visible
-                || old.blocked
-                || old.filter_region != config.filter_region
-                || old.profile_root != config.profile_root
-        }) || previous_generation != panel.generation.get()
+        if panel.ui.controls.is_some()
+            && (previous.as_ref().is_none_or(|old| {
+                !old.enabled
+                    || !old.visible
+                    || old.blocked
+                    || old.filter_region != config.filter_region
+                    || old.profile_root != config.profile_root
+            }) || previous_generation != panel.generation.get())
         {
             panel.preload_protection();
         }
@@ -530,7 +574,9 @@ impl Inner {
         self.ready.replace(None);
         self.ui.set_web_view_visible(false);
         self.ui.hide_status();
-        self.ui.address.set_uri(None, "");
+        if let Some(native) = &self.ui.controls {
+            native.address.set_uri(None, "");
+        }
     }
 
     fn invalidate_selection(&self) {

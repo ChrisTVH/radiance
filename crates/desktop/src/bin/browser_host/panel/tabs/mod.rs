@@ -1,10 +1,12 @@
 //! Browser tabs, including their native widgets, profile selection and lifetime.
 mod context_menu;
 mod direct_download;
+pub(super) mod external;
 pub(super) mod hover_card;
 mod icon;
 mod labels;
 mod memory;
+mod native_strip;
 mod navigation;
 mod pinned;
 pub(super) mod sessions;
@@ -25,7 +27,7 @@ use radiance_browser::{
     webkit::{self, prelude::*},
 };
 use radiance_desktop::{
-    browser_chrome::tabs::{RestoreDemand, TabEntry, restore_demand},
+    browser_chrome::tabs::{RestoreDemand, TabEntry, TabReservation, restore_demand},
     i18n::Language,
 };
 use std::{
@@ -54,13 +56,10 @@ pub(super) struct Tab {
     // Keep the draft with the tab, independently of its presentation.
     home: RefCell<Option<Home>>,
     home_draft: RefCell<String>,
-    segment: gtk::Box,
-    strip: gtk::Box,
-    separator: gtk::DrawingArea,
-    menu: RefCell<Option<gtk::PopoverMenu>>,
-    activate: gtk::Button,
-    close: gtk::Button,
-    title: gtk::Label,
+    strip_ui: Option<native_strip::NativeStrip>,
+    title: RefCell<String>,
+    pending_navigation: Cell<Option<u64>>,
+    chrome_cache: RefCell<Option<radiance_desktop::browser_bridge::ChromeTab>>,
     icon: icon::TabIcon,
     pin: RefCell<Option<radiance_browser::PinnedTab>>,
     hibernated: Cell<bool>,
@@ -89,11 +88,30 @@ impl TabEntry for Tab {
 }
 
 impl Tab {
-    fn set_profile_accent(&self, _name: &str, color: ProfileColor) {
-        for choice in ProfileColor::ALL {
-            self.strip.remove_css_class(profile_accent_class(choice));
+    pub(super) fn cancel_pending_navigation(&self) {
+        if self.pending_navigation.take().is_some() {
+            self.ticket.set(self.ticket.get().wrapping_add(1));
+            self.chrome_cache.take();
         }
-        self.strip.add_css_class(profile_accent_class(color));
+    }
+    fn set_title(&self, title: &str) {
+        if self.title.borrow().as_str() != title {
+            self.title.replace(title.to_owned());
+            self.chrome_cache.take();
+            if let Some(strip) = &self.strip_ui {
+                strip.title.set_text(title);
+            }
+        }
+    }
+    fn native(&self) -> &native_strip::NativeStrip {
+        self.strip_ui.as_ref().expect("native tab controls")
+    }
+    fn set_profile_accent(&self, _name: &str, color: ProfileColor) {
+        let Some(strip) = &self.strip_ui else { return };
+        for choice in ProfileColor::ALL {
+            strip.strip.remove_css_class(profile_accent_class(choice));
+        }
+        strip.strip.add_css_class(profile_accent_class(color));
     }
 
     fn home_search(&self) -> Option<gtk::Entry> {
@@ -102,6 +120,7 @@ impl Tab {
 
     fn set_home_draft(&self, draft: &str) {
         self.home_draft.replace(draft.to_owned());
+        self.chrome_cache.take();
         // The changed signal may run synchronously; no model borrow survives
         // the GTK call.
         if let Some(search) = self.home_search() {
@@ -141,7 +160,9 @@ impl Tab {
     pub fn labels(&self, lang: &Language, ready: bool) {
         self.label_home(lang, ready);
         let new = lang.catalog().browser_ui_new_tab.as_ref();
-        hint(&self.close, lang.catalog().browser_ui_close_tab.as_ref());
+        if let Some(strip) = &self.strip_ui {
+            hint(&strip.close, lang.catalog().browser_ui_close_tab.as_ref());
+        }
         if let Some(browser) = self.browser.borrow().as_ref() {
             // Recompute only the display title; neither navigation nor the
             // underlying WebView is altered when a locale is reloaded.
@@ -150,11 +171,9 @@ impl Tab {
                 browser.widget().uri().as_deref(),
                 new,
             );
-            if self.title.text().as_str() != title {
-                self.title.set_text(&title);
-            }
+            self.set_title(&title);
         } else if self.suspended.borrow().is_none() && !self.is_pinned() {
-            self.title.set_text(new);
+            self.set_title(new);
         }
     }
 }
@@ -191,16 +210,16 @@ impl Inner {
     pub(super) fn open_replacement(
         self: &Rc<Self>,
         origin: radiance_desktop::browser_bridge::BrowserOrigin,
-    ) {
+    ) -> bool {
         if !origin.valid() || !self.enabled() {
-            return;
+            return false;
         }
         let Some(config) = self.current() else {
-            return;
+            return false;
         };
         if !config.catalog_available {
             self.notice(|catalog| catalog.browser_ui_profile_unavailable.as_ref());
-            return;
+            return false;
         }
         if origin.profile_id.is_some_and(|id| {
             config
@@ -209,7 +228,7 @@ impl Inner {
                 .is_none_or(|profile| profile.mode() != origin.profile_mode)
         }) {
             self.notice(|catalog| catalog.browser_ui_original_profile_unavailable.as_ref());
-            return;
+            return false;
         }
         // Reuse a live matching tab, preserving even an ephemeral session.
         let existing =
@@ -228,9 +247,14 @@ impl Inner {
                 .map(|tab| tab.id);
         if let Some(id) = existing {
             self.select(id);
-        } else if let Some(tab) = self.add_tab(origin.profile_id) {
-            self.navigate(tab.id, &origin.page);
+            return true;
         }
+        let Some(tab) = self.add_tab(origin.profile_id) else {
+            self.notice(|catalog| catalog.browser_ui_session_open_failed.as_ref());
+            return false;
+        };
+        self.navigate(tab.id, &origin.page);
+        true
     }
     pub(super) fn owns_view(&self, id: u64, view: &webkit::WebView) -> bool {
         self.tab(id).is_some_and(|tab| {
@@ -245,7 +269,7 @@ impl Inner {
         self.tabs.get(id)
     }
     pub fn add_tab(self: &Rc<Self>, profile_id: Option<u64>) -> Option<Rc<Tab>> {
-        if !self.enabled() {
+        if !self.enabled() || !self.room_for_tab() {
             return None;
         }
         let config = self.current()?;
@@ -276,60 +300,39 @@ impl Inner {
         language: &Language,
         select: bool,
     ) -> Rc<Tab> {
+        self.make_reserved_tab(self.tabs.reserve(), identity, profile, language, select)
+    }
+
+    fn make_reserved_tab(
+        self: &Rc<Self>,
+        reservation: TabReservation<'_, Tab>,
+        identity: Identity,
+        profile: Option<(&str, ProfileColor)>,
+        language: &Language,
+        select: bool,
+    ) -> Rc<Tab> {
         self.sessions.reuse_for_blank(&identity);
-        let reservation = self.tabs.reserve();
         let id = reservation.id();
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
         // Clip old WebKit buffers during allocation changes to preserve the
         // shared browser gutters while the replacement frame arrives.
         page.set_overflow(gtk::Overflow::Hidden);
-        let strip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        strip.add_css_class("browser-tab");
-        strip.set_widget_name("radiance-browser-tab");
-        let activate = gtk::Button::new();
-        activate.set_accessible_role(gtk::AccessibleRole::Tab);
-        activate.update_state(&[gtk::accessible::State::Selected(Some(false))]);
-        activate.set_widget_name("radiance-browser-select-tab");
-        activate.set_has_frame(false);
-        activate.add_css_class("tab-select");
-        activate.set_focus_on_click(false);
-        let title = gtk::Label::new(None);
-        title.set_single_line_mode(true);
-        title.add_css_class("tab-title");
-        title.set_widget_name("radiance-browser-tab-title");
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        title.set_max_width_chars(15);
-        let tab_icon = icon::TabIcon::new();
-        let label = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        label.append(&tab_icon.widget);
-        label.append(&title);
-        activate.set_child(Some(&label));
-        let close = icon("window-close-symbolic");
-        close.set_widget_name("radiance-browser-close-tab");
-        close.add_css_class("tab-close");
-        strip.append(&activate);
-        strip.append(&close);
-        let separator = gtk::DrawingArea::new();
-        separator.add_css_class("browser-tab-separator");
-        separator.set_widget_name("radiance-browser-tab-separator");
-        separator.set_can_target(false);
-        separator.set_valign(gtk::Align::Center);
-        let segment = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        segment.append(&strip);
-        segment.append(&separator);
+        let tab_icon = icon::TabIcon::new(self.ui.controls.is_some());
+        let strip_ui = self
+            .ui
+            .controls
+            .as_ref()
+            .map(|_| native_strip::NativeStrip::new(&tab_icon));
         let tab = Rc::new(Tab {
             id,
             identity,
             page,
             home: Default::default(),
             home_draft: Default::default(),
-            segment,
-            strip,
-            separator,
-            menu: Default::default(),
-            activate,
-            close,
-            title,
+            strip_ui,
+            title: Default::default(),
+            pending_navigation: Cell::new(None),
+            chrome_cache: Default::default(),
             icon: tab_icon,
             pin: Default::default(),
             hibernated: Default::default(),
@@ -351,28 +354,31 @@ impl Inner {
             tab.scale_home(config.text_scale_millis);
         }
         tab.labels(language, self.ready.borrow().is_some());
-        self.bind_tab_context_menu(&tab);
-        self.bind_tab_hover_card(&tab);
-        let weak = Rc::downgrade(self);
-        tab.activate.connect_clicked(move |_| {
-            if let Some(p) = weak.upgrade()
-                && p.enabled()
-            {
-                p.select(id);
-            }
-        });
-        let weak = Rc::downgrade(self);
-        tab.close.connect_clicked(move |_| {
-            if let Some(p) = weak.upgrade()
-                && p.enabled()
-            {
-                p.close(id, true);
-            }
-        });
-        self.ui.tabs.append(&tab.segment);
         let page = self.ui.content.add_named(&tab.page, Some(&id.to_string()));
-        tab.activate
-            .update_relation(&[gtk::accessible::Relation::Controls(&[page.upcast_ref()])]);
+        if let (Some(native), Some(strip)) = (&self.ui.controls, &tab.strip_ui) {
+            self.bind_tab_context_menu(&tab);
+            self.bind_tab_hover_card(&tab);
+            let weak = Rc::downgrade(self);
+            strip.activate.connect_clicked(move |_| {
+                if let Some(p) = weak.upgrade()
+                    && p.enabled()
+                {
+                    p.select(id);
+                }
+            });
+            let weak = Rc::downgrade(self);
+            strip.close.connect_clicked(move |_| {
+                if let Some(p) = weak.upgrade()
+                    && p.enabled()
+                {
+                    p.close(id, true);
+                }
+            });
+            native.tabs.append(&strip.segment);
+            strip
+                .activate
+                .update_relation(&[gtk::accessible::Relation::Controls(&[page.upcast_ref()])]);
+        }
         reservation.insert(Rc::clone(&tab));
         if select {
             self.select(id);
@@ -384,6 +390,7 @@ impl Inner {
     /// is needed. A previously materialized entry remains owned by that tab
     /// (including cursor/selection, IME state and pending signal callbacks).
     fn ensure_home(self: &Rc<Self>, tab: &Rc<Tab>) -> Option<gtk::Entry> {
+        self.ui.controls.as_ref()?;
         let existing = tab
             .home
             .borrow()
@@ -430,8 +437,10 @@ impl Inner {
         let now = Instant::now();
         if let Some(previous) = self.tabs.active().and_then(|id| self.tab(id)) {
             previous.last_activity.set(now);
-            if previous.id != id {
-                previous
+            if previous.id != id
+                && let Some(strip) = &previous.strip_ui
+            {
+                strip
                     .activate
                     .update_state(&[gtk::accessible::State::Selected(Some(false))]);
             }
@@ -442,8 +451,11 @@ impl Inner {
         };
         if changed {
             self.invalidate_selection();
-            tab.activate
-                .update_state(&[gtk::accessible::State::Selected(Some(true))]);
+            if let Some(strip) = &tab.strip_ui {
+                strip
+                    .activate
+                    .update_state(&[gtk::accessible::State::Selected(Some(true))]);
+            }
         }
         if tab.browser.borrow().is_none() && tab.suspended.borrow().is_none() {
             // A dormant pin may be selected even while the profile catalog
@@ -452,10 +464,11 @@ impl Inner {
         }
         self.ui.content.set_visible_child(&tab.page);
         for t in self.tabs.entries().iter() {
+            let Some(strip) = &t.strip_ui else { continue };
             if t.id == id {
-                t.strip.add_css_class("active-tab");
+                strip.strip.add_css_class("active-tab");
             } else {
-                t.strip.remove_css_class("active-tab");
+                strip.strip.remove_css_class("active-tab");
             }
         }
         self.sync_tab_separators();
@@ -480,26 +493,17 @@ impl Inner {
                 return;
             }
             RestoreDemand::SuspendedPage => {
-                // Restore the retained native history only on selection.
-                let restored = tab
-                    .suspended
-                    .borrow()
-                    .as_ref()
-                    .and_then(SuspendedTab::restore);
-                if let Some(browser) = restored {
-                    tab.suspended.take();
-                    self.attach(&tab, browser);
-                    if let Some(browser) = tab.browser.borrow().as_ref() {
-                        browser.load_restored_page();
-                    }
-                } else {
-                    self.notice(|catalog| catalog.browser_ui_restore_tab_failed.as_ref());
-                }
+                self.restore_suspended(&tab);
                 return;
             }
             RestoreDemand::None => {}
         }
         self.update_view(&tab, true);
+        if self.ui.controls.is_none()
+            && let Some(browser) = tab.browser.borrow().as_ref()
+        {
+            browser.widget().grab_focus();
+        }
         if tab.browser.borrow().is_none()
             && let Some(search) = tab.home_search()
         {
@@ -528,7 +532,11 @@ impl Inner {
         self.cancel_upload(Some(tab.id));
         if let Some(root) = tab.page.root()
             && let Some(focus) = root.focus()
-            && (focus.is_ancestor(&tab.page) || focus.is_ancestor(&tab.strip))
+            && (focus.is_ancestor(&tab.page)
+                || tab
+                    .strip_ui
+                    .as_ref()
+                    .is_some_and(|ui| focus.is_ancestor(&ui.strip)))
         {
             // Remove focus while the text or WebKit widget is still rooted.
             root.set_focus(None::<&gtk::Widget>);
@@ -538,7 +546,9 @@ impl Inner {
             tab.page.remove(browser.widget());
         }
         self.ui.content.remove(&tab.page);
-        self.ui.tabs.remove(&tab.segment);
+        if let (Some(native), Some(strip)) = (&self.ui.controls, &tab.strip_ui) {
+            native.tabs.remove(&strip.segment);
+        }
     }
 
     pub(super) fn close_all(&self) {
@@ -574,6 +584,7 @@ impl Inner {
         self.detach_tab(&tab);
         self.park_idle_session(&tab.identity, true);
         self.sync_tab_separators();
+        self.chrome_changed();
         if neighbor.is_none() && self.tabs.entries().is_empty() {
             self.release_resources();
         }

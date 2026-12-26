@@ -31,7 +31,7 @@ fn group_changed_before_browser_focus() {
     println!("PASS Iced active-group control");
     seat.key(14);
     let home = open_browser(seat, toolbar_y);
-    seat.focus_field(home);
+    seat.click(home);
     seat.key(39);
     seat.copy(";");
     println!("PASS GTK active group inherited");
@@ -56,7 +56,7 @@ fn caps_lock_before_browser_focus() {
     println!("PASS Iced Caps+Shift control");
     seat.key(14);
     let home = open_browser(seat, toolbar_y);
-    seat.focus_field(home);
+    seat.click(home);
     seat.key(30);
     seat.chord(&[42], 30);
     seat.copy("Aa");
@@ -76,7 +76,7 @@ fn replace_map_without_browser_refocus() {
     let seat = &session.seat;
     let (_, toolbar_y) = seat.wait("history field", history_field);
     let home = open_browser(seat, toolbar_y);
-    seat.focus_field(home);
+    seat.click(home);
     seat.key(39);
     seat.layout("us", "");
     seat.key(39);
@@ -98,7 +98,7 @@ fn composition_cancel_and_multibyte_commit() {
     let session = Session::start();
     let seat = &session.seat;
     let (_, toolbar_y) = seat.wait("history field", history_field);
-    let home = open_browser(seat, toolbar_y);
+    let home = page::open_form(seat, open_browser(seat, toolbar_y));
     let generation = seat.focus_field(home);
     seat.compose(generation, ImeInput::Preedit("omit".into(), None));
     seat.compose(generation, ImeInput::Closed);
@@ -122,7 +122,7 @@ fn masks_only_change_during_repeat() {
     let seat = &session.seat;
     let (_, toolbar_y) = seat.wait("history field", history_field);
     let home = open_browser(seat, toolbar_y);
-    seat.focus_field(home);
+    seat.click(home);
     seat.key(39);
     seat.copy("ñ");
     open_web_field(seat);
@@ -160,7 +160,7 @@ fn held_modifier_before_click_no_synthetic_press() {
     seat.focus_field(history);
     seat.key(30);
     seat.copy("a");
-    let home = open_browser(seat, toolbar_y);
+    let home = page::open_form(seat, open_browser(seat, toolbar_y));
     // Real Shift press outside the pane; the browser receives only its masks.
     let history = seat.wait("split history field", |f| {
         f.field(0, super::SIZE[0] / 2, 100, 300)
@@ -240,7 +240,7 @@ fn second_keyboard_seat_revokes_browser_focus() {
     let session = Session::start();
     let seat = &session.seat;
     let (_, toolbar_y) = seat.wait("history field", history_field);
-    let home = open_browser(seat, toolbar_y);
+    let home = page::open_form(seat, open_browser(seat, toolbar_y));
     let previous = seat.focus_field(home);
     seat.key(30);
     seat.copy("a");
@@ -256,8 +256,8 @@ fn second_keyboard_seat_revokes_browser_focus() {
     seat.capture("keymap-retry");
     seat.second_keyboard(false);
     seat.click(retry);
-    let home = seat.wait("browser home field restored after Retry", |frame| {
-        frame.field(super::SIZE[0] / 2, super::SIZE[0], 200, 650)
+    let home = seat.wait("same web field restored after Retry", |frame| {
+        frame.marker([255, 0, 255])
     });
     seat.wait_text_cursor(home);
     // A genuine pointer gesture must create fresh IME authority without
@@ -273,9 +273,9 @@ fn second_keyboard_seat_revokes_browser_focus() {
             commit: Some("再開".into()),
         },
     );
-    // Await the actual GTK caret movement, not a timer or a retry of input.
+    // Await the actual WebKit caret movement, not a timer or a retry of input.
     // Only after observing the composition do we use keyboard shortcuts to
-    // read back the text. The original Ctrl+A/C selected "a"; GTK retains
+    // read back the text. The original Ctrl+A/C selected "a"; the field retains
     // that selection on the focus restoration through Retry, so composition
     // replaces it rather than appending.
     seat.caret_change(&restored);
@@ -302,9 +302,16 @@ fn scoped_batch_drops_retired_done_and_unsupported_deletion() {
     let seat = &session.seat;
     let (history, toolbar_y) = seat.wait("history field", history_field);
     let previous = seat.focus_field(history);
+    // An ordinary Iced input also advertises no surrounding text.
+    // Reject the unsupported replacement atomically before a subsequent
+    // valid commit is allowed to reach the actual history field.
+    seat.fixture_ime(FixtureIme::DeleteAndCommit);
+    seat.compose(previous, ImeInput::Commit("history control".into()));
+    seat.copy("history control");
+    seat.key(14);
     seat.fixture_ime(FixtureIme::Remember);
     let home = open_browser(seat, toolbar_y);
-    let current = seat.focus_field(home);
+    let current = super::focus_home(seat, home);
     assert_ne!(previous, current);
     seat.fixture_ime(FixtureIme::ReplayOldDone);
     seat.fixture_ime(FixtureIme::DeleteAndCommit);
@@ -327,7 +334,9 @@ fn scoped_batch_drops_retired_done_and_unsupported_deletion() {
         },
     );
     seat.copy("한글");
-    println!("PASS GTK same object retired Done, rejected deletion, atomic commit and new preedit");
+    println!(
+        "PASS Iced same object retired Done, rejected deletion, atomic commit and new preedit"
+    );
     seat.fixture_ime(FixtureIme::Remember);
     let web = open_web_field(seat);
     assert_ne!(current, web);

@@ -29,6 +29,7 @@ fn direct_link_context_menu_does_not_send_request() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),

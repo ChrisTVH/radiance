@@ -83,6 +83,8 @@ impl Desktop {
     fn selection_live(&self) -> bool {
         self.phase == Phase::Native
             && self.visible()
+            && self.chrome.active_page()
+            && !self.chrome.state.menu_open()
             && self.browser_focused
             && self.native_input_ready()
             && self.keymap_probe.raw_token.is_some()

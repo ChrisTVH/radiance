@@ -55,10 +55,15 @@ impl Host {
             .default_width(config.size[0].clamp(1, 8192) as i32)
             .default_height(config.size[1].clamp(1, 8192) as i32)
             .build();
-        let panel = BrowserPanel::new({
+        let panel = BrowserPanel::new(config.external_chrome, {
             let sink = sink.clone();
             move |event| {
                 sink.emit(match event {
+                    PanelEvent::ChromeState(state) => HostEvent::ChromeState(state),
+                    PanelEvent::ChromeFocusAddress => HostEvent::ChromeFocusAddress,
+                    PanelEvent::ChromeReplacementRejected { serial } => {
+                        HostEvent::ChromeReplacementRejected { serial }
+                    }
                     PanelEvent::Hide => HostEvent::Hide,
                     PanelEvent::LastTabClosed => HostEvent::LastTabClosed,
                     PanelEvent::ExpandToggle => HostEvent::ExpandToggle,
@@ -134,6 +139,11 @@ impl Host {
         self.sink.emit(HostEvent::Ready);
     }
     fn configure(self: &Rc<Self>, c: Config) {
+        if self.panel.external() != c.external_chrome {
+            self.sink
+                .fail("Browser presentation mode changed unexpectedly.");
+            return;
+        }
         let title = c.language.catalog().browser_ui_window_title.as_ref();
         if self.window.title().as_deref() != Some(title) {
             self.window.set_title(Some(title));
@@ -270,6 +280,22 @@ impl Host {
         match cmd {
             HostCommand::Stop => self.owner_gone(),
             _ if self.retired.get() => {}
+            HostCommand::ChromeBootstrap(seed) => {
+                if !self.panel.bootstrap(seed) {
+                    self.sink
+                        .fail("Could not initialize browser tab inventory.");
+                }
+            }
+            HostCommand::ChromeAction(request) => {
+                if !self.panel.chrome_action(request) {
+                    self.sink.fail("Invalid browser chrome action sequence.");
+                }
+            }
+            HostCommand::ChromeReplacement { serial, origin } => {
+                if !self.panel.chrome_replacement(serial, origin) {
+                    self.sink.fail("Invalid browser chrome action sequence.");
+                }
+            }
             HostCommand::Configure(c) => self.configure(*c),
             HostCommand::Present | HostCommand::Conceal => {
                 self.presented.set(matches!(cmd, HostCommand::Present));

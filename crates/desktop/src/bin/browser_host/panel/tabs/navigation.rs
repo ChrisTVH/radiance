@@ -78,23 +78,26 @@ impl Inner {
                 b.widget().uri().as_deref(),
                 config.language.catalog().browser_ui_new_tab.as_ref(),
             );
-            if tab.title.text().as_str() != title {
-                tab.title.set_text(&title);
-            }
+            tab.set_title(&title);
         }
+        tab.chrome_cache.take();
+        self.chrome_changed();
+        let Some(native) = &self.ui.controls else {
+            return;
+        };
         if self.tabs.active() != Some(tab.id) {
             return;
         }
         let view = browser.as_ref().map(|b| b.widget());
         self.ui.set_web_view_visible(view.is_some());
-        self.ui
+        native
             .back
             .set_sensitive(view.is_some_and(|w| w.can_go_back()));
-        self.ui
+        native
             .forward
             .set_sensitive(view.is_some_and(|w| w.can_go_forward()));
         if address_changed {
-            self.ui.address.set_uri(
+            native.address.set_uri(
                 Some(tab.id),
                 view.and_then(|w| w.uri()).as_deref().unwrap_or(""),
             );
@@ -140,6 +143,8 @@ impl Inner {
         let browser = Rc::new(browser);
         tab.pin_main_response.set(None);
         tab.pin_committed_safe.set(false);
+        // Attaching a new document also retires any superseded suspended state.
+        tab.suspended.take();
         tab.browser.replace(Some(Rc::clone(&browser)));
         if tab.hibernated.replace(false)
             && let Some(config) = self.current()
@@ -220,10 +225,18 @@ impl Inner {
                 return false;
             };
             let Some(panel) = weak.upgrade() else {
-                return false;
+                decision.ignore();
+                return true;
             };
-            let Some(tab) = panel.tab(id) else {
-                return false;
+            let Some(tab) = panel.tab(id).filter(|_| panel.owns_view(id, view)) else {
+                // Stable tab IDs survive suspension; a retired WebView is not
+                // the current document and cannot start a related page.
+                #[cfg(test)]
+                panel
+                    .detached_navigation_denials
+                    .set(panel.detached_navigation_denials.get().saturating_add(1));
+                decision.ignore();
+                return true;
             };
             let method = request.http_method();
             // Only a newly opened window is subject to popup-specific rules.
@@ -282,6 +295,9 @@ impl Inner {
                 {
                     return true;
                 }
+                if !panel.room_for_tab() {
+                    return true;
+                }
                 let peer = tab
                     .browser
                     .borrow()
@@ -321,6 +337,27 @@ impl Inner {
             }
         });
         let weak = Rc::downgrade(self);
+        if self.ui.controls.is_none()
+            && let Some(list) = view.back_forward_list()
+        {
+            // WebKitGI cannot bind the untyped removed-items argument. No
+            // argument is needed here: reread the owned view on the next turn.
+            let weak_tab = Rc::downgrade(tab);
+            let weak_view = view.downgrade();
+            let weak_panel = Rc::downgrade(self);
+            list.connect_local("changed", false, move |_| {
+                if let (Some(tab), Some(p), Some(view)) = (
+                    weak_tab.upgrade(),
+                    weak_panel.upgrade(),
+                    weak_view.upgrade(),
+                ) && p.owns_view(id, &view)
+                {
+                    tab.chrome_cache.take();
+                    p.chrome_changed();
+                }
+                None
+            });
+        }
         view.connect_title_notify(move |_| {
             if let Some(p) = weak.upgrade()
                 && let Some(t) = p.tab(id)
@@ -338,6 +375,8 @@ impl Inner {
                     .is_some_and(|b| b.widget() == view)
             {
                 t.icon.update(view.favicon().as_ref(), view.is_loading());
+                t.chrome_cache.take();
+                p.chrome_changed();
             }
         });
         let weak = Rc::downgrade(self);
@@ -350,6 +389,8 @@ impl Inner {
                     .is_some_and(|b| b.widget() == view)
             {
                 t.icon.set_loading(view.is_loading());
+                t.chrome_cache.take();
+                p.chrome_changed();
             }
         });
         let weak = Rc::downgrade(self);
@@ -401,7 +442,11 @@ impl Inner {
         let weak = Rc::downgrade(self);
         view.connect_create(move |view, action| {
             let p = weak.upgrade()?;
-            if !action.is_user_gesture() || !p.enabled() {
+            if !action.is_user_gesture()
+                || !p.enabled()
+                || !p.room_for_tab()
+                || !p.owns_view(id, view)
+            {
                 return None;
             }
             if !p.catalog_available() {
@@ -454,7 +499,9 @@ impl Inner {
         };
         tab.page.append(view);
         tab.page.queue_allocate();
-        if transfer_focus {
+        // Iced owns address/home focus. Give the active page a private GTK
+        // focus target without granting it desktop seat or keyboard authority.
+        if transfer_focus || (self.ui.controls.is_none() && self.tabs.active() == Some(id)) {
             view.grab_focus();
         }
         self.update_view(tab, true);
@@ -500,10 +547,12 @@ impl Inner {
         if self.tabs.active() == Some(id) {
             self.pending_notice(|catalog| catalog.browser_ui_preparing_protection.as_ref());
         }
+        let pending = external::PendingNavigation::new(self, &tab, ticket);
         let weak = Rc::downgrade(self);
         let generation = self.generation.get();
         let catalog_epoch = self.catalog_epoch.get();
         self.spawn_work(async move {
+            let _pending = pending;
             let Some(p) = weak.upgrade() else {
                 return;
             };

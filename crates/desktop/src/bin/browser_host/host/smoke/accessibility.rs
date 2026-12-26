@@ -19,6 +19,7 @@ fn concealed_pane_hides_semantics_without_unmapping() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: Language::English,
         filter_region: bridge::FilterRegion::English,
         units: Default::default(),

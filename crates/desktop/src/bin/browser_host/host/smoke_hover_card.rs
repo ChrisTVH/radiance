@@ -71,6 +71,7 @@ fn tab_hover_card_shows_domain_and_shared_memory_without_restoring_pin() {
     )
     .unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),

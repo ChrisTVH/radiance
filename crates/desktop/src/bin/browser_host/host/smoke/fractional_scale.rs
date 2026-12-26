@@ -86,6 +86,7 @@ fn exercise_page(name: &str, steps: &[([u32; 2], f32, f32)], scrolled: bool) {
     std::fs::create_dir(&root).unwrap();
     filter_fixture::fresh_filter_cache(&root);
     let mut config = Config {
+        external_chrome: false,
         language: Language::English,
         filter_region: bridge::FilterRegion::English,
         units: Default::default(),

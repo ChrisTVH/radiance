@@ -113,6 +113,16 @@ pub(super) fn profile_accent_class(color: radiance_browser::ProfileColor) -> &'s
 
 pub(super) struct Chrome {
     pub root: gtk::Box,
+    pub controls: Option<NativeControls>,
+    viewer: gtk::Box,
+    pub content: gtk::Stack,
+    pub status: gtk::Label,
+    status_timer: Rc<RefCell<Option<gtk::glib::SourceId>>>,
+    status_scale: Rc<Cell<u16>>,
+    css: gtk::CssProvider,
+}
+
+pub(super) struct NativeControls {
     pub hatch: gtk::DrawingArea,
     header: gtk::Box,
     pub tabs: gtk::Box,
@@ -120,22 +130,16 @@ pub(super) struct Chrome {
     pub profile_menu: gtk::Popover,
     pub resize: gtk::Button,
     pub hide: gtk::Button,
-    viewer: gtk::Box,
     pub toolbar: gtk::Box,
     toolbar_hatch: gtk::DrawingArea,
     pub back: gtk::Button,
     pub forward: gtk::Button,
     pub reload: gtk::Button,
     pub address: AddressBar,
-    pub content: gtk::Stack,
-    pub status: gtk::Label,
-    status_timer: Rc<RefCell<Option<gtk::glib::SourceId>>>,
-    status_scale: Rc<Cell<u16>>,
-    css: gtk::CssProvider,
     resize_icon: gtk::DrawingArea,
 }
 impl Chrome {
-    pub fn new() -> Self {
+    pub fn new(external: bool) -> Self {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.add_css_class("radiance-browser");
         root.set_hexpand(true);
@@ -143,7 +147,9 @@ impl Chrome {
         // One inset for the entire browser, independent of which tab page is
         // displayed. The root remains full-width for responsive breakpoints.
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        body.add_css_class("browser-body");
+        if !external {
+            body.add_css_class("browser-body");
+        }
         body.set_widget_name("radiance-browser-body");
         body.set_hexpand(true);
         body.set_vexpand(true);
@@ -152,40 +158,6 @@ impl Chrome {
         overlay.set_vexpand(true);
         overlay.set_child(Some(&body));
         root.append(&overlay);
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, TAB_GAP);
-        header.add_css_class("browser-chrome");
-        header.add_css_class("browser-header");
-        header.set_widget_name("radiance-browser-header");
-        let tabs = gtk::Box::new(gtk::Orientation::Horizontal, TAB_GAP);
-        tabs.set_accessible_role(gtk::AccessibleRole::TabList);
-        tabs.set_widget_name("radiance-browser-tab-list");
-        let scroller = gtk::ScrolledWindow::builder()
-            .propagate_natural_width(true)
-            .hscrollbar_policy(gtk::PolicyType::Automatic)
-            .vscrollbar_policy(gtk::PolicyType::Never)
-            .child(&tabs)
-            .build();
-        header.append(&scroller);
-        scroller.add_css_class("browser-tab-scroll");
-        let add = Icon::Plus.button();
-        add.add_css_class("browser-add-tab");
-        let profile_menu = super::profile_menu::popover(&add);
-        let resize = gtk::Button::new();
-        resize.set_has_frame(false);
-        let resize_icon = Icon::Expand.drawing();
-        resize.set_child(Some(&resize_icon));
-        let hide = Icon::PanelExpand.button();
-        header.append(&add);
-        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        header.append(&spacer);
-        header.append(&resize);
-        header.append(&hide);
-        body.append(&header);
-        let hatch = hatched_rule();
-        hatch.set_widget_name("radiance-browser-hatch");
-        hatch.add_css_class("browser-hatch");
-        body.append(&hatch);
         let viewer = gtk::Box::new(gtk::Orientation::Vertical, 0);
         viewer.set_widget_name("radiance-browser-viewer");
         viewer.add_css_class("browser-viewer");
@@ -193,24 +165,86 @@ impl Chrome {
         viewer.set_vexpand(true);
         viewer.set_overflow(gtk::Overflow::Hidden);
         body.append(&viewer);
-        let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        toolbar.add_css_class("browser-chrome");
-        toolbar.add_css_class("browser-toolbar");
-        toolbar.set_widget_name("radiance-browser-toolbar");
-        let back = icon("go-previous-symbolic");
-        let forward = icon("go-next-symbolic");
-        let reload = icon("view-refresh-symbolic");
-        let address = AddressBar::new();
-        toolbar.append(&back);
-        toolbar.append(&forward);
-        toolbar.append(&reload);
-        toolbar.append(&address.widget);
-        viewer.append(&toolbar);
-        let toolbar_hatch = hatched_rule();
-        toolbar_hatch.set_widget_name("radiance-browser-toolbar-hatch");
-        toolbar_hatch.add_css_class("browser-toolbar-hatch");
-        toolbar_hatch.set_visible(false);
-        viewer.append(&toolbar_hatch);
+        let controls = (!external).then(|| {
+            let header = gtk::Box::new(gtk::Orientation::Horizontal, TAB_GAP);
+            header.add_css_class("browser-chrome");
+            header.add_css_class("browser-header");
+            header.set_widget_name("radiance-browser-header");
+            let tabs = gtk::Box::new(gtk::Orientation::Horizontal, TAB_GAP);
+            tabs.set_accessible_role(gtk::AccessibleRole::TabList);
+            tabs.set_widget_name("radiance-browser-tab-list");
+            let scroller = gtk::ScrolledWindow::builder()
+                .propagate_natural_width(true)
+                .hscrollbar_policy(gtk::PolicyType::Automatic)
+                .vscrollbar_policy(gtk::PolicyType::Never)
+                .child(&tabs)
+                .build();
+            header.append(&scroller);
+            scroller.add_css_class("browser-tab-scroll");
+            let add = Icon::Plus.button();
+            add.add_css_class("browser-add-tab");
+            let profile_menu = super::profile_menu::popover(&add);
+            let resize = gtk::Button::new();
+            resize.set_has_frame(false);
+            let resize_icon = Icon::Expand.drawing();
+            resize.set_child(Some(&resize_icon));
+            let hide = Icon::PanelExpand.button();
+            header.append(&add);
+            let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            spacer.set_hexpand(true);
+            header.append(&spacer);
+            header.append(&resize);
+            header.append(&hide);
+            body.prepend(&header);
+            let hatch = hatched_rule();
+            hatch.set_widget_name("radiance-browser-hatch");
+            hatch.add_css_class("browser-hatch");
+            body.insert_child_after(&hatch, Some(&header));
+            let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+            toolbar.add_css_class("browser-chrome");
+            toolbar.add_css_class("browser-toolbar");
+            toolbar.set_widget_name("radiance-browser-toolbar");
+            let back = icon("go-previous-symbolic");
+            let forward = icon("go-next-symbolic");
+            let reload = icon("view-refresh-symbolic");
+            let address = AddressBar::new();
+            toolbar.append(&back);
+            toolbar.append(&forward);
+            toolbar.append(&reload);
+            toolbar.append(&address.widget);
+            viewer.append(&toolbar);
+            let toolbar_hatch = hatched_rule();
+            toolbar_hatch.set_widget_name("radiance-browser-toolbar-hatch");
+            toolbar_hatch.add_css_class("browser-toolbar-hatch");
+            toolbar_hatch.set_visible(false);
+            viewer.append(&toolbar_hatch);
+            for (button, name) in [
+                (&add, "radiance-browser-add-tab"),
+                (&back, "radiance-browser-back"),
+                (&forward, "radiance-browser-forward"),
+                (&reload, "radiance-browser-reload"),
+                (&resize, "radiance-browser-expand"),
+                (&hide, "radiance-browser-hide"),
+            ] {
+                button.set_widget_name(name);
+            }
+            NativeControls {
+                header,
+                hatch,
+                tabs,
+                add,
+                profile_menu,
+                resize,
+                hide,
+                toolbar,
+                toolbar_hatch,
+                back,
+                forward,
+                reload,
+                address,
+                resize_icon,
+            }
+        });
         let content = gtk::Stack::builder()
             .hexpand(true)
             .vexpand(true)
@@ -287,38 +321,15 @@ impl Chrome {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        for (button, name) in [
-            (&add, "radiance-browser-add-tab"),
-            (&back, "radiance-browser-back"),
-            (&forward, "radiance-browser-forward"),
-            (&reload, "radiance-browser-reload"),
-            (&resize, "radiance-browser-expand"),
-            (&hide, "radiance-browser-hide"),
-        ] {
-            button.set_widget_name(name);
-        }
         Self {
             root,
-            header,
-            hatch,
-            tabs,
-            add,
-            profile_menu,
-            resize,
-            hide,
+            controls,
             viewer,
-            toolbar,
-            toolbar_hatch,
-            back,
-            forward,
-            reload,
-            address,
             content,
             status,
             status_timer: Default::default(),
             status_scale,
             css,
-            resize_icon,
         }
     }
 
@@ -353,6 +364,7 @@ impl Chrome {
     }
 
     pub fn set_web_view_visible(&self, visible: bool) {
+        let Some(native) = &self.controls else { return };
         if self.viewer.has_css_class("web-card") != visible {
             if visible {
                 self.viewer.add_css_class("web-card");
@@ -360,19 +372,20 @@ impl Chrome {
                 self.viewer.remove_css_class("web-card");
             }
         }
-        self.toolbar.set_visible(visible);
-        self.toolbar_hatch.set_visible(visible);
+        native.toolbar.set_visible(visible);
+        native.toolbar_hatch.set_visible(visible);
     }
 
     pub fn scale(&self, scale: u16) {
         self.status_scale.set(scale);
+        let Some(native) = &self.controls else { return };
         let gap = scaled(2, scale).round() as i32;
-        self.header.set_spacing(gap);
-        self.tabs.set_spacing(gap);
-        self.toolbar.set_spacing(gap);
+        native.header.set_spacing(gap);
+        native.tabs.set_spacing(gap);
+        native.toolbar.set_spacing(gap);
         let hatch_height = scaled(5, scale).round() as i32;
-        self.hatch.set_content_height(hatch_height);
-        self.toolbar_hatch.set_content_height(hatch_height);
+        native.hatch.set_content_height(hatch_height);
+        native.toolbar_hatch.set_content_height(hatch_height);
     }
 
     pub fn colors(&self, c: Colors, scale: u16) {
@@ -492,18 +505,24 @@ impl Chrome {
         css.push_str(&super::scrollbar_style::css(c, scale));
         css.push_str(&super::tabs::hover_card::css(c, scale));
         self.css.load_from_data(&css);
-        self.address.set_muted(c.muted);
+        if let Some(native) = &self.controls {
+            native.address.set_muted(c.muted);
+        }
     }
     pub fn labels(&self, lang: &Language, expanded: bool) {
+        let Some(native) = &self.controls else { return };
         let catalog = lang.catalog();
         for (button, label) in [
-            (&self.add, catalog.browser_ui_new_tab_hint.as_ref()),
-            (&self.hide, catalog.browser_ui_hide_browser.as_ref()),
-            (&self.back, catalog.browser_ui_navigate_back.as_ref()),
-            (&self.forward, catalog.browser_ui_navigate_forward.as_ref()),
-            (&self.reload, catalog.browser_ui_reload.as_ref()),
+            (&native.add, catalog.browser_ui_new_tab_hint.as_ref()),
+            (&native.hide, catalog.browser_ui_hide_browser.as_ref()),
+            (&native.back, catalog.browser_ui_navigate_back.as_ref()),
             (
-                &self.resize,
+                &native.forward,
+                catalog.browser_ui_navigate_forward.as_ref(),
+            ),
+            (&native.reload, catalog.browser_ui_reload.as_ref()),
+            (
+                &native.resize,
                 if expanded {
                     catalog.browser_ui_exit_full_view.as_ref()
                 } else {
@@ -518,21 +537,24 @@ impl Chrome {
         } else {
             Icon::Expand
         }
-        .draw_in(&self.resize_icon);
-        self.address
+        .draw_in(&native.resize_icon);
+        native
+            .address
             .entry
             .set_placeholder_text(Some(catalog.browser_ui_address_prompt.as_ref()));
         hint(
-            &self.address.entry,
+            &native.address.entry,
             catalog.browser_ui_address_prompt.as_ref(),
         );
     }
 }
 impl Drop for Chrome {
     fn drop(&mut self) {
-        self.profile_menu.popdown();
-        if self.profile_menu.parent().is_some() {
-            self.profile_menu.unparent();
+        if let Some(native) = &self.controls {
+            native.profile_menu.popdown();
+            if native.profile_menu.parent().is_some() {
+                native.profile_menu.unparent();
+            }
         }
         gtk::style_context_remove_provider_for_display(&self.root.display(), &self.css);
     }

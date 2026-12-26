@@ -3,8 +3,8 @@ use super::types::{BrowserFrame, BrowserInput, HostCommand, HostEvent, SELECTION
 use serde::{Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 
-const GREETING: &[u8; 13] = b"RadianceGUI\0\x13";
-const CONTROL_LIMIT: usize = 2 * 1024 * 1024;
+const GREETING: &[u8; 13] = b"RadianceGUI\0\x14";
+pub(super) const CONTROL_LIMIT: usize = 2 * 1024 * 1024;
 const PIXEL_LIMIT: usize = 16_777_216;
 
 fn invalid() -> io::Error {
@@ -79,8 +79,13 @@ pub(super) fn frame_length(frame: &BrowserFrame) -> io::Result<usize> {
     Ok(pixels * 4)
 }
 
-fn valid_selection_command(command: &HostCommand) -> bool {
+fn valid_command(command: &HostCommand) -> bool {
     match command {
+        HostCommand::ChromeBootstrap(seed) => seed.valid(),
+        HostCommand::ChromeAction(action) => action.valid(),
+        HostCommand::ChromeReplacement { serial, origin } => {
+            *serial != 0 && origin.profile_id != Some(0) && origin.valid()
+        }
         HostCommand::Input(BrowserInput::SelectionPress {
             nonce,
             scope,
@@ -97,8 +102,10 @@ fn valid_selection_command(command: &HostCommand) -> bool {
         _ => true,
     }
 }
-fn valid_selection_event(event: &HostEvent) -> bool {
+fn valid_event(event: &HostEvent) -> bool {
     match event {
+        HostEvent::ChromeState(state) => state.valid(),
+        HostEvent::ChromeReplacementRejected { serial } => *serial != 0,
         HostEvent::PrimaryOwner { revision } => *revision != 0,
         HostEvent::SelectionDemand(ticket) => ticket.valid(),
         HostEvent::SelectionFinished { nonce } => *nonce != 0,
@@ -107,13 +114,13 @@ fn valid_selection_event(event: &HostEvent) -> bool {
 }
 pub fn read_command(mut reader: impl Read) -> io::Result<HostCommand> {
     let command = read_header(&mut reader)?;
-    if !valid_selection_command(&command) {
+    if !valid_command(&command) {
         return Err(invalid());
     }
     Ok(command)
 }
 pub fn write_command(mut writer: impl Write, command: &HostCommand) -> io::Result<()> {
-    if !valid_selection_command(command) {
+    if !valid_command(command) {
         return Err(invalid());
     }
     write_header(&mut writer, command)?;
@@ -122,7 +129,7 @@ pub fn write_command(mut writer: impl Write, command: &HostCommand) -> io::Resul
 
 pub fn read_event(mut reader: impl Read) -> io::Result<HostEvent> {
     let mut event: HostEvent = read_header(&mut reader)?;
-    if !valid_selection_event(&event) {
+    if !valid_event(&event) {
         return Err(invalid());
     }
     if let HostEvent::DirectDownloadIntent(intent) = &event
@@ -138,7 +145,7 @@ pub fn read_event(mut reader: impl Read) -> io::Result<HostEvent> {
 }
 
 pub fn write_event(mut writer: impl Write, event: &HostEvent) -> io::Result<()> {
-    if !valid_selection_event(event) {
+    if !valid_event(event) {
         return Err(invalid());
     }
     if let HostEvent::DirectDownloadIntent(intent) = event

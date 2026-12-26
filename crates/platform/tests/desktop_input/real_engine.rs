@@ -362,7 +362,7 @@ fn verify_engine(name: &'static str) {
     println!("PASS actual motor -> outer v3 -> Iced (fixture adapter)");
 
     let home = open_browser(seat, toolbar_y);
-    let home_generation = seat.focus_field(home);
+    let home_generation = super::focus_home(seat, home);
     assert_ne!(history_generation, home_generation);
     real_composition(&mut engine, seat, home_generation);
     println!("PASS actual motor -> outer v3 -> GTK (fixture adapter)");

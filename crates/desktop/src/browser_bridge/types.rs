@@ -1,4 +1,5 @@
 //! Bounded presentation data shared by the persistent desktop and browser child.
+use super::{ChromeActionRequest, ChromeBootstrap, ChromeSnapshot};
 use crate::{
     i18n::{ByteUnits, Language},
     theme::Colors,
@@ -16,6 +17,9 @@ pub enum FilterRegion {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
+    /// The parent owns the chrome; the native host presents page content only.
+    #[serde(default)]
+    pub external_chrome: bool,
     pub language: Language,
     #[serde(default)]
     pub filter_region: FilterRegion,
@@ -315,6 +319,8 @@ pub use crate::upload::UploadFiles;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum HostCommand {
+    ChromeBootstrap(ChromeBootstrap),
+    ChromeAction(ChromeActionRequest),
     Configure(Box<Config>),
     Viewport {
         size: [u32; 2],
@@ -334,6 +340,11 @@ pub enum HostCommand {
         files: UploadFiles,
     },
     OpenReplacement(BrowserOrigin),
+    /// Parent-integrated replacement navigation shares the chrome receipt sequence.
+    ChromeReplacement {
+        serial: u64,
+        origin: BrowserOrigin,
+    },
     Present,
     Conceal,
     Retire,
@@ -342,18 +353,34 @@ pub enum HostCommand {
 
 #[derive(Serialize, Deserialize)]
 pub enum HostEvent {
+    ChromeState(ChromeSnapshot),
+    /// A replacement did not enter navigation; receipt follows in ChromeState.
+    ChromeReplacementRejected {
+        serial: u64,
+    },
+    ChromeFocusAddress,
     Ready,
     BrowserFrame(BrowserFrame),
     BrowserCursor(String),
-    KeymapReady { token: u64, success: bool },
+    KeymapReady {
+        token: u64,
+        success: bool,
+    },
     BrowserIme(Option<ImeSpec>),
     BrowserClipboard(String),
-    PrimaryOwner { revision: u64 },
+    PrimaryOwner {
+        revision: u64,
+    },
     SelectionDemand(SelectionTicket),
-    SelectionFinished { nonce: u64 },
+    SelectionFinished {
+        nonce: u64,
+    },
     DownloadOffer(DownloadOffer),
     DirectDownloadIntent(DirectDownloadIntent),
-    ChooseUpload { id: u64, multiple: bool },
+    ChooseUpload {
+        id: u64,
+        multiple: bool,
+    },
     CancelUpload(u64),
     Hide,
     LastTabClosed,
@@ -434,6 +461,9 @@ impl std::fmt::Debug for HostEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // No arbitrary child-supplied text, pixels or clipboard data in diagnostics.
         f.write_str(match self {
+            Self::ChromeState(state) => return state.fmt(f),
+            Self::ChromeReplacementRejected { .. } => "ChromeReplacementRejected",
+            Self::ChromeFocusAddress => "ChromeFocusAddress",
             Self::Ready => "Ready",
             Self::BrowserFrame(frame) => return frame.fmt(f),
             Self::BrowserCursor(_) => "BrowserCursor",

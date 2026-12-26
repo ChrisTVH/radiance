@@ -304,6 +304,30 @@ BROWSER += stroke((4, 8), (20, 8)) + stroke((8, 4), (8, 8))
 SEARCH = [disc(10, 10, 8)] + stroke((21, 21), (15, 15))
 SEARCH_HOLE = [disc(10, 10, 6)]
 
+# Native browser chrome uses these same 24-unit paths. Append new glyphs
+# instead of changing the established font mappings for existing controls.
+BROWSER_PLUS = stroke((12, 8), (12, 16)) + stroke((8, 12), (16, 12))
+EXPAND = stroke((14, 5), (19, 5), (19, 10)) + stroke((10, 19), (5, 19), (5, 14))
+RESTORE = stroke((14, 5), (14, 10), (19, 10)) + stroke((10, 19), (10, 14), (5, 14))
+SIDEBAR, SIDEBAR_HOLE = box(4, 4, 16, 16, 2)
+SIDEBAR += stroke((9, 4), (9, 20)) + stroke((14, 10), (16, 12), (14, 14))
+GLOBE = [disc(12, 12, 10)] + stroke((3, 12), (21, 12))
+GLOBE_HOLE = [disc(12, 12, 8)]
+# Elliptical meridians meet the outline at the poles.
+for side_sign in [-1, 1]:
+    GLOBE += stroke(*[
+        (12 + side_sign * 4.5 * sin(radians(a)), 12 - 9 * cos(radians(a)))
+        for a in range(0, 181, 15)
+    ])
+LAYERS, LAYERS_HOLE = frame((3, 8), (12, 3), (21, 8), (12, 13))
+LAYERS += stroke((3, 12), (12, 17), (21, 12)) + stroke((3, 16), (12, 21), (21, 16))
+SHIELD, SHIELD_HOLE = frame(
+    (12, 3), (20, 6), (20, 11), (19.35, 14.65), (17.75, 17.15),
+    (15.25, 19.35), (12, 21), (8.75, 19.35), (6.25, 17.15),
+    (4.65, 14.65), (4, 11), (4, 6),
+)
+SHIELD += stroke((9, 12), (11, 14), (15, 10))
+
 # E600–E610. Keep order and metrics compatible with the existing UI.
 GLYPHS = [
     (BACK, []),
@@ -343,6 +367,13 @@ GLYPHS = [
     (PAGE + QUESTION, PAGE_HOLE),
     (BROWSER, BROWSER_HOLE),
     (SEARCH, SEARCH_HOLE),
+    (BROWSER_PLUS, []),
+    (EXPAND, []),
+    (RESTORE, []),
+    (SIDEBAR, SIDEBAR_HOLE),
+    (GLOBE, GLOBE_HOLE),
+    (LAYERS, LAYERS_HOLE),
+    (SHIELD, SHIELD_HOLE),
 ]
 
 

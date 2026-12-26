@@ -22,6 +22,7 @@ fn raw_octet_stream_link_offers_download_without_attachment_header() {
         &application,
         sink.clone(),
         Config {
+            external_chrome: false,
             language: radiance_desktop::i18n::Language::Spanish,
             filter_region: bridge::FilterRegion::Spanish,
             units: Default::default(),
@@ -111,21 +112,30 @@ fn raw_octet_stream_link_offers_download_without_attachment_header() {
         .emit_clicked();
     assert!(web.parent().is_none());
     let started = Rc::new(Cell::new(false));
-    let finished = Rc::new(Cell::new(false));
     let seen = started.clone();
     let session = web.network_session().unwrap();
     let on_download = session.connect_download_started(move |_, _| seen.set(true));
-    let done = finished.clone();
-    let on_load = web.connect_load_changed(move |_, event| {
-        if event == radiance_browser::webkit::LoadEvent::Finished {
-            done.set(true);
-        }
-    });
+    let denied = host.panel.detached_navigation_denials_for_test();
+    let before = fixture.raw_main_requests.load(Ordering::SeqCst);
+    assert_eq!(before, 1, "original binary offer sent one request");
     web.load_uri(&format!("{}raw-sdk.tar.bz2", fixture.url));
-    wait_for("detached response completed or ignored", || finished.get());
+    // A rejected NavigationAction never reaches the loading lifecycle or
+    // emits Finished. Observe the stale-owner policy directly instead.
+    wait_for("detached navigation denied before request", || {
+        host.panel.detached_navigation_denials_for_test() > denied
+    });
+    // Dispatch any already queued WebKit/session notifications after denial.
+    let settled = Instant::now();
+    wait_for("queued detached events settled", || {
+        settled.elapsed() >= Duration::from_millis(250)
+    });
+    assert_eq!(
+        fixture.raw_main_requests.load(Ordering::SeqCst),
+        before,
+        "closed tab must not send a new HTTP request"
+    );
     assert!(!started.get(), "closed tab started a native transfer");
     assert_eq!(sink.offered_download_count(), 1);
-    web.disconnect(on_load);
     session.disconnect(on_download);
     drop(session);
     drop(web);

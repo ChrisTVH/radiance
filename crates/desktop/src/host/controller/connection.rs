@@ -60,6 +60,12 @@ pub(super) fn input_cost(command: &HostCommand) -> usize {
         }) => preedit
             .len()
             .saturating_add(commit.as_ref().map_or(0, String::len)),
+        HostCommand::ChromeAction(wire::ChromeActionRequest {
+            action: wire::ChromeAction::Navigate { text, .. },
+            ..
+        }) => text.len(),
+        HostCommand::ChromeReplacement { origin, .. } => origin.page.len() + origin.suggested.len(),
+        HostCommand::ChromeBootstrap(seed) => seed.tabs.len().saturating_mul(64),
         _ => 0,
     }
 }
@@ -166,6 +172,7 @@ pub(super) struct Connection {
     pub(super) accepted: bool,
     last_direct_intent: u64,
     child: Option<Child>,
+    pub(super) memory_source: Option<radiance_platform::browser::BrowserMemorySource>,
     control: Endpoint,
     outbox: Arc<Outbox>,
     display: Option<DisplaySocket>,
@@ -180,6 +187,7 @@ impl Connection {
                 accepted: true,
                 last_direct_intent: 0,
                 child: None,
+                memory_source: None,
                 control,
                 outbox: Arc::new(Outbox::default()),
                 display: None,
@@ -231,10 +239,12 @@ impl Connection {
         let latest_frame = Arc::new(Mutex::new(None));
         let frame_slot = latest_frame.clone();
         let frame_outbox = outbox.clone();
+        let memory_source = radiance_platform::browser::BrowserMemorySource::for_child(child.id());
         let this = Self {
             accepted: false,
             last_direct_intent: 0,
             child: Some(child),
+            memory_source,
             control,
             outbox: Arc::clone(&outbox),
             display: Some(display),

@@ -84,6 +84,7 @@ fn pinned_tabs_hibernate_restore_and_open_blank() {
     )
     .unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),

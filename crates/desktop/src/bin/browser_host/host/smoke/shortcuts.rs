@@ -25,6 +25,7 @@ fn configured_shortcuts_use_native_browser_actions() {
     std::fs::create_dir(&root).unwrap();
     filter_fixture::fresh_filter_cache(&root);
     let mut config = Config {
+        external_chrome: false,
         language: Language::English,
         filter_region: bridge::FilterRegion::English,
         units: Default::default(),

@@ -44,12 +44,18 @@ impl Drop for Session {
 
 impl Session {
     pub(super) fn start() -> Self {
-        Self::start_inner(true)
+        Self::start_inner(true, false, super::SIZE)
     }
     pub(super) fn start_closed_only() -> Self {
-        Self::start_inner(false)
+        Self::start_inner(false, false, super::SIZE)
     }
-    fn start_inner(prepare_mode: bool) -> Self {
+    pub(super) fn with_startup_filter() -> Self {
+        Self::start_inner(true, true, super::SIZE)
+    }
+    pub(super) fn start_visual(size: [u32; 2]) -> Self {
+        Self::start_inner(true, false, size)
+    }
+    fn start_inner(prepare_mode: bool, startup_filter: bool, size: [u32; 2]) -> Self {
         let executable = PathBuf::from(
             std::env::var_os("RADIANCE_INPUT_SMOKE_BINARY")
                 .expect("set RADIANCE_INPUT_SMOKE_BINARY to the built radiance executable"),
@@ -59,7 +65,7 @@ impl Session {
         let root = tempfile::tempdir().unwrap();
         let socket = DisplaySocket::new().unwrap();
         let mode = Mode::selected();
-        let seat = Seat::start(&socket, mode.vulkan());
+        let seat = Seat::start(&socket, mode.vulkan(), size);
         let bus = root.path().join("private-browser-bus.conf");
         fs::write(
             &bus,
@@ -134,8 +140,32 @@ impl Session {
         use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().mode(0o700).create(&profile).unwrap();
         filter_fixture::fresh_filter_cache(&profile);
+        if startup_filter {
+            // Replace only one synthetic rule in the known fresh, private
+            // cache. A path rule targets loopback without requiring DNS.
+            let cache = profile.join("browser-filters/subscriptions-v1.json");
+            let data = fs::read_to_string(&cache).unwrap();
+            let needle = "||blocked-3-0.fixture.test^";
+            assert_eq!(data.matches(needle).count(), 1);
+            fs::write(
+                cache,
+                data.replace(needle, "/radiance-startup-blocked$xmlhttprequest"),
+            )
+            .unwrap();
+        }
         if prepare_mode {
             mode.prepare(&profile, &mut command);
+        }
+        if size != super::SIZE {
+            // These representative screenshots use the same Spanish language
+            // as the design reference. Only the synthetic profile is changed.
+            let prefs = profile.join("categories");
+            let raw = fs::read_to_string(&prefs)
+                .expect("visual fixture requires software or gpu-vulkan mode");
+            let mut fields: Vec<_> = raw.lines().collect();
+            assert_eq!((fields[0], fields[7]), ("22", "en"));
+            fields[7] = "es";
+            fs::write(&prefs, format!("{}\n", fields.join("\n"))).unwrap();
         }
         let child = command.spawn().expect("private Iced session");
         Self {

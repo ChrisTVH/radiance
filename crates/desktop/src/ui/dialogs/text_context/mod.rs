@@ -40,22 +40,29 @@ impl Access {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-enum PasteMode {
+#[derive(Default)]
+enum PasteMode<M = Message> {
     #[default]
     SingleLine,
-    BatchLinks,
+    ExplicitSingleLine(u64),
+    BatchLinks(fn(String) -> M),
 }
 
-impl PasteMode {
-    fn accepts(self, text: &str) -> bool {
+impl<M> PasteMode<M> {
+    fn owner(&self) -> Option<u64> {
         match self {
-            Self::SingleLine => text.chars().any(|c| !c.is_control()),
-            Self::BatchLinks => text.chars().any(|c| !c.is_control() && !c.is_whitespace()),
+            Self::ExplicitSingleLine(id) => Some(*id),
+            _ => None,
+        }
+    }
+    fn accepts(&self, text: &str) -> bool {
+        match self {
+            Self::SingleLine | Self::ExplicitSingleLine(_) => text.chars().any(|c| !c.is_control()),
+            Self::BatchLinks(_) => text.chars().any(|c| !c.is_control() && !c.is_whitespace()),
         }
     }
 
-    fn read(self, clipboard: &dyn Clipboard) -> Option<String> {
+    fn read(&self, clipboard: &dyn Clipboard) -> Option<String> {
         clipboard
             .read(clipboard::Kind::Standard)
             .filter(|text| self.accepts(text))
@@ -72,6 +79,26 @@ pub(crate) fn text_context<'a>(
     context(input, value, catalog, colors, access, PasteMode::SingleLine)
 }
 
+/// Browser chrome never inspects the system clipboard to open a menu.
+/// It reads Standard once, after the user explicitly selects Paste.
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub(crate) fn browser_address_context<'a, M: 'a>(
+    owner: u64,
+    input: impl Into<Element<'a, M>>,
+    value: &str,
+    catalog: &Catalog,
+    colors: Colors,
+) -> Element<'a, M> {
+    context(
+        input,
+        value,
+        catalog,
+        colors,
+        Access::Editable,
+        PasteMode::ExplicitSingleLine(owner),
+    )
+}
+
 pub(super) fn batch_link_context<'a>(
     input: text_input::TextInput<'a, Message>,
     value: &str,
@@ -84,18 +111,18 @@ pub(super) fn batch_link_context<'a>(
         catalog,
         colors,
         Access::Editable,
-        PasteMode::BatchLinks,
+        PasteMode::BatchLinks(Message::BatchPasteFromMenu),
     )
 }
 
-fn context<'a>(
-    input: impl Into<Element<'a, Message>>,
+fn context<'a, M: 'a>(
+    input: impl Into<Element<'a, M>>,
     value: &str,
     catalog: &Catalog,
     colors: Colors,
     access: Access,
-    paste: PasteMode,
-) -> Element<'a, Message> {
+    paste: PasteMode<M>,
+) -> Element<'a, M> {
     Element::new(TextContext {
         input: input.into(),
         labels: Action::ALL.map(|action| action.label(catalog)),
@@ -106,12 +133,12 @@ fn context<'a>(
     })
 }
 
-struct TextContext<'a> {
-    input: Element<'a, Message>,
+struct TextContext<'a, M> {
+    input: Element<'a, M>,
     labels: [LocalizedText; 4],
     colors: Colors,
     access: Access,
-    paste: PasteMode,
+    paste: PasteMode<M>,
     has_text: bool,
 }
 
@@ -146,6 +173,7 @@ fn editor_cursor(state: &EditorState, has_text: bool) -> cursor::State {
 
 #[derive(Default)]
 struct State {
+    owner: Option<u64>,
     anchor: Option<Point>,
     hovered: Option<Action>,
     actions: Actions,

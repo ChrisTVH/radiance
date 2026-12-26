@@ -10,6 +10,7 @@ mod raw_keyboard;
 mod selection;
 pub(crate) use selection::Candidate as SelectionCandidate;
 mod shortcuts;
+pub(in crate::host) use shortcuts::resolve as resolve_shortcut;
 mod sliding;
 pub(crate) use sliding::{sliding_history, transition_divider};
 
@@ -74,8 +75,8 @@ pub(crate) struct FrameView<'a> {
 pub(crate) struct TransitionView<'a> {
     pub old: &'a DisplayedFrame,
     pub progress: f32,
-    pub old_width: f32,
-    pub target_width: f32,
+    pub old_size: Size,
+    pub target_size: Size,
     pub animating: bool,
 }
 
@@ -191,13 +192,13 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
             state.size = None;
             return;
         }
-        let width = self
+        let size = self
             .frame
             .transition
             .as_ref()
-            .map_or(bounds.width, |t| t.target_width);
+            .map_or(bounds.size(), |t| t.target_size);
         let dimensions =
-            [width, bounds.height].map(|v| (v * self.scale).round().clamp(0., 32768.) as u32);
+            [size.width, size.height].map(|v| (v * self.scale).round().clamp(0., 32768.) as u32);
         if !dimensions.contains(&0)
             && (state.size != Some(dimensions)
                 || matches!(event, Event::Window(window::Event::Rescaled(_))))
@@ -287,12 +288,24 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
         );
         if let Some(t) = &self.frame.transition {
             let bounds = layout.bounds();
-            let draw = |r: &mut Renderer, image: &DisplayedFrame, width: f32, opacity| {
+            let draw = |r: &mut Renderer, image: &DisplayedFrame, size: Size, opacity, cover| {
+                // Keep the allocated frame's aspect ratio. Let the base frame
+                // grow only when needed to cover the moving page slot (its
+                // margins can change at the responsive breakpoint).
+                let factor = if cover {
+                    (bounds.width / size.width.max(1.))
+                        .max(bounds.height / size.height.max(1.))
+                        .max(1.)
+                } else {
+                    1.
+                };
+                let width = size.width.max(1.) * factor;
+                let height = size.height.max(1.) * factor;
                 let rect = Rectangle {
                     x: bounds.x + bounds.width - width,
                     y: bounds.y,
                     width,
-                    height: bounds.height,
+                    height,
                 };
                 r.with_layer(clipped, |r| image.draw(r, rect, clipped, opacity));
             };
@@ -317,15 +330,15 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
                     let p = t.progress * t.progress * (3. - 2. * t.progress);
                     // Always draw the wider surface first, so no gap is exposed
                     // while the narrower surface is revealed or dissolved.
-                    if t.target_width >= t.old_width {
-                        draw(r, target, t.target_width, 1.);
-                        draw(r, t.old, t.old_width, 1. - p);
+                    if t.target_size.width >= t.old_size.width {
+                        draw(r, target, t.target_size, 1., true);
+                        draw(r, t.old, t.old_size, 1. - p, false);
                     } else {
-                        draw(r, t.old, t.old_width, 1.);
-                        draw(r, target, t.target_width, p);
+                        draw(r, t.old, t.old_size, 1., true);
+                        draw(r, target, t.target_size, p, false);
                     }
                 } else {
-                    draw(r, t.old, t.old_width, 1.);
+                    draw(r, t.old, t.old_size, 1., true);
                 }
             });
             return;

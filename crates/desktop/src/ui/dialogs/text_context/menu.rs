@@ -69,20 +69,20 @@ pub(super) fn text_columns(row: Rectangle, shortcut_width: f32) -> (Rectangle, R
     (label, shortcut)
 }
 
-pub(super) struct Menu<'a, 'widget> {
+pub(super) struct Menu<'a, 'widget, M> {
     pub(super) anchor: Point,
     pub(super) state: &'a mut State,
-    pub(super) input: &'a mut dyn Widget<Message, Theme, Renderer>,
+    pub(super) input: &'a mut dyn Widget<M, Theme, Renderer>,
     pub(super) tree: &'a mut Tree,
     pub(super) input_layout: Layout<'widget>,
     pub(super) input_viewport: Rectangle,
-    pub(super) paste: PasteMode,
+    pub(super) paste: &'a PasteMode<M>,
     pub(super) has_text: bool,
     pub(super) labels: &'a [LocalizedText; 4],
     pub(super) colors: Colors,
 }
 
-impl Menu<'_, '_> {
+impl<M> Menu<'_, '_, M> {
     pub(super) fn row_height(bounds: Rectangle) -> f32 {
         ((bounds.height - 2.0 * PAD).max(0.0) / Action::ALL.len() as f32).min(ROW_HEIGHT)
     }
@@ -117,7 +117,7 @@ impl Menu<'_, '_> {
         action: Action,
         renderer: &Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
+        shell: &mut Shell<'_, M>,
     ) {
         if matches!(action, Action::Paste) {
             // The system clipboard may have changed since the menu opened.
@@ -126,8 +126,8 @@ impl Menu<'_, '_> {
             let Some(content) = self.paste.read(clipboard) else {
                 return;
             };
-            if matches!(self.paste, PasteMode::BatchLinks) {
-                shell.publish(Message::BatchPasteFromMenu(content));
+            if let PasteMode::BatchLinks(on_batch) = self.paste {
+                shell.publish(on_batch(content));
             } else {
                 self.edit(action, renderer, &mut PasteClipboard(content), shell);
             }
@@ -141,7 +141,7 @@ impl Menu<'_, '_> {
         action: Action,
         renderer: &Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
+        shell: &mut Shell<'_, M>,
     ) {
         let Some(editor) = editor_state_mut(self.tree) else {
             return;
@@ -183,7 +183,7 @@ impl Menu<'_, '_> {
     }
 }
 
-impl overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_> {
+impl<M> overlay::Overlay<M, Theme, Renderer> for Menu<'_, '_, M> {
     fn layout(&mut self, _: &Renderer, available: Size) -> layout::Node {
         let size = Size::new(
             menu_width(self.labels, available.width),
@@ -281,7 +281,7 @@ impl overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_> {
         cursor: mouse::Cursor,
         renderer: &Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
+        shell: &mut Shell<'_, M>,
     ) {
         // An event batch can retain this overlay briefly after it closes.
         if self.state.anchor.is_none() {
@@ -323,6 +323,13 @@ impl overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_> {
             }) => shell.capture_event(),
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 self.state.modifiers = *modifiers;
+                return;
+            }
+            Event::Keyboard(_) | Event::InputMethod(_)
+                if matches!(self.paste, PasteMode::ExplicitSingleLine(_)) =>
+            {
+                // Configured browser accelerators must not run behind an address menu.
+                shell.capture_event();
                 return;
             }
             _ => return,

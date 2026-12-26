@@ -1,5 +1,5 @@
 //! Private Wayland seat hotplug through the real Winit/Iced/GTK host.
-use super::{SIZE, history_field, open_browser, parity::keymap_retry_button, session::Session};
+use super::{history_field, open_browser, page, parity::keymap_retry_button, session::Session};
 use radiance_platform::offscreen::ImeInput;
 
 #[test]
@@ -29,21 +29,27 @@ fn mixed_seat(device: Device) {
     let session = Session::start();
     let seat = &session.seat;
     let (_, toolbar_y) = seat.wait("history field", history_field);
-    let home = open_browser(seat, toolbar_y);
+    let home = page::open_form(seat, open_browser(seat, toolbar_y));
     seat.wait_text_cursor(home);
     let field = seat.focused_field_spec(home);
-    // A real caret advance proves an active GTK text field, not just that the
+    // A real caret advance proves an active WebKit form, not just that the
     // outer text-input v3 object exists. Keep the text unselected throughout.
+    seat.capture("before-initial-commit");
     seat.compose(field.generation, ImeInput::Commit("a".into()));
-    let typed = seat.caret_change(&field);
+    let typed = seat.caret_change_after("initial WebKit commit a", &field);
+    seat.capture("after-initial-commit");
+    println!("PASS initial WebKit commit caret");
     seat.key(14);
-    let current = seat.caret_change(&typed);
+    let current = seat.caret_change_after("Backspace clears initial WebKit commit", &typed);
+    seat.capture("after-backspace");
+    println!("PASS initial field cleared");
     match device {
         Device::Keyboard => seat.second_keyboard(true),
         Device::Pointer => seat.mixed_gesture(home, false),
         Device::Touch => seat.mixed_gesture(home, true),
     }
     seat.wait_ime_disabled();
+    println!("PASS mixed-seat IME revoked");
     let retry = seat.wait(
         "keymap retry pane after mixed-seat gesture",
         keymap_retry_button,
@@ -55,13 +61,15 @@ fn mixed_seat(device: Device) {
     }
     seat.click(retry);
     let home = seat.wait("browser field restored after Retry", |frame| {
-        frame.field(SIZE[0] / 2, SIZE[0], 200, 650)
+        frame.marker([255, 0, 255])
     });
     seat.wait_text_cursor(home);
     seat.click(home);
     let restored = seat.await_new_ime_spec(current.generation);
+    seat.capture("before-recovered-commit");
     seat.compose(restored.generation, ImeInput::Commit("再開".into()));
-    seat.caret_change(&restored);
+    seat.caret_change_after("fresh WebKit commit after primary-seat recovery", &restored);
+    seat.capture("after-recovered-commit");
     seat.copy("再開");
     session.quit();
 }
@@ -80,7 +88,7 @@ fn hotplug(unplug: bool) {
     let session = Session::start();
     let seat = &session.seat;
     let (_, toolbar_y) = seat.wait("history field", history_field);
-    let home = open_browser(seat, toolbar_y);
+    let home = page::open_form(seat, open_browser(seat, toolbar_y));
     seat.wait_text_cursor(home);
     let field = seat.focused_field_spec(home);
     seat.key(30);
@@ -104,7 +112,7 @@ fn foreign_pointer_cancels_pending_standard_paste() {
     let session = Session::start();
     let seat = &session.seat;
     let (_, toolbar_y) = seat.wait("history field", history_field);
-    let home = open_browser(seat, toolbar_y);
+    let home = page::open_form(seat, open_browser(seat, toolbar_y));
     seat.wait_text_cursor(home);
     let field = seat.focused_field_spec(home);
     seat.key(30);
@@ -134,7 +142,7 @@ fn foreign_pointer_cancels_pending_standard_paste() {
 
     seat.click(retry);
     let home = seat.wait("browser field restored after Retry", |frame| {
-        frame.field(SIZE[0] / 2, SIZE[0], 200, 650)
+        frame.marker([255, 0, 255])
     });
     seat.wait_text_cursor(home);
     seat.click(home);

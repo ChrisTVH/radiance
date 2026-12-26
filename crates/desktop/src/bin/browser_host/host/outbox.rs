@@ -29,6 +29,7 @@ fn cost(event: &HostEvent) -> usize {
         HostEvent::BrowserClipboard(s) | HostEvent::BrowserCursor(s) | HostEvent::Failed(s) => {
             s.len()
         }
+        HostEvent::ChromeState(snapshot) => snapshot.byte_cost(),
         HostEvent::DownloadOffer(offer) => offer.byte_cost(),
         HostEvent::DirectDownloadIntent(intent) => intent.byte_cost(),
         _ => 0,
@@ -177,7 +178,8 @@ impl EventSink {
         // Replace adjacent caret samples only. Never discard an IME disable
         // or a secure-field transition, including changes between two inputs.
         let replace = match (state.events.back(), &event) {
-            (Some(HostEvent::BrowserCursor(_)), HostEvent::BrowserCursor(_)) => true,
+            (Some(HostEvent::ChromeState(_)), HostEvent::ChromeState(_))
+            | (Some(HostEvent::BrowserCursor(_)), HostEvent::BrowserCursor(_)) => true,
             (Some(HostEvent::BrowserIme(Some(old))), HostEvent::BrowserIme(Some(new))) => {
                 old.generation == new.generation
                     && old.secure == new.secure
@@ -218,6 +220,34 @@ impl EventSink {
         if let Some(failure) = state.failure.take() {
             let _ = failure.send(());
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn chrome_state(&self) -> Option<radiance_desktop::browser_bridge::ChromeSnapshot> {
+        self.0
+            .0
+            .lock()
+            .expect("browser events")
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                HostEvent::ChromeState(state) => Some(state.clone()),
+                _ => None,
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn replacement_rejected_before_ack(&self, serial: u64) -> bool {
+        let (lock, _) = &*self.0;
+        let queue = lock.lock().expect("browser events");
+        let rejected = queue.events.iter().position(|event| {
+            matches!(event, HostEvent::ChromeReplacementRejected { serial: rejected } if *rejected == serial)
+        });
+        let acknowledged = queue.events.iter().position(|event| {
+            matches!(event, HostEvent::ChromeState(state) if state.last_action_serial >= serial)
+        });
+        matches!((rejected, acknowledged), (Some(rejected), Some(acknowledged)) if rejected < acknowledged)
     }
 
     #[cfg(test)]

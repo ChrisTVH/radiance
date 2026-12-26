@@ -41,6 +41,20 @@ pub(crate) enum Glyph {
     #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
     Browser,
     Search,
+    #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
+    BrowserPlus,
+    #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
+    Expand,
+    #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
+    Restore,
+    #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
+    Sidebar,
+    #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
+    Globe,
+    #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
+    Layers,
+    #[cfg_attr(not(all(feature = "browser", target_os = "linux")), allow(dead_code))]
+    ShieldCheck,
 }
 
 impl Glyph {
@@ -73,7 +87,7 @@ pub(super) fn disclosure(expanded: bool) -> Text<'static> {
         .align_y(Alignment::Center)
 }
 
-pub(in crate::ui) fn search_icon() -> iced::widget::text_input::Icon<Font> {
+pub(crate) fn search_icon() -> iced::widget::text_input::Icon<Font> {
     iced::widget::text_input::Icon {
         font: FONT,
         code_point: Glyph::Search.code(),
@@ -112,7 +126,7 @@ mod tests {
             .unwrap();
         let offset = u32::from_be_bytes(cmap[8..12].try_into().unwrap()) as usize + 12;
         assert_eq!(u16_at(offset), 4); // BMP segment mapping.
-        assert_eq!(u16_at(offset + 14), Glyph::Search.code() as u16);
+        assert_eq!(u16_at(offset + 14), Glyph::ShieldCheck.code() as u16);
         assert_eq!(u16_at(offset + 20), Glyph::Back.code() as u16);
         assert_eq!(
             BYTES.as_chunks::<4>().0.iter().fold(0u32, |sum, chunk| {
@@ -174,6 +188,13 @@ mod tests {
             Glyph::Other,
             Glyph::Browser,
             Glyph::Search,
+            Glyph::BrowserPlus,
+            Glyph::Expand,
+            Glyph::Restore,
+            Glyph::Sidebar,
+            Glyph::Globe,
+            Glyph::Layers,
+            Glyph::ShieldCheck,
         ];
         const SIDE: u32 = 32;
         let viewport = Rectangle::with_size(Size::new(SIDE as f32, SIDE as f32));

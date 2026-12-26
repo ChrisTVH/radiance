@@ -16,6 +16,7 @@ fn rejects_wrong_version_without_accepting_commands() {
         b"RadianceGUI\0\x10",
         b"RadianceGUI\0\x11",
         b"RadianceGUI\0\x12",
+        b"RadianceGUI\0\x13",
     ] {
         let mut buf = greeting.to_vec();
         buf.extend_from_slice(&command);
@@ -159,6 +160,7 @@ fn custom_catalog_snapshot_and_filter_region_travel_independently() {
         .unwrap(),
     );
     let config = Config {
+        external_chrome: true,
         language,
         filter_region: FilterRegion::Spanish,
         units: Default::default(),
@@ -188,7 +190,9 @@ fn custom_catalog_snapshot_and_filter_region_travel_independently() {
 
     let mut legacy = serde_json::to_value(&config).unwrap();
     legacy.as_object_mut().unwrap().remove("filter_region");
+    legacy.as_object_mut().unwrap().remove("external_chrome");
     let decoded: Config = serde_json::from_value(legacy).unwrap();
+    assert!(!decoded.external_chrome);
     assert_eq!(decoded.filter_region, FilterRegion::English);
     assert_eq!(decoded.language, config.language);
 
@@ -433,3 +437,5 @@ fn selection_packets_are_bounded_and_redacted() {
         matches!(read_command(&bytes[..]).unwrap(), HostCommand::Input(decoded) if decoded == valid)
     );
 }
+
+mod chrome;

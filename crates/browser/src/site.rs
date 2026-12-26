@@ -1,5 +1,24 @@
-//! Schemeful site identity for first-party browser request context.
+//! Browser page host display and schemeful first-party site identity.
 use reqwest::Url;
+
+/// Host-only display value, not a navigation or request authorization check.
+/// Userinfo, port, path, query and fragment are never part of the result.
+pub fn page_hostname(input: &str) -> Option<String> {
+    if input.len() > 64 * 1024 || input.chars().any(char::is_control) {
+        return None;
+    }
+    let url = Url::parse(input).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?;
+    // IPv6 brackets delimit a URL authority, not the hostname itself.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    (!host.is_empty() && host.len() <= 254).then(|| host.to_owned())
+}
 
 /// Two HTTP(S) URLs belong to the same site when their schemes and
 /// registrable domains match. The already-embedded Public Suffix List
@@ -67,6 +86,24 @@ pub fn same_site(left: &str, right: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presentation_host_never_includes_userinfo_or_request_data() {
+        assert_eq!(
+            page_hostname("https://name:secret@fixture.test:8443/a?token=x#foo").as_deref(),
+            Some("fixture.test")
+        );
+        assert_eq!(
+            page_hostname("https://[::1]:8080/?x").as_deref(),
+            Some("::1")
+        );
+        assert_eq!(
+            page_hostname("https://bücher.example/x").as_deref(),
+            Some("xn--bcher-kva.example")
+        );
+        assert_eq!(page_hostname("file:///private/file"), None);
+        assert_eq!(page_hostname("https://prefix\nsuffix.test"), None);
+    }
 
     #[test]
     fn root_dot_is_preserved_in_site_identity() {

@@ -18,6 +18,7 @@ fn address_separator_matches_section_hatch() {
     );
     app.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -138,6 +139,7 @@ fn same_size_paint_fence_orders_actual_palette_change() {
     );
     app.register(None::<&gio::Cancellable>).unwrap();
     let mut config = Config {
+        external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),

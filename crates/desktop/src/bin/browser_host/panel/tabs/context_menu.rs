@@ -5,11 +5,13 @@ use std::rc::Rc;
 
 impl Tab {
     pub(in crate::panel) fn dismiss_menu(&self) {
-        if let Some(menu) = self.menu.borrow_mut().take() {
+        let Some(native) = &self.strip_ui else { return };
+        if let Some(menu) = native.menu.borrow_mut().take() {
             menu.popdown();
             menu.unparent();
         }
-        self.strip
+        native
+            .strip
             .insert_action_group("tab", None::<&gio::SimpleActionGroup>);
     }
 }
@@ -35,7 +37,7 @@ impl Inner {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
             }
         });
-        tab.strip.add_controller(click);
+        tab.native().strip.add_controller(click);
     }
 
     fn show_tab_menu(self: &Rc<Self>, id: u64, x: f64, y: f64) -> bool {
@@ -98,7 +100,9 @@ impl Inner {
             }
         });
         actions.add_action(&hibernate);
-        tab.strip.insert_action_group("tab", Some(&actions));
+        tab.native()
+            .strip
+            .insert_action_group("tab", Some(&actions));
         let model = gio::Menu::new();
         model.append(
             Some(config.language.catalog().browser_ui_close_tab.as_ref()),
@@ -133,15 +137,15 @@ impl Inner {
         menu.set_has_arrow(false);
         menu.set_autohide(true);
         menu.set_position(gtk::PositionType::Bottom);
-        menu.set_parent(&tab.strip);
+        menu.set_parent(&tab.native().strip);
         let anchor = gdk::Rectangle::new(x.round() as i32, y.round() as i32, 1, 1);
         menu.set_pointing_to(Some(&anchor));
-        tab.menu.replace(Some(menu.clone()));
+        tab.native().menu.replace(Some(menu.clone()));
         menu.popup();
         true
     }
 
-    fn other_tab_ids(&self, target: u64) -> Vec<u64> {
+    pub(super) fn other_tab_ids(&self, target: u64) -> Vec<u64> {
         other_tabs(
             self.tabs
                 .entries()

@@ -14,6 +14,7 @@ pub struct TabInventory<T> {
     entries: RefCell<Vec<Rc<T>>>,
     active: Cell<Option<u64>>,
     next: Cell<u64>,
+    bootstrapped: Cell<bool>,
 }
 
 impl<T> Default for TabInventory<T> {
@@ -22,6 +23,7 @@ impl<T> Default for TabInventory<T> {
             entries: Default::default(),
             active: Default::default(),
             next: Cell::new(1),
+            bootstrapped: Cell::new(false),
         }
     }
 }
@@ -51,6 +53,39 @@ pub struct RemovedTab<T> {
 }
 
 impl<T: TabEntry> TabInventory<T> {
+    /// Seed an untouched host with the exact identities issued by the parent.
+    /// The whole batch is validated before any identity can be consumed. A
+    /// dropped reservation leaves a permanent gap; a drained host is not fresh.
+    pub fn bootstrap_reservations(
+        &self,
+        ids: &[u64],
+        next_id: u64,
+    ) -> Option<Vec<TabReservation<'_, T>>> {
+        use crate::browser_bridge::{CHROME_TAB_LIMIT, MAX_SEED_NEXT};
+        if self.bootstrapped.get()
+            || self.next.get() != 1
+            || !self.entries.borrow().is_empty()
+            || ids.len() > CHROME_TAB_LIMIT
+            || !(1..=MAX_SEED_NEXT).contains(&next_id)
+        {
+            return None;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        if !ids
+            .iter()
+            .all(|&id| id != 0 && id < next_id && seen.insert(id))
+        {
+            return None;
+        }
+        self.bootstrapped.set(true);
+        self.next.set(next_id);
+        Some(
+            ids.iter()
+                .map(|&id| TabReservation { owner: self, id })
+                .collect(),
+        )
+    }
+
     /// Reserve a fresh identity while the presentation constructs its entry.
     /// Dropping the reservation skips the ID. It cannot be inserted twice.
     pub fn reserve(&self) -> TabReservation<'_, T> {

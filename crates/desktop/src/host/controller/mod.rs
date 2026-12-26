@@ -1,4 +1,5 @@
 //! The download model and native Iced window do not change ownership.
+mod chrome;
 mod connection;
 mod downloads;
 mod events;
@@ -20,7 +21,10 @@ use self::{
 use crate::{
     app::{App, BrowserPanelMode, Message},
     graphics::Backend,
-    host::surface::{self, SurfaceEvent},
+    host::{
+        chrome as ui_chrome,
+        surface::{self, SurfaceEvent},
+    },
     runtime::worker::Engine,
     ui,
 };
@@ -55,6 +59,10 @@ enum ReapOutcome {
 
 enum Msg {
     App(Message),
+    Chrome(ui_chrome::Event),
+    ChromeLoaded(u64, Result<Vec<radiance_browser::PinnedTab>, ()>),
+    ChromePinRemoved(u64, bool),
+    RetryChromePins,
     Surface(u64, SurfaceEvent),
     Input(u64, Incoming),
     FrameAllocated(
@@ -109,6 +117,7 @@ impl Default for Viewport {
 
 struct Desktop {
     app: App,
+    chrome: chrome::Chrome,
     phase: Phase,
     recovering: bool,
     gpu_active: bool,
@@ -228,45 +237,98 @@ fn view(s: &Desktop, _: window::Id) -> Element<'_, Msg> {
         } else if shown && s.keymap_probe.failed {
             keymap_failure_view(s)
         } else if shown {
-            surface::view(
-                surface::FrameView {
-                    allocation: s.presentation.frame(),
-                    pending: s.presentation.pending_frame(),
-                    measure: s.visible(),
-                    interactive: s.phase == Phase::Native
-                        && s.visible()
-                        && s.resume_geometry.is_none()
-                        && s.presentation.matches_viewport(),
-                    ime_authority: s.acknowledged_ime_authority(),
+            let page = s.chrome_needs_page().then(|| {
+                surface::view(
+                    surface::FrameView {
+                        allocation: s.presentation.frame(),
+                        pending: s.presentation.pending_frame(),
+                        measure: s.visible(),
+                        interactive: s.phase == Phase::Native
+                            && s.chrome.acknowledged
+                            && s.chrome.active_page()
+                            && !s.chrome.state.menu_open()
+                            && s.visible()
+                            && s.resume_geometry.is_none()
+                            && s.presentation.matches_viewport(),
+                        ime_authority: s.acknowledged_ime_authority(),
+                        shortcuts: &s.app.preferences.browser_shortcuts,
+                        restore_focus: s.focus_after_transition
+                            && transition.is_none()
+                            && s.visible()
+                            && s.resume_geometry.is_none()
+                            && s.presentation.matches_viewport(),
+                        revealed_at: s.presentation.revealed_at(),
+                        loading_label: s.browser_status(),
+                        transition: transition.map(|t| surface::TransitionView {
+                            old: &t.old,
+                            progress: t.progress.unwrap_or(0.),
+                            old_size: ui_chrome::page_size(
+                                iced::Size::new(
+                                    size.width
+                                        - if t.from == BrowserPanelMode::Split {
+                                            split_extent
+                                        } else {
+                                            0.
+                                        },
+                                    size.height,
+                                ),
+                                s.chrome.snapshot.active.is_some(),
+                            ),
+                            target_size: ui_chrome::page_size(
+                                iced::Size::new(size.width - target_extent, size.height),
+                                s.chrome.snapshot.active.is_some(),
+                            ),
+                            animating: t.animating(),
+                        }),
+                    },
+                    &s.cursor,
+                    s.ime.as_ref().filter(|_| s.native_input_ready()),
+                    text_scale,
+                    colors,
+                    (s.surface_epoch << 1)
+                        | u64::from(s.phase == Phase::Native && s.presentation.matches_viewport()),
+                )
+                .map(move |event| Msg::Surface(s.surface_epoch, event))
+            });
+            let page = if s.chrome.cold_load_failed() {
+                Some(
+                    container(
+                        column![
+                            text(s.chrome_notice().unwrap_or(s.browser_status())).size(15),
+                            lifecycle_action(
+                                s.app.language.catalog().browser_security_retry.clone(),
+                                colors,
+                                || Msg::RetryChromePins,
+                            ),
+                        ]
+                        .spacing(12),
+                    )
+                    .center(Length::Fill)
+                    .into(),
+                )
+            } else {
+                page
+            };
+            ui_chrome::view(
+                &s.chrome.state,
+                ui_chrome::View {
+                    snapshot: &s.chrome.snapshot,
+                    profiles: s.chrome_catalog(),
+                    language: &s.app.language,
+                    colors,
+                    expanded: mode == BrowserPanelMode::Expanded,
+                    regular: ui_chrome::regular(size.width - extent),
+                    blocked: !s.panel_visible(),
+                    ready: s.chrome_ready(),
+                    catalog_available: s.chrome_catalog_available(),
+                    notice: s.chrome_notice(),
                     shortcuts: &s.app.preferences.browser_shortcuts,
-                    restore_focus: s.focus_after_transition
-                        && transition.is_none()
-                        && s.visible()
-                        && s.resume_geometry.is_none()
-                        && s.presentation.matches_viewport(),
-                    revealed_at: s.presentation.revealed_at(),
-                    loading_label: s.browser_status(),
-                    transition: transition.map(|t| surface::TransitionView {
-                        old: &t.old,
-                        progress: t.progress.unwrap_or(0.),
-                        old_width: size.width
-                            - if t.from == BrowserPanelMode::Split {
-                                split_extent
-                            } else {
-                                0.
-                            },
-                        target_width: size.width - target_extent,
-                        animating: t.animating(),
-                    }),
+                    units: s.app.preferences.units,
+                    history_search: s.chrome.state.history_search(),
                 },
-                &s.cursor,
-                s.ime.as_ref().filter(|_| s.native_input_ready()),
-                text_scale,
-                colors,
-                (s.surface_epoch << 1)
-                    | u64::from(s.phase == Phase::Native && s.presentation.matches_viewport()),
+                page,
+                Msg::Chrome,
             )
-            .map(move |event| Msg::Surface(s.surface_epoch, event))
         } else {
             Space::new().width(0).into()
         };
@@ -364,6 +426,7 @@ impl Desktop {
         let presentation = Presentation::streaming(app.graphics != Backend::Software);
         Self {
             app,
+            chrome: Default::default(),
             phase: Phase::Light,
             recovering: false,
             gpu_active: false,
@@ -440,7 +503,11 @@ impl Desktop {
         if failed && self.visible() {
             self.transport_failure()
         } else {
-            Task::batch([task, self.flush_replacement_navigation()])
+            Task::batch([
+                task,
+                self.flush_chrome_demand(),
+                self.flush_replacement_navigation(),
+            ])
         }
     }
 
@@ -463,6 +530,10 @@ impl Desktop {
                 iced::exit()
             }
             Msg::App(m) => self.message(m),
+            Msg::Chrome(event) => self.chrome_event(event),
+            Msg::ChromeLoaded(serial, result) => self.finish_chrome_load(serial, result),
+            Msg::ChromePinRemoved(serial, ok) => self.finish_chrome_pin(serial, ok),
+            Msg::RetryChromePins => self.retry_chrome_load(),
             Msg::Surface(g, SurfaceEvent::FramePrepared { ticket, success })
                 if g == self.surface_epoch =>
             {
@@ -486,6 +557,7 @@ impl Desktop {
                 if let Some(frame) = self.connection.as_ref().and_then(Connection::take_frame)
                     && matches!(self.phase, Phase::Booting | Phase::Native)
                     && self.visible()
+                    && self.chrome_needs_page()
                     && self.resume_geometry.is_none()
                     && self.transition.as_ref().is_none_or(|t| t.target_synced)
                 {
@@ -541,6 +613,7 @@ impl Desktop {
                     && (self.phase == Phase::Booting
                         || (self.phase == Phase::Native
                             && self.visible()
+                            && self.chrome_needs_page()
                             // The explicit keymap retry pane has no surface
                             // primitive to prepare until the user retries.
                             && !self.keymap_probe.failed
@@ -613,7 +686,13 @@ impl Desktop {
             return Task::none();
         }
         let before = self.app.browser_panel;
+        let resized = matches!(&m, Message::TrayWindow(id, window::Event::Resized(_))
+            if Some(*id) == self.app.presentation_window());
         let task = self.app.update(m).map(Msg::App);
+        if !self.panel_visible() {
+            self.chrome.state.dismiss();
+            self.cancel_cold_demand();
+        }
         if let Some(origin) = self.app.take_replacement_navigation() {
             self.replacement_navigation = Some(origin);
         }
@@ -626,8 +705,25 @@ impl Desktop {
         };
         if self.app.replacement_waiting.is_none() {
             self.replacement_navigation = None;
+            self.chrome.replacement_pending = None;
         }
         let transition = self.begin_transition(before);
+        let focus = if before == BrowserPanelMode::Hidden
+            && self.phase == Phase::Light
+            && self.chrome_ready()
+            && self.panel_visible()
+            && !self.chrome_needs_page()
+        {
+            ui_chrome::State::focus_address(&self.chrome.snapshot).map(Msg::Chrome)
+        } else {
+            Task::none()
+        };
+        let measure = if before != self.app.browser_panel || (resized && !self.chrome_needs_page())
+        {
+            self.measure_chrome_history()
+        } else {
+            Task::none()
+        };
         if self.display_mode() == BrowserPanelMode::Hidden {
             self.transition = None;
         }
@@ -638,6 +734,8 @@ impl Desktop {
             task,
             cancellation,
             transition,
+            focus,
+            measure,
             upload,
             self.maybe_show_download(),
             reconcile,

@@ -30,10 +30,21 @@ impl Inner {
                     self.close(id, true);
                 }
             }
+            ShortcutAction::FocusAddress if self.ui.controls.is_none() => {
+                (self.on_event)(PanelEvent::ChromeFocusAddress);
+            }
             ShortcutAction::FocusAddress => {
                 if let Some(tab) = self.tabs.active().and_then(|id| self.tab(id)) {
                     let entry = if tab.browser.borrow().is_some() {
-                        Some(self.ui.address.entry.clone())
+                        Some(
+                            self.ui
+                                .controls
+                                .as_ref()
+                                .expect("native controls")
+                                .address
+                                .entry
+                                .clone(),
+                        )
                     } else if tab.suspended.borrow().is_none() {
                         self.ensure_home(&tab)
                     } else {
@@ -77,7 +88,7 @@ impl Inner {
 // GTK text fields and WebKit create their own context menus. A shortcut is
 // dispatched outside GTK's normal key routing, so honor their modal grab as
 // well as our tab/profile menus. Passive tab hover cards are not modal.
-fn menu_owns_input(widget: &gtk::Widget) -> bool {
+pub(super) fn menu_owns_input(widget: &gtk::Widget) -> bool {
     if !widget.is_mapped() {
         return false;
     }

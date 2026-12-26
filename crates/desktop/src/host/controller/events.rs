@@ -13,7 +13,7 @@ impl Desktop {
                 if !self.send(HostCommand::Present) {
                     return self.transport_failure();
                 }
-                Task::batch([self.reconcile(), self.flush_replacement_navigation()])
+                Task::batch([self.send_chrome_bootstrap(), self.reconcile()])
             }
             HostEvent::Retired if matches!(self.phase, Phase::Native | Phase::Retiring) => {
                 self.restore(self.phase != Phase::Retiring || self.recovering, true)
@@ -51,6 +51,17 @@ impl Desktop {
                 Task::batch([task, self.reconcile()])
             }
             _ if self.phase != Phase::Native => Task::none(),
+            HostEvent::ChromeState(snapshot) => self.accept_chrome_snapshot(snapshot),
+            HostEvent::ChromeReplacementRejected { serial } => {
+                self.reject_chrome_replacement(serial)
+            }
+            HostEvent::ChromeFocusAddress => {
+                let revoke = self.revoke_page_input();
+                Task::batch([
+                    revoke,
+                    self.chrome_shortcut(radiance_browser::ShortcutAction::FocusAddress),
+                ])
+            }
             HostEvent::LastTabClosed => self.retire(),
             HostEvent::Hide => self.message(Message::HideBrowser),
             HostEvent::ExpandToggle => self.message(Message::ExpandBrowser),

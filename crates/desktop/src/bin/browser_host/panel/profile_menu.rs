@@ -20,6 +20,9 @@ pub(super) fn popover(anchor: &gtk::Button) -> gtk::Popover {
 
 impl Inner {
     pub(super) fn bind_profile_menu(self: &Rc<Self>) {
+        let Some(native) = &self.ui.controls else {
+            return;
+        };
         let gesture = gtk::GestureClick::new();
         gesture.set_button(3);
         gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -31,7 +34,7 @@ impl Inner {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
             }
         });
-        self.ui.add.add_controller(gesture);
+        native.add.add_controller(gesture);
 
         // Keep context choices reachable without a pointer.
         let keys = gtk::EventControllerKey::new();
@@ -46,7 +49,7 @@ impl Inner {
             }
             glib::Propagation::Proceed
         });
-        self.ui.add.add_controller(keys);
+        native.add.add_controller(keys);
     }
 
     fn show_profile_menu(self: &Rc<Self>) -> bool {
@@ -56,7 +59,10 @@ impl Inner {
         let Some(config) = self.current() else {
             return false;
         };
-        let menu = &self.ui.profile_menu;
+        let Some(native) = &self.ui.controls else {
+            return false;
+        };
+        let menu = &native.profile_menu;
         menu.popdown();
         menu.set_offset(0, scaled(3, config.text_scale_millis).round() as i32);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);

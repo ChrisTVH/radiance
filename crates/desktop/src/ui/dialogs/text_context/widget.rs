@@ -1,12 +1,15 @@
 //! Overlay and hit testing on the existing Iced text input.
 use super::shortcuts::PasteClipboard;
 use super::*;
-impl Widget<Message, Theme, Renderer> for TextContext<'_> {
+impl<M> Widget<M, Theme, Renderer> for TextContext<'_, M> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        tree::State::new(State {
+            owner: self.paste.owner(),
+            ..State::default()
+        })
     }
     fn size(&self) -> Size<Length> {
         self.input.as_widget().size()
@@ -16,6 +19,13 @@ impl Widget<Message, Theme, Renderer> for TextContext<'_> {
         vec![Tree::new(self.input.as_widget())]
     }
     fn diff(&self, tree: &mut Tree) {
+        if tree.state.downcast_ref::<State>().owner != self.paste.owner() {
+            // Replacing the tab owner at the same widget position must discard
+            // its popup, editor preedit, pending paste, selection, and focus.
+            tree.state = self.state();
+            tree.children = self.children();
+            return;
+        }
         tree.diff_children(std::slice::from_ref(&self.input));
     }
 
@@ -50,7 +60,7 @@ impl Widget<Message, Theme, Renderer> for TextContext<'_> {
         cursor: mouse::Cursor,
         renderer: &Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
+        shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
@@ -88,7 +98,7 @@ impl Widget<Message, Theme, Renderer> for TextContext<'_> {
                 }
                 'v' if !modifiers.alt()
                     && !state.modifiers.alt()
-                    && matches!(self.paste, PasteMode::SingleLine) =>
+                    && !matches!(self.paste, PasteMode::BatchLinks(_)) =>
                 {
                     let Some(text) = self
                         .access
@@ -125,7 +135,8 @@ impl Widget<Message, Theme, Renderer> for TextContext<'_> {
                 cut: can_copy && self.access.can_edit(),
                 paste: self.access.can_edit()
                     && editor.is_some()
-                    && self.paste.read(input_clipboard).is_some(),
+                    && (matches!(self.paste, PasteMode::ExplicitSingleLine(_))
+                        || self.paste.read(input_clipboard).is_some()),
                 select_all: self.has_text && editor.is_some(),
             };
             shell.invalidate_layout();
@@ -190,7 +201,7 @@ impl Widget<Message, Theme, Renderer> for TextContext<'_> {
         renderer: &Renderer,
         viewport: &Rectangle,
         translation: Vector,
-    ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
+    ) -> Option<overlay::Element<'a, M, Theme, Renderer>> {
         let state = tree.state.downcast_mut::<State>();
         if let Some(anchor) = state.anchor {
             return Some(overlay::Element::new(Box::new(Menu {
@@ -200,7 +211,7 @@ impl Widget<Message, Theme, Renderer> for TextContext<'_> {
                 tree: &mut tree.children[0],
                 input_layout: layout,
                 input_viewport: *viewport,
-                paste: self.paste,
+                paste: &self.paste,
                 has_text: self.has_text,
                 labels: &self.labels,
                 colors: self.colors,

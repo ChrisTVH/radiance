@@ -9,6 +9,45 @@ fn open_demo() -> Desktop {
     Desktop::new(app)
 }
 
+fn mark_native(state: &mut Desktop) {
+    use radiance_desktop::browser_bridge::{ChromeSnapshot, ChromeTab};
+    state.phase = Phase::Native;
+    state.chrome.acknowledged = true;
+    state.chrome.measured_page = true;
+    state.chrome.snapshot = ChromeSnapshot {
+        revision: 1,
+        last_action_serial: 0,
+        active: Some(1),
+        tabs: vec![ChromeTab {
+            id: 1,
+            profile_id: None,
+            mode: radiance_browser::ProfileMode::Ephemeral,
+            pin_id: None,
+            dormant: false,
+            restorable: false,
+            title: "Local fixture".into(),
+            uri: "https://fixture.test/page".into(),
+            icon: None,
+            loading: false,
+            has_page: true,
+            can_back: false,
+            can_forward: false,
+            can_pin: false,
+            can_hibernate: false,
+        }],
+    };
+    state.chrome.state.sync(&state.chrome.snapshot);
+}
+
+fn demand_page(state: &mut Desktop) -> Task<Msg> {
+    use radiance_desktop::browser_bridge::ChromeAction;
+    let id = state.chrome.snapshot.active.expect("cold tab");
+    state.chrome_event(ui_chrome::Event::Action(ChromeAction::Navigate {
+        id,
+        text: "https://fixture.test/page".into(),
+    }))
+}
+
 // Real browser handoffs now require authenticated source persistence, even
 // without a landing-page origin. Keep the fixture's key and state isolated.
 fn open_handoff_fixture(folder: &std::path::Path) -> Desktop {
@@ -19,6 +58,189 @@ fn open_handoff_fixture(folder: &std::path::Path) -> Desktop {
     let mut state = Desktop::new(app);
     state.app.engine = Engine::Real;
     state
+}
+
+// A warm Home has no page surface. Demand must wait for its freshly
+// measured page slot, and a newer gesture or modal cancels that demand.
+fn warm_blank_fixture(state: &mut Desktop) {
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    state.app.browser_temporary_session = true;
+    state.temporary_host = true;
+    mark_native(state);
+    state.chrome.snapshot.tabs[0].has_page = false;
+    state.chrome.snapshot.tabs[0].uri.clear();
+    state.chrome.snapshot.tabs[0].title.clear();
+    state.chrome.measured_page = false;
+    state.chrome.state.sync(&state.chrome.snapshot);
+    state.last_config = Some(state.config());
+}
+
+#[test]
+fn a_cold_blank_bootstraps_only_for_a_page_and_sends_the_gesture_once() {
+    use radiance_desktop::browser_bridge::ChromeAction;
+    let mut state = open_demo();
+    state.app.preferences.browser_enabled = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    state.app.browser_temporary_session = true;
+    let _ = state.reconcile();
+    assert!(state.connection.is_none() && !state.can_open());
+    let _ = demand_page(&mut state);
+    assert!(state.can_open());
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    state.phase = Phase::Booting;
+    state.temporary_host = true;
+    let _ = state.reconcile();
+    let _ = state.native(HostEvent::Ready);
+    let snapshot = state.chrome.snapshot.clone();
+    let commands = state.connection.as_ref().unwrap().take_test_commands();
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|c| matches!(c, HostCommand::ChromeBootstrap(_)))
+            .count(),
+        1
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|c| matches!(c, HostCommand::ChromeAction(_)))
+    );
+    let _ = state.native(HostEvent::ChromeState(snapshot.clone()));
+    assert!(state.chrome.acknowledged);
+    assert!(
+        !state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .iter()
+            .any(|c| matches!(c, HostCommand::ChromeAction(_)))
+    );
+    let _ = state.surface(SurfaceEvent::Viewport {
+        size: [640, 480],
+        history_search: None,
+    });
+    let _ = state.flush_chrome_demand();
+    let _ = state.native(HostEvent::ChromeState(snapshot));
+    assert_eq!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .iter()
+            .filter(|c| matches!(
+                c,
+                HostCommand::ChromeAction(radiance_desktop::browser_bridge::ChromeActionRequest {
+                    action: ChromeAction::Navigate { .. },
+                    ..
+                })
+            ))
+            .count(),
+        1
+    );
+    assert!(state.chrome.pending.is_none());
+    // A rejected or revoked command may leave the native inventory exactly
+    // unchanged; the cumulative acknowledgement still releases the loading slot.
+    let mut rejected = state.chrome.snapshot.clone();
+    rejected.revision += 1;
+    rejected.last_action_serial = 1;
+    let _ = state.native(HostEvent::ChromeState(rejected));
+    assert!(state.chrome.page_pending.is_none());
+    assert!(!state.chrome_needs_page());
+}
+
+#[test]
+fn deferred_warm_home_navigation_loses_authority_on_modal_or_newer_gesture() {
+    use radiance_desktop::browser_bridge::ChromeAction;
+    for modal in [true, false] {
+        let mut state = open_demo();
+        warm_blank_fixture(&mut state);
+        let _ = demand_page(&mut state);
+        assert!(state.chrome.pending.is_some());
+        assert!(state.chrome.page_pending.is_none());
+        assert!(
+            !state
+                .connection
+                .as_ref()
+                .unwrap()
+                .take_test_commands()
+                .iter()
+                .any(|c| matches!(c, HostCommand::ChromeAction(_)))
+        );
+        if modal {
+            let _ = state.message(Message::Preferences);
+            let _ = state.message(Message::CloseAdd);
+        } else {
+            let _ = state.chrome_event(ui_chrome::Event::Action(ChromeAction::Add(None)));
+        }
+        let _ = state.surface(SurfaceEvent::Viewport {
+            size: [640, 480],
+            history_search: None,
+        });
+        let _ = state.flush_chrome_demand();
+        assert!(state.chrome.pending.is_none() && state.chrome.page_pending.is_none());
+        assert!(!state.chrome_needs_page());
+        assert!(
+            !state
+                .connection
+                .as_ref()
+                .unwrap()
+                .take_test_commands()
+                .iter()
+                .any(|c| matches!(
+                    c,
+                    HostCommand::ChromeAction(
+                        radiance_desktop::browser_bridge::ChromeActionRequest {
+                            action: ChromeAction::Navigate { .. },
+                            ..
+                        }
+                    )
+                ))
+        );
+    }
+}
+
+#[test]
+fn transient_catalog_revocation_cannot_revive_an_undispatched_address() {
+    use radiance_desktop::browser_bridge::ChromeAction;
+    let mut state = open_demo();
+    warm_blank_fixture(&mut state);
+    state.app.browser_temporary_session = false;
+    state.temporary_host = false;
+    state.app.install_test_browser_catalog(Default::default());
+    state.last_config = Some(state.config());
+    let _ = demand_page(&mut state);
+    assert!(state.chrome.pending.is_some());
+    state.app.browser_profiles = None;
+    let _ = state.reconcile();
+    assert!(state.chrome.pending.is_none());
+    state.app.install_test_browser_catalog(Default::default());
+    let _ = state.reconcile();
+    let _ = state.surface(SurfaceEvent::Viewport {
+        size: [640, 480],
+        history_search: None,
+    });
+    let _ = state.flush_chrome_demand();
+    assert!(
+        !state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .iter()
+            .any(|c| matches!(
+                c,
+                HostCommand::ChromeAction(radiance_desktop::browser_bridge::ChromeActionRequest {
+                    action: ChromeAction::Navigate { .. },
+                    ..
+                })
+            ))
+    );
 }
 
 #[test]
@@ -55,7 +277,7 @@ fn manage_profiles_event_opens_browser_settings_without_discarding_the_pane() {
     state.connection = Some(connection);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     let _ = state.native(HostEvent::ManageProfiles);
     assert_eq!(
         state.app.settings.as_ref().unwrap().page,
@@ -101,7 +323,7 @@ fn stale_catalog_keeps_existing_helper_identity_but_cannot_start_a_new_one() {
     assert!(accepted.profiles.set_default(Some(id)));
     state.last_config = Some(accepted.clone());
     state.app.browser_profiles = None;
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     let stale = state.config();
     assert!(!stale.catalog_available);
     assert_eq!(stale.profile_root, accepted.profile_root);
@@ -110,6 +332,9 @@ fn stale_catalog_keeps_existing_helper_identity_but_cannot_start_a_new_one() {
     state.last_config = None;
     assert!(!state.can_open());
     state.app.browser_temporary_session = true;
+    let _ = state.reconcile();
+    assert!(!state.can_open(), "temporary Home does not launch a helper");
+    let _ = demand_page(&mut state);
     assert!(state.can_open());
     state.temporary_host = true;
     let temporary = state.config();
@@ -200,7 +425,7 @@ fn retired_browser_does_not_unhide_background_window() {
 fn spontaneous_retirement_preserves_the_existing_window() {
     let mut state = open_demo();
     let before = state.app.presentation_window();
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.app.browser_panel = BrowserPanelMode::Split;
     state.app.query = "ongoing transfer".to_owned();
     let _ = state.native(HostEvent::Retired);
@@ -218,7 +443,7 @@ fn reopen_waits_for_drain_and_process_exit_then_requests_one_new_host() {
     state.connection = Some(connection);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     let generation = state.gen_id;
     let _ = state.native(HostEvent::LastTabClosed);
     state.app.browser_panel = BrowserPanelMode::Split; // reopen before Retired
@@ -240,12 +465,18 @@ fn reopen_waits_for_drain_and_process_exit_then_requests_one_new_host() {
     let Some(iced_runtime::Action::Output(exited)) = crate::host::block_on(stream.next()) else {
         panic!("missing process exit");
     };
-    let resume = state.update(exited);
+    let _resume = state.update(exited);
+    assert!(!state.can_open(), "reopened Home stays cold after reaping");
+    let demand = demand_page(&mut state);
     assert!(state.can_open());
-    let mut stream = iced_runtime::task::into_stream(resume).unwrap();
-    assert!(
-        matches!(crate::host::block_on(stream.next()), Some(iced_runtime::Action::Output(Msg::OpenBrowser(g))) if g == generation)
-    );
+    let mut stream = iced_runtime::task::into_stream(demand).unwrap();
+    let mut opens = 0;
+    while let Some(action) = crate::host::block_on(stream.next()) {
+        if matches!(action, iced_runtime::Action::Output(Msg::OpenBrowser(g)) if g == generation) {
+            opens += 1;
+        }
+    }
+    assert_eq!(opens, 1);
     // A user cancellation before launch must win even over a queued open.
     let _ = state.message(Message::HideBrowser);
     let _ = state.update(Msg::OpenBrowser(generation));
@@ -260,7 +491,7 @@ fn slow_retirement_preserves_pending_offer_and_cancellation_never_restarts() {
     state.connection = Some(connection);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     let generation = state.gen_id;
     let _ = state.native(HostEvent::LastTabClosed);
     state.app.browser_panel = BrowserPanelMode::Split;
@@ -304,7 +535,7 @@ fn ctrl_q_waits_for_confirmed_browser_exit_even_after_drained() {
     state.connection = Some(connection);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     let generation = state.gen_id;
     let _ = state.update(Msg::App(Message::Quit));
     assert!(state.app.shutdown_ready());
@@ -345,7 +576,7 @@ fn cancelling_shutdown_preserves_offer_but_never_restarts_retiring_browser() {
     state.connection = Some(connection);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     let generation = state.gen_id;
     let _ = state.update(Msg::App(Message::Quit));
     let _ = state.update(Msg::Input(generation, Incoming::Event(HostEvent::Retired)));
@@ -595,7 +826,7 @@ fn floating_dialog_preserves_split_geometry_and_browser_pixels_and_blocks_focus(
     let mut state = open_demo();
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
     state.browser_focused = true;
@@ -724,7 +955,7 @@ fn upload_confirmation_is_routed_to_the_origin_and_cancel_clears_modal() {
     let mut state = open_demo();
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
     let (picker, _) = Picker::open(
@@ -848,7 +1079,7 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
             image::Renderer as _,
             layout, mouse,
             renderer::{Headless, Style},
-            widget::Tree,
+            widget::{Id, Operation, Tree},
         },
         futures::FutureExt,
         widget::image::Handle,
@@ -858,10 +1089,17 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
     let mut state = open_demo();
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
-    state.viewport.size = [597, 720];
+    let split_page = ui_chrome::page_size(Size::new(597., 720.), true);
+    let expanded_page = ui_chrome::page_size(Size::new(1200., 720.), true);
+    let dimensions = |size: Size| [size.width as u32, size.height as u32];
+    let split_page = dimensions(split_page);
+    let expanded_page = dimensions(expanded_page);
+    assert_eq!(split_page, [561, 592]);
+    assert_eq!(expanded_page, [1106, 514]);
+    state.viewport.size = split_page;
     state.last_viewport = Some(state.viewport);
     state.last_config = Some(state.config());
     let mut renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
@@ -870,17 +1108,29 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
         .unwrap();
     let pixels = Size::new(1200, 720);
     let id = state.app.presentation_window().unwrap();
-    let picture = |r: &mut Renderer, width, color: [u8; 4]| {
+    let picture = |r: &mut Renderer, [width, height]: [u32; 2], color: [u8; 4]| {
         r.load_image(&Handle::from_rgba(
             width,
-            720,
-            color.repeat(width as usize * 720),
+            height,
+            color.repeat(width as usize * height as usize),
         ))
         .unwrap()
     };
-    let old = picture(&mut renderer, 597, [60, 164, 100, 255]);
+    let old = picture(&mut renderer, split_page, [60, 164, 100, 255]);
     state.presentation.install_test_frame(old.clone());
     state.browser_focused = true;
+    #[derive(Default)]
+    struct PageBounds(Option<Rectangle>);
+    impl Operation for PageBounds {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn container(&mut self, id: Option<&Id>, rect: Rectangle) {
+            if id == Some(&Id::new(ui_chrome::PAGE)) {
+                self.0 = Some(rect);
+            }
+        }
+    }
     let draw = |state: &Desktop, renderer: &mut Renderer| {
         let size = Size::new(pixels.width as f32, pixels.height as f32);
         let bounds = Rectangle::with_size(size);
@@ -888,6 +1138,8 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
         let widget = element.as_widget_mut();
         let mut tree = Tree::new(&*widget);
         let node = widget.layout(&mut tree, renderer, &layout::Limits::new(Size::ZERO, size));
+        let mut page = PageBounds::default();
+        widget.operate(&mut tree, Layout::new(&node), renderer, &mut page);
         let mut messages = Vec::new();
         widget.update(
             &mut tree,
@@ -914,11 +1166,26 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
         (
             renderer.screenshot(pixels, 1., Color::TRANSPARENT),
             messages,
+            page.0.expect("real page slot"),
         )
     };
-    for (direction, original_width, target_width, from_extent, to_extent, target_color) in [
-        ("expand", 597, 1200, 603., 0., [30, 120, 220, 255]),
-        ("collapse", 1200, 597, 0., 603., [60, 164, 100, 255]),
+    for (direction, original, target, from_extent, to_extent, target_color) in [
+        (
+            "expand",
+            split_page,
+            expanded_page,
+            603.,
+            0.,
+            [30, 120, 220, 255],
+        ),
+        (
+            "collapse",
+            expanded_page,
+            split_page,
+            0.,
+            603.,
+            [60, 164, 100, 255],
+        ),
     ] {
         let from = state.presentation.frame().unwrap().clone();
         let _ = state.message(Message::ExpandBrowser);
@@ -928,10 +1195,21 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
         assert_eq!(state.presentation.frame(), Some(&from));
         // Let the real surface widget measure its target rather than injecting
         // the dimensions the test expects to see.
-        let (_, messages) = draw(&state, &mut renderer);
-        assert!(messages.iter().any(|m| matches!(m, Msg::Surface(_, SurfaceEvent::Viewport { size, .. }) if *size == [target_width,720])));
+        let (_, messages, page) = draw(&state, &mut renderer);
+        assert_eq!(dimensions(page.size()), original);
+        assert!(messages.iter().any(
+            |m| matches!(m, Msg::Surface(_, SurfaceEvent::Viewport { size, .. }) if *size == target)
+        ));
         for msg in messages {
             let _ = state.update(msg);
+        }
+        // Complete the companion layout queries. The late split search
+        // measurement changes only Iced chrome, not the native page.
+        let seq = state.viewport_seq;
+        let _ = state.update(Msg::Scale(state.gen_id, seq, state.viewport.scale));
+        if direction == "collapse" {
+            let _ = state.update(Msg::HistorySearch(state.gen_id, seq, Some((420, true))));
+            assert_eq!(state.chrome.state.history_search(), Some((420, true)));
         }
         let commands = state.connection.as_ref().unwrap().take_test_commands();
         assert_eq!(
@@ -942,28 +1220,28 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
             1
         );
         assert!(
-            commands.iter().any(
-                |c| matches!(c, HostCommand::Viewport{size,..} if *size == [target_width,720])
-            )
+            commands
+                .iter()
+                .any(|c| matches!(c, HostCommand::Viewport{size,..} if *size == target))
         );
         let _ = state.presentation.submit(BrowserFrame {
             generation: 0,
             seq: 0,
-            width: original_width,
-            height: 720,
-            rgba: vec![0; original_width as usize * 720 * 4],
+            width: original[0],
+            height: original[1],
+            rgba: vec![0; original[0] as usize * original[1] as usize * 4],
         });
         assert!(state.presentation.pending_ticket().is_none());
         let _ = state.presentation.submit(BrowserFrame {
             generation: state.frame_generation,
             seq: 1,
-            width: target_width,
-            height: 720,
-            rgba: vec![0; target_width as usize * 720 * 4],
+            width: target[0],
+            height: target[1],
+            rgba: vec![0; target[0] as usize * target[1] as usize * 4],
         });
         let ticket = state.presentation.pending_ticket().unwrap();
-        let target = picture(&mut renderer, target_width, target_color);
-        let _ = state.update(Msg::FrameAllocated(ticket, Ok(target)));
+        let image = picture(&mut renderer, target, target_color);
+        let _ = state.update(Msg::FrameAllocated(ticket, Ok(image)));
         assert!(state.transition.as_ref().is_some_and(|t| t.animating()));
         let start = Instant::now();
         let mut previous = from_extent;
@@ -979,17 +1257,31 @@ fn full_view_resizes_once_then_animates_allocated_frames_without_blank_edges() {
                 extent >= previous
             });
             previous = extent;
-            let (rgba, messages) = draw(&state, &mut renderer);
+            let (rgba, messages, page) = draw(&state, &mut renderer);
             for msg in messages {
                 let _ = state.update(msg);
             }
-            // Sample each visible pane, including its moving left edge.
-            for x in [(extent.ceil() as usize + 3).min(1197), 1197] {
-                let pixel = (400 * 1200 + x) * 4;
-                assert!(
-                    rgba[pixel + 1] > 80 && rgba[pixel + 3] == 255,
-                    "blank {direction} frame at {x}, extent {extent}"
-                );
+            // Sample all edges and the center of the actual moving page slot,
+            // including when both margin sets change at the breakpoint.
+            for x in [
+                page.x.ceil() as usize + 3,
+                page.center_x() as usize,
+                (page.x + page.width).floor() as usize - 3,
+            ] {
+                for y in [
+                    page.y.ceil() as usize + 3,
+                    page.center_y() as usize,
+                    (page.y + page.height).floor() as usize - 3,
+                ] {
+                    let pixel = (y * 1200 + x) * 4;
+                    assert!(
+                        rgba[pixel + 1] > 80 && rgba[pixel + 3] == 255,
+                        "blank {direction} frame at ({x}, {y}), extent {extent}, slot {page:?}"
+                    );
+                }
+            }
+            if state.transition.is_none() {
+                assert_eq!(dimensions(page.size()), target);
             }
             if let Some(dir) = std::env::var_os("RADIANCE_TRANSITION_AUDIT_DIR") {
                 std::fs::write(
@@ -1026,7 +1318,7 @@ fn repeated_focus_probes_coalesce_and_cannot_install_a_retired_layout() {
     let mut state = open_demo();
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     let _first = state.refresh_keymap();
     let old = state.keymap_probe.active.unwrap();
     state.gen_id += 1;
@@ -1069,7 +1361,7 @@ fn first_click_and_key_wait_for_install_ack_and_blur_cancels_pending_input() {
     let mut state = open_demo();
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
     let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
@@ -1223,7 +1515,7 @@ fn resized_pane_keeps_old_pixels_but_rejects_input_until_the_new_frame_arrives()
     let mut state = open_demo();
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
     state.browser_focused = true;
@@ -1289,7 +1581,7 @@ fn expanded_keymap_failure_has_retry_and_escape_without_retiring_the_host() {
     let mut state = open_demo();
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Expanded;
     state.keymap_probe.failed = true;
@@ -1480,7 +1772,7 @@ fn shortcuts_are_forwarded_only_with_an_interactive_focused_browser() {
     let mut state = open_demo();
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
     let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
@@ -1605,7 +1897,7 @@ fn gpu_runtime_failure_drains_before_software_and_respects_closing_pane() {
     state.app.browser_panel = BrowserPanelMode::Split;
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.gpu_active = true;
     let generation = state.gen_id;
     let _ = state.transport_failure();
@@ -1662,7 +1954,7 @@ fn settings_preserves_the_native_pane_and_commits_only_the_restored_geometry() {
         let mut state = open_demo();
         let (connection, _peer) = Connection::test_connection().unwrap();
         state.connection = Some(connection);
-        state.phase = Phase::Native;
+        mark_native(&mut state);
         state.app.preferences.browser_enabled = true;
         state.app.browser_panel = BrowserPanelMode::Split;
         let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
@@ -1926,7 +2218,7 @@ fn direct_link_event_only_opens_a_current_focused_download_form() {
     state.app.install_test_browser_catalog(Default::default());
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.browser_focused = true;
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
@@ -1955,7 +2247,7 @@ fn direct_link_event_only_opens_a_current_focused_download_form() {
     state.phase = Phase::Retiring;
     let _ = state.update(event(generation, 3, &url));
     assert!(state.app.draft.is_none());
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     let _ = state.update(event(generation, 3, &url));
     assert!(
         state.app.draft.is_none(),
@@ -2009,7 +2301,7 @@ fn raw_map_ack_is_bound_to_the_current_grant_and_live_changes_cannot_overtake_in
     let mut state = open_demo();
     let (connection, _peer) = Connection::test_connection().unwrap();
     state.connection = Some(connection);
-    state.phase = Phase::Native;
+    mark_native(&mut state);
     state.app.preferences.browser_enabled = true;
     state.app.browser_panel = BrowserPanelMode::Split;
     let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))

@@ -8,7 +8,7 @@ mod shortcuts;
 #[cfg(feature = "blocking")]
 mod site;
 #[cfg(feature = "blocking")]
-pub use site::same_site;
+pub use site::{page_hostname, same_site};
 #[cfg(all(feature = "webkit", target_os = "linux"))]
 mod session;
 

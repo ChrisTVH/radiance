@@ -116,7 +116,7 @@ impl Fixture {
             .layout(&self.renderer, self.viewport.size());
         let bounds = node.bounds();
         assert_eq!(bounds.intersection(&self.viewport), Some(bounds));
-        let y = bounds.y + PAD + Menu::row_height(bounds) * (row as f32 + 0.5);
+        let y = bounds.y + PAD + Menu::<Message>::row_height(bounds) * (row as f32 + 0.5);
         let mut messages = Vec::new();
         overlay.as_overlay_mut().update(
             &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
@@ -350,7 +350,11 @@ fn paste_revalidates_without_deleting_selection_or_reading_twice_on_click() {
 
 #[test]
 fn batch_paste_checks_for_content_and_keeps_every_line() {
-    let mut fixture = Fixture::with_value("", Access::Editable, PasteMode::BatchLinks);
+    let mut fixture = Fixture::with_value(
+        "",
+        Access::Editable,
+        PasteMode::BatchLinks(Message::BatchPasteFromMenu),
+    );
     fixture.clipboard.value = " \n\t ".into();
     assert!(fixture.click(2).is_empty());
     assert_eq!(
@@ -563,4 +567,51 @@ fn localized_commands_expand_the_menu_without_overlapping_shortcuts_on_small_win
         assert!(label.x + label.width <= shortcut.x);
         assert!(shortcut.x + shortcut.width <= row.width);
     }
+}
+
+#[test]
+fn browser_address_reads_only_when_paste_is_chosen() {
+    let mut fixture = Fixture::with_value("", Access::Editable, PasteMode::ExplicitSingleLine(1));
+    fixture.clipboard.value = "https://test.invalid/address".into();
+    fixture.open(mouse::Button::Right);
+    assert_eq!(
+        fixture.clipboard.reads.get(),
+        0,
+        "opening browser chrome is not a paste gesture"
+    );
+    let output = fixture.click_open(2);
+    assert_eq!(fixture.clipboard.reads.get(), 1);
+    assert!(matches!(output.as_slice(),[Message::Search(s)] if s=="https://test.invalid/address"));
+}
+
+#[test]
+fn only_replacing_a_browser_owner_resets_its_editor_and_popup() {
+    fn update_owner(f: &mut Fixture, owner: u64) {
+        let field = text_input("", "árbol").on_input(Message::Search);
+        let next = context(
+            field,
+            "árbol",
+            radiance_desktop::i18n::Language::Spanish.catalog(),
+            *Appearance::Dark.colors(),
+            Access::Editable,
+            PasteMode::ExplicitSingleLine(owner),
+        );
+        f.tree.diff(next.as_widget());
+        f.input = next;
+    }
+    let mut f = Fixture::with_value("árbol", Access::Editable, PasteMode::ExplicitSingleLine(1));
+    editor_state_mut(&mut f.tree.children[0]).unwrap().focus();
+    f.select(0, 3);
+    f.open(mouse::Button::Right);
+    update_owner(&mut f, 1);
+    assert!(f.focused() && f.tree.state.downcast_ref::<State>().anchor.is_some());
+    update_owner(&mut f, 2);
+    assert!(!f.focused());
+    assert!(f.tree.state.downcast_ref::<State>().anchor.is_none());
+    let editor = editor_state_mut(&mut f.tree.children[0]).unwrap();
+    assert!(!matches!(
+        editor_cursor(editor, true),
+        cursor::State::Selection { .. }
+    ));
+    assert_eq!(f.clipboard.reads.get(), 0);
 }

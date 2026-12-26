@@ -196,7 +196,7 @@ impl HoverCard {
             });
         let live = browser.is_some();
         drop(browser);
-        let title = safe_label(tab.title.text().as_str());
+        let title = safe_label(tab.title.borrow().as_str());
         self.title.set_text(if title.is_empty() {
             lang.catalog().browser_ui_new_tab.as_ref()
         } else {
@@ -375,14 +375,16 @@ impl HoverState {
 
     fn eligible(panel: &Inner, tab: &Tab, motion: &gtk::EventControllerMotion) -> bool {
         panel.enabled()
-            && tab.strip.is_mapped()
+            && tab.native().strip.is_mapped()
             && motion.contains_pointer()
             && tab
+                .native()
                 .strip
                 .root()
                 .and_then(|root| root.downcast::<gtk::Window>().ok())
                 .is_some_and(|window| window.is_active())
             && tab
+                .native()
                 .menu
                 .borrow()
                 .as_ref()
@@ -423,9 +425,9 @@ impl HoverState {
         // neighbors cannot grow when the card appears.
         popup.set_halign(gtk::Align::Start);
         popup.set_valign(gtk::Align::Start);
-        tab.icon.widget.add_overlay(&popup);
-        tab.icon.widget.set_measure_overlay(&popup, false);
-        tab.icon.widget.set_clip_overlay(&popup, false);
+        tab.icon.widget().add_overlay(&popup);
+        tab.icon.widget().set_measure_overlay(&popup, false);
+        tab.icon.widget().set_clip_overlay(&popup, false);
 
         let scale = config.text_scale_millis;
         let gap = crate::panel::chrome::scaled(HOVER_GAP, scale).round() as i32;
@@ -433,11 +435,11 @@ impl HoverState {
         let (_, content_width, _, _) = card.widget.measure(gtk::Orientation::Horizontal, -1);
         let width = content_width.saturating_add(2 * border).max(1);
         let (Some(bounds), Some(anchor_bounds)) = (
-            tab.strip.compute_bounds(&panel.ui.root),
-            tab.icon.widget.compute_bounds(&panel.ui.root),
+            tab.native().strip.compute_bounds(&panel.ui.root),
+            tab.icon.widget().compute_bounds(&panel.ui.root),
         ) else {
             popup.set_child(None::<&gtk::Widget>);
-            tab.icon.widget.remove_overlay(&popup);
+            tab.icon.widget().remove_overlay(&popup);
             return;
         };
         let tab_left = bounds.x().round() as i32;
@@ -483,7 +485,7 @@ impl HoverState {
                     weak_motion.upgrade(),
                 ) && Self::eligible(&panel, &tab, &motion)
                     && (panel.ui.root.width(), panel.ui.root.height()) == initial_size
-                    && tab.strip.compute_bounds(&panel.ui.root) == Some(bounds)
+                    && tab.native().strip.compute_bounds(&panel.ui.root) == Some(bounds)
                     && state
                         .popup
                         .borrow()
@@ -504,13 +506,17 @@ impl HoverState {
 }
 
 fn over_close(tab: &Tab, x: f64, y: f64) -> bool {
-    tab.close.is_mapped()
-        && tab.close.compute_bounds(&tab.strip).is_some_and(|bounds| {
-            x >= f64::from(bounds.x())
-                && x < f64::from(bounds.x() + bounds.width())
-                && y >= f64::from(bounds.y())
-                && y < f64::from(bounds.y() + bounds.height())
-        })
+    tab.native().close.is_mapped()
+        && tab
+            .native()
+            .close
+            .compute_bounds(&tab.native().strip)
+            .is_some_and(|bounds| {
+                x >= f64::from(bounds.x())
+                    && x < f64::from(bounds.x() + bounds.width())
+                    && y >= f64::from(bounds.y())
+                    && y < f64::from(bounds.y() + bounds.height())
+            })
 }
 
 impl HoverState {
@@ -582,7 +588,7 @@ impl Inner {
         let hover = Rc::clone(&state);
         let leave_panel = panel.clone();
         motion.connect_leave(move |_| hover.dismiss(&leave_panel, true));
-        tab.strip.add_controller(motion);
+        tab.native().strip.add_controller(motion);
 
         // Observe presses without claiming their event sequences. Selection,
         // close buttons and the existing right-click menu remain authoritative.
@@ -602,8 +608,9 @@ impl Inner {
             }
             glib::Propagation::Proceed
         });
-        tab.strip.add_controller(clicks);
-        tab.strip
+        tab.native().strip.add_controller(clicks);
+        tab.native()
+            .strip
             .connect_unmap(move |_| state.dismiss(&panel, false));
     }
 }

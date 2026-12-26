@@ -11,7 +11,7 @@ mod tests;
 use super::storage::ProfileLease;
 pub use filters::PreparedFilter;
 use navigation::navigation_uri;
-pub use process_memory::{BrowserMemory, browser_memory};
+pub use process_memory::{BrowserMemory, BrowserMemorySource, browser_memory};
 use session::SharedSession;
 use std::{
     cell::{Cell, RefCell},

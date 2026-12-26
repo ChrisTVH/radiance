@@ -8,7 +8,7 @@ fn fast_middle_click_uses_the_new_link_without_hover_ack() {
     let seat = &session.seat;
     let (_, toolbar_y) = seat.wait("Iced history search", history_field);
     let home = open_browser(seat, toolbar_y);
-    seat.focus_field(home);
+    seat.click(home);
     let (url, server) = page::serve_selection();
     seat.paste(&url);
     seat.copy(&url);

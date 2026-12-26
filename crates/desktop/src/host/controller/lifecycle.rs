@@ -34,21 +34,34 @@ impl Desktop {
         }
     }
 
-    pub(super) fn visible(&self) -> bool {
+    pub(super) fn panel_visible(&self) -> bool {
         self.display_mode() != BrowserPanelMode::Hidden && !self.app.has_modal()
+    }
+    pub(super) fn visible(&self) -> bool {
+        self.panel_visible()
     }
     pub(super) fn can_open(&self) -> bool {
         self.phase == Phase::Light
             && self.visible()
             && !self.app.shutdown_requested
+            && self.chrome_can_launch()
+            && (self.chrome.pending.is_some() || self.replacement_navigation.is_some())
             && (self.app.browser_catalog_available() || self.app.browser_temporary_session)
     }
     pub(super) fn reconcile(&mut self) -> Task<Msg> {
+        self.invalidate_pending_chrome();
         let wants =
             self.app.browser_enabled() && self.app.browser_panel != BrowserPanelMode::Hidden;
         match self.phase {
             Phase::Light if self.can_open() => Task::done(Msg::OpenBrowser(self.gen_id)),
-            Phase::Booting if !wants || self.app.shutdown_requested => {
+            Phase::Light => self.sync_cold_chrome(),
+            Phase::Booting
+                if !wants
+                    || self.app.shutdown_requested
+                    || (self.chrome.pending.is_none() && self.replacement_navigation.is_none()) =>
+            {
+                self.cancel_cold_demand();
+                self.reset_chrome_host(true);
                 self.cancel_pending_upload();
                 self.presentation.clear();
                 self.last_config = None;
@@ -60,7 +73,9 @@ impl Desktop {
                 self.retire()
             }
             Phase::Booting | Phase::Native => {
-                if !self.visible() {
+                if !self.chrome_needs_page() {
+                    self.resume_geometry = None;
+                } else if !self.visible() {
                     if self.native_visible() {
                         self.suspend_geometry();
                     } else {
@@ -132,6 +147,7 @@ impl Desktop {
             )
         };
         Config {
+            external_chrome: true,
             language: self.app.language.clone(),
             filter_region: if radiance_desktop::i18n::Language::system()
                 == radiance_desktop::i18n::Language::Spanish
@@ -313,6 +329,7 @@ impl Desktop {
         let fallback =
             failed && (self.phase != Phase::Retiring || self.gpu_failed) && self.degrade_gpu();
         self.gpu_active = false;
+        self.reset_chrome_host(fallback);
         // Only replay replacement navigation that has not yet been dispatched.
         // A native page or a signed download URL may have performed effects,
         // and cannot safely be restored from an unknown failed process.

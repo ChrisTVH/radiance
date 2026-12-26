@@ -1,5 +1,6 @@
 //! The persistent Iced desktop owns the only application toplevel.
 //! A temporary child supplies the browser pane as private pixel buffers.
+mod chrome;
 mod controller;
 mod surface;
 pub(crate) use controller::run;

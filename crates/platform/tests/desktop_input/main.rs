@@ -3,11 +3,13 @@
 //! both native input and clipboard bridges rather than injecting browser IPC.
 #![cfg(all(target_os = "linux", feature = "browser", feature = "offscreen"))]
 mod frame;
+mod lifecycle;
 mod memory;
 mod page;
 mod parity;
 #[cfg(feature = "clipboard-fixture")]
 mod pointer;
+mod processes;
 #[cfg(feature = "input-fixture")]
 mod real_engine;
 mod renderer;
@@ -17,6 +19,7 @@ mod seat_topology;
 mod session;
 mod settings;
 mod shortcuts;
+mod visual;
 
 use frame::Frame;
 use seat::Seat;
@@ -33,9 +36,26 @@ fn history_field(frame: &Frame) -> Option<([f32; 2], f32)> {
 }
 fn open_browser(seat: &Seat, toolbar_y: f32) -> [f32; 2] {
     seat.click([SIZE[0] as f32 - 50., toolbar_y]);
-    seat.wait("embedded GTK home address field", |frame| {
+    seat.wait("embedded browser home address field", |frame| {
         frame.field(SIZE[0] / 2, SIZE[0], 200, 650)
     })
+}
+// Cold Home can be focused automatically. When a test needs a newly
+// issued IME spec, force an actual widget-to-widget focus transition; never
+// mistake the lack of a duplicate Wayland event for a loss of focus.
+fn focus_home(seat: &Seat, home: [f32; 2]) -> u64 {
+    let history = seat.wait("split history field before Home focus", |f| {
+        f.field(0, SIZE[0] / 2, 100, 300)
+    });
+    let previous = seat.focus_field(history);
+    // Click the history heading, above its search field, where no
+    // text-input or actionable control can retain keyboard focus.
+    let current = seat.blur_then_focus([history[0], history[1] - 48.], home);
+    assert_ne!(
+        previous, current,
+        "IME must belong to the newly focused Home"
+    );
+    current
 }
 #[test]
 #[ignore = "requires built radiance and browser helper; private outer Wayland display"]
@@ -66,10 +86,12 @@ fn exercise_iced_and_browser_input_clipboard(refocus: settings::Refocus) {
 
     let home = open_browser(seat, toolbar_y);
     seat.capture("browser-home");
-    let generation = seat.focus_field(home);
+    let generation = focus_home(seat, home);
     seat.edit(generation);
     seat.capture("browser-home-edited");
-    println!("GTK chrome: physical Spanish keymap, IME preedit/commit and UTF-8 clipboard");
+    println!(
+        "Iced browser chrome: physical Spanish keymap, IME preedit/commit and UTF-8 clipboard"
+    );
 
     let (url, fixture) = page::serve();
     seat.paste(&url);
@@ -109,14 +131,20 @@ fn actual_browser_lazy_selection_primary_and_standard() {
     // outer surface: a synthetic leave/reenter would hide a missing initial
     // enter on the late-bound pointer and make the PRIMARY check misleading.
     let home = open_browser(seat, toolbar_y);
-    let address_generation = seat.focus_field(home);
+    seat.click(home);
     let (url, page) = page::serve_selection();
-    seat.seed_selection(Standard, &url);
+    seat.paste(&url);
+    seat.copy(&url);
+    seat.key(28);
+    let field = seat.wait("selection field", |frame| frame.marker([255, 0, 255]));
+    page.join().unwrap();
+    let address_generation = seat.focus_field(field);
+    seat.seed_selection(Standard, "not imported");
     let initial = seat.reads();
-    seat.button_at(3, home);
+    seat.button_at(3, field);
     let popup_generation = seat.await_new_ime_generation(address_generation);
     assert_eq!(seat.reads(), initial, "opening menu read outer clipboard");
-    // GTK reports a nonsecure text-input while its menu owns the keyboard.
+    // Opening the native WebKit menu must not authorize an external read.
     // A physical paste in that popup must not authorize external data.
     seat.shortcut(47);
     std::thread::sleep(Duration::from_millis(500));
@@ -126,7 +154,7 @@ fn actual_browser_lazy_selection_primary_and_standard() {
         "popup gesture imported external text"
     );
     seat.key(1); // Escape, dismiss context menu.
-    seat.click(home);
+    seat.click(field);
     let restored = seat.await_new_ime_spec(popup_generation);
     assert_ne!(restored.generation, address_generation);
     // A new physical key must revoke an old receipt even if its actual source
@@ -148,18 +176,19 @@ fn actual_browser_lazy_selection_primary_and_standard() {
     seat.copy("ab");
     // A separate explicit shortcut after the new field generation and new
     // exterior offer. This is not retry/replay of the denied popup or stale input.
-    seat.seed_selection(Standard, &url);
+    let fresh_text = "fresh synthetic paste";
+    seat.seed_selection(Standard, fresh_text);
     let before = seat.latest_field(b);
     let fresh = seat.reads();
     seat.shortcut(47);
     seat.wait_reads([fresh[0] + 1, fresh[1]]);
     seat.caret_change(&before);
-    // Read back through existing native copy; this also guards against sending
-    // a stale/private URL into a public search.
-    seat.copy(&url);
-    seat.key(28);
-    let field = seat.wait("selection field", |frame| frame.marker([255, 0, 255]));
-    page.join().unwrap();
+    seat.copy(fresh_text);
+    // The old GTK test navigated from the address field into an empty
+    // WebKit form at this point. The new test uses the same real WebKit
+    // field for both stale-paste revocation and PRIMARY. Remove the
+    // selected probe text before creating the fresh external selections.
+    seat.key(14);
     let link = seat.wait("selection link", |frame| frame.marker([0, 188, 204]));
     seat.seed_selection(Standard, "standard ñ");
     seat.seed_selection(Primary, "primary 東京");

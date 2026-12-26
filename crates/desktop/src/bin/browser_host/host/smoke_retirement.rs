@@ -36,6 +36,7 @@ fn native_retirement_can_exit_without_false_drained() {
             &application,
             sink.clone(),
             Config {
+                external_chrome: false,
                 language: radiance_desktop::i18n::Language::English,
                 filter_region: bridge::FilterRegion::English,
                 units: Default::default(),

@@ -283,6 +283,7 @@ fn native_persistent_upload_chooser_releases_profile() {
     application.register(None::<&gio::Cancellable>).unwrap();
     let (root, store, profiles, id) = persistent_fixture();
     let mut config = Config {
+        external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),
@@ -447,6 +448,7 @@ fn native_reopened_viewport_diagnostic() {
     );
     application.register(None::<&gio::Cancellable>).unwrap();
     let config = Config {
+        external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
         units: Default::default(),

@@ -9,7 +9,7 @@ use std::{
     fs::{self, File},
     io::Read,
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -242,6 +242,73 @@ fn sample(proc: &Path, root: u32) -> Option<BrowserMemory> {
         .or(Some(BrowserMemory::RssKiB(rss)))
 }
 
+type Cache = Option<(Instant, Option<BrowserMemory>)>;
+
+fn owner_at(proc: &Path, pid: u32) -> Option<[u32; 4]> {
+    parse_uids(&read_bounded(&proc.join(pid.to_string()).join("status"))?)
+}
+
+/// A memory sampling authority scoped to a single direct child of this process.
+/// Capture immediately after spawning the browser helper, while the caller
+/// owns its Child handle. Never construct this from an IPC-supplied PID.
+#[derive(Clone)]
+pub struct BrowserMemorySource {
+    pid: u32,
+    process: Process,
+    owner: [u32; 4],
+    cache: Arc<Mutex<Cache>>,
+}
+
+impl BrowserMemorySource {
+    pub fn for_child(pid: u32) -> Option<Self> {
+        Self::capture(Path::new("/proc"), std::process::id(), pid)
+    }
+
+    fn capture(proc: &Path, parent: u32, pid: u32) -> Option<Self> {
+        let process =
+            process_at(proc, pid).filter(|p| !p.zombie && p.parent == parent && pid != parent)?;
+        let owner = owner_at(proc, pid)?;
+        if owner_at(proc, parent)? != owner || process_at(proc, pid)? != process {
+            return None;
+        }
+        Some(Self {
+            pid,
+            process,
+            owner,
+            cache: Arc::default(),
+        })
+    }
+
+    fn current(&self, proc: &Path) -> bool {
+        process_at(proc, self.pid) == Some(self.process)
+            && owner_at(proc, self.pid) == Some(self.owner)
+    }
+
+    /// Run on a worker. Nearby hover requests share one bounded cache;
+    /// exited, reparented or replaced helpers always yield unavailable.
+    pub fn sample(&self) -> Option<BrowserMemory> {
+        self.sample_at(Path::new("/proc"))
+    }
+
+    fn sample_at(&self, proc: &Path) -> Option<BrowserMemory> {
+        let mut cache = self.cache.lock().ok()?;
+        if !self.current(proc) {
+            return None;
+        }
+        if let Some((time, value)) = *cache
+            && time.elapsed() < CACHE_TIME
+        {
+            return value;
+        }
+        let value = sample(proc, self.pid);
+        if !self.current(proc) {
+            return None;
+        }
+        *cache = Some((Instant::now(), value));
+        value
+    }
+}
+
 /// Sample WebKit content processes descended from the calling browser helper.
 /// Does not include the host's GTK/compositor memory, network process,
 /// unrelated descendants or the persistent download manager. All tabs share
@@ -251,7 +318,6 @@ fn sample(proc: &Path, root: u32) -> Option<BrowserMemory> {
 /// Call on a worker, not the GTK thread. The small cache coalesces nearby hover
 /// requests; no timer or background sampling runs when there are no requests.
 pub fn browser_memory() -> Option<BrowserMemory> {
-    type Cache = Option<(Instant, Option<BrowserMemory>)>;
     static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
     let mut cache = CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
     if let Some((time, memory)) = *cache
@@ -315,6 +381,30 @@ mod tests {
 
     fn web_process(proc: &Path, pid: u32) {
         executable(proc, pid, "/usr/libexec/webkitgtk-6.0/WebKitWebProcess");
+    }
+
+    #[test]
+    fn child_memory_source_excludes_siblings_and_rejects_stale_cached_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = dir.path();
+        fake_process(proc, 5, 1, 100, None);
+        fake_process(proc, 10, 5, 20, None);
+        fake_process(proc, 11, 10, 40, Some(30));
+        fake_process(proc, 12, 5, 50, Some(45));
+        web_process(proc, 11);
+        web_process(proc, 12);
+
+        assert!(BrowserMemorySource::capture(proc, 5, 11).is_none());
+        let source = BrowserMemorySource::capture(proc, 5, 10).unwrap();
+        assert_eq!(source.sample_at(proc), Some(BrowserMemory::PssKiB(30)));
+        fake_stat(&proc.join("10"), 10, 5, 9876);
+        assert_eq!(source.clone().sample_at(proc), None);
+        fake_stat(&proc.join("10"), 10, 1, 1234);
+        assert_eq!(source.sample_at(proc), None);
+        fake_stat(&proc.join("10"), 10, 5, 1234);
+        fs::write(proc.join("10/status"), "Uid: 1001 1001 1001 1001\n").unwrap();
+        assert_eq!(source.sample_at(proc), None);
+        assert!(BrowserMemorySource::capture(proc, 5, 10).is_none());
     }
 
     #[test]
