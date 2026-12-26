@@ -9,6 +9,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(feature = "input-fixture")]
+mod topology;
 pub(super) struct Seat {
     compositor: Compositor,
     frame: Arc<Mutex<Frame>>,
@@ -354,6 +356,9 @@ impl Seat {
         }
     }
     pub(super) fn focus_field(&self, point: [f32; 2]) -> u64 {
+        self.focused_field_spec(point).generation
+    }
+    pub(super) fn focused_field_spec(&self, point: [f32; 2]) -> ImeSpec {
         self.ime.try_iter().for_each(drop);
         self.click(point);
         let deadline = Instant::now() + WAIT;
@@ -364,7 +369,7 @@ impl Seat {
                 .expect("real Iced window enables outer IME after click")
                 && !spec.secure
             {
-                return spec.generation;
+                return spec;
             }
         }
     }

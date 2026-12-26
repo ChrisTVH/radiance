@@ -1916,7 +1916,7 @@
          }
      }
  
-@@ -155,12 +162,10 @@
+@@ -155,12 +162,16 @@
              None => {
                  warn!("Received wl_seat::remove_capability for unknown seat");
                  return;
@@ -1927,11 +1927,17 @@
 -        if let Some(text_input) = seat_state.text_input.take() {
 -            text_input.destroy();
 -        }
-+        let retired_text_input = seat_state.text_input.take();
++        // The text-input object belongs to this seat, not its pointer or touch.
++        // A keyboard removal still revokes composition; seat removal retires it too.
++        let retired_text_input = if capability == SeatCapability::Keyboard {
++            seat_state.text_input.take()
++        } else {
++            None
++        };
  
          match capability {
              SeatCapability::Touch => {
-@@ -169,7 +174,7 @@
+@@ -169,7 +180,7 @@
                          touch.release();
                      }
                  }
@@ -1940,7 +1946,7 @@
              SeatCapability::Pointer => {
                  if let Some(relative_pointer) = seat_state.relative_pointer.take() {
                      relative_pointer.destroy();
-@@ -190,12 +195,16 @@
+@@ -190,12 +201,16 @@
                          pointer.pointer().release();
                      }
                  }
@@ -1959,7 +1965,7 @@
          }
      }
  
-@@ -214,19 +223,35 @@
+@@ -214,19 +229,35 @@
          _queue_handle: &QueueHandle<Self>,
          seat: WlSeat,
      ) {

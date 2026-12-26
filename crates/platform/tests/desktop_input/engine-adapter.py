@@ -22,10 +22,13 @@ def setting(schema,key,value):
     command("gsettings","set",schema,key,value)
     actual=command("gsettings","get",schema,key).decode().strip()
     assert actual==value, (key,actual,value)
+name=os.environ["RADIANCE_MATRIX_ENGINE"]
+assert name in ("hangul","anthy","libpinyin")
 def prepare():
-    setting("org.freedesktop.ibus.general","preload-engines","['hangul']")
-    setting("org.freedesktop.ibus.general","engines-order","['hangul']")
+    setting("org.freedesktop.ibus.general","preload-engines",str([name]))
+    setting("org.freedesktop.ibus.general","engines-order",str([name]))
     setting("org.freedesktop.ibus.general","use-system-keyboard-layout","true")
+    if name != "hangul": return
     setting("org.freedesktop.ibus.engine.hangul","initial-input-mode","'hangul'")
     setting("org.freedesktop.ibus.engine.hangul","preedit-mode","'word'")
     setting("org.freedesktop.ibus.engine.hangul","hangul-keyboard","'2'")
@@ -50,11 +53,11 @@ try:
     while not (root/"runtime/ibus").is_socket():
         assert daemon.poll() is None and time.monotonic()<deadline
         time.sleep(.05)
-    command("ibus","engine","hangul")
-    assert command("ibus","engine").strip()==b"hangul"
+    command("ibus","engine",name)
+    assert command("ibus","engine").strip()==name.encode()
     IBus.init()
     bus=IBus.Bus.new()
-    assert bus.is_connected() and bus.get_global_engine().get_name()=="hangul"
+    assert bus.is_connected() and bus.get_global_engine().get_name()==name
     context=bus.create_input_context("radiance-private-v3-adapter")
     context.set_capabilities(int(IBus.Capabilite.PREEDIT_TEXT|IBus.Capabilite.FOCUS|
                                  IBus.Capabilite.SYNC_PROCESS_KEY))
@@ -71,7 +74,7 @@ try:
     context.connect("commit-text",lambda _,text:events.append(("commit",text.get_text())))
     context.connect("delete-surrounding-text",lambda _,offset,count:events.append(("delete",offset,count)))
     context.connect("forward-key-event",lambda _,keyval,code,state:events.append(("forward",keyval,code,state)))
-    print("READY\tIBus Hangul",flush=True)
+    print("READY\tIBus "+name,flush=True)
     while True:
         line=sys.stdin.readline(101)
         if not line: break
@@ -81,8 +84,8 @@ try:
         events.clear()
         if parts==["FOCUS"]:
             assert not active
-            context.focus_in();context.set_engine("hangul");settle()
-            assert context.get_engine().get_name()=="hangul"
+            context.focus_in();context.set_engine(name);settle()
+            assert context.get_engine().get_name()==name
             active=True
             assert not [e for e in events if e[0]=="commit"]
             print("OK",flush=True);continue
@@ -101,6 +104,8 @@ try:
         # Only fixed test sequence, no arbitrary input or raw event device access.
         allowed={(ord(ch),evdev) for ch,evdev in zip("gksrmf ",[34,37,31,19,50,33,57])}
         allowed.add((0xff08,14))
+        if name=="anthy": allowed={(ord("k"),37),(ord("a"),30),(0xff0d,28)}
+        if name=="libpinyin": allowed=set(zip(map(ord,"nihao "),[49,23,35,30,24,57]))
         assert (keyval,code) in allowed
         handled=bool(context.process_key_event(keyval,code,0))
         context.process_key_event(keyval,code,int(IBus.ModifierType.RELEASE_MASK))

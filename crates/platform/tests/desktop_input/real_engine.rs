@@ -16,6 +16,7 @@ use std::{
 const MAX_LINE: u64 = 16_384;
 
 struct Engine {
+    name: &'static str,
     child: Child,
     input: ChildStdin,
     lines: mpsc::Receiver<Result<String, String>>,
@@ -33,7 +34,7 @@ struct Batch {
 }
 
 impl Engine {
-    fn start() -> Self {
+    fn start(name: &'static str) -> Self {
         let root = tempfile::Builder::new()
             .prefix("radiance-engine-v3-")
             .tempdir_in("/tmp")
@@ -58,6 +59,7 @@ impl Engine {
         let log = fs::File::create(root.path().join("engine.stderr")).unwrap();
         let mut child = Command::new("dbus-run-session")
             .env_clear()
+            .env("RADIANCE_MATRIX_ENGINE", name)
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8")
             .env("LC_ALL", "C.UTF-8")
@@ -123,13 +125,17 @@ impl Engine {
             }
         });
         let engine = Self {
+            name,
             child,
             input,
             lines,
             reader: Some(reader),
             root,
         };
-        assert_eq!(engine.reply(Duration::from_secs(30)), "READY\tIBus Hangul");
+        assert_eq!(
+            engine.reply(Duration::from_secs(30)),
+            format!("READY\tIBus {name}")
+        );
         engine
     }
 
@@ -262,6 +268,40 @@ impl Batch {
 
 fn real_composition(engine: &mut Engine, seat: &Seat, generation: u64) {
     engine.focus();
+    let matrix = engine.name;
+    if matrix != "hangul" {
+        let (keys, expected): (&[(u32, u32)], &str) = match matrix {
+            "anthy" => (&[(107, 37), (97, 30), (0xff0d, 28)], "か"),
+            "libpinyin" => (
+                &[
+                    (110, 49),
+                    (105, 23),
+                    (104, 35),
+                    (97, 30),
+                    (111, 24),
+                    (32, 57),
+                ],
+                "你好",
+            ),
+            _ => panic!("unapproved engine"),
+        };
+        let mut saw_preedit = false;
+        let mut committed = String::new();
+        for &(keysym, code) in keys {
+            let batch = engine.key(keysym, code);
+            assert!(!batch.raw);
+            saw_preedit |= !batch.preedit.is_empty();
+            if let Some(part) = &batch.commit {
+                committed.push_str(part);
+            }
+            batch.deliver(seat, generation, code);
+        }
+        assert!(saw_preedit);
+        assert_eq!(committed, expected);
+        seat.copy(expected);
+        engine.blur();
+        return;
+    }
     let first = engine.key(u32::from('g'), 34);
     assert_eq!(first.preedit, "ㅎ");
     assert!(first.changed && !first.raw && first.commit.is_none());
@@ -299,7 +339,20 @@ fn real_composition(engine: &mut Engine, seat: &Seat, generation: u64) {
 #[test]
 #[ignore = "actual IBus engine signals via a test-only outer v3 adapter; private engine daemon required"]
 fn real_ibus_engine_signals_reach_iced_gtk_and_webkit() {
-    let mut engine = Engine::start();
+    verify_engine("hangul");
+}
+#[test]
+#[ignore = "requires installed IBus Anthy; private test-only outer v3 adapter"]
+fn anthy_signals_reach_iced_gtk_and_webkit() {
+    verify_engine("anthy");
+}
+#[test]
+#[ignore = "requires installed IBus libpinyin; private test-only outer v3 adapter"]
+fn libpinyin_signals_reach_iced_gtk_and_webkit() {
+    verify_engine("libpinyin");
+}
+fn verify_engine(name: &'static str) {
+    let mut engine = Engine::start(name);
     let session = Session::start();
     let seat = &session.seat;
     let (history, toolbar_y) = seat.wait("Iced history", history_field);

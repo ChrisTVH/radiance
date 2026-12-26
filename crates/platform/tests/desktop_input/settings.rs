@@ -1,6 +1,7 @@
 //! Preserve the split-view geometry and live browser session across Settings.
 use super::{SIZE, frame::Frame, seat::Seat};
 
+const REFOCUS_MARKER: [u8; 3] = [11, 207, 167];
 const ACCENT: [[u8; 3]; 1] = [[139, 176, 192]];
 const DIVIDER: [[u8; 3]; 2] = [[60, 51, 57], [90, 77, 86]];
 
@@ -30,17 +31,38 @@ fn geometry(frame: &Frame, web: bool) -> Option<Geometry> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Refocus {
+    Immediate,
+    AfterWebClick,
+}
+
 pub(super) fn exercise(seat: &Seat) {
-    exercise_settings(seat, false, "first tab", "settings-home");
+    exercise_settings(
+        seat,
+        false,
+        "first tab",
+        "settings-home",
+        Refocus::Immediate,
+    );
 }
 
-pub(super) fn exercise_web(seat: &Seat) {
-    exercise_settings(seat, true, "東京é", "settings-web");
+pub(super) fn exercise_web(seat: &Seat, refocus: Refocus) {
+    exercise_settings(seat, true, "東京é", "settings-web", refocus);
 }
 
-fn exercise_settings(seat: &Seat, web: bool, text: &str, capture: &str) {
+fn exercise_settings(seat: &Seat, web: bool, text: &str, capture: &str, refocus: Refocus) {
     let geometry = |frame: &Frame| geometry(frame, web);
-    let before = seat.wait("initial split geometry", geometry);
+    let before = seat.wait("initial split geometry", |frame| {
+        let initial = geometry(frame)?;
+        if let Refocus::AfterWebClick = refocus {
+            assert!(
+                frame.marker(REFOCUS_MARKER).is_none(),
+                "refocus marker must not precede opening Settings"
+            );
+        }
+        Some(initial)
+    });
     seat.capture(&format!("{capture}-before"));
 
     // Settings is the rightmost footer control of the history pane, and its
@@ -64,6 +86,15 @@ fn exercise_settings(seat: &Seat, web: bool, text: &str, capture: &str) {
     // pane advertises a Wait cursor until a new live frame is accepted.
     seat.wait_text_cursor(point);
     seat.focus_field(point);
+    if let Refocus::AfterWebClick = refocus {
+        // The IME may be enabled while the original click is still queued
+        // inside WebKit. Check the restored document itself before asking
+        // whether a subsequent selection, copy and paste work.
+        seat.wait(
+            "restored WebKit field receives its trusted click",
+            |frame| frame.marker(REFOCUS_MARKER),
+        );
+    }
     seat.copy(text);
     // A live pointer and keyboard mapping must work after resuming the pane.
     seat.paste("text after Settings");

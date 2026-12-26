@@ -12,6 +12,8 @@ mod pointer;
 mod real_engine;
 mod renderer;
 mod seat;
+#[cfg(feature = "input-fixture")]
+mod seat_topology;
 mod session;
 mod settings;
 mod shortcuts;
@@ -38,6 +40,19 @@ fn open_browser(seat: &Seat, toolbar_y: f32) -> [f32; 2] {
 #[test]
 #[ignore = "requires built radiance and browser helper; private outer Wayland display"]
 fn actual_iced_and_browser_input_clipboard() {
+    exercise_iced_and_browser_input_clipboard(settings::Refocus::AfterWebClick)
+}
+
+// Diagnostic: GTK/WebKit may process the next keyboard event before the
+// preceding pointer event reaches the document. Keep the raw ordering case
+// separate from the post-Settings clipboard/parity assertion.
+#[test]
+#[ignore = "diagnostic: immediate native keyboard after WebKit refocus click"]
+fn actual_rapid_web_refocus_after_settings() {
+    exercise_iced_and_browser_input_clipboard(settings::Refocus::Immediate)
+}
+
+fn exercise_iced_and_browser_input_clipboard(refocus: settings::Refocus) {
     let session = Session::start();
     let seat = &session.seat;
     let (history, toolbar_y) = seat.wait("original Iced history search", history_field);
@@ -71,7 +86,7 @@ fn actual_iced_and_browser_input_clipboard() {
     seat.edit(generation);
     seat.capture("browser-web-edited");
     println!("WebKit document: physical Spanish keymap, IME preedit/commit and UTF-8 clipboard");
-    settings::exercise_web(seat);
+    settings::exercise_web(seat, refocus);
     session.quit();
 }
 

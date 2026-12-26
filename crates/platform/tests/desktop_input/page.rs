@@ -47,10 +47,23 @@ fn serve_page(selection: bool) -> (String, thread::JoinHandle<()>) {
                     <input aria-label="Synthetic text field">
                     <div id="repeat" style="position:absolute;top:8%;left:10%;width:60%;height:36px;background:#212121"></div>
                     <div id="released" style="position:absolute;top:16%;left:10%;width:60%;height:36px;background:#212121"></div>
+                    <div id="refocus" style="position:absolute;top:24%;left:10%;width:60%;height:36px"></div>
                     <script>
                     const marker = document.getElementById('repeat');
                     const released = document.getElementById('released');
                     const field = document.querySelector('input');
+                    // This marker belongs only to the trusted click that follows
+                    // losing window focus with this same field already in use.
+                    let clicked = false, leftWindow = false;
+                    window.addEventListener('blur', () => { leftWindow = clicked; });
+                    field.addEventListener('click', event => {
+                        if (!event.isTrusted || document.activeElement !== field) return;
+                        if (leftWindow) {
+                            leftWindow = false;
+                            document.getElementById('refocus').style.background = '#0bcfa7';
+                        }
+                        clicked = true;
+                    });
                     let releases = 0, aCount = 0;
                     marker.style.background = '#9543dd';
                     field.addEventListener('input', () => {

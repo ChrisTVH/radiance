@@ -179,7 +179,7 @@ fn held_modifier_before_click_no_synthetic_press() {
 // (Retry, Hide browser) are distinguished from the neutral status text by
 // the action color; locate their glyph bands instead of guessing coordinates.
 #[cfg(feature = "input-fixture")]
-fn keymap_retry_button(frame: &super::Frame) -> Option<[f32; 2]> {
+pub(super) fn keymap_retry_button(frame: &super::Frame) -> Option<[f32; 2]> {
     let divider = frame.vertical_rule(
         super::SIZE[0] / 4,
         super::SIZE[0] * 3 / 4,

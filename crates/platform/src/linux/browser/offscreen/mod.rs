@@ -5,6 +5,10 @@ mod ime;
 mod paint_barrier;
 pub use ime::{ImeInput, ImeSpec};
 mod input;
+#[cfg(feature = "input-fixture")]
+mod topology_fixture;
+#[cfg(feature = "input-fixture")]
+pub use topology_fixture::Fixture as FixtureTopology;
 mod keymap;
 mod raw_keyboard;
 pub use keymap::{KeymapBackend, system_keymap};
@@ -102,6 +106,8 @@ pub enum Input {
     #[doc(hidden)]
     #[cfg(feature = "input-fixture")]
     TestSecondKeyboard(bool),
+    #[cfg(feature = "input-fixture")]
+    FixtureTopology(FixtureTopology),
     Focus(bool),
     Keymap(String),
     InstallKeymap {
@@ -150,6 +156,8 @@ impl std::fmt::Debug for Input {
             Self::RawKeyboardRevoked => "RawKeyboardRevoked",
             #[cfg(feature = "input-fixture")]
             Self::TestSecondKeyboard(_) => "TestSecondKeyboard",
+            #[cfg(feature = "input-fixture")]
+            Self::FixtureTopology(_) => "FixtureTopology",
             Self::Focus(_) => "Focus",
             Self::Keymap(_) => "Keymap",
             Self::InstallKeymap { .. } => "InstallKeymap",

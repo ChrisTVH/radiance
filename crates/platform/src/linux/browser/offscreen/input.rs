@@ -174,6 +174,11 @@ impl State {
                 }
                 return;
             }
+            #[cfg(feature = "input-fixture")]
+            Input::FixtureTopology(command) => {
+                self.fixture_topology(command);
+                return;
+            }
             Input::SelectionPress { ticket, input } => {
                 let armed = self.visible
                     && match input {
