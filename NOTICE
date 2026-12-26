@@ -48,7 +48,7 @@ Third-party input components modified for Radiance:
   — iced contributors; MIT, reproduced below.
 - smithay 0.7.1 — Smithay contributors; MIT, reproduced above.
 - smithay-clipboard 0.7.3 — MIT, reproduced below.
-See tools/utils/input-deps/patches for the changes to the original crates.
+See tools/data/input-deps/patches for the changes to the original crates.
 
 Iced — MIT license
 ------------------

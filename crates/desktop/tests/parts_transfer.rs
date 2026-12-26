@@ -617,7 +617,7 @@ fn delayed_throttle_takes_precedence_over_earlier_reset() {
 }
 
 #[test]
-#[ignore = "requires an isolated Secret Service (tools/utils/test-browser-vault.sh)"]
+#[ignore = "requires an isolated Secret Service (tools/bash/verification/test-browser-vault.sh)"]
 fn protected_parts_browser_query_renewal_remains_encrypted_and_resumes_exactly() {
     keyring::assert_isolated();
     let data = bytes();

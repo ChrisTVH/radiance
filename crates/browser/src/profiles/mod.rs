@@ -26,6 +26,6 @@ pub(crate) fn assert_isolated_keyring() {
             .output()
             .is_ok_and(|output| output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("boolean true")),
-        "Use tools/utils/test-browser-vault.sh"
+        "Use tools/bash/verification/test-browser-vault.sh"
     );
 }

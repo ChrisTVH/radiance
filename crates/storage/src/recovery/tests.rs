@@ -748,13 +748,13 @@ fn assert_isolated_keyring() {
             .output()
             .is_ok_and(|output| output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("boolean true")),
-        "Use tools/utils/test-browser-vault.sh",
+        "Use tools/bash/verification/test-browser-vault.sh",
     );
 }
 
 #[cfg(feature = "protected-journals")]
 #[test]
-#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+#[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
 fn protected_checkpoint_migration_and_crash_prefixes() {
     assert_isolated_keyring();
     let scratch = Scratch::new();
@@ -878,7 +878,7 @@ fn protected_checkpoint_migration_and_crash_prefixes() {
 
 #[cfg(feature = "protected-journals")]
 #[test]
-#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+#[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
 fn completed_legacy_browser_checkpoint_can_migrate_without_rewriting_download() {
     assert_isolated_keyring();
     let scratch = Scratch::new();
@@ -903,7 +903,7 @@ fn completed_legacy_browser_checkpoint_can_migrate_without_rewriting_download() 
 
 #[cfg(feature = "protected-journals")]
 #[test]
-#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+#[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
 fn prepared_protected_enrollment_and_missing_key_fail_closed() {
     assert_isolated_keyring();
     let scratch = Scratch::new();
@@ -1006,7 +1006,7 @@ fn strict_protected_publication_discard_rejects_plain_and_missing_checkpoint() {
 
 #[cfg(feature = "protected-journals")]
 #[test]
-#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+#[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
 fn strict_protected_publication_discard_authenticates_completed_identity_only() {
     assert_isolated_keyring();
     let scratch = Scratch::new();
@@ -1114,7 +1114,7 @@ fn strict_legacy_publication_discard_checks_completion_and_confirmation_before_m
 
 #[cfg(feature = "protected-journals")]
 #[test]
-#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+#[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
 fn strict_legacy_publication_discard_migrates_only_the_confirmed_publication() {
     assert_isolated_keyring();
     let scratch = Scratch::new();
@@ -1141,7 +1141,7 @@ fn strict_legacy_publication_discard_migrates_only_the_confirmed_publication() {
 
 #[cfg(feature = "protected-journals")]
 #[test]
-#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+#[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
 fn retired_checkpoint_absence_is_authenticated_and_cannot_downgrade_enrollment() {
     assert_isolated_keyring();
     let scratch = Scratch::new();
@@ -1234,7 +1234,7 @@ fn retired_checkpoint_absence_is_authenticated_and_cannot_downgrade_enrollment()
 
 #[cfg(feature = "protected-journals")]
 #[test]
-#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+#[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
 fn retirement_prefix_with_existing_sealed_record_still_requires_authentication() {
     assert_isolated_keyring();
     let scratch = Scratch::new();
@@ -1477,7 +1477,7 @@ fn physical_parts_reject_truncated_or_replaced_part_without_removing_it() {
 
 #[cfg(feature = "protected-journals")]
 #[test]
-#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+#[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
 fn protected_physical_parts_restore_only_from_authenticated_checkpoint() {
     assert_isolated_keyring();
     let scratch = Scratch::new();
@@ -1692,7 +1692,7 @@ fn physical_provisional_stage_is_unlinked_and_does_not_change_checkpoint() {
 
 #[cfg(feature = "protected-journals")]
 #[test]
-#[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+#[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
 fn prepared_protected_mode_is_persistent_before_body_and_inspect_ignores_missing_piece() {
     assert_isolated_keyring();
     let scratch = Scratch::new();

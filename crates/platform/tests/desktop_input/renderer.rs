@@ -43,7 +43,7 @@ impl Mode {
                 .unwrap();
             let source = include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../tools/utils/fixtures/browser-gpu-preferences"
+                "/../../tools/data/browser-fixtures/browser-gpu-preferences"
             ));
             let mut fields: Vec<_> = source.lines().collect();
             // GPU mode also tests the fresh default; software must explicitly

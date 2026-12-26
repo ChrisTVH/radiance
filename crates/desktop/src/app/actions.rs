@@ -629,7 +629,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+    #[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
     fn completed_protected_delete_authenticates_publication_and_confirmation() {
         assert!(
             std::process::Command::new("/usr/bin/dbus-send")
@@ -644,7 +644,7 @@ mod tests {
                 .output()
                 .is_ok_and(|output| output.status.success()
                     && String::from_utf8_lossy(&output.stdout).contains("boolean true")),
-            "Use tools/utils/test-browser-vault.sh",
+            "Use tools/bash/verification/test-browser-vault.sh",
         );
         let root = std::env::temp_dir().join(format!(
             "radiance-action-sealed-publication-{}-{}",
@@ -694,7 +694,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+    #[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
     fn missing_completed_protected_download_can_be_removed_from_history() {
         assert!(
             std::process::Command::new("/usr/bin/dbus-send")
@@ -709,7 +709,7 @@ mod tests {
                 .output()
                 .is_ok_and(|output| output.status.success()
                     && String::from_utf8_lossy(&output.stdout).contains("boolean true")),
-            "Use tools/utils/test-browser-vault.sh",
+            "Use tools/bash/verification/test-browser-vault.sh",
         );
         for (legacy, missing_directory) in [(false, false), (true, false), (false, true)] {
             let root = std::env::temp_dir().join(format!(

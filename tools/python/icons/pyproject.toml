@@ -1,0 +1,22 @@
+[tool.pyright]
+include = ["radiance_icons", "build-notification-icons.py", "build-picker-icons.py", "build-tray-icons.py"]
+typeCheckingMode = "strict"
+pythonVersion = "3.11"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["ALL"]
+# Choose the formatter-compatible docstring styles; conflicting alternatives
+# cannot both apply. The formatter owns trailing commas.
+ignore = ["D203", "D213", "COM812"]
+
+[tool.ruff.lint.per-file-ignores]
+# The established drawing branches form one small icon-dispatch routine.
+# Native graphics imports are deferred to keep standalone --help dependency-free.
+"**/radiance_icons/notification.py" = ["C901", "PLC0415"]
+"**/radiance_icons/tray.py" = ["PLC0415"]
+# Preserve the visual algebra of contour additions in the geometric font.
+"**/radiance_icons/picker.py" = ["RUF005"]

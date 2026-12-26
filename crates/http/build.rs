@@ -4,7 +4,7 @@ use std::{
     process::{Command, Output},
 };
 
-const CALCULATOR: &str = "tools/utils/release-version.sh";
+const CALCULATOR: &str = "tools/bash/build/release-version.sh";
 
 fn main() {
     println!("cargo:rerun-if-env-changed=RADIANCE_BUILD_VERSION");

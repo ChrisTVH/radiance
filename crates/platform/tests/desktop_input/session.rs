@@ -13,7 +13,7 @@ use std::{
 mod filter_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/utils/fixtures/browser-filter-cache.rs"
+        "/../../tools/rust/fixtures/browser/filter_cache.rs"
     ));
 }
 
@@ -71,7 +71,7 @@ impl Session {
             &bus,
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../tools/utils/fixtures/private-browser-bus.conf"
+                "/../../tools/data/browser-fixtures/private-browser-bus.conf"
             )),
         )
         .unwrap();
@@ -80,7 +80,7 @@ impl Session {
             &keyring,
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../tools/utils/fixtures/browser-keyring.py"
+                "/../../tools/python/browser_fixtures/radiance_browser_fixtures/keyring.py"
             )),
         )
         .unwrap();

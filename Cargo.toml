@@ -8,7 +8,7 @@ version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
 
-# Prepare these pinned sources with tools/utils/prepare-input-deps.py.
+# Prepare these pinned sources with tools/python/build/prepare-input-deps.py.
 [patch.crates-io]
 winit = { path = "target/input-deps/242cd96b23e1967d/winit-0.30.13" }
 iced_core = { path = "target/input-deps/242cd96b23e1967d/iced_core-0.14.0" }

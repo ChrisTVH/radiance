@@ -856,7 +856,7 @@ fn browser_gpu_defaults_on_and_preserves_explicit_disable() {
         &path,
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tools/utils/fixtures/browser-gpu-preferences"
+            "/../../tools/data/browser-fixtures/browser-gpu-preferences"
         )),
     )
     .unwrap();

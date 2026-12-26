@@ -4312,7 +4312,7 @@ mod shortcuts;
 mod filter_fixture {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../tools/utils/fixtures/browser-filter-cache.rs"
+        "/../../tools/rust/fixtures/browser/filter_cache.rs"
     ));
 }
 

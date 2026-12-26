@@ -50,7 +50,7 @@ impl Engine {
             &bus,
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../tools/utils/fixtures/private-browser-bus.conf"
+                "/../../tools/data/browser-fixtures/private-browser-bus.conf"
             )),
         )
         .unwrap();

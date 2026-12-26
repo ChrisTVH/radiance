@@ -1,16 +1,45 @@
 # Radiance developer tools
 
-Each script is its own executable entry point. Run it with `--help` to see its options.
+Tools are organized by language, then by family and responsibility. Each public
+script is an executable entry point. Run it with `--help` to see its options.
+
+- `bash/build/` and `bash/verification/` orchestrate builds and isolated verification.
+- `python/build/`, `python/icons/` and `python/browser_fixtures/` contain independent importable Python packages and their CLI entry points.
+- `rust/fixtures/` contains Rust sources shared by native verification fixtures.
+- `data/` holds pinned source patches and synthetic fixture configuration.
+- `docs/` contains tool-specific documentation.
+
+## Python quality
+
+Each Python family has a `pyproject.toml` with strict Pyright checking and Ruff
+linting and formatting. Use the installed developer tools; normal Radiance build
+and asset commands do not install Python packages. From the repository root:
+
+```sh
+for family in build icons browser_fixtures; do
+    (
+        cd "tools/python/$family" &&
+        pyright --project pyproject.toml &&
+        ruff check --no-cache . &&
+        ruff format --check --no-cache .
+    ) || exit 1
+done
+```
+
+Verify behavior through the actual tool entry points (including asset
+`--check`, the offline preparer and isolated native fixtures). Python test
+suites are not included in the tool packages.
 
 ## Build and verification
 
 | Entry point | Purpose |
 | --- | --- |
-| [`utils/build-release.sh`](utils/build-release.sh) | Build and package the complete application from a clean Git checkout. |
-| [`utils/prepare-input-deps.py`](utils/prepare-input-deps.py) | Prepare the pinned input-library patches and configured native vault helper. |
-| [`utils/release-version.sh`](utils/release-version.sh) | Calculate the release version from Git history. |
-| [`utils/test-linux-arm64.sh`](utils/test-linux-arm64.sh) | Build and verify Linux ARM64 from the working tree. |
-| [`utils/test-browser-vault.sh`](utils/test-browser-vault.sh) | Run synthetic browser tests with a private in-memory Secret Service. |
+| [`bash/build/build-release.sh`](bash/build/build-release.sh) | Build and package the complete application from a clean Git checkout. |
+| [`python/build/prepare-input-deps.py`](python/build/prepare-input-deps.py) | Prepare the pinned input-library patches and configured native vault helper. |
+| [`python/build/cargo-artifacts.py`](python/build/cargo-artifacts.py) | Validate Cargo artifact messages, target ELF images, and runner configuration for the Bash build tools. |
+| [`bash/build/release-version.sh`](bash/build/release-version.sh) | Calculate the release version from Git history. |
+| [`bash/verification/test-linux-arm64.sh`](bash/verification/test-linux-arm64.sh) | Build and verify Linux ARM64 from the working tree. |
+| [`bash/verification/test-browser-vault.sh`](bash/verification/test-browser-vault.sh) | Run synthetic browser tests with a private in-memory Secret Service. |
 
 The release tool supports GNU/Linux on x86-64 and ARM64. It uses Git, Bash,
 Python, binutils, GNU coreutils, findutils, diffutils and patch. It uses the native
@@ -19,17 +48,17 @@ To select a target explicitly, use `--system linux --arch` (aliases: `amd64`
 and `arm64`):
 
 ```sh
-tools/utils/build-release.sh --system linux --arch x86_64 \
+tools/bash/build/build-release.sh --system linux --arch x86_64 \
     --vault-helper /path/to/gocryptfs --vault-sha256 "$TRUSTED_SHA256" \
     --vault-licenses /path/to/gocryptfs-licenses
-tools/utils/build-release.sh --system linux --arch aarch64 --runner /path/to/arm64-runner \
+tools/bash/build/build-release.sh --system linux --arch aarch64 --runner /path/to/arm64-runner \
     --vault-helper /path/to/arm64/gocryptfs --vault-sha256 "$TRUSTED_ARM64_SHA256" \
     --vault-licenses /path/to/gocryptfs-licenses
 ```
 
 A cross-build requires the matching Rust target and a compatible C compiler
 and linker. For a foreign target, supply `--runner` to verify the resulting
-binary's version. See [Linux ARM64 verification](utils/arm64-testing.md) for
+binary's version. See [Linux ARM64 verification](docs/arm64-testing.md) for
 setup and isolated test instructions.
 
 ## Preparing the locked input libraries
@@ -38,14 +67,14 @@ For native development, first register the trusted helper once. Use a durable
 source outside the workspace’s `target/` and an independently verified SHA-256:
 
 ```sh
-tools/utils/prepare-input-deps.py --vault-helper /path/to/gocryptfs \
+tools/python/build/prepare-input-deps.py --vault-helper /path/to/gocryptfs \
     --vault-sha256 "$TRUSTED_SHA256"
 ```
 
 After cleaning or updating the checkout, run:
 
 ```sh
-tools/utils/prepare-input-deps.py
+tools/python/build/prepare-input-deps.py
 ```
 
 This tool requires Python 3 and GNU patch. It reconstructs the seven patched
@@ -65,7 +94,7 @@ own explicitly supplied target-specific helper.
 Each original crate must be available in Cargo's registry cache or in one
 directory specified by `RADIANCE_INPUT_ARCHIVES` (absolute path). For a cold
 cache, outside the checkout use `cargo info --registry crates-io NAME@VERSION`
-for each [pinned crate](utils/input-deps/manifest.json), or provide its original
+for each [pinned crate](data/input-deps/manifest.json), or provide its original
 `NAME-VERSION.crate` archive from crates.io. Keeping a copy of these seven
 archives allows a clean source snapshot to be prepared offline. The rest of
 Cargo's locked dependencies must also be cached for an offline build.
@@ -93,7 +122,7 @@ additional development packages are `pixman-devel` and `libxkbcommon-devel`.
 Build from the working tree:
 
 ```sh
-tools/utils/prepare-input-deps.py
+tools/python/build/prepare-input-deps.py
 cargo build --locked --release -p radiance-desktop --bins
 ```
 
@@ -185,11 +214,11 @@ export XDG_CACHE_HOME="$scratch/cache" XDG_CONFIG_HOME="$scratch/config"
 export XDG_STATE_HOME="$scratch/state" XDG_CURRENT_DESKTOP=RadianceSmoke
 export XDG_DESKTOP_PORTAL_DIR="$scratch/empty-portals"
 
-tools/utils/test-browser-vault.sh cargo test --locked --release -p radiance-desktop \
+tools/bash/verification/test-browser-vault.sh cargo test --locked --release -p radiance-desktop \
     --bin radiance-browser-host -- --ignored \
     --exact host::window::smoke::offscreen_panel_frames_input_and_native_sessions
 
-tools/utils/test-browser-vault.sh cargo test --locked --release -p radiance-platform \
+tools/bash/verification/test-browser-vault.sh cargo test --locked --release -p radiance-platform \
     --features browser,desktop,offscreen --lib -- --ignored \
     --exact linux::browser::offscreen::smoke::private_webkit_input_and_resume
 ```
@@ -207,7 +236,7 @@ for test in \
     profile_release::native_persistent_upload_chooser_releases_profile \
     raw_download::raw_octet_stream_link_offers_download_without_attachment_header
 do
-    RADIANCE_GTK_SMOKE_GPU=1 tools/utils/test-browser-vault.sh \
+    RADIANCE_GTK_SMOKE_GPU=1 tools/bash/verification/test-browser-vault.sh \
         cargo test --locked --release -p radiance-desktop \
         --bin radiance-browser-host -- --ignored \
         --exact "host::window::smoke::$test"
@@ -329,6 +358,6 @@ Use `--check` to verify the tracked assets without rewriting them.
 
 | Entry point | Assets |
 | --- | --- |
-| [`icons/build-notification-icons.py`](icons/build-notification-icons.py) | Notification atlas. |
-| [`icons/build-picker-icons.py`](icons/build-picker-icons.py) | File picker icon font. |
-| [`icons/build-tray-icons.py`](icons/build-tray-icons.py) | System tray atlas. |
+| [`python/icons/build-notification-icons.py`](python/icons/build-notification-icons.py) | Notification atlas. |
+| [`python/icons/build-picker-icons.py`](python/icons/build-picker-icons.py) | File picker icon font. |
+| [`python/icons/build-tray-icons.py`](python/icons/build-tray-icons.py) | System tray atlas. |

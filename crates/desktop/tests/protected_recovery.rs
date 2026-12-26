@@ -3,7 +3,7 @@
 
 //! Exercise browser-originated checkpoint protection through the actual HTTP
 //! transfer API, including process exit, legacy conversion and source renewal.
-//! Run under tools/utils/test-browser-vault.sh; no real wallet is accessed.
+//! Run under tools/bash/verification/test-browser-vault.sh; no real wallet is accessed.
 
 #[path = "../src/test_support/keyring.rs"]
 mod keyring;
@@ -399,7 +399,7 @@ fn run_child(root: &Path, phase: &str, old_url: &str, new_url: &str, empty_walle
         let mut command = Command::new("bash");
         command.arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../tools/utils/test-browser-vault.sh"
+            "/../../tools/bash/verification/test-browser-vault.sh"
         ));
         command.arg(&executable);
         command
