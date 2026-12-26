@@ -5,12 +5,65 @@ use std::sync::{
 };
 
 use iced::{
-    Rectangle, Task, Vector,
+    Event, Rectangle, Task, Vector,
     advanced::widget::{
         Id, Operation, operate,
         operation::{Focusable, Outcome, Scrollable, scrollable::AbsoluteOffset},
     },
+    mouse, touch,
 };
+
+/// Visual focus follows the input that caused it; logical focus still drives
+/// traversal, activation and the accessibility tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ControlFocus {
+    #[default]
+    None,
+    Pointer,
+    Keyboard,
+}
+
+impl Focusable for ControlFocus {
+    fn is_focused(&self) -> bool {
+        *self != Self::None
+    }
+
+    fn focus(&mut self) {
+        *self = Self::Keyboard;
+    }
+
+    fn unfocus(&mut self) {
+        *self = Self::None;
+    }
+}
+
+impl ControlFocus {
+    pub(crate) fn visible(self) -> bool {
+        self == Self::Keyboard
+    }
+
+    fn replace(&mut self, next: Self) -> bool {
+        std::mem::replace(self, next) != next
+    }
+
+    pub(crate) fn pointer(&mut self, focused: bool) -> bool {
+        self.replace(if focused { Self::Pointer } else { Self::None })
+    }
+
+    pub(crate) fn hide_on_pointer(&mut self, event: &Event) -> bool {
+        self.visible()
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(touch::Event::FingerPressed { .. })
+            )
+            && self.pointer(true)
+    }
+
+    pub(crate) fn keyboard(&mut self) -> bool {
+        self.is_focused() && self.replace(Self::Keyboard)
+    }
+}
 
 /// Count eligible mounted targets, then assign focus exclusively to the
 /// chosen target, including a single-step wrap at each end.

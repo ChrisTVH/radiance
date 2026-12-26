@@ -101,7 +101,7 @@
      }
  
      fn size(&self) -> Size<Length> {
-@@ -443,27 +496,53 @@
+@@ -443,27 +496,55 @@
          _renderer: &Renderer,
          _clipboard: &mut dyn Clipboard,
          shell: &mut Shell<'_, Message>,
@@ -131,7 +131,9 @@
 +                    let focused = in_bounds
 +                        && !self.options.borrow().is_empty()
 +                        && !shell.is_event_captured();
-+                    if focused != state.focused {
++                    // Pointer focus remains logical, not a keyboard outline.
++                    let hidden = state.keyboard_focus.replace(false);
++                    if focused != state.focused || hidden {
 +                        state.focused = focused;
 +                        shell.request_redraw();
 +                    }
@@ -160,7 +162,17 @@
                      state.hovered_option = self
                          .options
                          .borrow()
-@@ -482,7 +561,7 @@
+@@ -477,12 +558,17 @@
+                     shell.capture_event();
+                 }
+             }
++            Event::Mouse(mouse::Event::ButtonPressed(_)) => {
++                if state.keyboard_focus.replace(false) {
++                    shell.request_redraw();
++                }
++            }
+             Event::Mouse(mouse::Event::WheelScrolled {
+                 delta: mouse::ScrollDelta::Lines { y, .. },
              }) => {
                  if state.keyboard_modifiers.command()
                      && cursor.is_over(layout.bounds())
@@ -169,7 +181,7 @@
                  {
                      fn find_next<'a, T: PartialEq>(
                          selected: &'a T,
-@@ -519,6 +598,52 @@
+@@ -519,6 +605,55 @@
                      shell.capture_event();
                  }
              }
@@ -192,6 +204,9 @@
 +                && viewport.intersects(&layout.bounds())
 +                && !self.options.borrow().is_empty() =>
 +            {
++                if !state.keyboard_focus.replace(true) {
++                    shell.request_redraw();
++                }
 +                shell.capture_event();
 +                if !repeat {
 +                    let selected = self.selected.as_ref().map(Borrow::borrow);
@@ -222,7 +237,7 @@
              Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                  state.keyboard_modifiers = *modifiers;
              }
-@@ -528,7 +653,7 @@
+@@ -528,7 +663,7 @@
          let status = {
              let is_hovered = cursor.is_over(layout.bounds());
  
@@ -231,11 +246,11 @@
                  Status::Opened { is_hovered }
              } else if is_hovered {
                  Status::Hovered
-@@ -596,6 +721,25 @@
+@@ -596,6 +731,25 @@
              style.background,
          );
  
-+        if state.focused && self.id.is_some() {
++        if state.focused && state.keyboard_focus.get() && self.id.is_some() {
 +            if let Some(clip) = bounds.intersection(viewport) {
 +                renderer.with_layer(clip, |renderer| {
 +                    renderer.fill_quad(
@@ -257,7 +272,7 @@
          let handle = match &self.handle {
              Handle::Arrow { size } => Some((
                  Renderer::ICON_FONT,
-@@ -612,7 +756,7 @@
+@@ -612,7 +766,7 @@
                  shaping,
              }) => Some((*font, *code_point, *size, *line_height, *shaping)),
              Handle::Dynamic { open, closed } => {
@@ -266,7 +281,7 @@
                      Some((
                          open.font,
                          open.code_point,
-@@ -703,17 +847,19 @@
+@@ -703,17 +857,19 @@
          let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
          let font = self.font.unwrap_or_else(|| renderer.default_font());
  
@@ -289,43 +304,47 @@
  
                      (on_select)(option)
                  },
-@@ -725,6 +871,13 @@
+@@ -725,6 +881,15 @@
              .font(font)
              .text_shaping(self.text_shaping);
  
 +            if self.id.is_some() && state.focused {
-+                menu = menu.keyboard_dismiss(move || {
-+                    is_open.set(false);
-+                    (*on_close).clone()
-+                });
++                menu = menu
++                    .focus_indicator(&state.keyboard_focus)
++                    .keyboard_dismiss(move || {
++                        is_open.set(false);
++                        (*on_close).clone()
++                    });
 +            }
 +
              if let Some(text_size) = self.text_size {
                  menu = menu.text_size(text_size);
              }
-@@ -763,7 +916,9 @@
+@@ -763,7 +928,10 @@
  struct State<P: text::Paragraph> {
      menu: menu::State,
      keyboard_modifiers: keyboard::Modifiers,
 -    is_open: bool,
 +    id: Option<Id>,
 +    focused: bool,
++    keyboard_focus: Cell<bool>,
 +    is_open: Cell<bool>,
      hovered_option: Option<usize>,
      options: Vec<paragraph::Plain<P>>,
      placeholder: paragraph::Plain<P>,
-@@ -775,7 +930,9 @@
+@@ -775,7 +943,10 @@
          Self {
              menu: menu::State::default(),
              keyboard_modifiers: keyboard::Modifiers::default(),
 -            is_open: bool::default(),
 +            id: None,
 +            focused: false,
++            keyboard_focus: Cell::new(false),
 +            is_open: Cell::new(false),
              hovered_option: Option::default(),
              options: Vec::new(),
              placeholder: paragraph::Plain::default(),
-@@ -783,6 +940,32 @@
+@@ -783,6 +954,34 @@
      }
  }
  
@@ -336,10 +355,12 @@
 +
 +    fn focus(&mut self) {
 +        self.focused = true;
++        self.keyboard_focus.set(true);
 +    }
 +
 +    fn unfocus(&mut self) {
 +        self.focused = false;
++        self.keyboard_focus.set(false);
 +        self.is_open.set(false);
 +        self.menu.reveal_keyboard(None);
 +    }
@@ -387,23 +408,25 @@
  
  /// A list of selectable options.
  pub struct Menu<
-@@ -33,6 +39,7 @@
+@@ -33,6 +39,8 @@
      options: &'a [T],
      hovered_option: &'a mut Option<usize>,
      on_selected: Box<dyn FnMut(T) -> Message + 'a>,
 +    keyboard_dismiss: Option<Box<dyn FnMut() -> Option<Message> + 'a>>,
++    focus_indicator: Option<&'a Cell<bool>>,
      on_option_hovered: Option<&'a dyn Fn(T) -> Message>,
      width: f32,
      padding: Padding,
-@@ -67,6 +74,7 @@
+@@ -67,6 +75,8 @@
              options,
              hovered_option,
              on_selected: Box::new(on_selected),
 +            keyboard_dismiss: None,
++            focus_indicator: None,
              on_option_hovered,
              width: 0.0,
              padding: Padding::ZERO,
-@@ -78,6 +86,16 @@
+@@ -78,6 +88,25 @@
          }
      }
  
@@ -417,10 +440,19 @@
 +        self
 +    }
 +
++    // Share only the visual modality with the identified PickList.
++    pub(crate) fn focus_indicator(
++        mut self,
++        indicator: &'a Cell<bool>,
++    ) -> Self {
++        self.focus_indicator = Some(indicator);
++        self
++    }
++
      /// Sets the width of the [`Menu`].
      pub fn width(mut self, width: f32) -> Self {
          self.width = width;
-@@ -144,6 +162,7 @@
+@@ -144,6 +173,7 @@
  #[derive(Debug)]
  pub struct State {
      tree: Tree,
@@ -428,7 +460,7 @@
  }
  
  impl State {
-@@ -151,8 +170,13 @@
+@@ -151,8 +181,13 @@
      pub fn new() -> Self {
          Self {
              tree: Tree::empty(),
@@ -442,26 +474,28 @@
  }
  
  impl Default for State {
-@@ -172,6 +196,10 @@
+@@ -172,6 +207,11 @@
      list: Scrollable<'a, Message, Theme, Renderer>,
      width: f32,
      target_height: f32,
 +    keyboard_reveal: &'a Cell<Option<usize>>,
++    focus_indicator: Option<&'a Cell<bool>>,
 +    text_size: Option<Pixels>,
 +    line_height: text::LineHeight,
 +    padding: Padding,
      class: &'a <Theme as Catalog>::Class<'b>,
  }
  
-@@ -197,6 +225,7 @@
+@@ -197,6 +237,8 @@
              options,
              hovered_option,
              on_selected,
 +            keyboard_dismiss,
++            focus_indicator,
              on_option_hovered,
              width,
              padding,
-@@ -211,6 +240,8 @@
+@@ -211,6 +253,8 @@
              options,
              hovered_option,
              on_selected,
@@ -470,11 +504,12 @@
              on_option_hovered,
              font,
              text_size,
-@@ -230,11 +261,77 @@
+@@ -230,11 +274,78 @@
              list,
              width,
              target_height,
 +            keyboard_reveal: &state.keyboard_reveal,
++            focus_indicator,
 +            text_size,
 +            line_height: text_line_height,
 +            padding,
@@ -548,7 +583,7 @@
  impl<Message, Theme, Renderer> crate::core::Overlay<Message, Theme, Renderer>
      for Overlay<'_, '_, Message, Theme, Renderer>
  where
-@@ -262,11 +359,13 @@
+@@ -262,11 +373,13 @@
          let node = self.list.layout(self.tree, renderer, &limits);
          let size = node.size();
  
@@ -564,15 +599,35 @@
      }
  
      fn update(
-@@ -284,6 +383,7 @@
+@@ -279,11 +392,27 @@
+         shell: &mut Shell<'_, Message>,
+     ) {
+         let bounds = layout.bounds();
++        let captured = shell.is_event_captured();
+ 
+         self.list.update(
              self.tree, event, layout, cursor, renderer, clipboard, shell,
              &bounds,
          );
++        if let Some(indicator) = self.focus_indicator {
++            let next = match event {
++                Event::Mouse(mouse::Event::ButtonPressed(_))
++                | Event::Touch(touch::Event::FingerPressed { .. }) => Some(false),
++                Event::Keyboard(keyboard::Event::KeyPressed { .. })
++                    if !captured && shell.is_event_captured() => Some(true),
++                _ => None,
++            };
++            if let Some(next) = next
++                && indicator.replace(next) != next
++            {
++                shell.request_redraw();
++            }
++        }
 +        self.reveal_keyboard_option(layout, renderer);
      }
  
      fn mouse_interaction(
-@@ -337,6 +437,8 @@
+@@ -337,6 +466,8 @@
      options: &'a [T],
      hovered_option: &'a mut Option<usize>,
      on_selected: Box<dyn FnMut(T) -> Message + 'a>,
@@ -581,7 +636,7 @@
      on_option_hovered: Option<&'a dyn Fn(T) -> Message>,
      padding: Padding,
      text_size: Option<Pixels>,
-@@ -410,9 +512,95 @@
+@@ -410,9 +541,95 @@
          _viewport: &Rectangle,
      ) {
          match event {

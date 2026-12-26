@@ -1,7 +1,10 @@
 //! The line is thinner than its target. Dimensions passed by Iced are in
 //! viewport units; the minimum usable pane width is an OS logical dimension.
 use super::*;
-use crate::ui::interaction::{Activation, Role, Semantic};
+use crate::ui::{
+    focus::ControlFocus,
+    interaction::{Activation, Role, Semantic},
+};
 use iced::advanced::Renderer as _;
 
 const HISTORY_MIN_WIDTH: f32 = 408.;
@@ -95,20 +98,20 @@ impl Divider {
 struct Gesture {
     grab_offset: Option<f32>,
     last: Option<mouse::Click>,
-    focused: bool,
+    focus: ControlFocus,
 }
 
 impl Focusable for Gesture {
     fn is_focused(&self) -> bool {
-        self.focused
+        self.focus.is_focused()
     }
 
     fn focus(&mut self) {
-        self.focused = true;
+        self.focus.focus();
     }
 
     fn unfocus(&mut self) {
-        self.focused = false;
+        self.focus.unfocus();
     }
 }
 
@@ -172,6 +175,9 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Divider {
         let state = tree.state.downcast_mut::<Gesture>();
         let bounds = layout.bounds();
         let adjustable = self.adjustable();
+        if state.focus.hide_on_pointer(event) {
+            shell.request_redraw();
+        }
         let pointer = match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => cursor.position(),
             Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => Some(*position),
@@ -182,8 +188,7 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Divider {
                 && !shell.is_event_captured()
                 && bounds.contains(position)
                 && viewport.contains(position);
-            if state.focused != focused {
-                state.focused = focused;
+            if state.focus.pointer(focused) {
                 shell.request_redraw();
             }
         }
@@ -212,6 +217,9 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Divider {
                     return;
                 }
             };
+            if state.focus.keyboard() {
+                shell.request_redraw();
+            }
             if let Some(ratio) = ratio {
                 shell.publish(SurfaceEvent::Divider(ratio));
             }
@@ -265,7 +273,7 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Divider {
         _: &Rectangle,
     ) {
         let b = layout.bounds();
-        let focused = self.adjustable() && tree.state.downcast_ref::<Gesture>().is_focused();
+        let focused = self.adjustable() && tree.state.downcast_ref::<Gesture>().focus.visible();
         let width = (if focused { 2. } else { 1. }) / self.scale;
         renderer.fill_quad(
             renderer::Quad {

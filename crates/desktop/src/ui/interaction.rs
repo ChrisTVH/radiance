@@ -1,5 +1,8 @@
 //! Shared focusable controls and typed metadata from the live widget tree.
-use crate::{color, ui::style::control_border};
+use crate::{
+    color,
+    ui::{focus::ControlFocus, style::control_border},
+};
 use iced::{
     Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector,
     advanced::{
@@ -140,18 +143,18 @@ struct FocusControl<'a, M> {
 
 struct FocusState {
     id: Option<Id>,
-    focused: bool,
+    focus: ControlFocus,
 }
 
 impl Focusable for FocusState {
     fn is_focused(&self) -> bool {
-        self.focused
+        self.focus.is_focused()
     }
     fn focus(&mut self) {
-        self.focused = true;
+        self.focus.focus();
     }
     fn unfocus(&mut self) {
-        self.focused = false;
+        self.focus.unfocus();
     }
 }
 
@@ -162,7 +165,7 @@ impl<M: Clone + 'static> Widget<M, Theme, Renderer> for FocusControl<'_, M> {
     fn state(&self) -> tree::State {
         tree::State::new(FocusState {
             id: self.id.clone(),
-            focused: false,
+            focus: ControlFocus::default(),
         })
     }
     fn children(&self) -> Vec<Tree> {
@@ -236,6 +239,9 @@ impl<M: Clone + 'static> Widget<M, Theme, Renderer> for FocusControl<'_, M> {
     ) {
         let state = tree.state.downcast_mut::<FocusState>();
         let bounds = layout.bounds();
+        if state.focus.hide_on_pointer(event) {
+            shell.request_redraw();
+        }
         let pointer = match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => cursor.position(),
             Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => Some(*position),
@@ -248,8 +254,7 @@ impl<M: Clone + 'static> Widget<M, Theme, Renderer> for FocusControl<'_, M> {
                 && !shell.is_event_captured()
                 && bounds.contains(position)
                 && viewport.contains(position);
-            if state.focused != focused {
-                state.focused = focused;
+            if state.focus.pointer(focused) {
                 shell.request_redraw();
             }
         }
@@ -265,6 +270,9 @@ impl<M: Clone + 'static> Widget<M, Theme, Renderer> for FocusControl<'_, M> {
                 }) if modifiers.is_empty()
             )
         {
+            if state.focus.keyboard() {
+                shell.request_redraw();
+            }
             shell.capture_event();
             shell.publish(action.clone());
             return;
@@ -299,7 +307,7 @@ impl<M: Clone + 'static> Widget<M, Theme, Renderer> for FocusControl<'_, M> {
             cursor,
             viewport,
         );
-        if tree.state.downcast_ref::<FocusState>().is_focused()
+        if tree.state.downcast_ref::<FocusState>().focus.visible()
             && self.action.is_some()
             && let Some(clip) = layout.bounds().intersection(viewport)
         {
@@ -609,6 +617,112 @@ mod tests {
             assert_eq!(inspect.focusable.len(), usize::from(action.is_some()));
             assert_eq!(inspect.actions, action.into_iter().collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn pointer_focus_preserves_action_without_painting_the_keyboard_outline() {
+        let mut renderer =
+            <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+                .now_or_never()
+                .flatten()
+                .expect("software renderer");
+        let id = Id::new("test.focus-indicator");
+        let mut element = control(
+            button("Public label"),
+            Some(42_u8),
+            Semantic::new(id.clone(), Role::Button, "Public label"),
+            Colors {
+                bar: [255, 0, 0],
+                ..*Appearance::Dark.colors()
+            },
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = Rectangle::with_size(Size::new(180., 60.));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+        let cursor = mouse::Cursor::Available(Point::new(
+            layout.bounds().center_x(),
+            layout.bounds().center_y(),
+        ));
+        let has_outline = |element: &Element<'_, u8>, renderer: &mut Renderer, tree: &Tree| {
+            renderer.reset(viewport);
+            element.as_widget().draw(
+                tree,
+                renderer,
+                &Theme::Dark,
+                &renderer::Style {
+                    text_color: Color::WHITE,
+                },
+                layout,
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            renderer
+                .screenshot(Size::new(180, 60), 1., Color::TRANSPARENT)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] > 220 && p[1] < 35 && p[2] < 35)
+        };
+        assert!(!has_outline(&element, &mut renderer, &tree));
+        element.as_widget_mut().operate(
+            &mut tree,
+            layout,
+            &renderer,
+            &mut operation::focusable::focus::<()>(id),
+        );
+        assert!(has_outline(&element, &mut renderer, &tree));
+
+        let mut messages = Vec::new();
+        let mut clipboard = iced::advanced::clipboard::Null;
+        for event in [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert!(!has_outline(&element, &mut renderer, &tree));
+            let mut inspect = Inspect::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, layout, &renderer, &mut inspect);
+            assert!(inspect.metadata[0].focused);
+        }
+        assert_eq!(messages, [42]);
+        let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                wayland_keyboard: None,
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+            layout,
+            cursor,
+            &renderer,
+            &mut clipboard,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert!(has_outline(&element, &mut renderer, &tree));
+        assert_eq!(messages, [42, 42]);
     }
 
     #[test]

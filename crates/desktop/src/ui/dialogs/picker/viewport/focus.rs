@@ -4,6 +4,7 @@ use crate::{
     app::Message,
     color,
     ui::{
+        focus::ControlFocus,
         interaction::{Role, Semantic},
         picker::{Action, Entry, Hint, Layout, Picker},
         style::control_border,
@@ -59,18 +60,18 @@ struct FocusEntries<'a> {
 
 struct State {
     generation: u64,
-    focused: bool,
+    focus: ControlFocus,
     index: Option<usize>,
 }
 impl Focusable for State {
     fn is_focused(&self) -> bool {
-        self.focused
+        self.focus.is_focused()
     }
     fn focus(&mut self) {
-        self.focused = true;
+        self.focus.focus();
     }
     fn unfocus(&mut self) {
-        self.focused = false;
+        self.focus.unfocus();
     }
 }
 
@@ -208,7 +209,7 @@ impl Widget<Message, Theme, Renderer> for FocusEntries<'_> {
     fn state(&self) -> tree::State {
         tree::State::new(State {
             generation: self.picker.listing_generation,
-            focused: false,
+            focus: ControlFocus::default(),
             index: None,
         })
     }
@@ -279,6 +280,9 @@ impl Widget<Message, Theme, Renderer> for FocusEntries<'_> {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
+        if state.focus.hide_on_pointer(event) {
+            shell.request_redraw();
+        }
         let pointer = match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => cursor.position(),
             Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => Some(*position),
@@ -292,10 +296,9 @@ impl Widget<Message, Theme, Renderer> for FocusEntries<'_> {
                 None
             };
             let focused = hit.is_some();
-            if state.focused != focused || (focused && state.index != hit) {
+            if state.focus.pointer(focused) || (focused && state.index != hit) {
                 shell.request_redraw();
             }
-            state.focused = focused;
             if hit.is_some() {
                 state.index = hit;
             }
@@ -314,6 +317,9 @@ impl Widget<Message, Theme, Renderer> for FocusEntries<'_> {
             && modifiers.is_empty()
         {
             use keyboard::key::Named;
+            if state.focus.keyboard() {
+                shell.request_redraw();
+            }
             let count = self.picker.page_len();
             let columns = self.grid.columns;
             let page = (self.grid.viewport_height / self.grid.stride)
@@ -402,7 +408,7 @@ impl Widget<Message, Theme, Renderer> for FocusEntries<'_> {
             viewport,
         );
         let state = tree.state.downcast_ref::<State>();
-        if state.is_focused()
+        if state.focus.visible()
             && let Some(index) = state.index.filter(|i| self.visible(*i))
         {
             let tile = self.tile_rect(index, layout);

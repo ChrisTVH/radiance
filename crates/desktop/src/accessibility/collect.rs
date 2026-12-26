@@ -641,6 +641,127 @@ mod combo_tests {
     }
 
     #[test]
+    fn identified_picklist_outline_follows_keyboard_and_pointer_even_in_overlay() {
+        use iced::{
+            Color, Length, Point, Theme,
+            advanced::{Renderer as _, renderer::Style},
+        };
+        let mut renderer =
+            <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("tiny-skia"))
+                .now_or_never()
+                .flatten()
+                .expect("software renderer");
+        let id = Id::new("test.combo.modality");
+        let mut element: Element<'_, u32> = pick_list(vec![1_u32, 2, 3], Some(1), |value| value)
+            .id(id.clone())
+            .width(Length::Fixed(180.))
+            .style(|_, _| pick_list::Style {
+                text_color: Color::WHITE,
+                placeholder_color: Color::WHITE,
+                handle_color: Color::from_rgb(1., 0., 0.),
+                background: Color::BLACK.into(),
+                border: crate::ui::style::control_border(Color::WHITE, 1.),
+            })
+            .into();
+        let viewport = Rectangle::with_size(Size::new(240., 160.));
+        let mut tree = Tree::new(element.as_widget());
+        let widget = element.as_widget_mut();
+        let node = widget.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+        let cursor = mouse::Cursor::Available(Point::new(
+            layout.bounds().center_x(),
+            layout.bounds().center_y(),
+        ));
+        let outlined = |widget: &dyn iced::advanced::Widget<u32, Theme, Renderer>,
+                        tree: &Tree,
+                        renderer: &mut Renderer| {
+            renderer.reset(viewport);
+            widget.draw(
+                tree,
+                renderer,
+                &Theme::Dark,
+                &Style {
+                    text_color: Color::WHITE,
+                },
+                layout,
+                mouse::Cursor::Unavailable,
+                &viewport,
+            );
+            let bytes = renderer.screenshot(Size::new(240, 160), 1., Color::TRANSPARENT);
+            let top = (layout.bounds().center_x() as usize) * 4;
+            bytes[top] > 220 && bytes[top + 1] < 35 && bytes[top + 2] < 35
+        };
+        assert!(!outlined(widget, &tree, &mut renderer));
+        widget.operate(
+            &mut tree,
+            layout,
+            &renderer,
+            &mut focusable::focus::<()>(id),
+        );
+        assert!(outlined(widget, &tree, &mut renderer));
+        let mut messages = Vec::new();
+        let mut clipboard = clipboard::Null;
+        widget.update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            layout,
+            cursor,
+            &renderer,
+            &mut clipboard,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert!(!outlined(widget, &tree, &mut renderer));
+        {
+            let mut overlay = widget
+                .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+                .expect("pointer opened overlay");
+            let menu = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+            overlay.as_overlay_mut().update(
+                &press(Named::Escape, Code::Escape, keyboard::Modifiers::empty()),
+                Layout::new(&menu),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard,
+                &mut Shell::new(&mut messages),
+            );
+        }
+        assert!(outlined(widget, &tree, &mut renderer));
+        widget.update(
+            &mut tree,
+            &press(Named::Enter, Code::Enter, keyboard::Modifiers::empty()),
+            layout,
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert!(outlined(widget, &tree, &mut renderer));
+        {
+            let mut overlay = widget
+                .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+                .expect("keyboard opened overlay");
+            let menu = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+            let bounds = Layout::new(&menu).bounds();
+            overlay.as_overlay_mut().update(
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Layout::new(&menu),
+                mouse::Cursor::Available(Point::new(bounds.center_x(), bounds.y + 8.)),
+                &renderer,
+                &mut clipboard,
+                &mut Shell::new(&mut messages),
+            );
+        }
+        assert!(!outlined(widget, &tree, &mut renderer));
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[test]
     fn identified_picklist_opens_selects_and_dismisses_using_actual_keyboard_overlay() {
         let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
             .now_or_never()

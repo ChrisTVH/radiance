@@ -9,6 +9,7 @@ use crate::{
     color,
     profile::scheduled::Scheduled,
     ui::{
+        focus::ControlFocus,
         interaction::{Role, Semantic, describe, describe_action},
         style::control_border,
     },
@@ -209,19 +210,19 @@ fn row_semantic(key: RowKey, name: String, selected: bool) -> Semantic {
 
 #[derive(Default)]
 struct RowFocus {
-    focused: bool,
+    focus: ControlFocus,
     cursor: Option<(usize, RowKey)>,
 }
 
 impl Focusable for RowFocus {
     fn is_focused(&self) -> bool {
-        self.focused
+        self.focus.is_focused()
     }
     fn focus(&mut self) {
-        self.focused = true;
+        self.focus.focus();
     }
     fn unfocus(&mut self) {
-        self.focused = false;
+        self.focus.unfocus();
     }
 }
 
@@ -420,6 +421,9 @@ impl Widget<Message, Theme, Renderer> for VirtualScroll<'_> {
     ) {
         let state = tree.state.downcast_mut::<RowFocus>();
         let bounds = layout.bounds();
+        if state.focus.hide_on_pointer(event) {
+            shell.request_redraw();
+        }
         let pointer = match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => cursor.position(),
             Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => Some(*position),
@@ -431,10 +435,9 @@ impl Widget<Message, Theme, Renderer> for VirtualScroll<'_> {
                 && self.count != 0
                 && bounds.contains(position)
                 && viewport.contains(position);
-            if state.is_focused() != focused {
+            if state.focus.pointer(focused) {
                 shell.request_redraw();
             }
-            state.focused = focused;
             if focused {
                 let index = ((position.y - bounds.y + self.offset(bounds.height)) / ROW_STRIDE)
                     .floor() as usize;
@@ -456,6 +459,9 @@ impl Widget<Message, Theme, Renderer> for VirtualScroll<'_> {
             && modifiers.is_empty()
         {
             use keyboard::key::Named;
+            if state.focus.keyboard() {
+                shell.request_redraw();
+            }
             let current = state.cursor.map(|(index, _)| index);
             let first = self.first_visible(bounds.height);
             let page = (bounds.height / ROW_STRIDE).floor().max(1.0) as usize;
@@ -565,7 +571,7 @@ impl Widget<Message, Theme, Renderer> for VirtualScroll<'_> {
             viewport,
         );
         let state = tree.state.downcast_ref::<RowFocus>();
-        if state.is_focused()
+        if state.focus.visible()
             && let Some((index, key)) = state.cursor
             && self.key_at(index) == Some(key)
         {
