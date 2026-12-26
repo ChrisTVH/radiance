@@ -44,6 +44,7 @@ impl State {
         self.alt_graph_keys.clear();
         self.finger = None;
         self.ime.select(None, shell);
+        self.arrival.0 = None;
         if self.focused || self.reported_focus {
             self.focused = false;
             self.reported_focus = false;
@@ -186,7 +187,7 @@ impl State {
         snapshot: &Option<Option<Snapshot>>,
         shell: &mut Shell<'_, SurfaceEvent>,
     ) -> bool {
-        self.raw_key_with_selection(code, pressed, snapshot, None, shell)
+        self.raw_key_with_selection(code, pressed, snapshot, None, None, shell)
     }
 
     pub(super) fn raw_key_with_selection(
@@ -195,6 +196,7 @@ impl State {
         pressed: bool,
         snapshot: &Option<Option<Snapshot>>,
         candidate: Option<SelectionCandidate>,
+        travel: Option<FocusDirection>,
         shell: &mut Shell<'_, SurfaceEvent>,
     ) -> bool {
         if !self.raw_keyboard {
@@ -231,6 +233,8 @@ impl State {
         };
         if let Some(candidate) = candidate.filter(|_| pressed) {
             shell.publish(SurfaceEvent::SelectionInput { input, candidate });
+        } else if let Some(direction) = travel.filter(|_| pressed) {
+            shell.publish(SurfaceEvent::TraversalInput { input, direction });
         } else {
             emit(shell, input);
         }

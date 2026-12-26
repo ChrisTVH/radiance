@@ -14,6 +14,7 @@ mod source;
 #[cfg(test)]
 mod tests;
 mod transition;
+mod travel;
 mod upload;
 
 use self::{
@@ -72,6 +73,7 @@ enum Msg {
     ChromePinRemoved(u64, bool),
     RetryChromePins,
     Surface(u64, SurfaceEvent),
+    FocusTravelDone(u64),
     Input(u64, Incoming),
     FrameAllocated(
         u64,
@@ -221,6 +223,8 @@ struct Desktop {
     transition: Option<PanelTransition>,
     cursor: String,
     browser_focused: bool,
+    travel: travel::State,
+    travel_window_focused: bool,
     focus_after_transition: bool,
     ime: Option<ImeSpec>,
     last_config: Option<Config>,
@@ -370,6 +374,7 @@ fn desktop_view(s: &Desktop) -> Element<'_, Msg> {
                             && s.visible()
                             && s.resume_geometry.is_none()
                             && s.presentation.matches_viewport(),
+                        focus_stamp: s.travel_stamp(),
                         ime_authority: s.acknowledged_ime_authority(),
                         shortcuts: &s.app.preferences.browser_shortcuts,
                         restore_focus: s.focus_after_transition
@@ -586,6 +591,8 @@ impl Desktop {
             transition: None,
             cursor: String::from("default"),
             browser_focused: false,
+            travel: travel::State::default(),
+            travel_window_focused: false,
             focus_after_transition: false,
             ime: None,
             last_config: None,
@@ -675,7 +682,11 @@ impl Desktop {
             Msg::Scale(g, seq, _) => *g == self.gen_id && *seq == self.viewport_seq,
             _ => false,
         };
+        if let Some(focused) = window_focus {
+            self.travel_window_focused = focused;
+        }
         if window_focus == Some(false) || geometry_change {
+            self.travel.clear();
             self.revoke_source_view();
         } else if matches!(
             &msg,
@@ -687,7 +698,11 @@ impl Desktop {
         let window = self.app.presentation_window();
         if window_before != window {
             self.accessibility_window = None;
+            self.travel_window_focused = false;
+            self.travel.clear();
         }
+        let travel_stamp = self.travel_stamp();
+        self.travel.retain(travel_stamp, self.browser_focused);
         if let Some(ready) = window_ready.filter(|id| Some(*id) == window) {
             self.accessibility_window = Some(ready);
         }
@@ -846,6 +861,7 @@ impl Desktop {
                     task
                 }
             }
+            Msg::FocusTravelDone(nonce) => self.focus_travel_done(nonce),
             Msg::SourceMeasured(key, bounds) => self.source_measured(key, bounds),
             Msg::SourceReveal(key) => self.source_reveal(key),
             Msg::SourceAnchor(query, anchor) => self.source_anchor_ready(query, anchor),

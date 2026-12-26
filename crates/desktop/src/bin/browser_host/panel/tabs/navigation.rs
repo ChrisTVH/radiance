@@ -477,6 +477,39 @@ impl Inner {
             }
         });
         let weak = Rc::downgrade(self);
+        view.connect_show_option_menu(move |view, menu, _| {
+            if let Some(p) = weak.upgrade()
+                && let Some(tab) = p.tab(id)
+                && p.owns_view(id, view)
+            {
+                tab.native_option_menu.replace(Some(menu.downgrade()));
+                if p.tabs.active() == Some(id) {
+                    p.source_invalidated();
+                }
+                let weak = Rc::downgrade(&p);
+                menu.connect_close(move |menu| {
+                    if let Some(p) = weak.upgrade()
+                        && let Some(tab) = p.tab(id)
+                    {
+                        let current = tab
+                            .native_option_menu
+                            .borrow()
+                            .as_ref()
+                            .and_then(gtk::glib::WeakRef::upgrade)
+                            .as_ref()
+                            == Some(menu);
+                        if current {
+                            tab.native_option_menu.take();
+                            if p.tabs.active() == Some(id) {
+                                p.source_invalidated();
+                            }
+                        }
+                    }
+                });
+            }
+            false // retain WebKit's native select/option-menu behavior
+        });
+        let weak = Rc::downgrade(self);
         view.connect_web_process_terminated(move |view, _| {
             if let Some(p) = weak.upgrade()
                 && let Some(tab) = p.tab(id)

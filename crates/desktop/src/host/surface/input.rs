@@ -5,6 +5,26 @@ use iced_runtime::core::clipboard::PressKind;
 fn send(shell: &mut Shell<'_, SurfaceEvent>, event: BrowserInput) {
     shell.publish(SurfaceEvent::Input(event));
 }
+fn tab_direction(
+    code: u32,
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+    alt_graph: bool,
+    composing: bool,
+) -> Option<FocusDirection> {
+    use keyboard::{Key, key::Named};
+    if code != 15 || key != &Key::Named(Named::Tab) || alt_graph || composing {
+        return None;
+    }
+    if modifiers.is_empty() {
+        Some(FocusDirection::Forward)
+    } else if modifiers == keyboard::Modifiers::SHIFT {
+        Some(FocusDirection::Backward)
+    } else {
+        None
+    }
+}
+
 fn point(p: Point, bounds: Rectangle, scale: f32) -> [f32; 2] {
     [(p.x - bounds.x) * scale, (p.y - bounds.y) * scale]
 }
@@ -86,6 +106,7 @@ impl State {
         }
     }
     fn set_focus(&mut self, focus: bool, shell: &mut Shell<'_, SurfaceEvent>) {
+        self.arrival.0 = None;
         if std::mem::take(&mut self.keyboard_focus) {
             shell.request_redraw();
         }
@@ -298,9 +319,33 @@ impl State {
                             );
                         }
                     }
-                    if !self.raw_key_with_selection(code, true, wayland_keyboard, candidate, shell)
-                    {
-                        self.key(code, true, shell);
+                    let travel = tab_direction(
+                        code,
+                        modified_key,
+                        *modifiers,
+                        !self.alt_graph_keys.is_empty(),
+                        self.ime.composing(),
+                    );
+                    if !self.raw_key_with_selection(
+                        code,
+                        true,
+                        wayland_keyboard,
+                        candidate,
+                        travel,
+                        shell,
+                    ) {
+                        if let Some(direction) = travel.filter(|_| !self.keys.contains(&code)) {
+                            self.keys.push(code);
+                            shell.publish(SurfaceEvent::TraversalInput {
+                                input: BrowserInput::Key {
+                                    code,
+                                    pressed: true,
+                                },
+                                direction,
+                            });
+                        } else {
+                            self.key(code, true, shell);
+                        }
                     }
                 }
                 shell.capture_event();
@@ -331,6 +376,41 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn traversal_intent_is_only_unmodified_or_shift_physical_tab() {
+        use keyboard::{Key, Modifiers, key::Named};
+        let tab = Key::Named(Named::Tab);
+        assert_eq!(
+            tab_direction(15, &tab, Modifiers::empty(), false, false),
+            Some(FocusDirection::Forward)
+        );
+        assert_eq!(
+            tab_direction(15, &tab, Modifiers::SHIFT, false, false),
+            Some(FocusDirection::Backward)
+        );
+        for mods in [
+            Modifiers::CTRL,
+            Modifiers::ALT,
+            Modifiers::LOGO,
+            Modifiers::CTRL | Modifiers::SHIFT,
+        ] {
+            assert!(tab_direction(15, &tab, mods, false, false).is_none());
+        }
+        assert!(tab_direction(15, &tab, Modifiers::empty(), true, false).is_none());
+        assert!(tab_direction(15, &tab, Modifiers::empty(), false, true).is_none());
+        assert!(tab_direction(14, &tab, Modifiers::empty(), false, false).is_none());
+        assert!(
+            tab_direction(
+                15,
+                &Key::Named(Named::Enter),
+                Modifiers::empty(),
+                false,
+                false
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn focus_loss_releases_held_inputs_once_before_blur() {
         let mut state = State::default();

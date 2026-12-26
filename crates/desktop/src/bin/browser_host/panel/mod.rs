@@ -121,6 +121,10 @@ struct Inner {
     on_event: Box<dyn Fn(PanelEvent)>,
 }
 impl BrowserPanel {
+    pub(crate) fn traversal_view(&self, tab: u64) -> Option<radiance_browser::webkit::WebView> {
+        self.0.traversal_view(tab)
+    }
+
     pub(crate) fn source_anchor(&self, window: &gtk::ApplicationWindow) -> Option<SourceAnchor> {
         self.0.active_source_anchor(window)
     }

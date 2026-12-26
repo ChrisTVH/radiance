@@ -19,6 +19,7 @@ fn rejects_wrong_version_without_accepting_commands() {
         b"RadianceGUI\0\x13",
         b"RadianceGUI\0\x14",
         b"RadianceGUI\0\x15",
+        b"RadianceGUI\0\x16",
     ] {
         let mut buf = greeting.to_vec();
         buf.extend_from_slice(&command);
@@ -514,4 +515,41 @@ fn private_source_messages_round_trip_and_reject_stale_or_malformed_anchors() {
         .is_err()
     );
     assert!(write_event(Vec::new(), &HostEvent::SourceInvalidated(0)).is_err());
+}
+
+#[test]
+fn focus_travel_wire_roundtrip_and_invalid_receipts() {
+    let travel = FocusTravel {
+        nonce: 1,
+        tab: 2,
+        frame: 3,
+        direction: FocusDirection::Backward,
+    };
+    let mut wire = Vec::new();
+    write_command(&mut wire, &HostCommand::FocusTraversal(travel)).unwrap();
+    assert!(
+        matches!(read_command(wire.as_slice()), Ok(HostCommand::FocusTraversal(value)) if value == travel)
+    );
+    wire.clear();
+    write_command(&mut wire, &HostCommand::FocusEnter(travel)).unwrap();
+    assert!(
+        matches!(read_command(wire.as_slice()), Ok(HostCommand::FocusEnter(value)) if value == travel)
+    );
+    wire.clear();
+    write_event(&mut wire, &HostEvent::FocusExited(travel)).unwrap();
+    assert!(
+        matches!(read_event(wire.as_slice()), Ok(HostEvent::FocusExited(value)) if value == travel)
+    );
+    for invalid in [
+        FocusTravel { nonce: 0, ..travel },
+        FocusTravel { tab: 0, ..travel },
+        FocusTravel {
+            frame: u64::MAX,
+            ..travel
+        },
+    ] {
+        assert!(write_command(Vec::new(), &HostCommand::FocusTraversal(invalid)).is_err());
+        assert!(write_command(Vec::new(), &HostCommand::FocusEnter(invalid)).is_err());
+        assert!(write_event(Vec::new(), &HostEvent::FocusExited(invalid)).is_err());
+    }
 }

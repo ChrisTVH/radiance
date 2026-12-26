@@ -36,6 +36,7 @@ These rules apply throughout the repository.
 - Use the shared geometry in `crates/desktop/src/ui/style.rs` for square corners on Radiance controls. Use the shared border or adapt a stock widget style instead of setting the radius locally. Use snapped frames where a thin outline needs to remain sharp in the software renderer. Native window decorations belong to the system.
 - Give actionable controls stable semantic identities, localized names, accurate availability, and the same authority for pointer, keyboard, and assistive actions. Obtain geometry from the live layout and revoke covered or replaced scopes before publishing another tree. Keep private input values out of accessibility metadata.
 - Keep the Iced semantic tree and the browser document's native accessibility source separate. The desktop controller owns the active document and painted geometry; the platform owns authenticated AT-SPI publication and source isolation. Do not copy a private source object reference into the public tree, invent unsupported native semantics, or initiate browser work merely because assistive technology connects.
+- Keep keyboard traversal grants tied to the current focused page and actual physical input. Native traversal exits must consume a single current grant, without synthesizing or replaying a key. Assistive focus, caret, selection, and scroll actions require current authority, bounded native coordinates or ranges, and verified native postconditions; revoke publication when its measured geometry is no longer trustworthy.
 
 ## Changes, data, and validation
 

@@ -25,11 +25,16 @@ pub(super) struct Session {
     authority: Option<[u64; 3]>,
     epoch: Option<u64>,
     requested: bool,
+    composing: bool,
 }
 
 impl Session {
     pub(super) fn selected(&self) -> bool {
         self.generation.is_some()
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        self.composing
     }
 
     pub(super) fn select(
@@ -48,6 +53,7 @@ impl Session {
         self.authority = next.map(|(_, authority)| authority);
         self.epoch = next.and_then(|_| next_epoch());
         self.requested = false;
+        self.composing = false;
         shell.request_redraw();
     }
 
@@ -80,6 +86,7 @@ impl Session {
                 && *actual_authority == authority
                 && let Some(input) = batch(preedit, *selection, commit.as_deref(), authority)
             {
+                self.composing = !preedit.is_empty();
                 emit(shell, spec.generation, input);
             }
         }

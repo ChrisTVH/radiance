@@ -67,6 +67,7 @@ pub(super) struct Tab {
     pub browser: RefCell<Option<Rc<Browser>>>,
     source_document: Cell<u64>,
     source_popup: Cell<bool>,
+    native_option_menu: RefCell<Option<gtk::glib::WeakRef<webkit::OptionMenu>>>,
     source_anchor: RefCell<Option<String>>,
     pub(super) suspended: RefCell<Option<SuspendedTab>>,
     last_activity: Cell<Instant>,
@@ -96,6 +97,7 @@ impl Tab {
     fn revoke_source_document(&self, view: &webkit::WebView) {
         self.source_anchor.take();
         self.source_popup.set(false);
+        self.native_option_menu.take();
         self.source_document
             .set(self.source_document.get().saturating_add(1));
         if std::env::var_os("GTK_A11Y").is_some_and(|v| v == "atspi") {
@@ -292,6 +294,39 @@ impl Inner {
         self.navigate(tab.id, &origin.page);
         true
     }
+    /// Keyboard traversal is independent of the reader and private AT-SPI source.
+    pub(super) fn traversal_view(&self, id: u64) -> Option<webkit::WebView> {
+        let config = self.current()?;
+        if self.ui.controls.is_some()
+            || !config.enabled
+            || !config.visible
+            || config.blocked
+            || self.retiring.get()
+            || self.page_dialog.get()
+            || self.upload.borrow().is_some()
+            || !self.direct_menu_presented.get()
+            || !self.direct_menu_focused.get()
+            || self.tabs.active() != Some(id)
+        {
+            return None;
+        }
+        let tab = self.tab(id)?;
+        if tab.source_popup.get()
+            || tab
+                .native_option_menu
+                .borrow()
+                .as_ref()
+                .and_then(gtk::glib::WeakRef::upgrade)
+                .is_some()
+            || tab.pending_navigation.get().is_some()
+        {
+            return None;
+        }
+        let browser = tab.browser.borrow().clone()?;
+        let view = browser.widget();
+        (view.is_mapped() && !view.is_loading() && self.owns_view(id, view)).then(|| view.clone())
+    }
+
     pub(super) fn active_source_anchor(
         &self,
         window: &gtk::ApplicationWindow,
@@ -308,7 +343,14 @@ impl Inner {
         }
         let id = self.tabs.active()?;
         let tab = self.tab(id)?;
-        if tab.source_popup.get() {
+        if tab.source_popup.get()
+            || tab
+                .native_option_menu
+                .borrow()
+                .as_ref()
+                .and_then(gtk::glib::WeakRef::upgrade)
+                .is_some()
+        {
             return None;
         }
         let token = tab.source_anchor.borrow().clone()?;
@@ -417,6 +459,7 @@ impl Inner {
             browser: Default::default(),
             source_document: Cell::new(0),
             source_popup: Cell::new(false),
+            native_option_menu: Default::default(),
             source_anchor: Default::default(),
             suspended: Default::default(),
             last_activity: Cell::new(Instant::now()),

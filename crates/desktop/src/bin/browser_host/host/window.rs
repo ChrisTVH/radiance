@@ -1,5 +1,6 @@
 //! Private GTK surface for the browser pane. The shared desktop never maps this window.
 mod selection;
+mod traversal;
 use super::EventSink;
 use crate::panel::{BrowserPanel, PanelConfig, PanelEvent};
 use radiance_browser::gtk::{self, gio, glib, prelude::*};
@@ -35,6 +36,7 @@ pub(super) struct Host {
     source_revision: Rc<Cell<u64>>,
     source_tracking: Rc<Cell<bool>>,
     source_last_request: Cell<u64>,
+    traversal: traversal::Traversal,
     paint_handler: RefCell<Option<(gtk::gdk::FrameClock, glib::SignalHandlerId)>>,
 }
 impl Host {
@@ -54,13 +56,15 @@ impl Host {
             // Private GTK seat supports PRIMARY; do not alter desktop settings.
             settings.set_gtk_enable_primary_paste(true);
         }
-        let window = gtk::ApplicationWindow::builder()
-            .application(application)
-            .title(config.language.catalog().browser_ui_window_title.as_ref())
-            .decorated(false)
-            .default_width(config.size[0].clamp(1, 8192) as i32)
-            .default_height(config.size[1].clamp(1, 8192) as i32)
+        let title: &str = config.language.catalog().browser_ui_window_title.as_ref();
+        let focus_window: traversal::Window = glib::Object::builder()
+            .property("application", application)
+            .property("title", title)
+            .property("decorated", false)
+            .property("default-width", config.size[0].clamp(1, 8192) as i32)
+            .property("default-height", config.size[1].clamp(1, 8192) as i32)
             .build();
+        let window: gtk::ApplicationWindow = focus_window.clone().upcast();
         let source_revision = Rc::new(Cell::new(1));
         let source_tracking = Rc::new(Cell::new(false));
         let panel = BrowserPanel::new(config.external_chrome, {
@@ -137,6 +141,7 @@ impl Host {
             source_revision,
             source_tracking,
             source_last_request: Cell::new(0),
+            traversal: traversal::Traversal::default(),
             paint_handler: RefCell::new(None),
         });
         let weak = Rc::downgrade(&host);
@@ -159,6 +164,7 @@ impl Host {
                 host.arm_paint();
             }
         });
+        focus_window.observe(&host);
         host.configure(config);
         host
     }
@@ -216,6 +222,7 @@ impl Host {
             .set_regular_layout(self.panel.widget().width() as f32 / self.text_scale.get() >= 640.);
     }
     fn clear_focus(&self) {
+        self.traversal.clear();
         self.panel.direct_menu_focused(false);
         gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
     }
@@ -319,6 +326,7 @@ impl Host {
         self.panel.source_anchor(&self.window)
     }
     fn invalidate_source(&self) {
+        self.traversal.cancel();
         let revision = bump_source_revision(&self.source_revision);
         if self.source_tracking.get() {
             self.sink.emit(HostEvent::SourceInvalidated(revision));
@@ -363,6 +371,8 @@ impl Host {
             HostCommand::Stop => self.owner_gone(),
             HostCommand::NativeDownloadCancel(ticket) => self.panel.cancel_native_download(ticket),
             _ if self.retired.get() => {}
+            HostCommand::FocusTraversal(travel) => self.offer_travel(travel),
+            HostCommand::FocusEnter(travel) => self.enter_travel(travel),
             HostCommand::SourcePolicy(active) => self.source_policy(active),
             HostCommand::SourceQuery(query) => self.reply_source(query),
             HostCommand::NativeDownloadPolicy(enabled) => {
@@ -440,6 +450,7 @@ impl Host {
                 self.compositor.frame_release(generation, seq)
             }
             HostCommand::Input(ev) => {
+                self.note_traversal_input(&ev);
                 if let BrowserInput::SelectionCancel { nonce } = &ev {
                     self.revoke_selection(Some(*nonce));
                     return;

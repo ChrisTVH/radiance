@@ -5,6 +5,7 @@
 
 mod cache;
 mod collection;
+mod component;
 mod delta;
 mod document;
 mod focus_probe;
@@ -12,8 +13,11 @@ pub mod model;
 pub mod production_policy;
 mod text;
 mod watch;
-use self::model::{Authority, Gate, Geometry, Rect, Stamp};
 pub use self::watch::SourceWatch;
+use self::{
+    component::Component,
+    model::{Authority, Gate, Geometry, Rect, Stamp},
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -1796,167 +1800,6 @@ impl Object {
     fn reference(&self, id: u32) -> PublicRef {
         local_ref(&self.core, self.epoch, id)
     }
-    async fn window(&self) -> Result<Rect> {
-        let (_, node, geom) = self.checked().await?;
-        geom.window(node.rect.ok_or_else(unsupported)?)
-            .ok_or_else(unavailable)
-    }
-    async fn extents(&self, coord: u32) -> Result<Rect> {
-        self.guarded_read(async {
-            let (stamp, node, geom) = self.checked_unadmitted().await?;
-            let r = node.rect.ok_or_else(unsupported)?;
-            match coord {
-                1 => geom.window(r).ok_or_else(unavailable),
-                2 => {
-                    if let Some(parent) = node.parent {
-                        let (_, p, _) = self.core.get(self.epoch, parent, false)?;
-                        let parent_rect = self.core.rect(stamp, false, &p.source).await?;
-                        self.core.check_ancestry(stamp, self.id, false).await?;
-                        geom.parent(r, parent_rect).ok_or_else(unavailable)
-                    } else {
-                        let r = geom.window(r).ok_or_else(unavailable)?;
-                        Ok(Rect {
-                            x: r.x - geom.dest_panel.x,
-                            y: r.y - geom.dest_panel.y,
-                            ..r
-                        })
-                    }
-                }
-                _ => Err(unsupported()),
-            }
-        })
-        .await
-    }
-}
-impl Object {
-    async fn unique_descendant_hit(
-        &self,
-        stamp: Stamp,
-        geometry: Geometry,
-        x: i32,
-        y: i32,
-    ) -> Result<(PublicRef,)> {
-        // Root-level WebKit GetAccessibleAtPoint is NotSupported on 2.54.5.
-        // A fallback is safe only for one unambiguous, actual verified
-        // Component descendant. No guessed sibling z-order.
-        let candidates = {
-            let state = self.core.state.lock().expect("broker state");
-            if !state.ready || !state.current(stamp, false) {
-                return Err(unavailable());
-            }
-            let ancestors = |child: u32, parent: u32| {
-                let mut next = state.nodes.get(&child).and_then(|n| n.parent);
-                for _ in 0..MAX_DEPTH {
-                    match next {
-                        Some(id) if id == parent => return true,
-                        Some(id) => next = state.nodes.get(&id).and_then(|n| n.parent),
-                        None => return false,
-                    }
-                }
-                false
-            };
-            let candidates: Vec<_> = state
-                .nodes
-                .iter()
-                .filter(|(id, n)| {
-                    **id != self.id
-                        && ancestors(**id, self.id)
-                        && bit(&n.state, STATE_VISIBLE)
-                        && bit(&n.state, STATE_SHOWING)
-                        && n.rect
-                            .and_then(|r| geometry.painted(r))
-                            .is_some_and(|r| r.contains(x.into(), y.into()))
-                })
-                .map(|(id, n)| (*id, n.clone()))
-                .collect();
-            if candidates.len() > 16 {
-                return Err(unsupported());
-            }
-            let ids: Vec<u32> = candidates.iter().map(|(id, _)| *id).collect();
-            candidates
-                .into_iter()
-                .filter(|(id, _)| {
-                    !ids.iter()
-                        .any(|other| *other != *id && ancestors(*other, *id))
-                })
-                .collect::<Vec<_>>()
-        };
-        if candidates.len() > 1 {
-            return Err(unsupported());
-        }
-        let Some((id, node)) = candidates.into_iter().next() else {
-            return Ok((null(),));
-        };
-        tokio::time::timeout(RPC, async {
-            self.core.check_ancestry(stamp, id, false).await?;
-            let actual = self.core.rect(stamp, false, &node.source).await?;
-            let state = self.core.read_state(stamp, false, &node.source).await?;
-            if Some(actual) != node.rect
-                || !bit(&state, STATE_VISIBLE)
-                || !bit(&state, STATE_SHOWING)
-                || !geometry
-                    .painted(actual)
-                    .is_some_and(|r| r.contains(x.into(), y.into()))
-            {
-                return Err(unavailable());
-            }
-            let (sx, sy) = geometry
-                .source_point(x.into(), y.into())
-                .ok_or_else(unavailable)?;
-            // If the candidate itself implements native hit testing, honor it.
-            // When the source explicitly reports NotSupported, a unique
-            // verified paint rectangle is the conservative fallback.
-            let require_contains = match self
-                .core
-                .call(
-                    stamp,
-                    false,
-                    &node.source,
-                    C,
-                    "GetAccessibleAtPoint",
-                    &(sx, sy, 1_u32),
-                )
-                .await
-            {
-                Ok(message) => {
-                    let (raw,): (RawRef,) = decode(&message)?;
-                    if raw.0.is_empty() || raw.1.as_str() == NULL {
-                        Some(true)
-                    } else {
-                        let path = self.core.source_ref(stamp, false, raw).await?;
-                        if path != node.source {
-                            return Err(unsupported());
-                        }
-                        None
-                    }
-                }
-                Err(fdo::Error::NotSupported(_)) => Some(false),
-                Err(e) => return Err(e),
-            };
-            if let Some(require_positive) = require_contains {
-                match self
-                    .core
-                    .call(stamp, false, &node.source, C, "Contains", &(sx, sy, 1_u32))
-                    .await
-                {
-                    Ok(message) => {
-                        if !decode::<bool>(&message)? {
-                            return Ok((null(),));
-                        }
-                    }
-                    Err(fdo::Error::NotSupported(_)) if !require_positive => {}
-                    Err(e) => return Err(e),
-                }
-            }
-
-            if !self.core.current(stamp, false) {
-                return Err(unavailable());
-            }
-            Ok((self.reference(id),))
-        })
-        .await
-        .map_err(|_| unavailable())?
-    }
 }
 struct Accessible(Object);
 #[interface(name = "org.a11y.atspi.Accessible")]
@@ -2237,115 +2080,6 @@ impl Accessible {
                 Ok(attributes)
             })
             .await
-    }
-}
-struct Component(Object);
-#[interface(name = "org.a11y.atspi.Component")]
-impl Component {
-    async fn get_extents(&self, coord: u32) -> Result<((i32, i32, i32, i32),)> {
-        Ok((self.0.extents(coord).await?.tuple(),))
-    }
-    async fn contains(&self, x: i32, y: i32, coord: u32) -> Result<bool> {
-        if coord != 1 {
-            return Err(unsupported());
-        }
-        let (_, n, g) = self.0.checked().await?;
-        Ok(n.rect
-            .and_then(|r| g.painted(r))
-            .is_some_and(|r| r.contains(x.into(), y.into())))
-    }
-    async fn get_accessible_at_point(&self, x: i32, y: i32, coord: u32) -> Result<(PublicRef,)> {
-        self.0
-            .guarded_read(async {
-                if coord != 1 {
-                    return Err(unsupported());
-                }
-                let (stamp, n, geom) = self.0.checked_unadmitted().await?;
-                let Some((sx, sy)) = geom.source_point(x.into(), y.into()) else {
-                    return Ok((null(),));
-                };
-                if !n
-                    .rect
-                    .and_then(|r| geom.painted(r))
-                    .is_some_and(|r| r.contains(x.into(), y.into()))
-                {
-                    return Ok((null(),));
-                }
-                // Native hit test selects the actual renderer's z-order. Its typed
-                // result can never cross the public bus except via a current,
-                // already-admitted broker-owned descendant.
-                let reply = self
-                    .0
-                    .core
-                    .call(
-                        stamp,
-                        false,
-                        &n.source,
-                        C,
-                        "GetAccessibleAtPoint",
-                        &(sx, sy, 1_u32),
-                    )
-                    .await;
-                let (raw,): (RawRef,) = match reply {
-                    Ok(message) => decode(&message)?,
-                    Err(fdo::Error::NotSupported(_)) => {
-                        return self.0.unique_descendant_hit(stamp, geom, x, y).await;
-                    }
-                    Err(e) => return Err(e),
-                };
-                if raw.0.is_empty() || raw.1.as_str() == NULL {
-                    return Ok((null(),));
-                }
-                let source = self.0.core.source_ref(stamp, false, raw).await?;
-                let id = {
-                    let state = self.0.core.state.lock().expect("broker state");
-                    if !state.current(stamp, false) || !state.ready {
-                        return Err(unavailable());
-                    }
-                    let Some((id, found)) =
-                        state.nodes.iter().find(|(_, node)| node.source == source)
-                    else {
-                        return Ok((null(),));
-                    };
-                    if !found
-                        .rect
-                        .and_then(|r| geom.painted(r))
-                        .is_some_and(|r| r.contains(x.into(), y.into()))
-                    {
-                        return Ok((null(),));
-                    }
-                    let mut parent = Some(*id);
-                    let mut is_descendant = false;
-                    for _ in 0..=MAX_DEPTH {
-                        match parent {
-                            Some(p) if p == self.0.id => {
-                                is_descendant = true;
-                                break;
-                            }
-                            Some(p) => parent = state.nodes.get(&p).and_then(|n| n.parent),
-                            None => break,
-                        }
-                    }
-                    if !is_descendant {
-                        return Ok((null(),));
-                    }
-                    *id
-                };
-                self.0.core.check_ancestry(stamp, id, false).await?;
-                if !self.0.core.current(stamp, false) {
-                    return Err(unavailable());
-                }
-                Ok((self.0.reference(id),))
-            })
-            .await
-    }
-    async fn get_position(&self, coord: u32) -> Result<(i32, i32)> {
-        let (x, y, _, _) = self.0.extents(coord).await?.tuple();
-        Ok((x, y))
-    }
-    async fn get_size(&self) -> Result<(i32, i32)> {
-        let (_, _, w, h) = self.0.window().await?.tuple();
-        Ok((w, h))
     }
 }
 struct Actions(Object);

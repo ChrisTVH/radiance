@@ -27,10 +27,12 @@ use iced::{
 };
 use radiance_browser::{ShortcutAction, ShortcutSet};
 use radiance_desktop::{
-    browser_bridge::{BrowserInput, ImeInput, ImeSpec},
+    browser_bridge::{BrowserInput, FocusDirection, ImeInput, ImeSpec},
     theme::Colors,
 };
 use std::time::Instant;
+
+use crate::ui::focus::{FocusArrival, PageFocusWitness, PageTravelStamp};
 
 pub(in crate::host) const PAGE_FOCUS: &str = "radiance-browser-page";
 
@@ -41,6 +43,14 @@ pub(crate) enum SurfaceEvent {
         history_search: Option<(i32, bool)>,
     },
     Input(BrowserInput),
+    TraversalInput {
+        input: BrowserInput,
+        direction: FocusDirection,
+    },
+    FocusArrival {
+        stamp: PageTravelStamp,
+        direction: FocusDirection,
+    },
     SelectionInput {
         input: BrowserInput,
         candidate: SelectionCandidate,
@@ -69,6 +79,7 @@ pub(crate) struct FrameView<'a> {
     pub pending: Option<&'a StreamFrame>,
     pub measure: bool,
     pub interactive: bool,
+    pub focus_stamp: Option<PageTravelStamp>,
     pub ime_authority: Option<[u64; 3]>,
     pub shortcuts: &'a ShortcutSet,
     pub restore_focus: bool,
@@ -117,6 +128,7 @@ struct State {
     reported_frame: Option<u64>,
     focused: bool,
     keyboard_focus: bool,
+    arrival: FocusArrival,
     reported_focus: bool,
     ime: ime::Session,
     pointer: Option<[f32; 2]>,
@@ -140,6 +152,7 @@ impl Focusable for State {
     fn unfocus(&mut self) {
         self.focused = false;
         self.keyboard_focus = false;
+        self.arrival.0 = None;
     }
 }
 impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
@@ -163,11 +176,20 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
         operation: &mut dyn Operation,
     ) {
         if self.frame.transition.is_none() && self.frame.interactive {
-            operation.focusable(
-                Some(&Id::new(PAGE_FOCUS)),
-                layout.bounds(),
-                tree.state.downcast_mut::<State>(),
-            );
+            let id = Id::new(PAGE_FOCUS);
+            let state = tree.state.downcast_mut::<State>();
+            operation.focusable(Some(&id), layout.bounds(), state);
+            if let Some(stamp) = self.frame.focus_stamp {
+                operation.custom(
+                    Some(&id),
+                    layout.bounds(),
+                    &mut PageFocusWitness {
+                        stamp,
+                        focused: state.generation == Some(self.generation) && state.focused,
+                    },
+                );
+                operation.custom(Some(&id), layout.bounds(), &mut state.arrival);
+            }
         }
     }
     fn update(
@@ -254,6 +276,21 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
         }
         state.raw_observe_event(event, shell);
         state.sync_focus(shell);
+        if self.frame.focus_stamp.is_none() || !state.focused {
+            state.arrival.0 = None;
+        } else if state.reported_focus
+            && let Some(previous) = state.arrival.0.take()
+            && let Some(stamp) = self.frame.focus_stamp
+        {
+            shell.publish(SurfaceEvent::FocusArrival {
+                stamp,
+                direction: if previous {
+                    FocusDirection::Backward
+                } else {
+                    FocusDirection::Forward
+                },
+            });
+        }
         let spec = self.ime.filter(|_| state.focused);
         let authority = if matches!(event, Event::Window(window::Event::Unfocused)) {
             None
@@ -473,6 +510,7 @@ mod tests {
                 pending: None,
                 measure: true,
                 interactive: true,
+                focus_stamp: None,
                 ime_authority: None,
                 shortcuts: &shortcuts,
                 restore_focus: false,

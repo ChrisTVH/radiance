@@ -3,6 +3,7 @@
 mod chrome;
 mod chrome_sequence;
 mod codec;
+mod focus;
 mod native_download;
 mod source;
 #[cfg(test)]
@@ -16,6 +17,7 @@ pub use chrome::{
 };
 pub use chrome_sequence::ChromeSequence;
 pub use codec::{read_command, read_event, read_hello, write_command, write_event, write_hello};
+pub use focus::{FocusDirection, FocusTravel};
 pub use native_download::{MAX_NATIVE_OFFERS, NativeDownloadGrant, NativeDownloadOffer};
 pub use source::{SourceDocument, SourceQuery, SourceReply};
 pub use types::{

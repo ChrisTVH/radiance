@@ -208,9 +208,13 @@ impl Desktop {
                 ])
             }
             SurfaceEvent::SelectionInput { input, candidate } => {
+                // Paste and middle-click carry actual input through the
+                // selection barrier instead of the ordinary input arm.
+                // A newer gesture cannot leave an old traversal exit armed.
+                self.travel.retire();
                 self.selection_input(input, candidate)
             }
-            SurfaceEvent::Input(input)
+            event @ (SurfaceEvent::Input(_) | SurfaceEvent::TraversalInput { .. })
                 if self.phase == Phase::Native
                     && self.visible()
                     && self.chrome.active_page()
@@ -219,6 +223,16 @@ impl Desktop {
                     && self.presentation.matches_viewport()
                     && self.transition.is_none() =>
             {
+                let (input, traversal) = match event {
+                    SurfaceEvent::Input(input) => (input, None),
+                    SurfaceEvent::TraversalInput { input, direction } => (input, Some(direction)),
+                    _ => unreachable!(),
+                };
+                if travel::State::changes_focus_authority(&input) {
+                    self.travel.clear();
+                } else if travel::State::intervening_input(&input) {
+                    self.travel.retire();
+                }
                 if let BrowserInput::InstallRawKeymap {
                     token: 0,
                     identity,
@@ -284,9 +298,19 @@ impl Desktop {
                 } else {
                     Task::none()
                 };
+                // Arm the one exact Tab press only when the existing keymap
+                // grant is ready. The native helper must confirm the physical
+                // input and its scope; do not replay or generate a second key.
+                if let Some(direction) = traversal
+                    && let Some(grant) = self.arm_focus_traversal(&input, direction)
+                    && !self.send(HostCommand::FocusTraversal(grant))
+                {
+                    return self.transport_failure();
+                }
                 let ordered = self.ordered_input(HostCommand::Input(input));
                 Task::batch([cancelled, refresh, ordered])
             }
+            SurfaceEvent::FocusArrival { stamp, direction } => self.focus_arrived(stamp, direction),
             SurfaceEvent::Shortcut(action)
                 if self.phase == Phase::Native
                     && self.visible()
@@ -296,6 +320,7 @@ impl Desktop {
                     && self.presentation.matches_viewport()
                     && self.transition.is_none() =>
             {
+                self.travel.retire();
                 self.ordered_input(HostCommand::Shortcut(action))
             }
             SurfaceEvent::Divider(ratio)

@@ -1,6 +1,7 @@
-//! Restricted read-only native Text interface, for explicitly approved visible
-//! document text. No editable controls, passwords, name/URL guessing, actions
-//! that mutate caret/selection, or arbitrary text attributes.
+//! Restricted native Text interface for explicitly approved visible document
+//! text. Read-only content; bounded caret and selection navigation only under
+//! current outer input authority. No editable controls, passwords, arbitrary
+//! text attributes, clipboard actions, or text mutation.
 use super::*;
 pub(super) const TEXT: &str = "org.a11y.atspi.Text";
 const MAX_CHARS: usize = 2048;
@@ -292,6 +293,224 @@ impl Query<'_> {
         }
     }
 }
+/// WebKitGTK has one native selection per document. Only explicit offsets
+/// within the same visible approved text grant can be mutated. Do not accept
+/// native clamping, sentinel offsets, cross-node refs, or a second selection.
+#[derive(Clone, Copy)]
+enum Mutation {
+    Caret(i32),
+    Add(i32, i32),
+    Set(i32, i32, i32),
+    Remove(i32),
+}
+
+impl Mutation {
+    fn valid(self, grant: &TextGrant) -> bool {
+        let valid_range = |start: i32, end: i32| start >= 0 && end > start && end <= grant.count;
+        grant.count > 0
+            && match self {
+                Self::Caret(offset) => (0..=grant.count).contains(&offset),
+                Self::Add(start, end) => valid_range(start, end),
+                Self::Set(index, start, end) => index == 0 && valid_range(start, end),
+                Self::Remove(index) => index == 0,
+            }
+    }
+
+    fn can_apply(self, grant: &TextGrant, selected: Option<(i32, i32)>, caret: i32) -> bool {
+        if !self.valid(grant) {
+            return false;
+        }
+        // The native offsets are an intersection with this object, not the
+        // whole frame selection. An endpoint at either boundary might have
+        // been clipped from a range crossing another object. WebKit returns
+        // -1 for a caret outside this object's selection domain.
+        let interior = |offset| offset > 0 && offset < grant.count;
+        match self {
+            Self::Caret(_) => true, // explicitly move/collapse the frame caret
+            Self::Add(_, _) => selected.is_none() && interior(caret),
+            Self::Set(..) | Self::Remove(_) => selected.is_some_and(|(start, end)| {
+                interior(start) && interior(end) && end > start && caret == end
+            }),
+        }
+    }
+}
+
+impl Object {
+    async fn check_mutation_text(
+        &self,
+        stamp: Stamp,
+        node: &Node,
+        geom: Geometry,
+        grant: &TextGrant,
+    ) -> Result<()> {
+        let core = &self.core;
+        self.verify_calibration(stamp, true, geom).await?;
+        core.check_ancestry(stamp, self.id, true).await?;
+        core.visible_ancestors(stamp, self.id, true).await?;
+        // Same actual bounded visible text subtree as read authorization.
+        // These helpers use the read lane; mutation authority is checked
+        // again before dispatch and on each privileged native call.
+        core.check_text_descendants(stamp, self.id, geom).await?;
+        let state = core.read_state(stamp, true, &node.source).await?;
+        let role: u32 = decode(
+            &core
+                .call(stamp, true, &node.source, A, "GetRole", &())
+                .await?,
+        )?;
+        let rect = core.rect(stamp, true, &node.source).await?;
+        if role != node.role || !safe_scope(role, &state, Some(rect), geom) {
+            return Err(unavailable());
+        }
+        validate_grant(core, stamp, &node.source, grant, geom).await?;
+        self.verify_calibration(stamp, true, geom).await?;
+        core.current(stamp, true)
+            .then_some(())
+            .ok_or_else(unavailable)
+    }
+
+    async fn native_selection(
+        &self,
+        stamp: Stamp,
+        node: &Node,
+        grant: &TextGrant,
+    ) -> Result<Option<(i32, i32)>> {
+        let core = &self.core;
+        let count: i32 = decode(
+            &core
+                .call(stamp, true, &node.source, TEXT, "GetNSelections", &())
+                .await?,
+        )?;
+        if count == 0 {
+            return Ok(None);
+        }
+        if count != 1 {
+            return Err(unsupported());
+        }
+        let range: (i32, i32) = decode(
+            &core
+                .call(stamp, true, &node.source, TEXT, "GetSelection", &(0_i32,))
+                .await?,
+        )?;
+        if !Mutation::Add(range.0, range.1).valid(grant) {
+            return Err(unavailable());
+        }
+        Ok(Some(range))
+    }
+
+    async fn mutate_text(&self, mutation: Mutation) -> Result<bool> {
+        let core = &self.core;
+        let _permit = core.ingress.try_acquire().map_err(|_| unavailable())?;
+        let deadline = tokio::time::Instant::now() + PUBLIC_READ;
+        let (stamp, node, geom) = core.get(self.epoch, self.id, true)?;
+        let grant = node.text.as_ref().ok_or_else(unsupported)?;
+        if !mutation.valid(grant) {
+            return Err(invalid());
+        }
+        let _dispatch = tokio::time::timeout_at(
+            deadline.min(tokio::time::Instant::now() + RPC),
+            core.dispatch.lock(),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+        tokio::time::timeout_at(deadline, async {
+            self.check_mutation_text(stamp, &node, geom, grant).await?;
+            let old = if matches!(mutation, Mutation::Caret(_)) {
+                None
+            } else {
+                let selected = self.native_selection(stamp, &node, grant).await?;
+                let caret: i32 = core
+                    .property(stamp, true, &node.source, TEXT, "CaretOffset")
+                    .await?
+                    .try_into()
+                    .map_err(|_| unavailable())?;
+                if !mutation.can_apply(grant, selected, caret) {
+                    return Ok(false);
+                }
+                self.verify_calibration(stamp, true, geom).await?;
+                selected
+            };
+            // Native AddSelection is a single frame-range replacement. Do
+            // not treat a zero local selection count as globally empty:
+            // require an actual interior native caret in this object's
+            // domain first. Set/Remove require a non-clipped existing range.
+            let (expected, caret, result) = match mutation {
+                Mutation::Caret(offset) => (
+                    None,
+                    offset,
+                    core.call(
+                        stamp,
+                        true,
+                        &node.source,
+                        TEXT,
+                        "SetCaretOffset",
+                        &(offset,),
+                    )
+                    .await?,
+                ),
+                Mutation::Add(start, end) if old.is_none() => (
+                    Some((start, end)),
+                    end,
+                    core.call(
+                        stamp,
+                        true,
+                        &node.source,
+                        TEXT,
+                        "AddSelection",
+                        &(start, end),
+                    )
+                    .await?,
+                ),
+                Mutation::Set(index, start, end) if old.is_some() => (
+                    Some((start, end)),
+                    end,
+                    core.call(
+                        stamp,
+                        true,
+                        &node.source,
+                        TEXT,
+                        "SetSelection",
+                        &(index, start, end),
+                    )
+                    .await?,
+                ),
+                Mutation::Remove(index) if let Some((_, end)) = old => (
+                    None,
+                    end,
+                    core.call(
+                        stamp,
+                        true,
+                        &node.source,
+                        TEXT,
+                        "RemoveSelection",
+                        &(index,),
+                    )
+                    .await?,
+                ),
+                _ => return Ok(false),
+            };
+            if !decode::<bool>(&result)? {
+                return Ok(false);
+            }
+            // Native selectRange may report true for an unchanged/no-op
+            // selection. Require actual native state and the same text scope.
+            // Never invent a caret offset, selection or change event.
+            self.check_mutation_text(stamp, &node, geom, grant).await?;
+            let observed = self.native_selection(stamp, &node, grant).await?;
+            let actual_caret: i32 = core
+                .property(stamp, true, &node.source, TEXT, "CaretOffset")
+                .await?
+                .try_into()
+                .map_err(|_| unavailable())?;
+            if !core.current(stamp, true) {
+                return Err(unavailable());
+            }
+            Ok(observed == expected && actual_caret == caret)
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+}
+
 #[interface(name = "org.a11y.atspi.Text")]
 impl ReadText {
     #[zbus(property)]
@@ -306,6 +525,18 @@ impl ReadText {
             return Err(unavailable());
         }
         Ok(n)
+    }
+    async fn set_caret_offset(&self, offset: i32) -> Result<bool> {
+        self.0.mutate_text(Mutation::Caret(offset)).await
+    }
+    async fn add_selection(&self, start: i32, end: i32) -> Result<bool> {
+        self.0.mutate_text(Mutation::Add(start, end)).await
+    }
+    async fn set_selection(&self, index: i32, start: i32, end: i32) -> Result<bool> {
+        self.0.mutate_text(Mutation::Set(index, start, end)).await
+    }
+    async fn remove_selection(&self, index: i32) -> Result<bool> {
+        self.0.mutate_text(Mutation::Remove(index)).await
     }
     async fn get_text(&self, start: i32, end: i32) -> Result<String> {
         let q = self.0.text_query().await?;
@@ -440,5 +671,52 @@ mod tests {
         assert!(g.range(-1, 2).is_err());
         assert!(g.range(0, i32::MAX).is_err());
         assert!(TextGrant::new(&"a".repeat(MAX_CHARS + 1)).is_none());
+    }
+    #[test]
+    fn mutation_offsets_do_not_allow_native_clamping_or_other_selection_indices() {
+        let grant = TextGrant::new("á界🦀").unwrap();
+        for mutation in [
+            Mutation::Caret(0),
+            Mutation::Caret(3),
+            Mutation::Add(0, 3),
+            Mutation::Set(0, 1, 2),
+            Mutation::Remove(0),
+        ] {
+            assert!(mutation.valid(&grant));
+        }
+        for mutation in [
+            Mutation::Caret(-1),
+            Mutation::Caret(4),
+            Mutation::Add(0, -1),
+            Mutation::Add(1, 1),
+            Mutation::Add(2, 1),
+            Mutation::Add(0, 4),
+            Mutation::Set(1, 0, 1),
+            Mutation::Remove(-1),
+            Mutation::Remove(1),
+        ] {
+            assert!(!mutation.valid(&grant));
+        }
+    }
+
+    #[test]
+    fn selection_mutations_reject_outside_or_clipped_native_ranges() {
+        let grant = TextGrant::new("visible text").unwrap();
+        let add = Mutation::Add(1, 4);
+        assert!(add.can_apply(&grant, None, 2));
+        // Native GetNSelections can return zero for an external selection.
+        for caret in [-1, 0, grant.count(), grant.count() + 1] {
+            assert!(!add.can_apply(&grant, None, caret));
+        }
+        assert!(!add.can_apply(&grant, Some((1, 4)), 4));
+        for mutation in [Mutation::Set(0, 2, 4), Mutation::Remove(0)] {
+            assert!(mutation.can_apply(&grant, Some((1, 4)), 4));
+            assert!(!mutation.can_apply(&grant, None, 4));
+            assert!(!mutation.can_apply(&grant, Some((0, 4)), 4));
+            assert!(!mutation.can_apply(&grant, Some((1, grant.count())), grant.count()));
+            assert!(!mutation.can_apply(&grant, Some((1, 4)), 5));
+        }
+        // Explicit caret navigation intentionally collapses any selection.
+        assert!(Mutation::Caret(2).can_apply(&grant, None, -1));
     }
 }

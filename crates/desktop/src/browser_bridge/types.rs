@@ -321,6 +321,8 @@ pub use crate::upload::UploadFiles;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum HostCommand {
+    FocusTraversal(super::FocusTravel),
+    FocusEnter(super::FocusTravel),
     SourcePolicy(bool),
     SourceQuery(super::source::SourceQuery),
     ChromeBootstrap(ChromeBootstrap),
@@ -360,6 +362,7 @@ pub enum HostCommand {
 
 #[derive(Serialize, Deserialize)]
 pub enum HostEvent {
+    FocusExited(super::FocusTravel),
     SourceInvalidated(u64),
     SourceReply(super::source::SourceReply),
     ChromeState(ChromeSnapshot),
@@ -479,6 +482,7 @@ impl std::fmt::Debug for HostEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // No arbitrary child-supplied text, pixels or clipboard data in diagnostics.
         f.write_str(match self {
+            Self::FocusExited(_) => "FocusExited",
             Self::SourceInvalidated(_) => "SourceInvalidated",
             Self::SourceReply(_) => "SourceReply([private])",
             Self::ChromeState(state) => return state.fmt(f),

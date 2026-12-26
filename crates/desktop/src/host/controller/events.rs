@@ -64,6 +64,7 @@ impl Desktop {
             HostEvent::ChromeReplacementRejected { serial } => {
                 self.reject_chrome_replacement(serial)
             }
+            HostEvent::FocusExited(travel) => self.focus_exited(travel),
             HostEvent::ChromeFocusAddress => {
                 let revoke = self.revoke_page_input();
                 Task::batch([

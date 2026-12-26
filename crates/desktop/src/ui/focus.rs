@@ -1,4 +1,9 @@
 //! Keyboard traversal and reveal in the active Iced widget tree.
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
+
 use iced::{
     Rectangle, Task, Vector,
     advanced::widget::{
@@ -19,9 +24,93 @@ pub(crate) fn target<M: Send + 'static>(id: impl Into<Id>) -> Task<M> {
     operate(Traversal::new(Direction::Target(id.into())))
 }
 
+/// Immutable authority of one live native page layout. Values are opaque
+/// generations and IDs, never page content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PageTravelStamp {
+    pub host: u64,
+    pub surface: u64,
+    pub frame: u64,
+    pub viewport: u64,
+    pub tab: u64,
+    pub chrome_revision: u64,
+    pub window: iced::window::Id,
+}
+
+impl PageTravelStamp {
+    /// Layout revision changes invalidate direction, not the existing page
+    /// focus lease. All host, viewport, tab and window identities must match.
+    pub(crate) fn same_lease(self, other: Self) -> bool {
+        Self {
+            chrome_revision: other.chrome_revision,
+            ..self
+        } == other
+    }
+}
+
+/// One asynchronous exit operation. Cancellation cannot move focus, and a
+/// successful operation must actually focus the destination and leave the page.
+#[derive(Clone, Default)]
+pub(crate) struct PageExit(Arc<AtomicU8>);
+
+impl PageExit {
+    pub(crate) fn cancel(&self) {
+        let _ = self
+            .0
+            .compare_exchange(0, 2, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    pub(crate) fn applied(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == 1
+    }
+
+    fn pending(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == 0
+    }
+
+    fn complete(&self) {
+        let _ = self
+            .0
+            .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// A live surface proves its current authority and that it still owns focus.
+pub(crate) struct PageFocusWitness {
+    pub stamp: PageTravelStamp,
+    pub focused: bool,
+}
+
+/// Only an actual keyboard focus transition writes this marker. Direct AT
+/// GrabFocus and pointer focus do not imply a traversal into the document.
+#[derive(Default)]
+pub(crate) struct FocusArrival(pub Option<bool>);
+
+pub(crate) fn leave_page<M: Send + 'static>(
+    anchor: Id,
+    stamp: PageTravelStamp,
+    previous: bool,
+    exit: PageExit,
+) -> Task<M> {
+    let mut traversal = Traversal::new(Direction::Adjacent {
+        anchor,
+        stamp,
+        previous,
+    });
+    traversal.exit = Some(exit);
+    operate(traversal)
+}
+
 enum Direction {
-    Step { previous: bool },
+    Step {
+        previous: bool,
+    },
     Target(Id),
+    Adjacent {
+        anchor: Id,
+        stamp: PageTravelStamp,
+        previous: bool,
+    },
 }
 
 struct Traversal {
@@ -32,6 +121,9 @@ struct Traversal {
     scroll_count: usize,
     pending_scroll: Option<ScrollScope>,
     scroll_ancestors: Vec<ScrollScope>,
+    witness: Option<(Id, PageTravelStamp, bool)>,
+    ambiguous_witness: bool,
+    exit: Option<PageExit>,
 }
 
 struct Target {
@@ -138,6 +230,9 @@ impl Traversal {
             scroll_count: 0,
             pending_scroll: None,
             scroll_ancestors: Vec::new(),
+            witness: None,
+            ambiguous_witness: false,
+            exit: None,
         }
     }
 
@@ -150,6 +245,42 @@ impl Traversal {
                     .filter(|target| target.id.as_ref() == Some(id));
                 let target = matching.next()?;
                 matching.next().is_none().then_some(target)
+            }
+            Direction::Adjacent {
+                anchor,
+                stamp,
+                previous,
+            } => {
+                if self.exit.as_ref().is_some_and(|exit| !exit.pending())
+                    || self.ambiguous_witness
+                    || !self
+                        .witness
+                        .as_ref()
+                        .is_some_and(|(id, observed, focused)| {
+                            id == anchor && observed == stamp && *focused
+                        })
+                {
+                    return None;
+                }
+                let mut matches = self
+                    .eligible
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, target)| target.id.as_ref() == Some(anchor));
+                let (index, _) = matches.next()?;
+                if matches.next().is_some() || self.focused != Some(index) {
+                    return None;
+                }
+                let count = self.eligible.len();
+                if count <= 1 {
+                    return None;
+                }
+                let adjacent = if *previous {
+                    (index + count - 1) % count
+                } else {
+                    (index + 1) % count
+                };
+                self.eligible.get(adjacent)
             }
             Direction::Step { previous } => {
                 let count = self.eligible.len();
@@ -211,6 +342,15 @@ impl<M: 'static> Operation<M> for Traversal {
         self.count += 1;
     }
 
+    fn custom(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
+        if let (Some(id), Some(witness)) = (id, state.downcast_ref::<PageFocusWitness>()) {
+            self.ambiguous_witness |= self
+                .witness
+                .replace((id.clone(), witness.stamp, witness.focused))
+                .is_some();
+        }
+    }
+
     fn finish(&self) -> Outcome<M> {
         let Some(target) = self.selected() else {
             return Outcome::None;
@@ -220,6 +360,19 @@ impl<M: 'static> Operation<M> for Traversal {
             current: 0,
             scroll_index: 0,
             reveals: target.reveals.clone(),
+            arrival: match &self.direction {
+                Direction::Step { previous } => target.id.clone().map(|id| (id, *previous)),
+                Direction::Target(_) | Direction::Adjacent { .. } => None,
+            },
+            arrived: false,
+            exit: match &self.direction {
+                Direction::Adjacent { anchor, .. } => {
+                    self.exit.clone().map(|exit| (anchor.clone(), exit))
+                }
+                _ => None,
+            },
+            destination_focused: false,
+            page_released: false,
         }))
     }
 }
@@ -229,6 +382,11 @@ struct Select {
     current: usize,
     scroll_index: usize,
     reveals: Vec<(usize, AbsoluteOffset<Option<f32>>)>,
+    arrival: Option<(Id, bool)>,
+    arrived: bool,
+    exit: Option<(Id, PageExit)>,
+    destination_focused: bool,
+    page_released: bool,
 }
 
 impl<M> Operation<M> for Select {
@@ -244,6 +402,9 @@ impl<M> Operation<M> for Select {
         _: Vector,
         state: &mut dyn Scrollable,
     ) {
+        if self.exit.as_ref().is_some_and(|(_, exit)| !exit.pending()) {
+            return;
+        }
         if let Some((_, offset)) = self
             .reveals
             .iter()
@@ -255,16 +416,45 @@ impl<M> Operation<M> for Select {
         self.scroll_index += 1;
     }
 
-    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+    fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+        if self.exit.as_ref().is_some_and(|(_, exit)| !exit.pending()) {
+            return;
+        }
         let focused = self.index == self.current;
         if focused != state.is_focused() {
             if focused {
                 state.focus();
+                self.arrived = true;
             } else {
                 state.unfocus();
             }
         }
+        if let Some((anchor, _)) = &self.exit {
+            self.destination_focused |= focused && state.is_focused();
+            self.page_released |= id == Some(anchor) && !state.is_focused();
+        }
         self.current += 1;
+    }
+
+    fn custom(&mut self, id: Option<&Id>, _: Rectangle, data: &mut dyn std::any::Any) {
+        if self.arrived
+            && let Some((target, previous)) = &self.arrival
+            && id == Some(target)
+            && let Some(marker) = data.downcast_mut::<FocusArrival>()
+        {
+            marker.0 = Some(*previous);
+            self.arrival = None;
+        }
+    }
+
+    fn finish(&self) -> Outcome<M> {
+        if let Some((_, exit)) = &self.exit
+            && self.destination_focused
+            && self.page_released
+        {
+            exit.complete();
+        }
+        Outcome::None
     }
 }
 
@@ -367,6 +557,153 @@ mod tests {
         assert_eq!(traversal.selected().unwrap().index, 1);
         Operation::<()>::focusable(&mut traversal, Some(&id), rect(0., 0., 5., 5.), &mut state);
         assert!(traversal.selected().is_none());
+    }
+
+    #[test]
+    fn native_boundary_requires_current_focused_page_and_wraps_exactly_once() {
+        let page = Id::new("page");
+        let stamp = PageTravelStamp {
+            host: 1,
+            surface: 2,
+            frame: 3,
+            viewport: 4,
+            tab: 5,
+            chrome_revision: 6,
+            window: iced::window::Id::unique(),
+        };
+        let bounds = rect(0., 0., 5., 5.);
+        for (previous, expected) in [(false, 0), (true, 1)] {
+            let mut traversal = Traversal::new(Direction::Adjacent {
+                anchor: page.clone(),
+                stamp,
+                previous,
+            });
+            let mut state = [State(false), State(false), State(true)];
+            let ids = [Id::new("first"), Id::new("second"), page.clone()];
+            for (state, id) in state.iter_mut().zip(&ids) {
+                Operation::<()>::focusable(&mut traversal, Some(id), bounds, state);
+            }
+            assert!(traversal.selected().is_none());
+            Operation::<()>::custom(
+                &mut traversal,
+                Some(&page),
+                bounds,
+                &mut PageFocusWitness {
+                    stamp,
+                    focused: true,
+                },
+            );
+            assert_eq!(traversal.selected().unwrap().index, expected);
+            if let Outcome::Chain(mut select) = Operation::<()>::finish(&traversal) {
+                for (state, id) in state.iter_mut().zip(&ids) {
+                    select.focusable(Some(id), bounds, state);
+                }
+            } else {
+                panic!("adjacent focus");
+            }
+            assert_eq!(state.map(|s| s.0), [expected == 0, expected == 1, false]);
+            Operation::<()>::custom(
+                &mut traversal,
+                Some(&page),
+                bounds,
+                &mut PageFocusWitness {
+                    stamp,
+                    focused: true,
+                },
+            );
+            assert!(traversal.selected().is_none());
+        }
+        let mut traversal = Traversal::new(Direction::Adjacent {
+            anchor: page.clone(),
+            stamp,
+            previous: false,
+        });
+        Operation::<()>::focusable(&mut traversal, Some(&page), bounds, &mut State(true));
+        Operation::<()>::focusable(&mut traversal, None, bounds, &mut State(false));
+        Operation::<()>::custom(
+            &mut traversal,
+            Some(&page),
+            bounds,
+            &mut PageFocusWitness {
+                stamp: PageTravelStamp { frame: 9, ..stamp },
+                focused: true,
+            },
+        );
+        assert!(traversal.selected().is_none());
+    }
+
+    #[test]
+    fn exit_guard_reports_actual_page_release_and_cancels_old_direction() {
+        let page = Id::new("page");
+        let stamp = PageTravelStamp {
+            host: 1,
+            surface: 2,
+            frame: 3,
+            viewport: 4,
+            tab: 5,
+            chrome_revision: 6,
+            window: iced::window::Id::unique(),
+        };
+        let bounds = rect(0., 0., 5., 5.);
+        for cancelled in [false, true] {
+            let exit = PageExit::default();
+            let mut traversal = Traversal::new(Direction::Adjacent {
+                anchor: page.clone(),
+                stamp,
+                previous: false,
+            });
+            traversal.exit = Some(exit.clone());
+            let mut target = State(false);
+            let mut source = State(true);
+            Operation::<()>::focusable(&mut traversal, None, bounds, &mut target);
+            Operation::<()>::focusable(&mut traversal, Some(&page), bounds, &mut source);
+            Operation::<()>::custom(
+                &mut traversal,
+                Some(&page),
+                bounds,
+                &mut PageFocusWitness {
+                    stamp,
+                    focused: true,
+                },
+            );
+            let Outcome::Chain(mut select) = Operation::<()>::finish(&traversal) else {
+                panic!("adjacent focus");
+            };
+            if cancelled {
+                exit.cancel();
+            }
+            select.focusable(None, bounds, &mut target);
+            select.focusable(Some(&page), bounds, &mut source);
+            let _ = select.finish();
+            assert_eq!(exit.applied(), !cancelled);
+            assert_eq!(target.0, !cancelled);
+            assert_eq!(source.0, cancelled);
+        }
+    }
+
+    #[test]
+    fn only_physical_step_reports_arrival_at_the_actual_target() {
+        let page = Id::new("page");
+        let bounds = rect(0., 0., 5., 5.);
+        for (direction, expected) in [
+            (Direction::Step { previous: true }, Some(true)),
+            (Direction::Target(page.clone()), None),
+        ] {
+            let mut traversal = Traversal::new(direction);
+            let mut first = State(true);
+            let mut last = State(false);
+            Operation::<()>::focusable(&mut traversal, None, bounds, &mut first);
+            Operation::<()>::focusable(&mut traversal, Some(&page), bounds, &mut last);
+            let Outcome::Chain(mut select) = Operation::<()>::finish(&traversal) else {
+                panic!("select");
+            };
+            select.focusable(None, bounds, &mut first);
+            select.focusable(Some(&page), bounds, &mut last);
+            let mut marker = FocusArrival::default();
+            select.custom(Some(&page), bounds, &mut marker);
+            assert_eq!(marker.0, expected);
+            assert!(last.0 && !first.0);
+        }
     }
 
     #[test]
