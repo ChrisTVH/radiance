@@ -1,4 +1,8 @@
 //! Browser-specific storage primitives and optional WebKitGTK integration.
+#[cfg(all(feature = "browser-storage", feature = "desktop"))]
+mod native_metadata;
+#[cfg(all(feature = "browser-storage", feature = "desktop"))]
+mod native_spool;
 #[cfg(feature = "browser-storage")]
 pub mod storage;
 #[cfg(feature = "browser-storage")]

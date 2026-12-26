@@ -1,5 +1,12 @@
 //! Private persistent WebKit profile directories and process leases.
 
+#[cfg(all(feature = "browser-storage", feature = "desktop"))]
+pub use super::native_metadata::NativeMetadataBoundary;
+#[cfg(all(feature = "browser-storage", feature = "desktop"))]
+pub use super::native_spool::{
+    NATIVE_ROOT, NativeSpool, native_spool_has_space, recover_stale_native_spools,
+    valid_native_spool_path,
+};
 use super::vault::MountedVault;
 pub use super::vault::{
     OVERHEAD, RecordCipher, VaultActivity, begin_vault_operation, drain_pending_vaults,

@@ -2,6 +2,8 @@
 
 mod confirmed;
 mod file_identity;
+#[cfg(all(feature = "protected-journals", target_os = "linux"))]
+mod native_publication;
 mod partial;
 mod recovery;
 mod unverified;
@@ -10,6 +12,11 @@ mod unverified;
 mod tests;
 
 pub use confirmed::ConfirmedFile;
+#[cfg(all(feature = "protected-journals", target_os = "linux"))]
+pub use native_publication::{
+    NativePublication, discard_native_publication, publish_native_response,
+    recover_native_publication,
+};
 pub use partial::PartialFile;
 pub use recovery::{
     PartsVerification, PreparedCheckpoint, RecoverablePartial, Recovery, RecoveryHint,

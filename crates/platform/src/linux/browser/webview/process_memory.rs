@@ -330,6 +330,108 @@ pub fn browser_memory() -> Option<BrowserMemory> {
     memory
 }
 
+/// Attest the live, direct WebKit network process before authorizing native
+/// file output. The trusted helper must have inherited the manager's filtered
+/// bus and forced local VFS before startup. Recheck for every grant, including
+/// after a network process restart. This makes no claim about compromised
+/// native code with arbitrary access to the desktop.
+pub fn native_network_metadata_isolated() -> bool {
+    let Some(bus) = std::env::var_os("DBUS_SESSION_BUS_ADDRESS") else {
+        return false;
+    };
+    use std::os::unix::ffi::OsStrExt;
+    let bus = bus.as_bytes();
+    if !bus.starts_with(b"unix:path=")
+        || !bus.ends_with(b"/metadata-bus")
+        || std::env::var("GIO_USE_VFS").as_deref() != Ok("local")
+    {
+        return false;
+    }
+    verify_network_children(Path::new("/proc"), std::process::id(), bus)
+}
+
+fn verify_network_children(proc: &Path, parent: u32, bus: &[u8]) -> bool {
+    let own = match owner_at(proc, parent) {
+        Some(value) => value,
+        None => return false,
+    };
+    let tasks = match fs::read_dir(proc.join(parent.to_string()).join("task")) {
+        Ok(tasks) => tasks,
+        Err(_) => return false,
+    };
+    let mut children = BTreeSet::new();
+    for (index, task) in tasks.enumerate() {
+        if index >= MAX_TASKS {
+            return false;
+        }
+        let Ok(task) = task else {
+            return false;
+        };
+        let Some(text) = read_bounded(&task.path().join("children")) else {
+            return false;
+        };
+        for child in text.split_ascii_whitespace() {
+            let Ok(pid) = child.parse::<u32>() else {
+                return false;
+            };
+            children.insert(pid);
+            if children.len() > MAX_DESCENDANTS {
+                return false;
+            }
+        }
+    }
+    let mut networks = 0;
+    for pid in children {
+        let path = proc.join(pid.to_string());
+        let Some(process) = process_at(proc, pid) else {
+            continue;
+        };
+        if process.zombie || process.parent != parent {
+            continue;
+        }
+        let Ok(exe) = fs::read_link(path.join("exe")) else {
+            continue;
+        };
+        if exe.file_name().and_then(|v| v.to_str()) != Some("WebKitNetworkProcess") {
+            continue;
+        }
+        if owner_at(proc, pid) != Some(own) {
+            return false;
+        }
+        let mut data = Vec::new();
+        let Ok(file) = File::open(path.join("environ")) else {
+            return false;
+        };
+        if file.take(65_537).read_to_end(&mut data).is_err() || data.len() > 65_536 {
+            return false;
+        }
+        let mut local = false;
+        let mut filtered = false;
+        for entry in data.split(|byte| *byte == 0) {
+            if let Some(value) = entry.strip_prefix(b"GIO_USE_VFS=") {
+                if local || value != b"local" {
+                    return false;
+                }
+                local = true;
+            }
+            if let Some(value) = entry.strip_prefix(b"DBUS_SESSION_BUS_ADDRESS=") {
+                if filtered || value != bus {
+                    return false;
+                }
+                filtered = true;
+            }
+            if entry.starts_with(b"GIO_EXTRA_MODULES=") || entry.starts_with(b"GIO_MODULE_DIR=") {
+                return false;
+            }
+        }
+        if !local || !filtered || process_at(proc, pid) != Some(process) {
+            return false;
+        }
+        networks += 1;
+    }
+    networks > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
