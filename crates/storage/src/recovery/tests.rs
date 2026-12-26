@@ -945,6 +945,42 @@ fn prepared_protected_enrollment_and_missing_key_fail_closed() {
 }
 
 #[test]
+fn missing_protected_publication_rejects_unprotected_incomplete_and_reappearing_data() {
+    let scratch = Scratch::new();
+    let journal = scratch.journal();
+    let destination = scratch.destination();
+    let mut transfer = scratch.enroll(3);
+    transfer.write_all(b"ab").unwrap();
+    transfer.checkpoint().unwrap();
+    let partial = transfer.record.temporary.clone();
+    drop(transfer);
+    let legacy = journal.with_extension("browser-source");
+    radiance_platform::fs::create_new_private(&legacy).unwrap();
+    assert!(discard_missing_protected_publication(&journal, &destination).is_err());
+    assert_eq!(fs::read(&partial).unwrap(), b"ab");
+    fs::remove_file(&legacy).unwrap();
+    let mut transfer = self::partial(&journal);
+    transfer.write_all(b"c").unwrap();
+    transfer.publish().unwrap();
+    fs::remove_file(&destination).unwrap();
+    assert!(discard_missing_protected_publication(&journal, &destination).is_err());
+    radiance_platform::fs::create_new_private(&legacy).unwrap();
+    let before = fs::read(&journal).unwrap();
+    for path in [&destination, &partial] {
+        fs::write(path, b"unrelated").unwrap();
+        assert!(discard_missing_protected_publication(&journal, &destination).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&journal).unwrap(), before);
+        fs::remove_file(path).unwrap();
+    }
+    assert!(discard_missing_protected_publication(&journal, &scratch.0.join("other")).is_err());
+    assert!(!journal::protected_marker(&journal).unwrap());
+    journal::mark_protected(&journal).unwrap();
+    assert!(discard_missing_protected_publication(&journal, &destination).is_err());
+    assert_eq!(fs::read(&journal).unwrap(), before);
+}
+
+#[test]
 fn strict_protected_publication_discard_rejects_plain_and_missing_checkpoint() {
     let scratch = Scratch::new();
     let journal = scratch.journal();

@@ -301,14 +301,13 @@ impl App {
                 || self.profile.is_none()
                 || entry.transfer.state() != State::Completed
                 || entry.path.is_none()
-                || entry.path != prompt.path
-                || prompt.final_file.is_none())
+                || entry.path != prompt.path)
         {
             // A restored protected row has a destination only if conventional
             // history independently records its completion. Incomplete hints
             // never grant deletion authority. An explicit completed deletion
-            // still needs the same confirmed published file and authenticated
-            // checkpoint, explicitly migrating a legacy browser journal.
+            // still needs an authenticated checkpoint and either the same
+            // confirmed published file or verified absence of all its data.
             let prompt = self.delete_prompt.as_mut().expect("checked above");
             prompt.error = true;
             prompt.busy = false;
@@ -346,12 +345,14 @@ impl App {
                         let journal = journal.as_deref().ok_or_else(|| {
                             std::io::Error::other("protected checkpoint unavailable")
                         })?;
-                        let confirmed = prompt.final_file.as_ref().ok_or_else(|| {
-                            std::io::Error::other("file requires fresh confirmation")
-                        })?;
-                        if !radiance_storage::discard_confirmed_protected_publication(
-                            journal, path, confirmed,
-                        )? {
+                        let discarded = if let Some(confirmed) = prompt.final_file.as_ref() {
+                            radiance_storage::discard_confirmed_protected_publication(
+                                journal, path, confirmed,
+                            )?
+                        } else {
+                            radiance_storage::discard_missing_protected_publication(journal, path)?
+                        };
+                        if !discarded {
                             return Err(std::io::Error::other("protected checkpoint unavailable"));
                         }
                     } else if let Some(journal) = &journal
@@ -598,6 +599,19 @@ mod tests {
         assert!(app.delete_prompt.as_ref().unwrap().error);
         assert_eq!(fs::read(&target).unwrap(), b"keep");
         assert!(app.protected_checkpoint_unverified(ID));
+
+        // Actual absence does not authorize discarding an unreadable or
+        // missing protected checkpoint.
+        fs::remove_file(&target).unwrap();
+        let _ = app.update(Message::CloseAdd);
+        let _ = app.update(Message::ShowDelete);
+        let _ = app.update(Message::DeleteConfirmed);
+        assert!(app.delete_prompt.as_ref().unwrap().error);
+        assert!(!app.entries.is_empty());
+        assert!(!crate::profile::history::is_hidden(
+            app.profile.as_ref().unwrap(),
+            ID
+        ));
         drop(app);
         fs::remove_dir_all(root).unwrap();
     }
@@ -665,6 +679,86 @@ mod tests {
         assert!(crate::profile::history::is_hidden(&profile, ID));
         drop(app);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires isolated synthetic Secret Service (tools/utils/test-browser-vault.sh)"]
+    fn missing_completed_protected_download_can_be_removed_from_history() {
+        assert!(
+            std::process::Command::new("/usr/bin/dbus-send")
+                .args([
+                    "--session",
+                    "--print-reply",
+                    "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus.NameHasOwner",
+                    "string:org.radiance.TestKeyring",
+                ])
+                .output()
+                .is_ok_and(|output| output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("boolean true")),
+            "Use tools/utils/test-browser-vault.sh",
+        );
+        for (legacy, missing_directory) in [(false, false), (true, false), (false, true)] {
+            let root = std::env::temp_dir().join(format!(
+                "radiance-action-missing-publication-{}-{legacy}-{missing_directory}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            ));
+            let profile = Profile::open(&root).unwrap();
+            let journal = profile.journal(ID.0);
+            let destination_dir = root.join("downloads");
+            fs::create_dir(&destination_dir).unwrap();
+            let target = destination_dir.join("completed.zip");
+            let url = "https://example.test/file.zip?token=synthetic";
+            let part = radiance_storage::PartialFile::create(&target).unwrap();
+            let mut part = if legacy {
+                part.enroll(&journal, url, r#""etag""#, 4)
+            } else {
+                part.enroll_protected(&journal, url, r#""etag""#, 4)
+            }
+            .unwrap();
+            part.write_all(b"done").unwrap();
+            part.publish().unwrap();
+            crate::profile::sources::prepare_protection(&profile, ID, true).unwrap();
+            crate::profile::sources::save(&profile, ID, url).unwrap();
+            record_completed(&profile, &target);
+            let moved = root.join("moved.zip");
+            fs::rename(&target, &moved).unwrap();
+
+            let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
+            app.selected = Some(ID);
+            assert!(app.protected_checkpoint_unverified(ID));
+            assert!(app.can_delete());
+            let _ = app.update(Message::ShowDelete);
+            assert!(app.delete_prompt.as_ref().unwrap().final_file.is_none());
+            // A new occupant after opening the dialog is never authorized.
+            fs::write(&target, b"new!").unwrap();
+            let _ = app.update(Message::DeleteConfirmed);
+            assert!(app.delete_prompt.as_ref().unwrap().error);
+            assert_eq!(fs::read(&target).unwrap(), b"new!");
+            assert!(journal.exists());
+            fs::remove_file(&target).unwrap();
+            if missing_directory {
+                fs::remove_dir(&destination_dir).unwrap();
+            }
+            let _ = app.update(Message::DeleteConfirmed);
+            assert!(app.delete_prompt.is_none());
+            assert!(app.entries.is_empty());
+            assert!(!journal.exists());
+            assert!(crate::profile::history::is_hidden(&profile, ID));
+            assert!(crate::profile::history::read_all(&profile).is_empty());
+            assert_eq!(fs::read(&moved).unwrap(), b"done");
+            drop(app);
+            let restored = App::with_profile(Engine::Real, Some(profile));
+            assert!(restored.entries.is_empty());
+            drop(restored);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(all(feature = "browser", target_os = "linux"))]

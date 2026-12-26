@@ -119,7 +119,21 @@ pub fn discard_confirmed_protected_publication(
     discard(
         journal,
         expected_destination,
-        PublishedRemoval::ProtectedPublication(confirmed),
+        PublishedRemoval::ProtectedPublication(Some(confirmed)),
+    )
+}
+
+/// Retire a completed protected checkpoint whose download and all associated
+/// data are already absent. Unlike a confirmed file deletion, this operation
+/// never unlinks destination or partial paths, including if they reappear.
+pub fn discard_missing_protected_publication(
+    journal: &Path,
+    expected_destination: &Path,
+) -> io::Result<bool> {
+    discard(
+        journal,
+        expected_destination,
+        PublishedRemoval::ProtectedPublication(None),
     )
 }
 
@@ -128,7 +142,7 @@ enum PublishedRemoval<'a> {
     Forbid,
     EmptyOnly,
     Confirm(Option<&'a ConfirmedFile>),
-    ProtectedPublication(&'a ConfirmedFile),
+    ProtectedPublication(Option<&'a ConfirmedFile>),
 }
 
 /// Authenticate an existing protected checkpoint, explicitly migrating a
@@ -238,6 +252,7 @@ fn discard(
     policy: PublishedRemoval<'_>,
 ) -> io::Result<bool> {
     let protected_publication = matches!(policy, PublishedRemoval::ProtectedPublication(_));
+    let missing_publication = matches!(policy, PublishedRemoval::ProtectedPublication(None));
     let journal = match journal_path(journal) {
         Ok(path) => path,
         Err(error) if protected_publication => return Err(error),
@@ -247,6 +262,18 @@ fn discard(
     let manifest = match open_regular(&journal, false) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => {
+            if missing_publication
+                && matches!(
+                    journal::marker_state(&journal)?,
+                    journal::MarkerState::Retired { .. }
+                )
+            {
+                // A prior successful retirement may have been followed by a
+                // failed history/source cleanup. Authenticate the proof again.
+                require_absent(expected_destination)?;
+                envelope::check_absent_checkpoint(&journal)?;
+                return Ok(true);
+            }
             if protected_publication {
                 return Err(invalid("protected checkpoint is missing"));
             }
@@ -264,9 +291,18 @@ fn discard(
             "checkpoint requires authenticated protected publication",
         ));
     }
+    let matches_destination = |path: &Path| match canonical_file_path(path) {
+        Ok(actual) => Ok(actual == record.destination),
+        Err(error) if missing_publication && error.kind() == ErrorKind::NotFound => {
+            // A deleted parent is also absence, but no longer establishes
+            // canonical equivalence for a different spelling.
+            Ok(path == record.destination)
+        }
+        Err(error) => Err(error),
+    };
     if record.overlaps(&journal)
-        || canonical_file_path(expected_destination)? != record.destination
-        || canonical_file_path(&record.destination)? != record.destination
+        || !matches_destination(expected_destination)?
+        || !matches_destination(&record.destination)?
     {
         return Err(invalid("checkpoint destination changed"));
     }
@@ -291,7 +327,9 @@ fn discard(
         Err(error) => Err(error),
     };
     let published_file = has_publication()?;
-    if protected_publication && !published_file {
+    if missing_publication {
+        require_missing_publication(&record)?;
+    } else if protected_publication && !published_file {
         return Err(invalid("protected checkpoint is not published"));
     }
     if published_file && empty_only {
@@ -303,7 +341,9 @@ fn discard(
             "download is already published",
         ));
     }
-    let transfer = if published_file {
+    let transfer = if missing_publication {
+        None
+    } else if published_file {
         // Both names may still refer to the published inode after an
         // interrupted cleanup. Its mode can have changed after publication.
         Some(open_published_file(&record.destination, &record)?)
@@ -397,7 +437,7 @@ fn discard(
             // since unlinking the temporary name would change the inode's fingerprint.
             let confirmed = match policy {
                 PublishedRemoval::Confirm(confirmed) => confirmed,
-                PublishedRemoval::ProtectedPublication(confirmed) => Some(confirmed),
+                PublishedRemoval::ProtectedPublication(confirmed) => confirmed,
                 _ => unreachable!("confirmation policy checked"),
             };
             confirmed
@@ -408,12 +448,16 @@ fn discard(
     };
     validate_confirmation()?;
     let (migrated_manifest, migrated_protection) = if migrate_publication {
-        // The explicit delete authorizes this migration only after the exact
-        // completed file is verified. Keep the old manifest and data locked
+        // The explicit delete authorizes migration only after confirming the
+        // exact completed file or verifying all download data is absent.
+        // Keep the old manifest and any existing data locked
         // while obtaining the key and publishing the new sealed journal.
         let sealed = Protection::create(&journal)?;
         validate_manifest()?;
         validate_confirmation()?;
+        if missing_publication {
+            require_missing_publication(&record)?;
+        }
         if check_temporary()? != remove_temporary {
             return Err(invalid("partial changed while migrating"));
         }
@@ -440,7 +484,9 @@ fn discard(
         }
         (None, None)
     };
-    if protected_publication {
+    if missing_publication {
+        require_missing_publication(&record)?;
+    } else if protected_publication {
         if check_temporary()? != remove_temporary || !has_publication()? {
             return Err(invalid("published checkpoint changed while discarding"));
         }
@@ -453,25 +499,41 @@ fn discard(
     let live_manifest = migrated_manifest.as_ref().unwrap_or(&manifest);
     let live_identity = Identity::from_metadata(&live_manifest.metadata()?);
     let retirement = live_protection.retirement_marker()?;
-    parts::cleanup_parts(&record, true)?;
-    parts::cleanup_parts(&record, false)?;
-    if let Some((path, identity)) = &record.stage
-        && identity.matches(path)
-    {
-        fs::remove_file(path)?;
-    }
-    if remove_temporary {
-        fs::remove_file(&record.temporary)?;
-    }
-    if published_file {
-        fs::remove_file(&record.destination)?;
-    }
-    // A previous discard may have unlinked the data but failed to sync its directory.
-    sync_parent(&record.destination)?;
-    if record.temporary.parent() != record.destination.parent()
-        && record.temporary.parent().is_some_and(Path::is_dir)
-    {
-        sync_parent(&record.temporary)?;
+    if missing_publication {
+        // The caller confirmed a missing file, not any future occupant of
+        // these paths. Never run data-unlink operations on this route.
+        require_missing_publication(&record)?;
+        // Make the externally removed names durable where their directories
+        // still exist. A deleted directory cannot be synced by this route.
+        for path in [&record.destination, &record.temporary] {
+            match sync_parent(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        require_missing_publication(&record)?;
+    } else {
+        parts::cleanup_parts(&record, true)?;
+        parts::cleanup_parts(&record, false)?;
+        if let Some((path, identity)) = &record.stage
+            && identity.matches(path)
+        {
+            fs::remove_file(path)?;
+        }
+        if remove_temporary {
+            fs::remove_file(&record.temporary)?;
+        }
+        if published_file {
+            fs::remove_file(&record.destination)?;
+        }
+        // A previous discard may have unlinked the data but failed to sync its directory.
+        sync_parent(&record.destination)?;
+        if record.temporary.parent() != record.destination.parent()
+            && record.temporary.parent().is_some_and(Path::is_dir)
+        {
+            sync_parent(&record.temporary)?;
+        }
     }
     if let Some(retirement) = retirement {
         // Data deletion is durable. Retire the marker *before* unlinking
@@ -489,6 +551,31 @@ fn discard(
     fs::remove_file(&journal)?;
     sync_parent(&journal)?;
     Ok(true)
+}
+
+fn require_absent(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(invalid("download data still exists")),
+    }
+}
+
+fn require_missing_publication(record: &Record) -> io::Result<()> {
+    if !record.publishing {
+        return Err(invalid("protected checkpoint was not completed"));
+    }
+    require_absent(&record.destination)?;
+    require_absent(&record.temporary)?;
+    if let Some((path, _)) = &record.stage {
+        require_absent(path)?;
+    }
+    for part in record.parts.iter().flatten().skip(1) {
+        if let Some((name, _)) = &part.file {
+            require_absent(&record.temporary.with_file_name(name))?;
+        }
+    }
+    Ok(())
 }
 
 enum EnrollmentProtection {

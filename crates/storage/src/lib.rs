@@ -16,6 +16,7 @@ pub use recovery::{
     RenewalSample, SampledRenewal, SourceMismatch, StorageMode, authenticate_protected_checkpoint,
     checkpoint_is_protected, checkpoint_requires_authentication, discard_checkpoint,
     discard_confirmed_checkpoint, discard_confirmed_protected_publication,
-    discard_empty_checkpoint, inspect_protected_checkpoint, inspect_storage_mode,
+    discard_empty_checkpoint, discard_missing_protected_publication, inspect_protected_checkpoint,
+    inspect_storage_mode,
 };
 pub use unverified::discard_recorded_partial;
