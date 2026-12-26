@@ -31,7 +31,7 @@
   },
   "winit-0.30.13": {
     "archive": "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d",
-    "patch": "362f1205966c7e27e20296e7dd29e7d980c2061109f3d7ae0a8e36ee94465826",
-    "tree": "72f44b94fffebe9c35f1c2de29c1c8799a34ffacf53e922259f685b0c22daee9"
+    "patch": "0df4aae59f3926dd444c2880733a686e4df0e4476410cf5fecdec97d057ac7aa",
+    "tree": "a151e77cbd56cec8acc3bb15bda478f1fefe00ad988137668155d9798271a130"
   }
 }

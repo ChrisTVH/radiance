@@ -10,10 +10,10 @@ license = "Apache-2.0"
 
 # Prepare these pinned sources with tools/utils/prepare-input-deps.py.
 [patch.crates-io]
-winit = { path = "target/input-deps/c896b3bc135fa99d/winit-0.30.13" }
-iced_core = { path = "target/input-deps/c896b3bc135fa99d/iced_core-0.14.0" }
-iced_winit = { path = "target/input-deps/c896b3bc135fa99d/iced_winit-0.14.1" }
-smithay = { path = "target/input-deps/c896b3bc135fa99d/smithay-0.7.1" }
-iced_widget = { path = "target/input-deps/c896b3bc135fa99d/iced_widget-0.14.2" }
-iced_runtime = { path = "target/input-deps/c896b3bc135fa99d/iced_runtime-0.14.0" }
-smithay-clipboard = { path = "target/input-deps/c896b3bc135fa99d/smithay-clipboard-0.7.3" }
+winit = { path = "target/input-deps/242cd96b23e1967d/winit-0.30.13" }
+iced_core = { path = "target/input-deps/242cd96b23e1967d/iced_core-0.14.0" }
+iced_winit = { path = "target/input-deps/242cd96b23e1967d/iced_winit-0.14.1" }
+smithay = { path = "target/input-deps/242cd96b23e1967d/smithay-0.7.1" }
+iced_widget = { path = "target/input-deps/242cd96b23e1967d/iced_widget-0.14.2" }
+iced_runtime = { path = "target/input-deps/242cd96b23e1967d/iced_runtime-0.14.0" }
+smithay-clipboard = { path = "target/input-deps/242cd96b23e1967d/smithay-clipboard-0.7.3" }

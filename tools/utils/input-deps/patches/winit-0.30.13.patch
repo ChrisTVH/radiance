@@ -2219,7 +2219,7 @@
  use sctk::reexports::client::{Connection, Proxy, QueueHandle};
  
  use sctk::reexports::client::globals::{BindError, GlobalList};
-@@ -59,109 +63,186 @@
+@@ -59,109 +63,194 @@
          _conn: &Connection,
          _qhandle: &QueueHandle<WinitState>,
      ) {
@@ -2422,6 +2422,14 @@
 +                        );
 +                    }
 +                    Owner::Legacy => {
++                        // No surrounding text is advertised for ordinary widgets either.
++                        if invalid {
++                            state.events_sink.push_window_event(
++                                WindowEvent::Ime(Ime::Preedit(String::new(), None)),
++                                window_id,
++                            );
++                            return;
++                        }
 +                        // Preserve ordinary Iced widget semantics; use the tracked field only
 +                        // to prevent a stale scoped batch leaking into a regular text input.
 +                        if commit.is_some() || preedit.is_none() {
