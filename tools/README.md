@@ -3,7 +3,7 @@
 Tools are organized by language, then by family and responsibility. Each public
 script is an executable entry point. Run it with `--help` to see its options.
 
-- `bash/build/` and `bash/verification/` orchestrate builds and isolated verification.
+- `bash/build/`, `bash/packaging/` and `bash/verification/` orchestrate builds, native distributions and isolated verification.
 - `python/build/`, `python/icons/` and `python/browser_fixtures/` contain independent importable Python packages and their CLI entry points.
 - `rust/fixtures/` contains Rust sources shared by native verification fixtures.
 - `data/` holds pinned source patches and synthetic fixture configuration.
@@ -60,6 +60,50 @@ A cross-build requires the matching Rust target and a compatible C compiler
 and linker. For a foreign target, supply `--runner` to verify the resulting
 binary's version. See [Linux ARM64 verification](docs/arm64-testing.md) for
 setup and isolated test instructions.
+
+## Linux distribution packages
+
+The [Linux packages workflow](../.github/workflows/linux-release.yml) builds
+native x86-64 and ARM64 releases from the selected commit. It builds the Debian
+package and AppImage on Ubuntu 24.04, and the RPM on Fedora 45. The same Debian
+artifact is checked on Debian 13, Ubuntu 24.04 and Ubuntu 26.04. The AppImage
+requires the compatible host WebKitGTK and desktop runtime, not development
+packages; see the [user requirements](../README.md#system-dependencies).
+
+The packaging family accepts the independently verified helper and its notices
+from `prepare-vault-helper.sh`. `stage-release.sh` assembles the three
+executables, assets and licenses. `build-deb.sh`, `build-rpm.sh` and
+`build-appimage.sh` consume the same staging contract; run each with
+`--help` for its required tools and arguments. Packages and SHA-256 records
+are uploaded as workflow artifacts. Publishing is disabled by default: select
+`main` and enable the `publish` input only when you intend to make a release.
+
+The workflow resolves the exact dispatch commit and derives its version from
+Git history before building. No existing tag is needed, including for the
+first release. The format, lint, test, build and installation jobs must pass
+before the publication step runs. Only then does it check all twelve files
+(six packages and six checksum records), render release notes against the last
+published release, and reserve the version tag at the verified commit.
+A draft release receives the assets, and publication requires every server-side
+SHA-256 digest to match the local artifact. A retry can resume an incomplete
+managed draft with the identical artifact set without replacing uploaded
+files. Conflicting tags, unrelated drafts, mismatched assets, and already
+published or older versions fail closed; the workflow never moves a tag or
+overwrites a release. If a run fails after reserving a tag, rerun its failed
+publication job using the original artifacts. Drafts and unpublished tags do
+not form the next release's changelog boundary.
+
+Preview notes from local Git tags without publishing:
+
+```sh
+tools/python/build/release-notes.py --commit HEAD
+```
+
+Installation checks run in disposable native distribution containers. They
+verify executable identity, runtime linkage, desktop assets, helper integrity
+and AppImage extraction. These checks do not certify physical GPU, graphical
+desktop integration, FUSE mounts or hardware accessibility; those require a
+real session on the target system.
 
 ## Preparing the locked input libraries
 

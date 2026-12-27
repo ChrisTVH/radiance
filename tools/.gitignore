@@ -24,3 +24,22 @@
 !/data/browser-fixtures/private-browser-bus.conf
 
 !/docs/arm64-testing.md
+
+!/bash/packaging/build-appimage.sh
+!/bash/packaging/build-deb.sh
+!/bash/packaging/build-rpm.sh
+!/bash/packaging/ensure-release-tag.sh
+!/bash/packaging/prepare-appimage-tools.sh
+!/bash/packaging/prepare-ci-inputs.sh
+!/bash/packaging/prepare-ci-toolchain.sh
+!/bash/packaging/prepare-vault-helper.sh
+!/bash/packaging/publish-release.sh
+!/bash/packaging/stage-release.sh
+!/bash/packaging/verify-installed.sh
+
+!/data/packaging/rpm/radiance.spec
+!/data/packaging/vault/gocryptfs-signing-key.asc
+!/data/packaging/vault/SHA256SUMS
+!/data/packaging/vault/license-members.txt
+!/data/packaging/vault/go-runtime-notices.txt
+!/data/packaging/vault/README.md

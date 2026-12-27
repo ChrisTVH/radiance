@@ -1,0 +1,263 @@
+name: Linux packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create a GitHub Release after the package verification matrix passes
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: radiance-linux-packages
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      commit: ${{ steps.release.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Git version
+        id: release
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse 'HEAD^{commit}')
+          version=$(tools/bash/build/release-version.sh --commit "$commit")
+          if [[ "$PUBLISH" == true && "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != "refs/tags/$version" ]]; then
+            echo "::error::Publishing requires main or the matching release tag."
+            exit 1
+          fi
+          [[ "$commit" == "$GITHUB_SHA" ]]
+          tools/python/build/release-notes.py --commit "$commit" --version "$version" > /dev/null
+          if [[ "$PUBLISH" == true ]]; then
+            tools/bash/packaging/publish-release.sh --check "$version" "$commit"
+          fi
+          printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential pkg-config git curl patch python3 \
+            libgtk-4-dev libwebkitgtk-6.0-dev libpixman-1-dev libxkbcommon-dev libegl1-mesa-dev \
+            libgles2-mesa-dev libgbm-dev libdrm-dev libvulkan-dev python3-dbus python3-gi dbus-daemon fuse3 gnupg gpgv binutils
+          tools/bash/packaging/prepare-ci-toolchain.sh
+      - name: Prepare pinned sources
+        run: |
+          tools/bash/packaging/prepare-ci-inputs.sh --output "$RUNNER_TEMP/input-archives"
+          RADIANCE_INPUT_ARCHIVES="$RUNNER_TEMP/input-archives" tools/python/build/prepare-input-deps.py --input-only
+      - name: Check format, lint and workspace
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          tools/bash/verification/test-browser-vault.sh cargo test --workspace --locked
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            family: deb
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            family: deb
+            image: ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+          - runner: ubuntu-24.04
+            arch: x86_64
+            family: rpm
+            image: registry.fedoraproject.org/fedora:45@sha256:e8f557c53f9cf21c1d1ee7a48630a1ab719ce43e3d3685b3c09ece33954eae8e
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            family: rpm
+            image: registry.fedoraproject.org/fedora:45@sha256:e8f557c53f9cf21c1d1ee7a48630a1ab719ce43e3d3685b3c09ece33954eae8e
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      FAMILY: ${{ matrix.family }}
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Install development and packaging tools
+        run: |
+          [[ "$(uname -m)" == "$ARCH" ]]
+          if [[ "$FAMILY" == deb ]]; then
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends \
+              build-essential pkg-config git ca-certificates curl patch python3 binutils file \
+              libgtk-4-dev libwebkitgtk-6.0-dev libpixman-1-dev libxkbcommon-dev libegl1-mesa-dev \
+              libgles2-mesa-dev libgbm-dev libdrm-dev libvulkan-dev \
+              dpkg-dev debhelper fakeroot desktop-file-utils gnupg gpgv squashfs-tools zsync xz-utils
+          else
+            dnf install -y gcc gcc-c++ make pkgconf-pkg-config git-core ca-certificates curl patch python3 binutils file \
+              gtk4-devel webkitgtk6.0-devel pixman-devel libxkbcommon-devel libglvnd-devel mesa-libgbm-devel libdrm-devel vulkan-loader-devel \
+              rpm-build redhat-rpm-config rpm-build-libs cpio desktop-file-utils gnupg2 squashfs-tools tar gzip xz findutils diffutils
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bootstrap pinned build inputs
+        run: |
+          tools/bash/packaging/prepare-ci-toolchain.sh
+          tools/bash/packaging/prepare-ci-inputs.sh --output "$RUNNER_TEMP/input-archives"
+          tools/bash/packaging/prepare-vault-helper.sh --output "$RUNNER_TEMP/vault"
+      - name: Compile immutable release
+        run: |
+          helper="$RUNNER_TEMP/vault/radiance-gocryptfs"
+          (cd "$RUNNER_TEMP/vault"; sha256sum --check --strict radiance-gocryptfs.sha256)
+          read -r hash _ < "$RUNNER_TEMP/vault/radiance-gocryptfs.sha256"
+          RADIANCE_INPUT_ARCHIVES="$RUNNER_TEMP/input-archives" tools/bash/build/build-release.sh \
+            --system linux --arch "$ARCH" --vault-helper "$helper" --vault-sha256 "$hash" \
+            --vault-licenses "$RUNNER_TEMP/vault/radiance-gocryptfs-licenses"
+          tools/bash/packaging/stage-release.sh --release "target/$ARCH-unknown-linux-gnu/release" \
+            --version "$RELEASE_VERSION" --output "$RUNNER_TEMP/release-stage"
+      - name: Create native packages
+        run: |
+          mkdir -p "$RUNNER_TEMP/packages"
+          stage="$RUNNER_TEMP/release-stage"
+          if [[ "$FAMILY" == deb ]]; then
+            tools/bash/packaging/build-deb.sh --stage "$stage" --version "$RELEASE_VERSION" --output "$RUNNER_TEMP/packages"
+            tools/bash/packaging/prepare-appimage-tools.sh --output "$RUNNER_TEMP/appimage-tools"
+            tools/bash/packaging/build-appimage.sh --stage "$stage" --version "$RELEASE_VERSION" \
+              --output "$RUNNER_TEMP/packages" --appimagetool "$RUNNER_TEMP/appimage-tools/appimagetool" --runtime "$RUNNER_TEMP/appimage-tools/runtime"
+          else
+            tools/bash/packaging/build-rpm.sh --stage "$stage" --version "$RELEASE_VERSION" --output "$RUNNER_TEMP/packages"
+          fi
+          cd "$RUNNER_TEMP/packages"
+          shopt -s nullglob
+          packages=(*.deb *.rpm *.AppImage)
+          expected=1
+          [[ "$FAMILY" != deb ]] || expected=2
+          [[ ${#packages[@]} == "$expected" ]]
+          for file in "${packages[@]}"; do sha256sum -- "$file" > "$file.sha256"; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: radiance-${{ needs.version.outputs.version }}-${{ matrix.family }}-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/packages/*.deb
+            ${{ runner.temp }}/packages/*.rpm
+            ${{ runner.temp }}/packages/*.AppImage
+            ${{ runner.temp }}/packages/*.sha256
+          if-no-files-found: error
+
+  verify:
+    needs: [version, build]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: [ubuntu24, ubuntu26, debian13, fedora45]
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      TARGET_OS: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - name: Resolve architecture and pinned verification container
+        id: platform
+        run: |
+          case "$(uname -m)" in
+            x86_64|aarch64) echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT" ;;
+            *) exit 1 ;;
+          esac
+          case "$TARGET_OS" in
+            ubuntu24) image=ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 ;;
+            ubuntu26) image=ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd ;;
+            debian13) image=debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c ;;
+            fedora45) image=registry.fedoraproject.org/fedora:45@sha256:e8f557c53f9cf21c1d1ee7a48630a1ab719ce43e3d3685b3c09ece33954eae8e ;;
+            *) exit 1 ;;
+          esac
+          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: radiance-${{ needs.version.outputs.version }}-*-${{ steps.platform.outputs.arch }}
+          path: release-assets
+          merge-multiple: true
+      - name: Verify checksums and installed runtime
+        env:
+          IMAGE: ${{ steps.platform.outputs.image }}
+        run: |
+          (cd release-assets; sha256sum --check --strict ./*.sha256)
+          docker run --rm -e RADIANCE_CI_CONTAINER=1 --mount "type=bind,src=$PWD/release-assets,dst=/packages,readonly" \
+            --mount "type=bind,src=$PWD/tools/bash/packaging,dst=/verification,readonly" \
+            "$IMAGE" bash /verification/verify-installed.sh "$TARGET_OS" "$RELEASE_VERSION" /packages
+
+  publish:
+    if: inputs.publish
+    needs: [version, check, build, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: radiance-release-${{ needs.version.outputs.version }}
+      cancel-in-progress: false
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
+      RELEASE_PUBLISH: ${{ inputs.publish }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          path: release-source
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: radiance-${{ needs.version.outputs.version }}-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish verified packages without overwriting a release
+        working-directory: release-assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ../release-source/tools/bash/packaging/publish-release.sh --publish \
+            "$RELEASE_VERSION" "$RELEASE_COMMIT" "$PWD"
