@@ -74,7 +74,8 @@ const FULL_COLUMNS: [usize; 7] = [0, 1, 2, 3, 4, 5, 6];
 const NARROW_COLUMNS: [usize; 2] = [0, 3];
 // Reserve room for the localized headings and typical values instead of
 // spending the same width on short status/type labels and long filenames.
-const FULL_COLUMN_WEIGHTS: [u16; 7] = [19, 10, 8, 12, 13, 17, 11];
+// Keep a small reserve for wider system fonts in the size heading.
+const FULL_COLUMN_WEIGHTS: [u16; 7] = [37, 20, 17, 24, 26, 34, 22];
 
 fn column_width(index: usize, narrow: bool) -> Length {
     let weight = if narrow {
