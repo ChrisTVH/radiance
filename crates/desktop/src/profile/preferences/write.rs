@@ -5,18 +5,14 @@ use radiance_browser::ShortcutAction;
 use radiance_desktop::{i18n::ByteUnits, resume::Profile};
 use radiance_platform::fs as native_fs;
 use std::{
-    fs,
     io::{self, Write},
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use super::{
     BrowserMemoryMode, DEFAULT_MAX_ACTIVE_DOWNLOADS, DEFAULT_MAX_ACTIVE_PER_HOST, FILE_NAME,
     Preferences, model::DEFAULT_MAX_ACTIVE_QUEUED,
 };
-
-static SERIAL: AtomicU64 = AtomicU64::new(0);
 
 impl Preferences {
     pub fn save(&self, profile: &Profile) -> io::Result<()> {
@@ -26,12 +22,8 @@ impl Preferences {
                 "invalid preferences",
             ));
         }
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let path = profile
-            .directory()
-            .join(format!(".categories-{}-{serial}", std::process::id()));
-        let mut temp = native_fs::create_new_private(&path)?;
-        let result = (|| {
+        let mut temp = native_fs::PrivateStage::begin(profile.directory(), "preferences")?;
+        (|| {
             // Keep the older record layouts when the new setting is at its default.
             let version = if self.storage_mode == radiance_storage::StorageMode::Parts {
                 23
@@ -189,13 +181,8 @@ impl Preferences {
                     ProxySettings::Unavailable => writeln!(temp, "unavailable")?,
                 }
             }
-            temp.sync_all()?;
-            fs::rename(&path, profile.directory().join(FILE_NAME))?;
+            temp.publish(&profile.directory().join(FILE_NAME), true)?;
             native_fs::sync_directory(profile.directory())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(path);
-        }
-        result
+        })()
     }
 }

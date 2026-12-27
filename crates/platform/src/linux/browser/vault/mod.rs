@@ -7,6 +7,10 @@ pub use record::{
 
 mod filesystem;
 pub(super) use filesystem::MountedVault;
+#[cfg(feature = "desktop")]
+pub(super) use filesystem::NATIVE_KEY_SCOPE;
+#[cfg(all(feature = "browser-storage", feature = "desktop"))]
+pub(super) use keys::delete_scoped;
 
 mod retirement;
 pub use retirement::{

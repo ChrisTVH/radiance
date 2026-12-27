@@ -43,7 +43,10 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     private_dir(path)
 }
 
-fn store_entries(path: &Path) -> io::Result<Vec<(fs::DirEntry, fs::Metadata)>> {
+fn store_entries(
+    path: &Path,
+    enforce_budget: bool,
+) -> io::Result<Vec<(fs::DirEntry, fs::Metadata)>> {
     private_dir(path)?;
     let mut entries = Vec::new();
     let mut total = 0_u64;
@@ -59,10 +62,12 @@ fn store_entries(path: &Path) -> io::Result<Vec<(fs::DirEntry, fs::Metadata)>> {
         {
             return Err(io::Error::other("Unsafe native filter store entry"));
         }
-        total = total
-            .checked_add(metadata.len())
-            .filter(|sum| *sum <= MAX_STORE_BYTES)
-            .ok_or_else(|| io::Error::other("Native filter cache exceeds size limit"))?;
+        if enforce_budget {
+            total = total
+                .checked_add(metadata.len())
+                .filter(|sum| *sum <= MAX_STORE_BYTES)
+                .ok_or_else(|| io::Error::other("Native filter cache exceeds size limit"))?;
+        }
         entries.push((entry, metadata));
     }
     entries.sort_unstable_by_key(|(entry, _)| entry.file_name());
@@ -70,7 +75,7 @@ fn store_entries(path: &Path) -> io::Result<Vec<(fs::DirEntry, fs::Metadata)>> {
 }
 
 fn store_digest(path: &Path, sync: bool) -> io::Result<String> {
-    let entries = store_entries(path)?;
+    let entries = store_entries(path, true)?;
     let mut digest = glib::Checksum::new(glib::ChecksumType::Sha256)
         .ok_or_else(|| io::Error::other("SHA-256 unavailable"))?;
     digest.update(&(entries.len() as u64).to_le_bytes());
@@ -183,7 +188,7 @@ impl CacheSlot {
                 continue;
             }
             if create_private_dir(&path)
-                .and_then(|()| store_entries(&path))
+                .and_then(|()| store_entries(&path, false))
                 .is_err()
             {
                 continue;
@@ -230,6 +235,33 @@ impl CacheSlot {
 
     pub(super) fn hit(&self) -> bool {
         self.hit
+    }
+
+    /// Identify only canonical files written by our WebKit filter IDs. The
+    /// slot lease excludes other Radiance readers/writers; unknown entries
+    /// are never interpreted as a partition to remove.
+    pub(super) fn obsolete_parts(&self, count: usize) -> io::Result<Vec<usize>> {
+        if !(1..=MAX_PARTS).contains(&count) {
+            return Err(io::Error::other("Invalid native partition count"));
+        }
+        let mut obsolete = Vec::new();
+        for (entry, _) in store_entries(&self.path, false)? {
+            let name = entry.file_name();
+            let Some(index) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("ContentRuleList-radiance-content-blocking-"))
+                .and_then(|index| {
+                    let value = index.parse::<usize>().ok()?;
+                    (index == value.to_string() && value < MAX_PARTS).then_some(value)
+                })
+            else {
+                continue;
+            };
+            if index >= count {
+                obsolete.push(index);
+            }
+        }
+        Ok(obsolete)
     }
 
     /// Clear the publication marker durably before even one partition changes.
@@ -312,6 +344,40 @@ mod tests {
         other.invalidate().unwrap();
         drop(other);
         assert!(!acquire(&directory, &[b"two".to_vec()]).unwrap().hit());
+    }
+
+    #[test]
+    fn obsolete_parts_are_canonical_and_exclude_other_slots() {
+        let root = root();
+        let directory = root.path().join("browser-filters");
+        let parts = vec![b"one".to_vec()];
+        let slot = acquire(&directory, &parts).unwrap();
+        let other = acquire(&directory, &parts).unwrap();
+        for name in [
+            "ContentRuleList-radiance-content-blocking-0",
+            "ContentRuleList-radiance-content-blocking-2",
+            "ContentRuleList-radiance-content-blocking-15",
+            "ContentRuleList-radiance-content-blocking-02",
+            "ContentRuleList-radiance-content-blocking-16",
+            "foreign",
+        ] {
+            fs::write(slot.path().join(name), b"fixture").unwrap();
+        }
+        fs::write(
+            other
+                .path()
+                .join("ContentRuleList-radiance-content-blocking-3"),
+            b"keep",
+        )
+        .unwrap();
+        assert_eq!(slot.obsolete_parts(1).unwrap(), vec![15, 2]);
+        assert!(slot.obsolete_parts(0).is_err());
+        assert!(
+            other
+                .path()
+                .join("ContentRuleList-radiance-content-blocking-3")
+                .exists()
+        );
     }
 
     #[test]

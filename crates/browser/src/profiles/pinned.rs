@@ -180,11 +180,9 @@ impl PinnedStore {
             previous.as_ref().map(|bytes| bytes.as_slice()),
             &data,
         )?;
-        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+        let mut temp = native_fs::PrivateStage::begin(&self.root, "pinned-tabs")?;
         temp.write_all(&ciphertext)?;
-        temp.as_file().sync_all()?;
-        temp.persist(self.root.join(RECORD))
-            .map_err(|err| err.error)?;
+        temp.publish(&self.root.join(RECORD), true)?;
         native_fs::sync_directory(&self.root)?;
         super::publication::record(&self.root, READY)
     }

@@ -4,16 +4,12 @@ use radiance_platform::fs as native_fs;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Mutex,
     time::{Duration, Instant, SystemTime},
 };
 
 const NAME: &str = "connection-usage";
 const INTERVAL: Duration = Duration::from_secs(2);
-static SERIAL: AtomicU64 = AtomicU64::new(0);
 static WRITING: Mutex<()> = Mutex::new(());
 
 pub(crate) fn load(profile: &Profile) -> Option<QuotaSnapshot> {
@@ -67,19 +63,8 @@ fn write(profile: &Profile, snapshot: &QuotaSnapshot) -> io::Result<()> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_err(io::Error::other)?;
     let dir = profile.directory();
-    let (mut file, temp) = loop {
-        let temp = dir.join(format!(
-            ".connection-usage-{}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        match native_fs::create_new_private(&temp) {
-            Ok(file) => break (file, temp),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let result = (|| {
+    let mut file = native_fs::PrivateStage::begin(dir, "quota")?;
+    (|| {
         writeln!(
             file,
             "1\n{}\n{}\n{}\n{}",
@@ -88,14 +73,9 @@ fn write(profile: &Profile, snapshot: &QuotaSnapshot) -> io::Result<()> {
             snapshot.bytes,
             u8::from(snapshot.warned)
         )?;
-        file.sync_all()?;
-        fs::rename(&temp, dir.join(NAME))?;
+        file.publish(&dir.join(NAME), true)?;
         native_fs::sync_directory(dir)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
+    })()
 }
 
 pub(crate) struct Writer<'a> {

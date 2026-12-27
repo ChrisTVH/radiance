@@ -1,4 +1,6 @@
 //! Filesystem primitives used by the Linux backend.
+mod staging;
+pub use staging::PrivateStage;
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions},

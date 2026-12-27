@@ -6,7 +6,6 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,7 +15,8 @@ use radiance_desktop::resume::Profile;
 const MAX_RECORD: u64 = 128 * 1024;
 // Leave space for the destination, retained path, and history metadata.
 pub(crate) const MAX_DESCRIPTION_BYTES: usize = 64 * 1024;
-static SERIAL: AtomicU64 = AtomicU64::new(0);
+const STAGING: &str = ".history-stage-v1";
+const RETIRE_LIMIT: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Details {
@@ -42,18 +42,22 @@ fn removal_marker(profile: &Profile, id: DownloadId) -> std::path::PathBuf {
 }
 
 pub fn is_hidden(profile: &Profile, id: DownloadId) -> bool {
-    fs::symlink_metadata(removal_marker(profile, id)).is_ok_and(|info| info.is_file())
+    !matches!(profile.hidden_marker(id.0), Ok(false))
 }
 
 /// Hide the row without deleting a destination or a checkpoint.
 pub fn hide(profile: &Profile, id: DownloadId) -> io::Result<()> {
+    let lock = profile.history_lock()?;
+    lock.lock()?;
     let marker = removal_marker(profile, id);
     match native_fs::create_new_private(&marker) {
         Ok(file) => {
             file.sync_all()?;
             native_fs::sync_directory(profile.directory())
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && is_hidden(profile, id) => {
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists && profile.hidden_marker(id.0)? =>
+        {
             Ok(())
         }
         Err(error) => Err(error),
@@ -61,11 +65,48 @@ pub fn hide(profile: &Profile, id: DownloadId) -> io::Result<()> {
 }
 
 pub fn purge(profile: &Profile, id: DownloadId) -> io::Result<()> {
-    match fs::remove_file(filename(profile, id)) {
-        Ok(()) => native_fs::sync_directory(profile.directory()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+    let lock = profile.history_lock()?;
+    lock.lock()?;
+    if !profile.hidden_marker(id.0)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "history is still visible",
+        ));
     }
+    if remove_private_leaf(profile, &filename(profile, id))? {
+        native_fs::sync_directory(profile.directory())?;
+    }
+    Ok(())
+}
+
+/// The caller holds the history lock. Only a canonical, private regular
+/// leaf without alternate names is eligible; unknown objects remain intact.
+fn remove_private_leaf(profile: &Profile, path: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let directory = fs::symlink_metadata(profile.directory())?;
+    if !metadata.is_file()
+        || !native_fs::is_private(&metadata)
+        || native_fs::link_count(&metadata) != 1
+        || native_fs::owner_id(&metadata) != native_fs::owner_id(&directory)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected history leaf",
+        ));
+    }
+    fs::remove_file(path)?;
+    Ok(true)
+}
+
+fn require_visible(profile: &Profile, id: DownloadId) -> io::Result<()> {
+    if profile.hidden_marker(id.0)? {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "history is hidden"));
+    }
+    Ok(())
 }
 
 pub fn read_all(profile: &Profile) -> Vec<(DownloadId, Record)> {
@@ -79,14 +120,76 @@ pub fn read_all(profile: &Profile) -> Vec<(DownloadId, Record)> {
             if path.extension()? != "history" || !entry.file_type().ok()?.is_file() {
                 return None;
             }
-            let id = path.file_stem()?.to_str()?.parse::<u64>().ok()?;
-            if path != filename(profile, DownloadId(id)) {
+            let id = DownloadId(path.file_stem()?.to_str()?.parse::<u64>().ok()?);
+            if path != filename(profile, id) || !matches!(profile.hidden_marker(id.0), Ok(false)) {
                 return None;
             }
             let raw = super::read_regular(&path, MAX_RECORD).ok()?;
-            Some((DownloadId(id), decode(&raw)?))
+            Some((id, decode(&raw)?))
         })
         .collect()
+}
+
+/// Retry interrupted retirements off the UI thread. A legacy writer can
+/// recreate a history leaf, so its durable tombstone is always retained.
+/// Each lock is held for at most one small batch; advance the same directory
+/// iterator even when a batch contains unexpected or busy entries.
+pub(crate) fn compact(profile: &Profile) {
+    let mut retired = Vec::with_capacity(RETIRE_LIMIT);
+    let mut staging = Vec::with_capacity(RETIRE_LIMIT);
+    compact_history_batch(profile, &[], true);
+    let Ok(entries) = fs::read_dir(profile.directory()) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if Profile::is_coordinated_staging(&path) {
+            staging.push(path);
+            if staging.len() == RETIRE_LIMIT {
+                let _ = profile.compact_coordinated_staging(&staging);
+                staging.clear();
+            }
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "history")
+            && let Some(id) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<u64>().ok())
+                .map(DownloadId)
+            && path == filename(profile, id)
+            && matches!(profile.hidden_marker(id.0), Ok(true))
+        {
+            retired.push(id);
+            if retired.len() == RETIRE_LIMIT {
+                compact_history_batch(profile, &retired, false);
+                retired.clear();
+            }
+        }
+    }
+    if !retired.is_empty() {
+        compact_history_batch(profile, &retired, false);
+    }
+    if !staging.is_empty() {
+        let _ = profile.compact_coordinated_staging(&staging);
+    }
+}
+
+fn compact_history_batch(profile: &Profile, ids: &[DownloadId], include_stage: bool) {
+    if let Ok(lock) = profile.history_lock()
+        && lock.try_lock().is_ok()
+    {
+        let mut changed = include_stage
+            && remove_private_leaf(profile, &profile.directory().join(STAGING)).unwrap_or(false);
+        for &id in ids {
+            if matches!(profile.hidden_marker(id.0), Ok(true)) {
+                changed |= remove_private_leaf(profile, &filename(profile, id)).unwrap_or(false);
+            }
+        }
+        if changed {
+            let _ = native_fs::sync_directory(profile.directory());
+        }
+    }
 }
 
 pub fn save(
@@ -167,25 +270,34 @@ pub fn write_encoded(profile: &Profile, id: DownloadId, data: &str) -> io::Resul
             "history record exceeds size limit",
         ));
     }
-    let (mut temp, temp_path) = loop {
-        let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let temp_path = profile
-            .directory()
-            .join(format!(".history-{}-{seq}", std::process::id()));
-        match native_fs::create_new_private(&temp_path) {
-            Ok(file) => break (file, temp_path),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
+    let lock = profile.history_lock()?;
+    lock.lock()?;
+    require_visible(profile, id)?;
+    // This reserved staging name is never used by old versions. Every
+    // current writer holds the same stable lock; one interrupted write can
+    // leave at most one staged record.
+    let temp_path = profile.directory().join(STAGING);
+    remove_private_leaf(profile, &temp_path)?;
+    let mut temp = native_fs::create_new_private(&temp_path)?;
+    let metadata = temp.metadata()?;
     let result = (|| {
         temp.write_all(data.as_bytes())?;
         temp.sync_all()?;
+        require_visible(profile, id)?;
+        if !native_fs::same_file(&metadata, &fs::symlink_metadata(&temp_path)?) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "history staging changed",
+            ));
+        }
         fs::rename(&temp_path, filename(profile, id))?;
         native_fs::sync_directory(profile.directory())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(temp_path);
+    if result.is_err()
+        && fs::symlink_metadata(&temp_path)
+            .is_ok_and(|current| native_fs::same_file(&metadata, &current))
+    {
+        let _ = remove_private_leaf(profile, &temp_path);
     }
     result
 }
@@ -200,6 +312,9 @@ pub(super) fn write_claimed(profile: &Profile, id: DownloadId, data: &str) -> io
             "invalid one-shot history",
         ));
     }
+    let lock = profile.history_lock()?;
+    lock.lock()?;
+    require_visible(profile, id)?;
     let mut file = native_fs::create_new_private(&filename(profile, id))?;
     file.write_all(data.as_bytes())?;
     file.sync_all()?;
@@ -429,6 +544,88 @@ mod tests {
         hide(&profile, id).unwrap();
         assert!(is_hidden(&profile, id));
         assert_eq!(fs::read(file).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retired_history_stays_hidden_from_late_writers_and_only_history_is_compacted() {
+        let root = std::env::temp_dir().join(format!(
+            "radiance-history-retirement-{}",
+            std::process::id()
+        ));
+        let profile = Profile::open(&root).unwrap();
+        let id = DownloadId(9);
+        let transfer = Download::restore(id, 4, 4, Some(UNIX_EPOCH), true).unwrap();
+        let raw = encode_for_save(&transfer, "keep", "", None, None, Details::default());
+        write_encoded(&profile, id, &raw).unwrap();
+        hide(&profile, id).unwrap();
+        assert!(write_encoded(&profile, id, &raw).is_err());
+        // An old binary might still publish after retirement; its tombstone
+        // must survive, and no unrelated checkpoint is eligible for cleanup.
+        let journal = profile.journal(id.0);
+        fs::write(&journal, b"preserve").unwrap();
+        let old_temp = root.join(".history-123-4");
+        fs::write(&old_temp, b"uncoordinated").unwrap();
+        native_fs::create_new_private(&root.join(STAGING)).unwrap();
+        assert!(read_all(&profile).is_empty());
+        assert!(filename(&profile, id).exists());
+        assert!(root.join(STAGING).exists());
+        compact(&profile);
+        assert!(!filename(&profile, id).exists());
+        assert!(!root.join(STAGING).exists());
+        assert!(removal_marker(&profile, id).exists());
+        assert_eq!(fs::read(&journal).unwrap(), b"preserve");
+        assert_eq!(fs::read(old_temp).unwrap(), b"uncoordinated");
+
+        let invalid_id = DownloadId(10);
+        let transfer = Download::restore(invalid_id, 4, 4, Some(UNIX_EPOCH), true).unwrap();
+        let raw = encode_for_save(&transfer, "keep", "", None, None, Details::default());
+        write_encoded(&profile, invalid_id, &raw).unwrap();
+        std::os::unix::fs::symlink(&journal, removal_marker(&profile, invalid_id)).unwrap();
+        assert!(write_encoded(&profile, invalid_id, &raw).is_err());
+        assert!(read_all(&profile).is_empty());
+        compact(&profile);
+        assert!(filename(&profile, invalid_id).is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compaction_progresses_past_multiple_batches_of_unexpected_entries() {
+        let root =
+            std::env::temp_dir().join(format!("radiance-history-batches-{}", std::process::id()));
+        let profile = Profile::open(&root).unwrap();
+        let foreign = root.join("foreign");
+        fs::write(&foreign, b"preserve").unwrap();
+        for index in 1..=(RETIRE_LIMIT as u64 * 3) {
+            let id = DownloadId(index);
+            hide(&profile, id).unwrap();
+            // Even a valid retirement marker does not authorize unlinking an
+            // anomalous history leaf or following an unexpected source link.
+            std::os::unix::fs::symlink(&foreign, filename(&profile, id)).unwrap();
+            std::os::unix::fs::symlink(&foreign, root.join(format!(".source-123-{index}")))
+                .unwrap();
+        }
+        let id = DownloadId(100);
+        let transfer = Download::restore(id, 4, 4, Some(UNIX_EPOCH), true).unwrap();
+        let raw = encode_for_save(&transfer, "keep", "", None, None, Details::default());
+        write_encoded(&profile, id, &raw).unwrap();
+        hide(&profile, id).unwrap();
+        let stage = root.join(".source-123-100");
+        native_fs::create_new_private(&stage).unwrap();
+        compact(&profile);
+        assert!(!filename(&profile, id).exists());
+        assert!(!stage.exists());
+        assert!(
+            fs::symlink_metadata(filename(&profile, DownloadId(1)))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(root.join(".source-123-1"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&foreign).unwrap(), b"preserve");
         fs::remove_dir_all(root).unwrap();
     }
 

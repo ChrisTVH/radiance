@@ -52,15 +52,50 @@ def run(command: Sequence[str]) -> int:  # noqa: C901 - private service lifetime
     marker = dbus.service.BusName(MARKER, bus=bus, do_not_queue=True)
     root = dbus.ObjectPath("/")
     items: list[Item] = []
+    next_item = 0
 
     class Item(dbus.service.Object):
         """A nonpersistent synthetic secret record owned by this fixture."""
 
         def __init__(self, attributes: dict[str, str], secret: SecretInput) -> None:
+            nonlocal next_item
+            next_item += 1
             self.attributes = attributes
             self.secret = dbus.ByteArray(secret[2])
-            self.path = dbus.ObjectPath(f"{PREFIX}/collection/test/item{len(items) + 1}")
+            self.path = dbus.ObjectPath(f"{PREFIX}/collection/test/item{next_item}")
             super().__init__(name, self.path)
+
+        @dbus.service.method(
+            "org.freedesktop.DBus.Properties",
+            in_signature="ss",
+            out_signature="v",
+        )
+        def Get(self, interface: str, prop: str) -> object:  # noqa: N802
+            """Expose the synthetic item's exact nonsecret attributes."""
+            if interface == ITEM and prop == "Attributes":
+                return dbus.Dictionary(self.attributes, signature="ss")
+            msg = "Unknown property"
+            raise dbus.exceptions.DBusException(msg)
+
+        @dbus.service.method(
+            "org.freedesktop.DBus.Properties",
+            in_signature="s",
+            out_signature="a{sv}",
+        )
+        def GetAll(self, interface: str) -> dict[str, object]:  # noqa: N802
+            """Expose the same exact attributes to property-caching clients."""
+            return (
+                {"Attributes": dbus.Dictionary(self.attributes, signature="ss")}
+                if interface == ITEM
+                else {}
+            )
+
+        @dbus.service.method(ITEM, in_signature="", out_signature="o")
+        def Delete(self) -> dbus.ObjectPath:  # noqa: N802
+            """Retire only this synthetic record, without a prompt."""
+            items.remove(self)
+            self.remove_from_connection()
+            return root
 
         @dbus.service.method(ITEM, in_signature="o", out_signature="(oayays)")
         def GetSecret(  # noqa: N802 - exact Secret Service method name

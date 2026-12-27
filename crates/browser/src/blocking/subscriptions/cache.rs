@@ -118,7 +118,8 @@ impl FilterCatalog {
         if CacheRevision::current(&self.path).map_err(UpdateError::Storage)? != self.revision {
             return Err(UpdateError::Stale);
         }
-        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(UpdateError::Storage)?;
+        let mut file = native_fs::PrivateStage::begin(parent, "filter-subscriptions")
+            .map_err(UpdateError::Storage)?;
         let bytes = serde_json::to_vec(&update.lists).map_err(UpdateError::Encoding)?;
         if bytes.len() as u64 > MAX_CACHE_BYTES {
             return Err(UpdateError::Storage(io::Error::new(
@@ -128,10 +129,9 @@ impl FilterCatalog {
         }
         file.write_all(&bytes).map_err(UpdateError::Storage)?;
         file.flush().map_err(UpdateError::Storage)?;
-        file.as_file().sync_all().map_err(UpdateError::Storage)?;
         let published = file
-            .persist(&self.path)
-            .map_err(|error| UpdateError::Storage(error.error))?;
+            .publish(&self.path, true)
+            .map_err(UpdateError::Storage)?;
         native_fs::sync_directory(parent).map_err(UpdateError::Storage)?;
         self.revision = Some(
             CacheRevision::from_file(&published.metadata().map_err(UpdateError::Storage)?)

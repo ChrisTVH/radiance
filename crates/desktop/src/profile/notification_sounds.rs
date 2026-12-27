@@ -356,33 +356,9 @@ fn read_bounded(path: &Path, limit: u64, private: bool) -> io::Result<Vec<u8>> {
 }
 
 fn publish(profile: &Profile, path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
-    let dir = profile.directory();
-    let (temporary, mut file) = loop {
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let temporary = dir.join(format!(
-            ".notification-sound-{}-{serial}",
-            std::process::id()
-        ));
-        match native_fs::create_new_private(&temporary) {
-            Ok(file) => break (temporary, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = written.and_then(|()| {
-        if replace {
-            fs::rename(&temporary, path)
-        } else {
-            fs::hard_link(&temporary, path)?;
-            fs::remove_file(&temporary)
-        }
-    });
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    let mut stage = native_fs::PrivateStage::begin(profile.directory(), "notification-sounds")?;
+    stage.write_all(bytes)?;
+    stage.publish(path, replace).map(|_| ())
 }
 
 fn read_le<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
@@ -602,7 +578,17 @@ mod tests {
         fs::create_dir(profile.directory().join(FILE_NAME)).unwrap();
         assert!(sounds.select_custom(profile, 0, &real).is_err());
         assert_eq!(sounds.get(0), Choice::Desktop);
-        assert_eq!(fs::read_dir(profile.directory()).unwrap().count(), 1);
+        let mut names: Vec<_> = fs::read_dir(profile.directory())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [".radiance-notification-sounds-stage-v1.lock", FILE_NAME]
+        );
+        let lock = fs::symlink_metadata(profile.directory().join(&names[0])).unwrap();
+        assert!(lock.is_file() && lock.len() == 0 && native_fs::is_private(&lock));
     }
 
     #[test]

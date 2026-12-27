@@ -166,10 +166,9 @@ impl ProfileStore {
             previous.as_ref().map(|bytes| bytes.as_slice()),
             &bytes,
         )?;
-        let mut temp = tempfile::NamedTempFile::new_in(&self.root)?;
+        let mut temp = native_fs::PrivateStage::begin(&self.root, "browser-profiles")?;
         temp.write_all(&data)?;
-        temp.as_file().sync_all()?;
-        temp.persist(self.path()).map_err(|error| error.error)?;
+        temp.publish(&self.path(), true)?;
         native_fs::sync_directory(&self.root)?;
         super::publication::record(&self.root, READY)
     }

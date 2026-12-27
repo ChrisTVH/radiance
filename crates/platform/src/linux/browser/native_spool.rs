@@ -1,6 +1,8 @@
 //! A download-specific encrypted staging vault, independent of browser
 //! profile identity and lifetime. The caller owns this lease until the native
 //! writer reports terminal status and publication/history are settled.
+mod retirement;
+
 use super::storage::lock_private_file;
 use super::vault::{MountedVault, VaultActivity, begin_vault_lease, begin_vault_operation, retire};
 use crate::fs as native;
@@ -69,6 +71,8 @@ pub fn native_spool_has_space(
 pub struct NativeSpool {
     vault: Option<(MountedVault, VaultActivity)>,
     body: PathBuf,
+    root: PathBuf,
+    id: u64,
 }
 
 impl NativeSpool {
@@ -78,15 +82,21 @@ impl NativeSpool {
         let parent = folder.parent().ok_or_else(invalid)?;
         let lock = lock_private_file(&parent.join(format!(".session-{id}.lock")))?;
         // A prior allocation or interrupted admission is never silently reused.
+        match fs::symlink_metadata(retirement::quarantine(root, id)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(invalid()),
+        }
         let mut builder = fs::DirBuilder::new();
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700).create(&folder)?;
         native::sync_directory(parent)?;
-        let vault = MountedVault::open(&folder, lock)?;
+        let vault = MountedVault::open_native(&folder, lock, &retirement::scope(root, id)?)?;
         let body = vault.path().join(BODY);
         let spool = Self {
             body,
             vault: Some((vault, begin_vault_lease())),
+            root: root.to_owned(),
+            id,
         };
         match fs::symlink_metadata(&spool.body) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -111,6 +121,8 @@ impl NativeSpool {
         Ok(Self {
             body,
             vault: Some((vault, begin_vault_lease())),
+            root: root.to_owned(),
+            id,
         })
     }
 
@@ -178,7 +190,26 @@ impl NativeSpool {
             }
             fs::remove_file(path)?;
         }
-        native::sync_directory(parent)
+        native::sync_directory(parent)?;
+        // Never claim an empty vault if a native or unknown leaf remains.
+        if fs::read_dir(parent)?.next().is_some() {
+            return Err(invalid());
+        }
+        retirement::mark_empty(parent.parent().ok_or_else(invalid)?)
+    }
+
+    /// Once the receipt has been durably acknowledged (or an explicitly
+    /// cancelled response has no receipt), close and retire the empty vault.
+    /// A busy mount/keyring leaves a replayable intent for later maintenance.
+    pub fn finish_retired(self) -> io::Result<bool> {
+        let root = self.root.clone();
+        let id = self.id;
+        drop(self);
+        let result = retirement::retire_empty(&root, id, true);
+        if matches!(result, Ok(true)) {
+            retirement::retry_one(&root, id);
+        }
+        result
     }
 }
 
@@ -190,6 +221,12 @@ impl Drop for NativeSpool {
     }
 }
 
+/// Confirmed deletion of an uninitialized and provably empty native spool.
+/// This route never opens a vault or removes encrypted response data.
+pub fn discard_empty_native_spool(root: &Path, id: u64) -> io::Result<bool> {
+    retirement::discard_empty(root, id)
+}
+
 /// Recover only verified native vault mounts left by a vanished manager.
 pub fn recover_stale_native_spools(root: &Path) -> io::Result<()> {
     let base = root.join(NATIVE_ROOT);
@@ -199,15 +236,31 @@ pub fn recover_stale_native_spools(root: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     }
     let mut first_error = None;
+    let mut retirement_batch = 0;
     for item in fs::read_dir(&base)? {
         let item = item?;
-        let Some(id) = item.file_name().to_str().and_then(|name| {
-            name.parse::<u64>()
-                .ok()
-                .filter(|id| *id != 0 && id.to_string() == name)
-        }) else {
+        let name = item.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let quarantined = name.starts_with(".retired-");
+        let numeric = name.strip_prefix(".retired-").unwrap_or(name);
+        let Some(id) = numeric
+            .parse::<u64>()
+            .ok()
+            .filter(|id| *id != 0 && id.to_string() == numeric)
+        else {
             continue;
         };
+        if quarantined {
+            if !item.path().join("native-key-scope-v1").exists() {
+                let _ = retirement::retire_empty(root, id, false);
+                retirement_batch += 1;
+            }
+            if retirement_batch >= 16 {
+                retirement_batch = 0;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            continue;
+        }
         let result = (|| {
             let folder = folder(root, id)?;
             private_dir(&folder, false)?;
@@ -223,6 +276,21 @@ pub fn recover_stale_native_spools(root: &Path) -> io::Result<()> {
         })();
         if let Err(error) = result {
             first_error.get_or_insert(error);
+        } else {
+            // The normal stale-mount recovery is independent. Do not prompt
+            // for a key on startup and do not sweep known-live allocations.
+            let candidate = item.path().join("retire-empty-v1");
+            let hidden = root.join(format!("{id}.hidden"));
+            if candidate.exists() || hidden.exists() {
+                let _ = retirement::retire_empty(root, id, false);
+                retirement_batch += 1;
+            }
+        }
+        if retirement_batch >= 16 {
+            // Continue the same directory iterator rather than starving
+            // later entries behind occupied or permanently ambiguous ones.
+            retirement_batch = 0;
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     first_error.map_or(Ok(()), Err)
@@ -256,6 +324,32 @@ pub fn valid_native_spool_path(root: &Path, id: u64, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture and FUSE"]
+    fn real_native_spool_retires_with_closed_mount_and_scoped_key() {
+        use crate::linux::browser::storage::assert_isolated_keyring;
+        assert_isolated_keyring();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("private");
+        native::create_private_directories(&path).unwrap();
+        let root = path.canonicalize().unwrap();
+        let id = 31;
+        let spool = NativeSpool::create(&root, id).unwrap();
+        fs::write(spool.path(), b"synthetic native response").unwrap();
+        spool.seal(25).unwrap();
+        let folder = root.join(NATIVE_ROOT).join(id.to_string());
+        assert!(folder.join("native-key-scope-v1").is_file());
+        spool.discard_body().unwrap();
+        assert!(spool.finish_retired().unwrap());
+        assert!(!folder.exists());
+        assert!(!retirement::quarantine(&root, id).exists());
+        assert!(
+            root.join(NATIVE_ROOT)
+                .join(format!(".session-{id}.lock"))
+                .is_file()
+        );
+    }
 
     #[test]
     fn native_path_authority_binds_download_and_opaque_leaf() {

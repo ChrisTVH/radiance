@@ -3,7 +3,7 @@
 
 # Narrow declarations for the system dbus-python API used by the fixture.
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Self
 
 from . import exceptions as exceptions
@@ -16,6 +16,9 @@ class Boolean(int): ...
 
 class ByteArray(bytes):
     def __new__(cls, value: Iterable[int]) -> Self: ...
+
+class Dictionary(dict[str, str]):
+    def __init__(self, value: Mapping[str, str], *, signature: str) -> None: ...
 
 class SessionBus(BusConnection):
     def __init__(self) -> None: ...

@@ -71,6 +71,15 @@ impl Activity {
 
 impl App {
     pub(crate) fn start_session(mut self, login_start: bool) -> (Self, Task<Message>) {
+        // Compact only proven retired metadata, independently of window
+        // creation and encrypted-vault recovery.
+        if self.engine == Engine::Real
+            && let Some(profile) = self.profile.clone()
+        {
+            let _ = std::thread::Builder::new()
+                .name("radiance-state-compaction".into())
+                .spawn(move || crate::profile::history::compact(&profile));
+        }
         // Recover abandoned encrypted mounts without starting WebKit, prompting
         // for the keyring, or blocking the desktop window. Active profile locks
         // are respected; failed normal unmounts are never forced.

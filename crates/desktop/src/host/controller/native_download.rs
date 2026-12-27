@@ -42,6 +42,20 @@ pub(super) struct Published {
     result: Result<NativePublication, Failure>,
 }
 
+fn retire_ungranted(spool: NativeSpool) -> Task<Msg> {
+    // No native writer was given this destination. Its known empty body can
+    // be retired off the UI thread even if the admission was cancelled.
+    Task::future(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            if spool.discard_body().is_ok() {
+                let _ = spool.finish_retired();
+            }
+        })
+        .await;
+        Msg::NativeCleanup
+    })
+}
+
 impl Desktop {
     pub(super) fn sync_native_download_policy(&mut self) -> bool {
         if !self.app.native_allowed() {
@@ -225,7 +239,10 @@ impl Desktop {
         result: Prepared,
     ) -> Task<Msg> {
         let Some(job) = self.native_downloads.jobs.get_mut(&(generation, ticket)) else {
-            return Task::none();
+            return match result {
+                Prepared::Ready(spool) => retire_ungranted(spool),
+                _ => Task::none(),
+            };
         };
         let allowed = generation == self.gen_id
             && self.phase == Phase::Native
@@ -258,11 +275,22 @@ impl Desktop {
                 if generation == self.gen_id {
                     let _ = self.send(HostCommand::NativeDownloadCancel(ticket));
                 }
-                let task = match result {
-                    Prepared::ClaimFailed => self.app.native_admission_failed(&job.admission),
-                    _ => self.app.native_fail(&job.admission, Failure::Storage),
-                };
-                task.map(Msg::App)
+                match result {
+                    Prepared::ClaimFailed => self
+                        .app
+                        .native_admission_failed(&job.admission)
+                        .map(Msg::App),
+                    Prepared::Ready(spool) => Task::batch([
+                        self.app
+                            .native_fail(&job.admission, Failure::Storage)
+                            .map(Msg::App),
+                        retire_ungranted(spool),
+                    ]),
+                    _ => self
+                        .app
+                        .native_fail(&job.admission, Failure::Storage)
+                        .map(Msg::App),
+                }
             }
         }
     }
@@ -377,8 +405,10 @@ impl Desktop {
                         let _ = tokio::task::spawn_blocking(move || {
                             // Preserve the receipt if spool cleanup or history
                             // acknowledgement is uncertain.
-                            if spool.discard_body().is_ok() {
-                                let _ = publication.acknowledge(&journal);
+                            if spool.discard_body().is_ok()
+                                && publication.acknowledge(&journal).is_ok()
+                            {
+                                let _ = spool.finish_retired();
                             }
                         })
                         .await;
@@ -393,8 +423,16 @@ impl Desktop {
             Err(reason) => {
                 // A failed local publication retains encrypted response bytes
                 // and any sealed receipt. Never turn failure into HTTP retry.
-                drop(spool);
-                self.app.native_fail(&job.admission, reason).map(Msg::App)
+                // Terminal cancellation may already have recorded an empty
+                // spool; any response still recoverable has no such intent.
+                let cleanup = Task::future(async move {
+                    let _ = tokio::task::spawn_blocking(move || spool.finish_retired()).await;
+                    Msg::NativeCleanup
+                });
+                Task::batch([
+                    cleanup,
+                    self.app.native_fail(&job.admission, reason).map(Msg::App),
+                ])
             }
         }
     }

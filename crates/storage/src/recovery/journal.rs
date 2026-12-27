@@ -3,13 +3,14 @@ use super::invalid;
 #[cfg(test)]
 use super::{envelope::Protection, record::Record};
 use crate::file_identity::{Identity, file_name};
-use radiance_platform::fs::{create_new_private, is_private, link_count, sync_directory};
+use radiance_platform::fs::{
+    create_new_private, is_private, link_count, owner_id, private_open_options, sync_directory,
+};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_JOURNAL: AtomicU64 = AtomicU64::new(0);
+const JOURNAL_STAGING: &str = ".radiance-journal-stage-v1";
+const JOURNAL_STAGE_LOCK: &str = ".radiance-journal-stage-v1.lock";
 
 pub(crate) fn journal_path(path: &Path) -> io::Result<PathBuf> {
     let filename = file_name(path).ok_or_else(|| invalid("missing journal filename"))?;
@@ -89,7 +90,14 @@ pub(super) fn marker_state(path: &Path) -> io::Result<MarkerState> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(MarkerState::Absent),
         Err(error) => return Err(error),
     };
-    let metadata = file.metadata()?;
+    let mut metadata = file.metadata()?;
+    if link_count(&metadata) == 2 {
+        // A non-replacing publication can survive a process crash between
+        // link and unlink. Reap only the reserved staging name, then verify
+        // the same opened marker exactly as before.
+        compact_journal_staging(parent(&marker)?)?;
+        metadata = file.metadata()?;
+    }
     let identity = Identity::from_metadata(&metadata);
     if link_count(&metadata) != 1 || metadata.len() > RETIREMENT_LIMIT as u64 {
         return Err(invalid("invalid checkpoint protection marker"));
@@ -185,41 +193,182 @@ pub(super) fn legacy_browser_marker(path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// All writers of this staging namespace serialize on its stable lock. Old
+/// binaries use other temporary names, so none of their files are reaped.
+fn staging_lock(directory: &Path, wait: bool) -> io::Result<File> {
+    let path = directory.join(JOURNAL_STAGE_LOCK);
+    let directory_metadata = fs::symlink_metadata(directory)?;
+    if !directory_metadata.is_dir() || !is_private(&directory_metadata) {
+        return Err(invalid("journal staging directory is not private"));
+    }
+    let valid = |metadata: &Metadata| {
+        private_regular(metadata)
+            && metadata.len() == 0
+            && link_count(metadata) == 1
+            && owner_id(metadata) == owner_id(&directory_metadata)
+    };
+    let file = match private_open_options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let before = fs::symlink_metadata(&path)?;
+            if !valid(&before) {
+                return Err(invalid("invalid journal staging lock"));
+            }
+            let file = private_open_options().read(true).write(true).open(&path)?;
+            if Identity::from_metadata(&before) != Identity::from_metadata(&file.metadata()?) {
+                return Err(invalid("journal staging lock changed"));
+            }
+            file
+        }
+        Err(error) => return Err(error),
+    };
+    if wait {
+        file.lock()?;
+    } else {
+        file.try_lock()?;
+    }
+    let metadata = file.metadata()?;
+    if !valid(&metadata) || !Identity::from_metadata(&metadata).matches(&path) {
+        return Err(invalid("journal staging lock changed"));
+    }
+    Ok(file)
+}
+
+/// Only the caller holding the staging lock can retire this reserved name.
+fn remove_staging(directory: &Path) -> io::Result<bool> {
+    let temporary = directory.join(JOURNAL_STAGING);
+    match fs::symlink_metadata(&temporary) {
+        Ok(metadata)
+            if private_regular(&metadata)
+                && owner_id(&metadata) == owner_id(&fs::symlink_metadata(directory)?)
+                && (1..=2).contains(&link_count(&metadata))
+                && Identity::from_metadata(&metadata).matches(&temporary) =>
+        {
+            // The extra link can be left by a successful non-replacing
+            // publication. Unlink only the reserved name, never its target.
+            fs::remove_file(&temporary)?;
+            Ok(true)
+        }
+        Ok(_) => Err(invalid("unexpected journal staging entry")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Resolve a crash between the durable staging write and removal of its
+/// publication alias. Never wait on another writer during discovery, and
+/// never erase a legacy or unrecognized staging file.
+pub(crate) fn compact_journal_staging(directory: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(directory.join(JOURNAL_STAGING)) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let _lock = staging_lock(directory, false)?;
+    let changed = remove_staging(directory)?;
+    if changed {
+        sync_directory(directory)?;
+    }
+    Ok(changed)
+}
+
 pub(crate) fn write_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     let directory = parent(path)?;
-    for _ in 0..128 {
-        let serial = NEXT_JOURNAL.fetch_add(1, Ordering::Relaxed);
-        let temporary = directory.join(format!(
-            ".radiance-journal-{}-{serial:016x}.tmp",
+    let temporary = directory.join(JOURNAL_STAGING);
+    if path == temporary || path == directory.join(JOURNAL_STAGE_LOCK) {
+        return Err(invalid("reserved journal staging path"));
+    }
+    let _lock = staging_lock(directory, true)?;
+    remove_staging(directory)?;
+    let mut file = create_new_private(&temporary)?;
+    let identity = Identity::from_metadata(&file.metadata()?);
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if !identity.matches(&temporary) {
+            return Err(invalid("journal staging path changed"));
+        }
+        if replace {
+            fs::rename(&temporary, path)
+        } else {
+            fs::hard_link(&temporary, path)
+        }
+    })();
+    if identity.matches(&temporary) {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn interrupted_stage_is_reused_without_removing_committed_or_foreign_names() {
+        let root = std::env::temp_dir().join(format!(
+            "radiance-journal-stage-test-{}",
             std::process::id()
         ));
-        if temporary == path {
-            continue;
-        }
-        let mut file = match create_new_private(&temporary) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        };
-        let identity = Identity::from_metadata(&file.metadata()?);
-        let result = (|| {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            if !identity.matches(&temporary) {
-                return Err(invalid("journal staging path changed"));
-            }
-            if replace {
-                fs::rename(&temporary, path)
-            } else {
-                fs::hard_link(&temporary, path)
-            }
-        })();
-        if identity.matches(&temporary) {
-            let _ = fs::remove_file(&temporary);
-        }
-        return result;
+        radiance_platform::fs::create_private_directories(&root).unwrap();
+        let stage = root.join(JOURNAL_STAGING);
+        let published = root.join("published");
+        let path = root.join("new");
+        let mut abandoned = create_new_private(&stage).unwrap();
+        abandoned.write_all(b"published").unwrap();
+        abandoned.sync_all().unwrap();
+        fs::hard_link(&stage, &published).unwrap();
+        drop(abandoned);
+        let old = root.join(".radiance-journal-123-0000000000000001.tmp");
+        fs::write(&old, b"legacy").unwrap();
+        write_private(&path, b"new", false).unwrap();
+        assert_eq!(fs::read(&published).unwrap(), b"published");
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&old).unwrap(), b"legacy");
+        assert!(!stage.exists());
+
+        // No replacing publication is allowed to follow a foreign stage.
+        symlink(&published, &stage).unwrap();
+        assert!(write_private(&path, b"wrong", true).is_err());
+        assert_eq!(fs::read(&published).unwrap(), b"published");
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(fs::symlink_metadata(&stage).unwrap().is_symlink());
+        fs::remove_dir_all(root).unwrap();
     }
-    Err(io::Error::other(
-        "could not allocate a journal staging file",
-    ))
+
+    #[test]
+    fn interrupted_publication_alias_is_repaired_before_marker_read() {
+        let root = std::env::temp_dir().join(format!(
+            "radiance-journal-stage-recovery-{}",
+            std::process::id()
+        ));
+        radiance_platform::fs::create_private_directories(&root).unwrap();
+        let stage = root.join(JOURNAL_STAGING);
+        let journal = root.join("4.resume");
+        let marker = journal.with_extension("resume-protected");
+        let file = create_new_private(&stage).unwrap();
+        file.sync_all().unwrap();
+        fs::hard_link(&stage, &marker).unwrap();
+        drop(file);
+
+        let writer = staging_lock(&root, true).unwrap();
+        assert!(marker_state(&journal).is_err());
+        assert!(stage.exists());
+        assert_eq!(link_count(&fs::metadata(&marker).unwrap()), 2);
+        drop(writer);
+        assert!(matches!(
+            marker_state(&journal).unwrap(),
+            MarkerState::Active(_)
+        ));
+        assert!(!stage.exists());
+        assert_eq!(link_count(&fs::metadata(&marker).unwrap()), 1);
+        assert!(!compact_journal_staging(&root).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

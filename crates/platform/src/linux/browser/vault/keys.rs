@@ -110,6 +110,13 @@ pub(super) fn lookup(id: KeyId) -> io::Result<Key> {
 /// A new opaque credential may only be created before publishing a new record.
 pub(super) fn create() -> io::Result<(KeyId, Key)> {
     let id = random()?;
+    Ok((id, create_for_id(id, None)?))
+}
+
+/// An owner may durably reserve this ID before creating its credential.
+/// Additional scope identifies disposable native spools without changing
+/// the lookup contract for existing encrypted records.
+pub(super) fn create_for_id(id: KeyId, scope: Option<String>) -> io::Result<Key> {
     let key = Key::new(random()?);
     let to_store = key.clone();
     service_call(async move |connection| {
@@ -142,6 +149,10 @@ pub(super) fn create() -> io::Result<(KeyId, Key)> {
             return Err(unavailable());
         }
         let session_path = session(&service).await?;
+        let mut attrs = attributes(id);
+        if let Some(scope) = scope {
+            attrs.insert("scope", scope);
+        }
         let props = HashMap::from([
             (
                 "org.freedesktop.Secret.Item.Label",
@@ -149,7 +160,7 @@ pub(super) fn create() -> io::Result<(KeyId, Key)> {
             ),
             (
                 "org.freedesktop.Secret.Item.Attributes",
-                Variant::from(attributes(id)),
+                Variant::from(attrs),
             ),
         ]);
         let secret = (
@@ -171,5 +182,65 @@ pub(super) fn create() -> io::Result<(KeyId, Key)> {
     if lookup(id)?.as_slice() != key.as_slice() {
         return Err(unavailable());
     }
-    Ok((id, key))
+    Ok(key)
+}
+
+/// Retire only the explicitly scoped key of a verified disposable spool.
+/// The generic key API cannot establish this authority for legacy vaults.
+#[cfg(feature = "desktop")]
+pub(in super::super) fn delete_scoped(id: KeyId, scope: String) -> io::Result<()> {
+    service_call(async move |connection| {
+        let service = Proxy::new(&connection, BUS, SERVICE, IFACE)
+            .await
+            .map_err(|_| unavailable())?;
+        let Some(item_path) = search(&service, id).await? else {
+            return Ok(());
+        };
+        let item = Proxy::new(&connection, BUS, item_path, "org.freedesktop.Secret.Item")
+            .await
+            .map_err(|_| unavailable())?;
+        let actual: HashMap<String, String> = item
+            .get_property("Attributes")
+            .await
+            .map_err(|_| unavailable())?;
+        let mut expected: HashMap<String, String> = attributes(id)
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect();
+        expected.insert("scope".into(), scope);
+        if actual != expected {
+            return Err(unavailable());
+        }
+        let prompt: OwnedObjectPath = item.call("Delete", &()).await.map_err(|_| unavailable())?;
+        if prompt.as_str() != "/" || search(&service, id).await?.is_some() {
+            return Err(unavailable());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(all(test, feature = "desktop"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
+    fn scoped_native_keys_are_retired_exactly_without_deleting_legacy_credentials() {
+        crate::linux::browser::storage::assert_isolated_keyring();
+        let scope = "native-spool-v1:fixture:11".to_owned();
+        let id = random().unwrap();
+        create_for_id(id, Some(scope.clone())).unwrap();
+        let (legacy, _) = create().unwrap();
+        let other_id = random().unwrap();
+        create_for_id(other_id, Some("native-spool-v1:fixture:12".to_owned())).unwrap();
+        assert!(delete_scoped(legacy, scope.clone()).is_err());
+        assert!(delete_scoped(other_id, scope.clone()).is_err());
+        assert!(lookup(legacy).is_ok());
+        assert!(lookup(other_id).is_ok());
+        delete_scoped(id, scope.clone()).unwrap();
+        assert_eq!(lookup(id).unwrap_err().kind(), io::ErrorKind::NotFound);
+        delete_scoped(id, scope).unwrap();
+        assert!(lookup(legacy).is_ok());
+        assert!(lookup(other_id).is_ok());
+    }
 }

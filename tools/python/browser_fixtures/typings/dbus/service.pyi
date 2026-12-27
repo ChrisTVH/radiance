@@ -16,6 +16,7 @@ class BusName:
 
 class Object:
     def __init__(self, bus_name: BusName, object_path: str) -> None: ...
+    def remove_from_connection(self) -> None: ...
 
 def method(
     dbus_interface: str,

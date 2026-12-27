@@ -69,38 +69,9 @@ impl Browser {
         if let Some(key) = CacheSlot::input_key(parts)
             && let Ok(Some(slot)) =
                 gtk::gio::spawn_blocking(move || CacheSlot::acquire_key(&directory, key)).await
+            && let Ok(prepared) = prepare_cached_slot(slot, parts).await
         {
-            // Loading every partition is required, even on a cache hit.
-            if slot.hit()
-                && let Ok(filters) = load_cached(&slot, parts.len()).await
-            {
-                return Ok(PreparedFilter {
-                    store: Rc::new(FilterStore::Cached(slot)),
-                    filters,
-                    scriptlet: None,
-                });
-            }
-            if let Ok(Ok(slot)) = gtk::gio::spawn_blocking(move || {
-                let mut slot = slot;
-                slot.invalidate().map(|()| slot)
-            })
-            .await
-                && let Ok(filters) = save_parts(slot.path(), parts.iter().map(Vec::as_slice)).await
-                && let Ok(slot) = gtk::gio::spawn_blocking(move || {
-                    let mut slot = slot;
-                    // A failed publication is harmless; the verified live
-                    // group still holds its lease.
-                    let _ = slot.publish();
-                    slot
-                })
-                .await
-            {
-                return Ok(PreparedFilter {
-                    store: Rc::new(FilterStore::Cached(slot)),
-                    filters,
-                    scriptlet: None,
-                });
-            }
+            return Ok(prepared);
         }
         compile_filters(parts.iter().map(Vec::as_slice)).await
     }
@@ -124,6 +95,81 @@ impl Browser {
     pub fn activate_filters(&self, prepared: PreparedFilter) {
         self.session.activate_filters(prepared);
     }
+}
+
+// A single slot stays exclusively leased until the native group is prepared.
+// Even a hit from an older Radiance may contain surplus partitions; normalize
+// that slot without touching other generations or blocking GTK on disk I/O.
+pub(super) async fn prepare_cached_slot(
+    slot: CacheSlot,
+    parts: &[Vec<u8>],
+) -> Result<PreparedFilter, BrowserError> {
+    let count = parts.len();
+    let join_error =
+        || BrowserError::FilterStorage(io::Error::other("Native filter cache worker stopped"));
+    let (mut slot, was_hit, obsolete) = gtk::gio::spawn_blocking(move || {
+        let mut slot = slot;
+        let was_hit = slot.hit();
+        let obsolete = slot.obsolete_parts(count)?;
+        if !was_hit || !obsolete.is_empty() {
+            slot.invalidate()?;
+        }
+        Ok::<_, io::Error>((slot, was_hit, obsolete))
+    })
+    .await
+    .map_err(|_| join_error())?
+    .map_err(BrowserError::FilterStorage)?;
+
+    if !obsolete.is_empty() {
+        let store = native_store(slot.path())?;
+        for index in obsolete {
+            store
+                .remove_future(&identifier(index))
+                .await
+                .map_err(BrowserError::FilterCompile)?;
+        }
+    }
+
+    // Loading every partition is required, even on a cache hit.
+    let cached = if was_hit {
+        load_cached(&slot, count).await.ok()
+    } else {
+        None
+    };
+    let filters = if let Some(filters) = cached {
+        filters
+    } else {
+        if slot.hit() {
+            slot = gtk::gio::spawn_blocking(move || {
+                let mut slot = slot;
+                slot.invalidate().map(|()| slot)
+            })
+            .await
+            .map_err(|_| join_error())?
+            .map_err(BrowserError::FilterStorage)?;
+        }
+        save_parts(slot.path(), parts.iter().map(Vec::as_slice)).await?
+    };
+    if !slot.hit() {
+        slot = gtk::gio::spawn_blocking(move || {
+            let mut slot = slot;
+            if !slot.obsolete_parts(count)?.is_empty() {
+                return Err(io::Error::other("Obsolete native filters remain"));
+            }
+            // Publication failure remains an optimization miss. The live
+            // verified group still holds the slot lease until retirement.
+            let _ = slot.publish();
+            Ok::<_, io::Error>(slot)
+        })
+        .await
+        .map_err(|_| join_error())?
+        .map_err(BrowserError::FilterStorage)?;
+    }
+    Ok(PreparedFilter {
+        store: Rc::new(FilterStore::Cached(slot)),
+        filters,
+        scriptlet: None,
+    })
 }
 
 fn native_store(path: &Path) -> Result<UserContentFilterStore, BrowserError> {

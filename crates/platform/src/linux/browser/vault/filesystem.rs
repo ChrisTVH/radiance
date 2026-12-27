@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 const MARKER: &str = "key-id";
 const READY: &str = "ready-v1";
 const CONFIG: &str = "gocryptfs.conf";
+pub(in super::super) const NATIVE_KEY_SCOPE: &str = "native-key-scope-v1";
 
 fn failure(message: &'static str) -> io::Error {
     io::Error::other(message)
@@ -260,7 +261,11 @@ fn write_marker(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .ok_or_else(|| failure("Missing browser vault parent"))?,
     )
 }
-fn create_or_open(folder: &Path, lock: &File) -> io::Result<(Key, PathBuf, PathBuf)> {
+fn create_or_open(
+    folder: &Path,
+    lock: &File,
+    scope: Option<&str>,
+) -> io::Result<(Key, PathBuf, PathBuf)> {
     helper()?; // Check the packaged helper before creating any credentials.
     private_dir(folder)?;
     profile_mount(folder)?;
@@ -292,8 +297,21 @@ fn create_or_open(folder: &Path, lock: &File) -> io::Result<(Key, PathBuf, PathB
                 "Browser vault key identifier is missing. Restore the matching key; existing data is unchanged.",
             ));
         }
-        let (id, key) = keys::create()?;
-        write_marker(&marker, &id)?;
+        let key = if let Some(scope) = scope {
+            let id = keys::random()?;
+            // Native spools reserve their disposable credential before
+            // contacting Secret Service. Failed initialization retains the
+            // identity for explicitly authorized empty-spool retirement.
+            write_marker(&folder.join(NATIVE_KEY_SCOPE), scope.as_bytes())?;
+            write_marker(&marker, &id)?;
+            keys::create_for_id(id, Some(scope.to_owned()))?
+        } else {
+            // Persistent profiles retain the existing retry semantics when
+            // the user's keyring is locked before initialization.
+            let (id, key) = keys::create()?;
+            write_marker(&marker, &id)?;
+            key
+        };
         invoke(
             &[
                 "-q".as_ref(),
@@ -317,17 +335,28 @@ pub(in super::super) struct MountedVault {
 }
 impl MountedVault {
     pub(in super::super) fn open(folder: &Path, lock: File) -> io::Result<Self> {
+        Self::open_scoped(folder, lock, None)
+    }
+    #[cfg(feature = "desktop")]
+    pub(in super::super) fn open_native(
+        folder: &Path,
+        lock: File,
+        scope: &str,
+    ) -> io::Result<Self> {
+        Self::open_scoped(folder, lock, Some(scope))
+    }
+    fn open_scoped(folder: &Path, lock: File, scope: Option<&str>) -> io::Result<Self> {
         let ready = folder.join(READY);
         super::reject_legacy(&folder.join("data"))?;
         super::reject_legacy(&folder.join("cache"))?;
-        let vault = Self::mount(folder, lock)?;
+        let vault = Self::mount(folder, lock, scope)?;
         if !private_control(&ready)? {
             write_marker(&ready, b"1")?;
         }
         Ok(vault)
     }
-    fn mount(folder: &Path, lock: File) -> io::Result<Self> {
-        let (key, cipher, mount) = create_or_open(folder, &lock)?;
+    fn mount(folder: &Path, lock: File, scope: Option<&str>) -> io::Result<Self> {
+        let (key, cipher, mount) = create_or_open(folder, &lock, scope)?;
         invoke(
             &[
                 "-q".as_ref(),

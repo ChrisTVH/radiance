@@ -3,7 +3,9 @@
 use crate::{
     PartialFile,
     file_identity::canonical_file_path,
-    recovery::journal::{journal_path, open_regular, sync_parent, write_private},
+    recovery::journal::{
+        compact_journal_staging, journal_path, open_regular, sync_parent, write_private,
+    },
 };
 use radiance_platform::{
     browser_storage::{RecordCipher, lock_private_file, read_private_record},
@@ -168,6 +170,12 @@ fn write_record(
 }
 
 fn read_record(path: &Path) -> io::Result<(Record, RecordCipher)> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| link_count(&meta) == 2) {
+        // A non-replacing publication interrupted just after link may leave
+        // the reserved staging alias. Only the journal's own lock can retire
+        // it; an unrelated hardlink still fails the normal record validation.
+        compact_journal_staging(path.parent().ok_or_else(invalid)?)?;
+    }
     let data = read_private_record(path, MAX_RECORD)?
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     let (cipher, decoded) = RecordCipher::open(purpose(path), &data)?;
@@ -309,6 +317,22 @@ pub fn recover_native_publication(journal: &Path) -> io::Result<NativePublicatio
     commit(journal, record)
 }
 
+/// Reconcile a receipt for history that was already durably completed.
+/// If the user moved or removed the final file, do not publish it again.
+pub fn verify_completed_native_publication(
+    journal: &Path,
+    destination: &Path,
+    total: u64,
+) -> io::Result<NativePublication> {
+    let journal = record_path(journal)?;
+    let _lock = lock_private_file(&journal.with_extension("native-publication-lock"))?;
+    let (record, _) = read_record(&journal)?;
+    if record.destination != destination || record.total != total {
+        return Err(invalid());
+    }
+    complete_existing(journal, record)
+}
+
 /// Remove only a stage authenticated by the native receipt. The output path
 /// is never removed here; ordinary confirmed-file deletion owns that decision.
 pub fn discard_native_publication(
@@ -384,6 +408,16 @@ fn commit(journal: PathBuf, record: Record) -> io::Result<NativePublication> {
         }
         Err(error) => return Err(error),
     }
+    complete_existing(journal, record)
+}
+
+fn complete_existing(journal: PathBuf, record: Record) -> io::Result<NativePublication> {
+    record.validate_paths()?;
+    if journal == record.stage || journal == record.destination || record.phase != Phase::Sealed {
+        return Err(invalid());
+    }
+    // Unlike commit(), absence is an error. Never recreate an already
+    // completed download even if a tracked stage survived a crash.
     record.verify(&record.destination)?;
     sync_parent(&record.destination)?;
     match fs::symlink_metadata(&record.stage) {
@@ -473,6 +507,24 @@ mod tests {
         assert_eq!(fs::read(complete.destination()).unwrap(), b"body");
         assert!(!stage.exists());
         assert_eq!(commit(journal, replay).unwrap().total(), 4);
+    }
+
+    #[test]
+    fn completed_native_receipt_never_recreates_a_missing_destination() {
+        let scratch = Scratch::new();
+        let record = stage_fixture(&scratch.0, b"response");
+        let stage = record.stage.clone();
+        let destination = record.destination.clone();
+        let journal = scratch.0.join("3.native-publication");
+        let replay = Record::decode(&record.encode().unwrap()).unwrap();
+        assert!(complete_existing(journal.clone(), replay).is_err());
+        assert!(!destination.exists());
+        assert_eq!(fs::read(&stage).unwrap(), b"response");
+        fs::hard_link(&stage, &destination).unwrap();
+        let replay = Record::decode(&record.encode().unwrap()).unwrap();
+        assert_eq!(complete_existing(journal, replay).unwrap().total(), 8);
+        assert_eq!(fs::read(&destination).unwrap(), b"response");
+        assert!(!stage.exists());
     }
 
     #[test]

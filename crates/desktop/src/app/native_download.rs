@@ -42,7 +42,31 @@ pub(super) fn discard_native_data(
         Err(error) => return Err(error),
     }
     match std::fs::symlink_metadata(&folder) {
-        Ok(_) => NativeSpool::reopen(root, id.0)?.discard_body(),
+        Ok(_) => {
+            match NativeSpool::reopen(root, id.0) {
+                Ok(spool) => {
+                    spool.discard_body()?;
+                    // The known body is gone; defer auxiliary retirement
+                    // off the UI thread, retaining a replayable intent.
+                    let _ = std::thread::Builder::new()
+                        .name("radiance-native-retirement".into())
+                        .spawn(move || {
+                            let _ = spool.finish_retired();
+                        });
+                    Ok(())
+                }
+                Err(error) => {
+                    // A failed initialization may have reserved a key but
+                    // never mounted a vault. The explicit delete is still
+                    // safe only if a closed empty container is verified.
+                    match radiance_platform::browser_storage::discard_empty_native_spool(root, id.0)
+                    {
+                        Ok(true) => Ok(()),
+                        _ => Err(error),
+                    }
+                }
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
@@ -61,18 +85,45 @@ impl App {
         let mut tasks = Vec::new();
         for entry in &self.entries {
             let id = entry.transfer.id();
-            if !entry.single_attempt || entry.transfer.state() != State::Failed(Failure::Storage) {
+            if !entry.single_attempt {
                 continue;
             }
+            let completed = match entry.transfer.state() {
+                State::Failed(Failure::Storage) => None,
+                State::Completed => {
+                    let (Some(path), Some(total)) =
+                        (entry.path.clone(), entry.transfer.progress().total())
+                    else {
+                        continue;
+                    };
+                    Some((path, total))
+                }
+                _ => continue,
+            };
             let journal = profile
                 .directory()
                 .join(format!("{}.native-publication", id.0));
-            if !journal.is_file() || !self.native_recovering.insert(id) {
+            if !matches!(profile.hidden_marker(id.0), Ok(false))
+                || !journal.is_file()
+                || !self.native_recovering.insert(id)
+            {
                 continue;
             }
+            let profile = profile.clone();
             tasks.push(Task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    radiance_storage::recover_native_publication(&journal).ok()
+                    if !matches!(profile.hidden_marker(id.0), Ok(false)) {
+                        return None;
+                    }
+                    match completed {
+                        Some((path, total)) => {
+                            radiance_storage::verify_completed_native_publication(
+                                &journal, &path, total,
+                            )
+                            .ok()
+                        }
+                        None => radiance_storage::recover_native_publication(&journal).ok(),
+                    }
                 })
                 .await
                 .ok()
@@ -94,6 +145,9 @@ impl App {
         let (Some(publication), Some(profile)) = (publication, self.profile.clone()) else {
             return self.finish_shutdown();
         };
+        if !matches!(profile.hidden_marker(id.0), Ok(false)) {
+            return self.finish_shutdown();
+        }
         let Some(entry) = self
             .entries
             .iter_mut()
@@ -101,6 +155,12 @@ impl App {
         else {
             return Task::none();
         };
+        if entry.transfer.state() == State::Completed
+            && (entry.path.as_deref() != Some(publication.destination())
+                || entry.transfer.progress().total() != Some(publication.total()))
+        {
+            return self.finish_shutdown();
+        }
         let Ok(transfer) = Download::restore_history(
             id,
             publication.total(),
@@ -144,8 +204,9 @@ impl App {
                     profile.directory(),
                     id.0,
                 ) && spool.discard_body().is_ok()
+                    && publication.acknowledge(&journal).is_ok()
                 {
-                    let _ = publication.acknowledge(&journal);
+                    let _ = spool.finish_retired();
                 }
             });
         self.finish_shutdown()
