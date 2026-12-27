@@ -142,6 +142,10 @@ jobs:
           persist-credentials: false
       - name: Bootstrap pinned build inputs
         run: |
+          # The mounted checkout belongs to the runner, not the container UID.
+          # Trust only this workflow's checked-out workspace.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          [[ "$(git rev-parse 'HEAD^{commit}')" == "$GITHUB_SHA" ]]
           tools/bash/packaging/prepare-ci-toolchain.sh
           tools/bash/packaging/prepare-ci-inputs.sh --output "$RUNNER_TEMP/input-archives"
           tools/bash/packaging/prepare-vault-helper.sh --output "$RUNNER_TEMP/vault"
