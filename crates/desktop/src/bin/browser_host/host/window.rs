@@ -446,6 +446,21 @@ impl Host {
                 self.compositor.frame_paint_generation(generation);
                 self.arm_paint();
             }
+            HostCommand::FrameTransport(offer) => {
+                if !offer.valid() {
+                    return;
+                }
+                let caps = match offer.mode {
+                    radiance_desktop::browser_bridge::FrameTransport::Rgba => None,
+                    radiance_desktop::browser_bridge::FrameTransport::Dmabuf(caps) => {
+                        Some((caps.device_id, caps.modifiers))
+                    }
+                };
+                self.compositor.frame_transport(offer.request, caps);
+            }
+            HostCommand::AbandonGpuFrame { generation, seq } => {
+                self.compositor.abandon_gpu_frame(generation, seq);
+            }
             HostCommand::FrameRelease { generation, seq } => {
                 self.compositor.frame_release(generation, seq)
             }

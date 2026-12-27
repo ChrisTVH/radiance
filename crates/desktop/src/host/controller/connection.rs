@@ -1,14 +1,19 @@
 //! The GTK shell has no listening endpoint. Its parent gives it one end of a private inherited transport.
+mod frame;
+pub(in crate::host) use frame::FrameLease;
+#[cfg(feature = "browser-gpu")]
+pub(in crate::host) use frame::InFlightFrame;
+pub(super) use frame::ReceivedFrame;
+use frame::{CreditLedger, release_frame};
+
 use crate::host::block_on;
 use iced::futures::{SinkExt, channel::mpsc};
-use radiance_desktop::browser_bridge::{
-    self as wire, BrowserFrame, BrowserInput, HostCommand, HostEvent,
-};
+use radiance_desktop::browser_bridge::{self as wire, BrowserInput, HostCommand, HostEvent};
 use radiance_platform::offscreen::DisplaySocket;
 use radiance_platform::process::ipc::{self, Endpoint, ParentChannel};
 use std::{
     collections::VecDeque,
-    io::{self, BufReader, BufWriter},
+    io::{self, BufWriter},
     process::{Child, Command, Stdio},
     sync::{Arc, Condvar, Mutex},
     thread,
@@ -31,6 +36,7 @@ struct Queue {
 struct Outbox {
     queue: Mutex<Queue>,
     wake: Condvar,
+    frame_credits: Mutex<CreditLedger>,
 }
 const MAX_INPUT_BYTES: usize = 512 * 1024;
 
@@ -126,40 +132,54 @@ impl Outbox {
     }
 }
 
-fn release_frame(outbox: &Outbox, frame: &BrowserFrame) -> bool {
-    frame.generation == 0
-        || outbox.send(HostCommand::FrameRelease {
-            generation: frame.generation,
-            seq: frame.seq,
-        })
-}
-
 // The read half stays authoritative for retirement and accepted native
 // downloads even when the write half is closed. A failed credit return
 // prevents further publication, not delivery of reliable events.
 fn receive_events(
-    mut reader: impl io::Read,
-    frame_slot: &Mutex<Option<BrowserFrame>>,
-    outbox: &Outbox,
+    authenticated: bool,
+    mut read: impl FnMut() -> io::Result<HostEvent>,
+    frame_slot: &Mutex<Option<ReceivedFrame>>,
+    outbox: &Arc<Outbox>,
     mut sink: mpsc::Sender<Incoming>,
 ) {
-    if wire::read_hello(&mut reader).is_ok() {
-        while let Ok(event) = wire::read_event(&mut reader) {
-            let incoming = match event {
+    if authenticated {
+        while let Ok(event) = read() {
+            let received = match event {
                 HostEvent::BrowserFrame(frame) => {
-                    let replaced = frame_slot
+                    if !outbox
+                        .frame_credits
                         .lock()
-                        .expect("browser frame slot")
-                        .replace(frame);
-                    if let Some(old) = replaced {
-                        let _ = release_frame(outbox, &old);
-                        continue;
+                        .expect("browser frame credits")
+                        .reserve(frame.generation, frame.seq)
+                    {
+                        outbox.close();
+                        break;
                     }
-                    Incoming::FrameAvailable
+                    ReceivedFrame::Rgba(frame)
                 }
-                event => Incoming::Event(event),
+                HostEvent::BrowserDmabufFrame(frame) => {
+                    let Some(lease) = FrameLease::new(frame, outbox.clone()) else {
+                        outbox.close();
+                        break;
+                    };
+                    ReceivedFrame::Dmabuf(lease)
+                }
+                event => {
+                    if block_on(sink.send(Incoming::Event(event))).is_err() {
+                        return;
+                    }
+                    continue;
+                }
             };
-            if block_on(sink.send(incoming)).is_err() {
+            let replaced = frame_slot
+                .lock()
+                .expect("browser frame slot")
+                .replace(received);
+            if let Some(old) = replaced {
+                old.discard(outbox);
+                continue;
+            }
+            if block_on(sink.send(Incoming::FrameAvailable)).is_err() {
                 return;
             }
         }
@@ -185,7 +205,7 @@ pub(super) struct Connection {
     control: Endpoint,
     outbox: Arc<Outbox>,
     display: Option<DisplaySocket>,
-    latest_frame: Arc<Mutex<Option<BrowserFrame>>>,
+    latest_frame: Arc<Mutex<Option<ReceivedFrame>>>,
 }
 impl Connection {
     #[cfg(test)]
@@ -336,7 +356,13 @@ impl Connection {
         let reader = thread::Builder::new()
             .name("browser-presentation-read".into())
             .spawn(move || {
-                receive_events(BufReader::new(rx), &frame_slot, &frame_outbox, sink);
+                receive_events(
+                    wire::read_hello(rx.clean_reader()).is_ok(),
+                    || wire::read_socket_event(&rx),
+                    &frame_slot,
+                    &frame_outbox,
+                    sink,
+                );
             });
         if reader.is_err() {
             this.close_input();
@@ -365,13 +391,15 @@ impl Connection {
         }
         self.metadata.is_some()
     }
-    pub(super) fn take_frame(&self) -> Option<BrowserFrame> {
+    pub(super) fn take_frame(&self) -> Option<ReceivedFrame> {
         let frame = self
             .latest_frame
             .lock()
             .expect("browser frame slot")
             .take()?;
-        let _ = release_frame(&self.outbox, &frame);
+        if let ReceivedFrame::Rgba(frame) = &frame {
+            let _ = release_frame(&self.outbox, frame.generation, frame.seq);
+        }
         Some(frame)
     }
     pub(super) fn cancel_source_queries(&self) {
@@ -399,6 +427,8 @@ impl Connection {
         // EOF is the authoritative end of the relationship; GTK can quit cleanly.
         // Do not stall the Iced thread if a broken/mismatched helper is unresponsive.
         self.close_input();
+        // Drop any unimported DMA-BUF reference when this connection retires.
+        self.latest_frame.lock().expect("browser frame slot").take();
         let Some(mut child) = self.child.take() else {
             if let Some(done) = done {
                 let _ = done.send(());
@@ -461,6 +491,7 @@ fn configure_renderer(command: &mut Command, gpu: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wire::BrowserFrame;
     #[test]
     fn write_half_close_reaches_parent_even_while_download_keeps_helper_open() {
         let (mut parent, child) = ipc::pair().unwrap();
@@ -520,7 +551,7 @@ mod tests {
     #[test]
     fn closing_write_half_cannot_drop_later_download_or_retirement_events() {
         use iced::futures::StreamExt;
-        let outbox = Outbox::default();
+        let outbox = Arc::new(Outbox::default());
         outbox.close();
         let mut input = Vec::new();
         wire::write_hello(&mut input).unwrap();
@@ -553,12 +584,22 @@ mod tests {
         wire::write_event(&mut input, &HostEvent::Drained).unwrap();
         let (sender, mut events) = mpsc::channel(8);
         let slot = Mutex::new(None);
-        receive_events(&input[..], &slot, &outbox, sender);
+        let mut input = &input[..];
+        let authenticated = wire::read_hello(&mut input).is_ok();
+        receive_events(
+            authenticated,
+            || wire::read_event(&mut input),
+            &slot,
+            &outbox,
+            sender,
+        );
         assert!(matches!(
             block_on(events.next()),
             Some(Incoming::FrameAvailable)
         ));
-        assert_eq!(slot.lock().unwrap().as_ref().unwrap().seq, 2);
+        assert!(
+            matches!(slot.lock().unwrap().as_ref(), Some(ReceivedFrame::Rgba(frame)) if frame.seq == 2)
+        );
         assert!(matches!(
             block_on(events.next()),
             Some(Incoming::Event(HostEvent::Retired))

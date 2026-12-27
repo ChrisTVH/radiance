@@ -1,0 +1,335 @@
+--- a/src/gles/egl.rs
++++ b/src/gles/egl.rs
+@@ -422,7 +422,7 @@
+     ///
+     /// > **Note:** Calling this function **will** still lock the [`glow::Context`] which adds an
+     /// > extra safe-guard against accidental concurrent access to the context.
+-    pub unsafe fn get_without_egl_lock(&self) -> MappedMutexGuard<glow::Context> {
++    pub unsafe fn get_without_egl_lock(&self) -> MappedMutexGuard<'_, glow::Context> {
+         let guard = self
+             .glow
+             .try_lock_for(Duration::from_secs(CONTEXT_LOCK_TIMEOUT_SECS))
+--- a/src/vulkan/adapter.rs
++++ b/src/vulkan/adapter.rs
+@@ -1110,6 +1110,30 @@
+         // Optional `VK_EXT_external_memory_dma`
+         if self.supports_extension(ext::external_memory_dma_buf::NAME) {
+             extensions.push(ext::external_memory_dma_buf::NAME);
++        }
++
++        // Optional Linux explicit DMA-BUF interop. Require the complete group and
++        // Vulkan 1.2 (which includes the dependency extensions for modifiers).
++        // Individual format/modifier and semaphore-handle capabilities still
++        // need to be queried by the interop caller.
++        #[cfg(target_os = "linux")]
++        {
++            let external = [
++                khr::external_memory_fd::NAME,
++                ext::external_memory_dma_buf::NAME,
++                ext::image_drm_format_modifier::NAME,
++                ext::queue_family_foreign::NAME,
++                khr::external_semaphore_fd::NAME,
++            ];
++            if self.device_api_version >= vk::API_VERSION_1_2
++                && external.iter().all(|name| self.supports_extension(name))
++            {
++                for name in external {
++                    if !extensions.contains(&name) {
++                        extensions.push(name);
++                    }
++                }
++            }
+         }
+ 
+         // Optional `VK_EXT_memory_budget`
+--- a/src/vulkan/command.rs
++++ b/src/vulkan/command.rs
+@@ -132,6 +132,7 @@
+             };
+             self.free.extend(cmd_buf_vec);
+         }
++        debug_assert!(self.external_sync.is_empty());
+         let raw = self.free.pop().unwrap();
+ 
+         // Set the name unconditionally, since there might be a
+@@ -153,13 +154,15 @@
+     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
+         let raw = self.active;
+         self.active = vk::CommandBuffer::null();
++        // A failed end abandons only this recording's registrations.
++        let external_sync = mem::take(&mut self.external_sync);
+         unsafe { self.device.raw.end_command_buffer(raw) }.map_err(map_err)?;
+         fn map_err(err: vk::Result) -> crate::DeviceError {
+             // We don't use VK_KHR_video_encode_queue
+             // VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR
+             super::map_host_device_oom_err(err)
+         }
+-        Ok(super::CommandBuffer { raw })
++        Ok(super::CommandBuffer { raw, external_sync })
+     }
+ 
+     unsafe fn discard_encoding(&mut self) {
+@@ -168,6 +171,7 @@
+         // buffers to the discard pile.
+         assert_ne!(self.active, vk::CommandBuffer::null());
+ 
++        self.external_sync.clear();
+         self.discarded.push(self.active);
+         self.active = vk::CommandBuffer::null();
+     }
+--- a/src/vulkan/device.rs
++++ b/src/vulkan/device.rs
+@@ -1473,6 +1473,7 @@
+             raw,
+             device: Arc::clone(&self.shared),
+             active: vk::CommandBuffer::null(),
++            external_sync: Vec::new(),
+             bind_point: vk::PipelineBindPoint::default(),
+             temp: super::Temp::default(),
+             free: Vec::new(),
+--- a/src/vulkan/mod.rs
++++ b/src/vulkan/mod.rs
+@@ -36,7 +36,15 @@
+ pub use adapter::PhysicalDeviceFeatures;
+ 
+ use alloc::{boxed::Box, ffi::CString, sync::Arc, vec::Vec};
+-use core::{borrow::Borrow, ffi::CStr, fmt, marker::PhantomData, mem, num::NonZeroU32};
++use core::{
++    borrow::Borrow,
++    ffi::CStr,
++    fmt,
++    marker::PhantomData,
++    mem,
++    num::NonZeroU32,
++    sync::atomic::{AtomicU8, Ordering},
++};
+ 
+ use arrayvec::ArrayVec;
+ use ash::{ext, khr, vk};
+@@ -1112,9 +1120,7 @@
+ 
+         #[cfg(target_has_atomic = "64")]
+         ResourceIdentity {
+-            id: self
+-                .next_id
+-                .fetch_add(1, core::sync::atomic::Ordering::Relaxed),
++            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+             _phantom: PhantomData,
+         }
+     }
+@@ -1172,6 +1178,7 @@
+ 
+ pub struct CommandEncoder {
+     raw: vk::CommandPool,
++    external_sync: Vec<ExternalBinarySync>,
+     device: Arc<DeviceShared>,
+ 
+     /// The current command buffer, if `self` is in the ["recording"]
+@@ -1243,7 +1250,117 @@
+     }
+ }
+ 
++/// Result of the exact Vulkan submission containing a registered external copy.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(u8)]
++pub enum ExternalSubmissionState {
++    Recorded = 0,
++    Submitted = 1,
++    Abandoned = 2,
++}
++
++/// Observation token only. It owns neither Vulkan nor WGPU resources.
++#[derive(Clone, Debug)]
++pub struct ExternalSubmission(Arc<AtomicU8>);
++
++impl ExternalSubmission {
++    fn new() -> Self {
++        Self(Arc::new(AtomicU8::new(
++            ExternalSubmissionState::Recorded as u8,
++        )))
++    }
++
++    pub fn state(&self) -> ExternalSubmissionState {
++        match self.0.load(Ordering::Acquire) {
++            0 => ExternalSubmissionState::Recorded,
++            1 => ExternalSubmissionState::Submitted,
++            2 => ExternalSubmissionState::Abandoned,
++            _ => unreachable!(),
++        }
++    }
++
++    fn set_if_recorded(&self, state: ExternalSubmissionState) {
++        let _ = self.0.compare_exchange(
++            ExternalSubmissionState::Recorded as u8,
++            state as u8,
++            Ordering::AcqRel,
++            Ordering::Acquire,
++        );
++    }
++}
++
++#[derive(Debug)]
++struct ExternalBinarySync {
++    wait: vk::Semaphore,
++    signal: vk::Semaphore,
++    submission: ExternalSubmission,
++}
++
++impl Drop for ExternalBinarySync {
++    fn drop(&mut self) {
++        self.submission
++            .set_if_recorded(ExternalSubmissionState::Abandoned);
++    }
++}
++
++// Any unsuccessful attempt abandons its tokens. Abandoned is not proof that
++// GPU work did not occur (in particular after a device-loss error).
++struct ExternalSubmitAttempt<'a>(&'a [&'a CommandBuffer]);
++
++impl ExternalSubmitAttempt<'_> {
++    fn submitted(&self) {
++        for sync in self.0.iter().flat_map(|cb| &cb.external_sync) {
++            sync.submission
++                .set_if_recorded(ExternalSubmissionState::Submitted);
++        }
++    }
++}
++
++impl Drop for ExternalSubmitAttempt<'_> {
++    fn drop(&mut self) {
++        for sync in self.0.iter().flat_map(|cb| &cb.external_sync) {
++            sync.submission
++                .set_if_recorded(ExternalSubmissionState::Abandoned);
++        }
++    }
++}
++
+ impl CommandEncoder {
++    /// Attach an external binary wait and signal to this exact recording.
++    ///
++    /// A submission marks the returned token Submitted only after Vulkan
++    /// accepted the command buffers. This is not a GPU-completion signal.
++    ///
++    /// # Safety
++    ///
++    /// - The encoder must be recording and both semaphores must be distinct,
++    ///   live binary semaphores on the encoder's device.
++    /// - The wait must have an available or pending signal payload; the signal
++    ///   must be unsignaled with no pending operations. Both must be unique
++    ///   to this submission (including all other command buffers).
++    /// - The caller must retain all referenced native and WGPU resources until
++    ///   confirmed GPU completion, or retire them safely on device loss.
++    /// - Command buffers carrying external synchronization are one-shot.
++    /// - The caller is responsible for external ownership, image-layout,
++    ///   memory dependencies and WGPU resource tracking.
++    pub unsafe fn attach_external_binary_sync(
++        &mut self,
++        wait: vk::Semaphore,
++        signal: vk::Semaphore,
++    ) -> ExternalSubmission {
++        assert_ne!(self.active, vk::CommandBuffer::null());
++        assert_ne!(wait, vk::Semaphore::null());
++        assert_ne!(signal, vk::Semaphore::null());
++        assert_ne!(wait, signal);
++        let submission = ExternalSubmission::new();
++        self.external_sync.push(ExternalBinarySync {
++            wait,
++            signal,
++            submission: submission.clone(),
++        });
++        submission
++    }
++
+     /// # Safety
+     ///
+     /// - The command buffer handle must not be manually destroyed
+@@ -1263,6 +1380,7 @@
+ #[derive(Debug)]
+ pub struct CommandBuffer {
+     raw: vk::CommandBuffer,
++    external_sync: Vec<ExternalBinarySync>,
+ }
+ 
+ impl crate::DynCommandBuffer for CommandBuffer {}
+@@ -1463,9 +1581,19 @@
+     ) -> Result<(), crate::DeviceError> {
+         let mut fence_raw = vk::Fence::null();
+ 
++        let external_attempt = ExternalSubmitAttempt(command_buffers);
+         let mut wait_stage_masks = Vec::new();
+         let mut wait_semaphores = Vec::new();
+         let mut signal_semaphores = SemaphoreList::default();
++
++        // An external semaphore belongs only to the submission that actually
++        // contains its command buffer. Do not put it on the global queue list.
++        for sync in command_buffers.iter().flat_map(|cb| &cb.external_sync) {
++            assert_eq!(sync.submission.state(), ExternalSubmissionState::Recorded);
++            wait_semaphores.push(sync.wait);
++            wait_stage_masks.push(vk::PipelineStageFlags::ALL_COMMANDS);
++            signal_semaphores.push_binary(sync.signal);
++        }
+ 
+         // Double check that the same swapchain image isn't being given to us multiple times,
+         // as that will deadlock when we try to lock them all.
+@@ -1576,6 +1704,7 @@
+                 .queue_submit(self.raw, &[vk_info], fence_raw)
+                 .map_err(map_host_device_oom_and_lost_err)?
+         };
++        external_attempt.submitted();
+         Ok(())
+     }
+ 
+@@ -1844,3 +1973,53 @@
+ /// - Callback must not change anything to what the instance does not support.
+ pub type CreateInstanceCallback<'this> =
+     dyn for<'arg, 'pnext> FnOnce(CreateInstanceCallbackArgs<'arg, 'pnext, 'this>) + 'this;
++
++#[cfg(test)]
++mod external_submission_tests {
++    use super::*;
++
++    fn recording() -> (CommandBuffer, ExternalSubmission) {
++        let token = ExternalSubmission::new();
++        let buffer = CommandBuffer {
++            raw: vk::CommandBuffer::null(),
++            external_sync: alloc::vec![ExternalBinarySync {
++                wait: vk::Semaphore::null(),
++                signal: vk::Semaphore::null(),
++                submission: token.clone(),
++            }],
++        };
++        (buffer, token)
++    }
++
++    #[test]
++    fn only_submitted_buffers_are_marked() {
++        let (first, first_token) = recording();
++        let (second, second_token) = recording();
++        {
++            let buffers = [&first];
++            ExternalSubmitAttempt(&buffers).submitted();
++        }
++        assert_eq!(first_token.state(), ExternalSubmissionState::Submitted);
++        assert_eq!(second_token.state(), ExternalSubmissionState::Recorded);
++        drop(first);
++        assert_eq!(first_token.state(), ExternalSubmissionState::Submitted);
++        drop(second);
++        assert_eq!(second_token.state(), ExternalSubmissionState::Abandoned);
++    }
++
++    #[test]
++    fn unsuccessful_submit_marks_all_its_buffers_abandoned() {
++        let (first, first_token) = recording();
++        let (second, second_token) = recording();
++        let (unrelated, unrelated_token) = recording();
++        {
++            let buffers = [&first, &second];
++            let _attempt = ExternalSubmitAttempt(&buffers);
++        }
++        assert_eq!(first_token.state(), ExternalSubmissionState::Abandoned);
++        assert_eq!(second_token.state(), ExternalSubmissionState::Abandoned);
++        assert_eq!(unrelated_token.state(), ExternalSubmissionState::Recorded);
++        drop(unrelated);
++        assert_eq!(unrelated_token.state(), ExternalSubmissionState::Abandoned);
++    }
++}

@@ -403,3 +403,38 @@
              action.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
  
              let mut old_action = mem::zeroed();
+--- a/src/backend/renderer/gles/mod.rs
++++ b/src/backend/renderer/gles/mod.rs
+@@ -1725,14 +1725,20 @@
+             _ => {} // Note: The only target missing is `Surface` and handled above
+         }
+ 
+-        let status = unsafe { self.gl.CheckFramebufferStatus(ffi::FRAMEBUFFER) };
+-        if status != ffi::FRAMEBUFFER_COMPLETE {
++        let complete = unsafe {
++            self.gl.CheckFramebufferStatus(ffi::READ_FRAMEBUFFER) == ffi::FRAMEBUFFER_COMPLETE
++                && self.gl.CheckFramebufferStatus(ffi::DRAW_FRAMEBUFFER) == ffi::FRAMEBUFFER_COMPLETE
++        };
++        if !complete {
+             let _ = self.unbind();
+             return Err(GlesError::FramebufferBindingError);
+         }
+ 
+         let errno = unsafe {
+-            while self.gl.GetError() != ffi::NO_ERROR {} // clear flag before
++            // Never discard an earlier driver error or spin on context loss.
++            if self.gl.GetError() != ffi::NO_ERROR {
++                return Err(GlesError::BlitError);
++            }
+             self.gl.BlitFramebuffer(
+                 src.loc.x,
+                 src.loc.y,
+@@ -1751,7 +1757,7 @@
+             self.gl.GetError()
+         };
+ 
+-        if errno == ffi::INVALID_OPERATION {
++        if errno != ffi::NO_ERROR {
+             Err(GlesError::BlitError)
+         } else {
+             Ok(())

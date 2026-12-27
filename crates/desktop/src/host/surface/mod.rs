@@ -61,6 +61,10 @@ pub(crate) enum SurfaceEvent {
         ticket: u64,
         success: bool,
     },
+    #[cfg(feature = "browser-gpu")]
+    DisplayedFrameLost {
+        ticket: u64,
+    },
 }
 pub(crate) fn divider_width(text_scale: f32) -> f32 {
     6.0 / safe_scale(text_scale)
@@ -198,7 +202,7 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        _: &Renderer,
+        _renderer: &Renderer,
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, SurfaceEvent>,
         viewport: &Rectangle,
@@ -227,6 +231,22 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
             state.size = None;
             return;
         }
+        // A displayed direct frame is one-shot. A changed device/layout can
+        // invalidate it without another native frame being produced. Do not
+        // forward input to a pane that can no longer draw that frame.
+        #[cfg(feature = "browser-gpu")]
+        if let Some(frame) = self.frame.allocation {
+            let lost = frame.failed_direct_ticket().or_else(|| {
+                matches!(_renderer, iced_renderer::fallback::Renderer::Secondary(_))
+                    .then(|| frame.direct_ticket())
+                    .flatten()
+            });
+            if let Some(ticket) = lost {
+                state.ime.select(None, shell);
+                shell.publish(SurfaceEvent::DisplayedFrameLost { ticket });
+                return;
+            }
+        }
         let size = self
             .frame
             .transition
@@ -245,7 +265,11 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
             });
         }
         if let Some(pending) = self.frame.pending {
-            if let Some(success) = pending.status() {
+            if pending.is_direct() {
+                if pending.needs_prepare() && bounds.intersection(viewport).is_some() {
+                    shell.request_redraw();
+                }
+            } else if let Some(success) = pending.status() {
                 let ticket = pending.ticket();
                 if state.reported_frame != Some(ticket) {
                     state.reported_frame = Some(ticket);
@@ -362,15 +386,17 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
             r.with_layer(clipped, |r| {
                 // Freeze the old surface during resize. Prepare the new
                 // rectangle without revealing it before transition begins.
-                if !t.animating
-                    && let Some(pending) = self.frame.pending
+                if let Some(pending) = self.frame.pending
+                    && (!t.animating || (pending.is_direct() && pending.needs_prepare()))
                 {
                     r.with_layer(clipped, |r| pending.draw(r, bounds, clipped, 1., true));
                 }
                 let pending = self
                     .frame
                     .pending
-                    .filter(|frame| t.animating && frame.status() != Some(false))
+                    .filter(|frame| {
+                        t.animating && !frame.is_direct() && frame.status() != Some(false)
+                    })
                     .map(|f| DisplayedFrame::Stream(f.clone()));
                 if let Some(target) = pending
                     .as_ref()
@@ -406,10 +432,18 @@ impl Widget<SurfaceEvent, Theme, Renderer> for Surface<'_> {
                 self.frame.loading_label,
             );
         }
+        if let Some(pending) = self
+            .frame
+            .pending
+            .filter(|p| p.is_direct() && p.needs_prepare())
+        {
+            let bounds = layout.bounds();
+            pending.draw(r, bounds, clipped, opacity, true);
+        }
         let pending = self
             .frame
             .pending
-            .filter(|frame| frame.status() != Some(false))
+            .filter(|frame| !frame.is_direct() && frame.status() != Some(false))
             .map(|frame| DisplayedFrame::Stream(frame.clone()));
         if let Some(frame) = pending.as_ref().or(self.frame.allocation) {
             let bounds = layout.bounds();

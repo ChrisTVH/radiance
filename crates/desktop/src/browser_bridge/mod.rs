@@ -3,6 +3,7 @@
 mod chrome;
 mod chrome_sequence;
 mod codec;
+mod dmabuf;
 mod focus;
 mod native_download;
 mod source;
@@ -16,7 +17,13 @@ pub use chrome::{
     ChromeAction, ChromeActionRequest, ChromeBootstrap, ChromeSeed, ChromeSnapshot, ChromeTab,
 };
 pub use chrome_sequence::ChromeSequence;
-pub use codec::{read_command, read_event, read_hello, write_command, write_event, write_hello};
+pub use codec::{
+    read_command, read_event, read_hello, read_socket_event, write_command, write_event,
+    write_hello, write_socket_event,
+};
+pub use dmabuf::{
+    DmabufCaps, DmabufFds, DmabufFrame, DmabufMeta, FrameTransport, FrameTransportOffer,
+};
 pub use focus::{FocusDirection, FocusTravel};
 pub use native_download::{MAX_NATIVE_OFFERS, NativeDownloadGrant, NativeDownloadOffer};
 pub use source::{SourceDocument, SourceQuery, SourceReply};

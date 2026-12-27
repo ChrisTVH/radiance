@@ -336,9 +336,16 @@ pub enum HostCommand {
         scale: f32,
         history_search: Option<(i32, bool)>,
     },
+    FrameTransport(super::FrameTransportOffer),
     FrameGeneration(u64),
     FramePaintGeneration(u64),
     FrameRelease {
+        generation: u64,
+        seq: u64,
+    },
+    /// Consumer may have submitted access without a positive completion.
+    /// Retire the exact GPU slot permanently; never treat this as reusable.
+    AbandonGpuFrame {
         generation: u64,
         seq: u64,
     },
@@ -373,6 +380,11 @@ pub enum HostEvent {
     ChromeFocusAddress,
     Ready,
     BrowserFrame(BrowserFrame),
+    BrowserDmabufFrame(super::DmabufFrame),
+    FrameTransportReady(super::FrameTransportOffer),
+    FrameTransportLost {
+        request: u64,
+    },
     BrowserCursor(String),
     KeymapReady {
         token: u64,
@@ -490,6 +502,9 @@ impl std::fmt::Debug for HostEvent {
             Self::ChromeFocusAddress => "ChromeFocusAddress",
             Self::Ready => "Ready",
             Self::BrowserFrame(frame) => return frame.fmt(f),
+            Self::BrowserDmabufFrame(_) => "BrowserDmabufFrame",
+            Self::FrameTransportReady(_) => "FrameTransportReady",
+            Self::FrameTransportLost { .. } => "FrameTransportLost",
             Self::BrowserCursor(_) => "BrowserCursor",
             Self::KeymapReady { token, success } => {
                 return f

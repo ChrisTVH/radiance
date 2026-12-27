@@ -54,6 +54,44 @@ fn start_compositor(sink: &EventSink, size: [u32; 2], gpu: bool) -> io::Result<C
             height,
             rgba,
         })),
+        CompositorEvent::DmabufFrame {
+            generation,
+            seq,
+            device_id,
+            width,
+            height,
+            modifier,
+            stride,
+            offset,
+            plane,
+            ready,
+        } => sink.emit(HostEvent::BrowserDmabufFrame(bridge::DmabufFrame {
+            meta: bridge::DmabufMeta {
+                generation,
+                seq,
+                device_id,
+                width,
+                height,
+                modifier,
+                stride,
+                offset,
+            },
+            fds: Some(bridge::DmabufFds { plane, ready }),
+        })),
+        CompositorEvent::FrameTransportReady { request, selected } => {
+            let mode = selected.map_or(bridge::FrameTransport::Rgba, |(device_id, modifier)| {
+                bridge::FrameTransport::Dmabuf(bridge::DmabufCaps {
+                    device_id,
+                    modifiers: vec![modifier],
+                })
+            });
+            sink.emit(HostEvent::FrameTransportReady(
+                bridge::FrameTransportOffer { request, mode },
+            ));
+        }
+        CompositorEvent::FrameTransportLost { request } => {
+            sink.emit(HostEvent::FrameTransportLost { request })
+        }
         CompositorEvent::Ime(state) => {
             sink.emit(HostEvent::BrowserIme(state.map(|spec| bridge::ImeSpec {
                 generation: spec.generation,
@@ -164,7 +202,7 @@ pub(super) fn run(gpu: bool) -> io::Result<()> {
         .name("browser-events".into())
         .spawn(move || {
             while let Some(event) = queue.next() {
-                if bridge::write_event(&mut output, &event).is_err() {
+                if bridge::write_socket_event(&mut output, &event).is_err() {
                     queue.abort();
                     break;
                 }

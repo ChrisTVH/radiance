@@ -20,6 +20,7 @@ fn rejects_wrong_version_without_accepting_commands() {
         b"RadianceGUI\0\x14",
         b"RadianceGUI\0\x15",
         b"RadianceGUI\0\x16",
+        b"RadianceGUI\0\x17",
     ] {
         let mut buf = greeting.to_vec();
         buf.extend_from_slice(&command);

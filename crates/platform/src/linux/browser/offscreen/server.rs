@@ -89,6 +89,7 @@ pub(super) struct Server {
     listener: ListeningSocket,
     state: State,
     canvas: Backend,
+    transport_request: u64,
 }
 enum Backend {
     Software(Box<Canvas<PixmanRenderer, Image<'static, 'static>>>),
@@ -110,12 +111,64 @@ impl Backend {
             Self::Gpu(canvas) => canvas.borrow_mut().draw(state),
         }
     }
+    fn negotiate(&mut self, request: u64, offer: Option<(u64, Vec<u64>)>, state: &State) {
+        let selected = match self {
+            Self::Software(_) => {
+                let _ = offer;
+                None
+            }
+            #[cfg(feature = "offscreen-gpu")]
+            Self::Gpu(canvas) => canvas.borrow_mut().negotiate(request, offer, state),
+        };
+        (state.callback)(Event::FrameTransportReady { request, selected });
+        state.frames.borrow_mut().mark_pending();
+    }
+    fn frame_release(&mut self, id: (u64, u64), state: &mut State) {
+        #[cfg(feature = "offscreen-gpu")]
+        if let Self::Gpu(canvas) = self
+            && !canvas.borrow_mut().release(id, Instant::now(), state)
+        {
+            return;
+        }
+        if state.frames.get_mut().release(id.0, id.1) {
+            state.dirty = true;
+        }
+    }
+    fn abandon(&mut self, id: (u64, u64), state: &mut State) {
+        let reclaimed = match self {
+            Self::Software(_) => false,
+            #[cfg(feature = "offscreen-gpu")]
+            Self::Gpu(canvas) => canvas.borrow_mut().abandon(id, state),
+        };
+        if reclaimed && state.frames.get_mut().release(id.0, id.1) {
+            state.dirty = true;
+        }
+    }
+    #[cfg(feature = "offscreen-gpu")]
+    fn complete_gpu(&mut self, id: (u64, u64), now: Instant, poll_ok: bool, state: &mut State) {
+        if let Self::Gpu(canvas) = self
+            && canvas.borrow_mut().complete(id, now, poll_ok, state)
+            && state.frames.get_mut().release(id.0, id.1)
+        {
+            state.dirty = true;
+        }
+    }
 }
 // The private pane has no physical monitor. Advertise finite dimensions
 // corresponding to CSS's logical 96 DPI, not the user's actual hardware.
 fn virtual_monitor_mm(dims: Dimensions) -> (i32, i32) {
     let mm = |pixels: i32| ((f64::from(pixels) * 25.4 / 96.).round() as i32).max(1);
     (mm(dims.logical.0), mm(dims.logical.1))
+}
+
+fn timeout(deadline: Option<Instant>) -> Option<Timespec> {
+    deadline.map(|at| {
+        let d = at.saturating_duration_since(Instant::now());
+        Timespec {
+            tv_sec: d.as_secs() as _,
+            tv_nsec: d.subsec_nanos() as _,
+        }
+    })
 }
 
 impl Server {
@@ -202,6 +255,7 @@ impl Server {
             listener,
             state,
             canvas,
+            transport_request: 0,
         })
     }
     pub(super) fn fail(&self, err: io::Error) {
@@ -263,10 +317,18 @@ impl Server {
                     Command::FramePainted(generation) => {
                         self.state.paint.painted(generation);
                     }
-                    Command::FrameRelease { generation, seq } => {
-                        if self.state.frames.get_mut().release(generation, seq) {
+                    Command::FrameRelease { generation, seq } => self
+                        .canvas
+                        .frame_release((generation, seq), &mut self.state),
+                    Command::FrameTransport { request, offer } => {
+                        if request > self.transport_request {
+                            self.transport_request = request;
+                            self.canvas.negotiate(request, offer, &self.state);
                             self.state.dirty = true;
                         }
+                    }
+                    Command::AbandonGpuFrame { generation, seq } => {
+                        self.canvas.abandon((generation, seq), &mut self.state)
                     }
                     Command::Input(i) => self.state.input(i),
                 }
@@ -318,13 +380,59 @@ impl Server {
                 .chain((self.state.visible && self.state.dirty).then_some(frame_at))
                 .chain(self.state.paint.deadline())
                 .min();
-            let timeout = deadline.map(|t| {
-                let d = t.saturating_duration_since(Instant::now());
-                Timespec {
-                    tv_sec: d.as_secs() as _,
-                    tv_nsec: d.subsec_nanos() as _,
-                }
-            });
+            #[cfg(feature = "offscreen-gpu")]
+            let gpu_ready = {
+                // The scoped borrow lives through poll only. Never mutate a
+                // pool or reclaim a credit while its descriptor is borrowed.
+                let canvas = match &self.canvas {
+                    Backend::Gpu(canvas) => Some(canvas.borrow()),
+                    Backend::Software(_) => None,
+                };
+                let pending: Vec<_> = canvas.iter().flat_map(|canvas| canvas.pending()).collect();
+                let deadline = deadline
+                    .into_iter()
+                    .chain(pending.iter().map(|(_, _, time)| *time))
+                    .min();
+                let mut fds = vec![
+                    PollFd::new(&wake, PollFlags::IN),
+                    PollFd::new(&self.listener, PollFlags::IN),
+                    PollFd::new(&self.display, PollFlags::IN),
+                ];
+                fds.extend(self.state.clipboard.pollfds());
+                fds.extend(self.state.lazy_selection.pollfds());
+                let first_gpu = fds.len();
+                fds.extend(
+                    pending
+                        .iter()
+                        .map(|(_, fd, _)| PollFd::new(*fd, PollFlags::IN)),
+                );
+                let completed = match poll(&mut fds, timeout(deadline).as_ref()) {
+                    Ok(_) => true,
+                    Err(e) if e == rustix::io::Errno::INTR => false,
+                    Err(e) => return Err(e.into()),
+                };
+                let now = Instant::now();
+                pending
+                    .iter()
+                    .zip(&fds[first_gpu..])
+                    .filter_map(|((id, _, at), fd)| {
+                        let flags = if completed {
+                            fd.revents()
+                        } else {
+                            PollFlags::empty()
+                        };
+                        let failed =
+                            flags.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL);
+                        let readable = flags.contains(PollFlags::IN);
+                        (now >= *at || readable || failed).then_some((
+                            *id,
+                            now,
+                            readable && !failed,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            #[cfg(not(feature = "offscreen-gpu"))]
             {
                 let mut fds = vec![
                     PollFd::new(&wake, PollFlags::IN),
@@ -333,11 +441,15 @@ impl Server {
                 ];
                 fds.extend(self.state.clipboard.pollfds());
                 fds.extend(self.state.lazy_selection.pollfds());
-                if let Err(e) = poll(&mut fds, timeout.as_ref())
+                if let Err(e) = poll(&mut fds, timeout(deadline).as_ref())
                     && e != rustix::io::Errno::INTR
                 {
                     return Err(e.into());
                 }
+            }
+            #[cfg(feature = "offscreen-gpu")]
+            for (id, now, ok) in gpu_ready {
+                self.canvas.complete_gpu(id, now, ok, &mut self.state);
             }
             let mut buffer = [0; 512];
             loop {

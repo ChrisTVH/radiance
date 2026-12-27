@@ -19,7 +19,7 @@ default = ["browser-gpu"]
 clipboard-fixture = ["radiance-platform/clipboard-fixture"]
 browser = ["radiance-presentation/serde", "radiance-browser/webkit", "radiance-platform/offscreen", "iced/image-without-codecs", "dep:iced_runtime", "dep:iced_renderer", "dep:serde", "dep:serde_json", "dep:tokio"]
 
-browser-gpu = ["browser", "radiance-platform/offscreen-gpu"]
+browser-gpu = ["browser", "radiance-platform/offscreen-gpu", "dep:radiance-gpu-context"]
 
 [dependencies]
 serde = { version = "=1.0.230", features = ["derive"], optional = true }
@@ -36,6 +36,7 @@ radiance-storage = { path = "../storage", features = ["protected-journals"] }
 unicode-segmentation = "=1.14.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+radiance-gpu-context = { path = "../gpu-context", optional = true, features = ["consumer-gles", "consumer-vulkan"] }
 iced_runtime = { version = "=0.14.0", optional = true }
 iced_renderer = { version = "=0.14.0", default-features = false, optional = true }
 tokio = { version = "=1.54.2", default-features = false, features = ["time"], optional = true }

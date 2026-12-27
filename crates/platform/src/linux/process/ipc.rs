@@ -17,6 +17,11 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "offscreen")]
+mod rights;
+#[cfg(feature = "offscreen")]
+pub use rights::CleanReader;
+
 /// One endpoint of a connected, anonymous Unix socket pair.
 pub struct Endpoint(UnixStream);
 
@@ -25,6 +30,19 @@ pub fn pair() -> io::Result<(Endpoint, Endpoint)> {
 }
 
 impl Endpoint {
+    #[cfg(feature = "offscreen")]
+    pub fn receive_marker(&self) -> io::Result<(u8, Option<[OwnedFd; 2]>)> {
+        rights::receive_marker(&self.0)
+    }
+    #[cfg(feature = "offscreen")]
+    pub fn clean_reader(&self) -> CleanReader<'_> {
+        CleanReader(self.0.as_fd())
+    }
+    #[cfg(feature = "offscreen")]
+    pub fn send_marker(&self, marker: u8, fds: [std::os::fd::BorrowedFd<'_>; 2]) -> io::Result<()> {
+        rights::send_marker(&self.0, marker, fds)
+    }
+
     pub fn try_clone(&self) -> io::Result<Self> {
         self.0.try_clone().map(Self)
     }
@@ -116,6 +134,17 @@ impl InheritedOutput {
             Ok(Self(Output::File(file)))
         }
     }
+    #[cfg(feature = "offscreen")]
+    pub fn supports_rights(&self) -> bool {
+        matches!(self.0, Output::Socket(_))
+    }
+    #[cfg(feature = "offscreen")]
+    pub fn send_marker(&self, marker: u8, fds: [std::os::fd::BorrowedFd<'_>; 2]) -> io::Result<()> {
+        match &self.0 {
+            Output::Socket(s) => rights::send_marker(s, marker, fds),
+            Output::File(_) => Err(io::ErrorKind::Unsupported.into()),
+        }
+    }
     pub fn close_write(&self) -> io::Result<()> {
         match &self.0 {
             Output::Socket(s) => s.shutdown(Shutdown::Write),
@@ -182,6 +211,31 @@ mod tests {
         assert!(child.wait().unwrap().success());
         assert_eq!(bytes, b"private fixture");
     }
+    #[cfg(feature = "offscreen")]
+    #[test]
+    fn inherited_socket_can_send_rights_but_plain_file_cannot() {
+        let (parent, child) = pair().unwrap();
+        let fd: OwnedFd = child.0.try_clone().unwrap().into();
+        let inherited = InheritedOutput::from_file(File::from(fd), Duration::from_secs(1)).unwrap();
+        let file = File::open("/dev/null").unwrap();
+        assert!(inherited.supports_rights());
+        inherited
+            .send_marker(7, [file.as_fd(), file.as_fd()])
+            .unwrap();
+        assert!(matches!(parent.receive_marker().unwrap(), (7, Some(_))));
+        let file_output =
+            InheritedOutput::from_file(File::open("/dev/null").unwrap(), Duration::from_secs(1))
+                .unwrap();
+        assert!(!file_output.supports_rights());
+        assert_eq!(
+            file_output
+                .send_marker(7, [file.as_fd(), file.as_fd()])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
     #[test]
     fn paths_preserve_non_utf8_bytes() {
         let bytes = b"/private/Radiance-\xff".to_vec();

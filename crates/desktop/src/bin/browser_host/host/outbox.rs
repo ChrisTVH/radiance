@@ -154,9 +154,25 @@ impl EventSink {
                 return;
             }
             _ if state.retiring => return,
-            HostEvent::BrowserFrame(ref frame) => {
+            HostEvent::BrowserFrame(_) | HostEvent::BrowserDmabufFrame(_) => {
+                let generation = match &event {
+                    HostEvent::BrowserFrame(frame) => frame.generation,
+                    HostEvent::BrowserDmabufFrame(frame) => {
+                        if !frame.meta.valid() || frame.fds.is_none() {
+                            state.frames.clear();
+                            state.retiring = true;
+                            if let Some(failure) = state.failure.take() {
+                                let _ = failure.send(());
+                            }
+                            ready.notify_all();
+                            return;
+                        }
+                        frame.meta.generation
+                    }
+                    _ => unreachable!(),
+                };
                 #[cfg(test)]
-                {
+                if let HostEvent::BrowserFrame(frame) = &event {
                     let w = frame.width as usize;
                     let h = frame.height as usize;
                     let opaque = w > 8
@@ -171,7 +187,7 @@ impl EventSink {
                         .frame_audit
                         .push_back(([frame.width, frame.height], opaque));
                 }
-                if frame.generation == 0 {
+                if generation == 0 {
                     // Direct fixtures without presentation credits retain latest only.
                     state.frames.clear();
                 } else {

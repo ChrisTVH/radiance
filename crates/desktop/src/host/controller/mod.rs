@@ -1,8 +1,11 @@
 //! The download model and native Iced window do not change ownership.
 mod chrome;
 mod connection;
+#[cfg(feature = "browser-gpu")]
+pub(in crate::host) use connection::{FrameLease, InFlightFrame};
 mod downloads;
 mod events;
+mod frame_transport;
 mod geometry;
 mod graft;
 mod keymap;
@@ -75,6 +78,10 @@ enum Msg {
     Surface(u64, SurfaceEvent),
     FocusTravelDone(u64),
     Input(u64, Incoming),
+    #[cfg(feature = "browser-gpu")]
+    DirectReady(u64, Option<FrameLease>),
+    #[cfg(feature = "browser-gpu")]
+    DirectComplete(u64, bool),
     FrameAllocated(
         u64,
         Result<iced_runtime::image::Allocation, iced_runtime::image::Error>,
@@ -797,6 +804,21 @@ impl Desktop {
         }
     }
 
+    #[cfg(feature = "browser-gpu")]
+    fn direct_transport_failed(&mut self) -> Task<Msg> {
+        if !matches!(self.phase, Phase::Booting | Phase::Native) || self.connection.is_none() {
+            return Task::none();
+        }
+        if let Some(offer) = self.presentation.transport_disable()
+            && !self.send(HostCommand::FrameTransport(offer))
+        {
+            return self.transport_failure();
+        }
+        // Stop accepting old-generation direct packets; keep displayed
+        // backdrop and require a new RGBA frame even when no new damage.
+        self.new_frame_generation(false)
+    }
+
     fn update_event(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Accessibility(event) => {
@@ -880,8 +902,35 @@ impl Desktop {
             Msg::Surface(g, SurfaceEvent::FramePrepared { ticket, success })
                 if g == self.surface_epoch =>
             {
+                #[cfg(feature = "browser-gpu")]
+                let offer = if success
+                    && self.gpu_active
+                    && self
+                        .presentation
+                        .pending_frame()
+                        .is_some_and(|frame| frame.ticket() == ticket && !frame.is_direct())
+                {
+                    self.presentation.probe_offer()
+                } else {
+                    None
+                };
                 let (task, failed) = self.presentation.complete_stream(ticket, success);
+                #[cfg(feature = "browser-gpu")]
+                if let Some(offer) = offer
+                    && !self.send(HostCommand::FrameTransport(offer))
+                {
+                    return self.transport_failure();
+                }
                 self.frame_completed(task, failed)
+            }
+            #[cfg(feature = "browser-gpu")]
+            Msg::Surface(g, SurfaceEvent::DisplayedFrameLost { ticket }) => {
+                if g != self.surface_epoch || !self.presentation.retire_lost_direct(ticket) {
+                    return Task::none();
+                }
+                // The old surface cannot be used as a transition backdrop.
+                self.transition = None;
+                self.direct_transport_failed()
             }
             Msg::Surface(g, event) if g == self.surface_epoch => self.surface(event),
             Msg::Input(g, Incoming::WriteFailed)
@@ -904,9 +953,60 @@ impl Desktop {
                     && self.resume_geometry.is_none()
                     && self.transition.as_ref().is_none_or(|t| t.target_synced)
                 {
-                    return self.presentation.submit(frame);
+                    return match frame {
+                        connection::ReceivedFrame::Rgba(frame) => self.presentation.submit(frame),
+                        connection::ReceivedFrame::Dmabuf(lease) => {
+                            #[cfg(feature = "browser-gpu")]
+                            {
+                                self.presentation.submit_direct(lease)
+                            }
+                            #[cfg(not(feature = "browser-gpu"))]
+                            {
+                                drop(lease);
+                                Task::none()
+                            }
+                        }
+                    };
                 }
                 Task::none()
+            }
+            Msg::Input(g, Incoming::Event(HostEvent::FrameTransportReady(reply)))
+                if g == self.gen_id && self.connection.is_some() =>
+            {
+                match self.presentation.transport_reply(reply) {
+                    Some(true) => self.new_frame_generation(false),
+                    Some(false) => Task::none(),
+                    None => self.transport_failure(),
+                }
+            }
+            Msg::Input(g, Incoming::Event(HostEvent::FrameTransportLost { request }))
+                if g == self.gen_id && self.connection.is_some() =>
+            {
+                if self.presentation.transport_lost(request) {
+                    // Producer already disabled transport. Request a fresh
+                    // generation without discarding the visible backdrop.
+                    return self.new_frame_generation(false);
+                }
+                Task::none()
+            }
+            #[cfg(feature = "browser-gpu")]
+            Msg::DirectReady(ticket, ready) => {
+                let (task, failed) = self.presentation.direct_ready(ticket, ready);
+                if failed {
+                    return self.direct_transport_failed();
+                }
+                task
+            }
+            #[cfg(feature = "browser-gpu")]
+            Msg::DirectComplete(ticket, success) => {
+                let Some((task, failed)) = self.presentation.direct_complete(ticket, success)
+                else {
+                    return Task::none();
+                };
+                if failed {
+                    return self.direct_transport_failed();
+                }
+                self.frame_completed(task, false)
             }
             Msg::FrameAllocated(ticket, result) => {
                 let (task, failed) = self.presentation.complete(ticket, result);

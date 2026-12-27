@@ -3270,6 +3270,7 @@ dependencies = [
  "iced_runtime",
  "radiance-browser",
  "radiance-core",
+ "radiance-gpu-context",
  "radiance-http",
  "radiance-platform",
  "radiance-presentation",
@@ -3284,8 +3285,11 @@ dependencies = [
 name = "radiance-gpu-context"
 version = "0.0.0"
 dependencies = [
+ "ash",
+ "glow",
  "rustix 1.1.6",
  "smithay",
+ "wgpu",
 ]
 
 [[package]]
@@ -5019,8 +5023,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "27.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b21cb61c57ee198bc4aff71aeadff4cbb80b927beb912506af9c780d64313ce"
 dependencies = [
  "android_system_properties",
  "arrayvec",

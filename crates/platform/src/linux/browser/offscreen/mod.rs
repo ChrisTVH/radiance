@@ -298,6 +298,25 @@ pub enum Event {
         height: u32,
         rgba: Vec<u8>,
     },
+    DmabufFrame {
+        generation: u64,
+        seq: u64,
+        device_id: u64,
+        width: u32,
+        height: u32,
+        modifier: u64,
+        stride: u32,
+        offset: u32,
+        plane: std::os::fd::OwnedFd,
+        ready: std::os::fd::OwnedFd,
+    },
+    FrameTransportReady {
+        request: u64,
+        selected: Option<(u64, u64)>,
+    },
+    FrameTransportLost {
+        request: u64,
+    },
     Ime(Option<ImeSpec>),
     Cursor(String),
     KeymapReady {
@@ -324,7 +343,18 @@ enum Command {
     FrameGeneration(u64),
     FramePaintGeneration(u64),
     FramePainted(u64),
-    FrameRelease { generation: u64, seq: u64 },
+    FrameRelease {
+        generation: u64,
+        seq: u64,
+    },
+    FrameTransport {
+        request: u64,
+        offer: Option<(u64, Vec<u64>)>,
+    },
+    AbandonGpuFrame {
+        generation: u64,
+        seq: u64,
+    },
 }
 // The item count alone cannot bound repeated large keymap/clipboard packets.
 fn command_bytes(command: &Command) -> usize {
@@ -352,6 +382,10 @@ fn command_bytes(command: &Command) -> usize {
         }) => preedit
             .len()
             .saturating_add(commit.as_ref().map_or(0, String::len)),
+        Command::FrameTransport {
+            offer: Some((_, modifiers)),
+            ..
+        } => modifiers.len() * std::mem::size_of::<u64>(),
         _ => 0,
     }
 }
@@ -535,6 +569,28 @@ impl Compositor {
     }
     pub fn frame_release(&self, generation: u64, seq: u64) {
         self.push(Command::FrameRelease { generation, seq });
+    }
+    /// A single exact consumer capability offer; None selects ordinary RGBA.
+    pub fn frame_transport(&self, request: u64, offer: Option<(u64, Vec<u64>)>) {
+        if matches!(request, 0 | u64::MAX) {
+            return;
+        }
+        if let Some((device, modifiers)) = &offer
+            && (matches!(*device, 0 | u64::MAX)
+                || modifiers.is_empty()
+                || modifiers.len() > 64
+                || modifiers.iter().enumerate().any(|(i, m)| {
+                    matches!(*m, 0x00ff_ffff_ffff_ffff | u64::MAX) || modifiers[..i].contains(m)
+                }))
+        {
+            return;
+        }
+        self.push(Command::FrameTransport { request, offer });
+    }
+    pub fn abandon_gpu_frame(&self, generation: u64, seq: u64) {
+        if !matches!(generation, 0 | u64::MAX) && !matches!(seq, 0 | u64::MAX) {
+            self.push(Command::AbandonGpuFrame { generation, seq });
+        }
     }
     pub fn set_visible(&self, visible: bool) {
         self.push(Command::Visible(visible));

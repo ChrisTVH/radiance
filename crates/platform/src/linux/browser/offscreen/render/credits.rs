@@ -32,7 +32,7 @@ impl FrameCredits {
         false
     }
 
-    pub(super) fn mark_pending(&mut self) {
+    pub(in super::super) fn mark_pending(&mut self) {
         self.pending = true;
     }
 

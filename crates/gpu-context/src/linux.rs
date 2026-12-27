@@ -19,7 +19,7 @@ pub struct Context {
 
 /// Only accept DRM render nodes; never initialize a display using an arbitrary
 /// device path, a card/control node, or a software EGL device.
-fn render_node(path: &Path) -> io::Result<u64> {
+pub(super) fn render_node(path: &Path) -> io::Result<u64> {
     let path = path.canonicalize()?;
     let minor = path
         .file_name()
@@ -38,7 +38,7 @@ fn render_node(path: &Path) -> io::Result<u64> {
     Ok(meta.rdev())
 }
 
-fn hardware_renderer(name: &str) -> bool {
+pub(crate) fn hardware_renderer(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     !name.trim().is_empty()
         && ![

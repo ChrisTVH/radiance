@@ -245,6 +245,7 @@ impl Desktop {
             return self.restore(true, false);
         };
         self.connection = Some(connection);
+        self.presentation.new_host(self.gpu_active);
         self.app.browser_has_protected_host =
             !self.temporary_host && self.app.browser_profile_root().is_some();
         self.app.browser_has_temporary_host = self.temporary_host;

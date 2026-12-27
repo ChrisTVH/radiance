@@ -83,6 +83,11 @@ impl Seat {
                 };
                 counts[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            Event::DmabufFrame { .. }
+            | Event::FrameTransportReady { .. }
+            | Event::FrameTransportLost { .. } => {
+                panic!("unexpected direct transport without negotiation")
+            }
             Event::Failed(error) => panic!("private compositor: {error}"),
         };
         #[cfg(feature = "offscreen-gpu")]

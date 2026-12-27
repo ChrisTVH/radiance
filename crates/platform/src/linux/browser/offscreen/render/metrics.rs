@@ -41,6 +41,7 @@ pub(super) struct Metrics {
     pub(super) readback: Phase,
     pub(super) map: Phase,
     pub(super) copy: Phase,
+    pub(super) direct: Phase,
     pub(super) cleanup: Phase,
 }
 
@@ -63,13 +64,14 @@ impl Metrics {
         let coverage = self.damaged_pixels_upper as f64 / self.total_pixels.max(1) as f64;
         let _ = writeln!(
             io::stderr().lock(),
-            "Radiance render metrics: draws={} damaged={} published={} credit_blocked={} \
+            "Radiance render metrics: draws={} damaged={} published={} direct={} credit_blocked={} \
              damage_upper_pct={:.2} readback_bytes={} \
              render_ms={:.3}/{:.3} readback_ms={:.3}/{:.3} map_ms={:.3}/{:.3} \
-             copy_ms={:.3}/{:.3} cleanup_ms={:.3}/{:.3} (mean/max)",
+             copy_ms={:.3}/{:.3} direct_ms={:.3}/{:.3} cleanup_ms={:.3}/{:.3} (mean/max)",
             self.draws,
             self.damaged,
-            self.copy.samples,
+            self.copy.samples + self.direct.samples,
+            self.direct.samples,
             self.blocked,
             coverage * 100.,
             self.bytes_read,
@@ -81,6 +83,8 @@ impl Metrics {
             self.map.max_ms(),
             self.copy.average_ms(),
             self.copy.max_ms(),
+            self.direct.average_ms(),
+            self.direct.max_ms(),
             self.cleanup.average_ms(),
             self.cleanup.max_ms(),
         );

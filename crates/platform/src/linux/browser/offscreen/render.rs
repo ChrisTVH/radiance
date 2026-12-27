@@ -6,6 +6,7 @@ use smithay::{
             Color32F, ExportMem, ImportAll, Offscreen, Renderer,
             damage::OutputDamageTracker,
             element::{AsRenderElements, surface::WaylandSurfaceRenderElement},
+            sync::SyncPoint,
         },
     },
     utils::{Physical, Point, Rectangle},
@@ -13,6 +14,8 @@ use smithay::{
 use std::io;
 
 mod credits;
+#[cfg(feature = "offscreen-gpu")]
+pub(super) mod export;
 mod metrics;
 pub(super) use credits::FrameCredits;
 use metrics::{Metrics, start};
@@ -57,6 +60,14 @@ impl Dimensions {
             scale: s,
         }
     }
+}
+#[cfg_attr(not(feature = "offscreen-gpu"), allow(dead_code))]
+pub(super) struct DrawPass<'a> {
+    pub(super) sync: &'a SyncPoint,
+    pub(super) damaged: bool,
+    pub(super) reallocated: bool,
+    pub(super) size: (i32, i32),
+    pub(super) publication: Option<(u64, u64)>,
 }
 pub(super) struct Canvas<R, T> {
     image: T,
@@ -107,13 +118,24 @@ where
         self.damage = OutputDamageTracker::from_output(&state.output);
     }
     pub(super) fn draw(&mut self, state: &State) -> io::Result<()> {
+        self.draw_with(state, |_, _, _| Ok(false))
+    }
+    /// Observe every actual draw, including those without an available
+    /// publication credit. True means a GPU frame used the reserved identity;
+    /// false preserves the ordinary RGBA branch with that same identity.
+    pub(super) fn draw_with(
+        &mut self,
+        state: &State,
+        publish: impl FnOnce(&mut R, &R::Framebuffer<'_>, DrawPass<'_>) -> io::Result<bool>,
+    ) -> io::Result<()> {
         // Match Linux's monotonic clock for Wayland frame timestamps. Use
         // a single sample for every toplevel, popup and subsurface in this
         // render cycle, rather than time since the helper was started.
         let frame_time: std::time::Duration = state.clock.now().into();
         let render_start = start(&self.metrics);
         let size = state.dims.physical;
-        if self.size != size {
+        let reallocated = self.size != size;
+        if reallocated {
             self.image = self
                 .renderer
                 .create_buffer(Fourcc::Abgr8888, size.into())
@@ -211,7 +233,25 @@ where
         } else {
             None
         };
-        if let Some((generation, seq)) = publication {
+        let direct_start = start(&self.metrics);
+        let direct = publish(
+            &mut self.renderer,
+            &fb,
+            DrawPass {
+                sync: &result.sync,
+                damaged,
+                reallocated,
+                size,
+                publication,
+            },
+        )?;
+        if direct {
+            if let Some(metrics) = &mut self.metrics {
+                metrics
+                    .direct
+                    .record(direct_start.expect("metrics start").elapsed());
+            }
+        } else if let Some((generation, seq)) = publication {
             let readback_start = start(&self.metrics);
             let map = self
                 .renderer
