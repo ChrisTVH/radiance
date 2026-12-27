@@ -140,6 +140,77 @@ fn compact_interface_keeps_back_and_scale_accessible_at_two_hundred_percent() {
 }
 
 #[test]
+fn concurrency_headers_center_over_their_controls_at_responsive_widths() {
+    use super::connection::connection;
+    use crate::{app::App, runtime::worker::Engine};
+
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("headless renderer");
+
+    for language in [Language::Spanish, Language::English] {
+        for width in [540.0, 180.0] {
+            let mut app = App::with_profile(Engine::Real, None);
+            let _ = app.update(Message::Preferences);
+            let _ = app.update(Message::SettingsPage(Page::Connection));
+            let previous = app.preferences.max_active_downloads;
+            let size = Size::new(width, 900.0);
+            let mut element = connection(
+                app.settings.as_ref().unwrap(),
+                language.catalog(),
+                *Appearance::Dark.colors(),
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let widget = element.as_widget_mut();
+            let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let layout = Layout::new(&node);
+            let groups = layout.children().nth(2).expect("concurrency controls");
+            let mut plus = None;
+            for (index, group) in groups.children().enumerate() {
+                let mut children = group.children();
+                let label = children.next().expect("header").bounds();
+                let controls = children.next().expect("stepper");
+                let bounds = controls.bounds();
+                assert!((label.center_x() - bounds.center_x()).abs() < 0.5);
+                assert!(label.y + label.height <= bounds.y);
+                assert!(group.bounds().x + group.bounds().width <= width + 0.5);
+                if index == 0 {
+                    plus = Some(controls.children().nth(2).unwrap().bounds().center());
+                }
+            }
+            assert_eq!(groups.children().count(), 3);
+            let mut messages = Vec::new();
+            for event in [
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ] {
+                widget.update(
+                    &mut tree,
+                    &event,
+                    layout,
+                    mouse::Cursor::Available(plus.unwrap()),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &Rectangle::with_size(size),
+                );
+            }
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::SettingsConcurrency(super::Concurrency::Global, value)]
+                    if *value == previous + 1
+            ));
+            drop(element);
+            for message in messages {
+                let _ = app.update(message);
+            }
+            assert_eq!(app.preferences.max_active_downloads, previous + 1);
+        }
+    }
+}
+
+#[test]
 fn connection_drafts_keep_invalid_text_and_apply_independent_valid_values() {
     use crate::{app::App, runtime::worker::Engine};
 

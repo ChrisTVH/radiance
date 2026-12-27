@@ -212,6 +212,7 @@ pub(super) fn connection<'a>(
             .align_y(Alignment::Center),
         ]
         .spacing(3)
+        .align_x(Alignment::Center)
     };
     column![
         heading(catalog.ui_settings_concurrent_files.clone()),
