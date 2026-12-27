@@ -66,6 +66,7 @@ fn header_and_body_share_column_geometry_without_wasting_label_space() {
             .collect::<Vec<Rectangle>>()
     };
 
+    let mut overflow = Vec::new();
     for language in [Language::English, Language::Spanish] {
         let catalog = language.catalog();
         for narrow in [false, true] {
@@ -121,12 +122,13 @@ fn header_and_body_share_column_geometry_without_wasting_label_space() {
                             shaping: text::Shaping::Advanced,
                             wrapping: text::Wrapping::None,
                         });
-                    assert!(
-                        cell.width >= paragraph.min_width(),
-                        "{label:?} requires {} px but has {} px",
-                        paragraph.min_width(),
-                        cell.width,
-                    );
+                    if cell.width < paragraph.min_width() {
+                        overflow.push(format!(
+                            "{label:?} at {width} px requires {} px but has {} px",
+                            paragraph.min_width(),
+                            cell.width,
+                        ));
+                    }
                 }
                 if !narrow && !hidden {
                     assert!(header[0].width > header[1].width);
@@ -135,6 +137,11 @@ fn header_and_body_share_column_geometry_without_wasting_label_space() {
             }
         }
     }
+    assert!(
+        overflow.is_empty(),
+        "History headings exceed their allocated width:\n{}",
+        overflow.join("\n")
+    );
 }
 
 #[test]
