@@ -118,6 +118,9 @@ needed.
   content.
 - Use memory-saving options to unload inactive tabs. Browser components load
   when needed rather than remaining active all the time.
+- Customize keyboard shortcuts, including page zoom, in **Settings → Browser**.
+  Updates keep your bindings and disabled shortcuts; new actions use free
+  default combinations.
 
 Radiance's own HTTP download engine is the default. The browser's download
 mode switch can use a native WebKit transfer when a download depends on an
@@ -139,10 +142,22 @@ Radiance as a standalone download manager.
 - Download history is stored locally. Downloaded files remain ordinary files
   in the destination you select; they are not automatically encrypted.
 
-Persistent encrypted browser profiles require a working system keyring and
-FUSE. If the keyring is locked, unlock it and try again. Keep any encryption
-keys required by your existing profiles: a missing key is not replaced by
-a new one.
+The integrated browser requires an available, unlocked Secret Service-compatible
+system keyring with a default collection, even for temporary browsing. It does
+not open when its required services or runtime components are missing; ordinary
+HTTP downloads remain available. Persistent profiles and encrypted native
+download spools also require FUSE. Keep any encryption keys required by your
+existing profiles. Radiance supports authorization prompts from Secret Service
+providers such as KeePassXC. In KeePassXC, enable [Secret Service integration](https://keepassxc.org/docs/KeePassXC_UserGuide)
+and expose a dedicated group from an unlocked database. The browser extension
+alone does not provide the system keyring.
+
+If an original encryption key is missing, keep the existing data and restore
+the key, or explicitly reset browsing storage
+in Settings → Browser → Profiles. Resetting activates a fresh, encrypted
+generation; the previous browsing data is retained separately. Existing
+downloads, history, and scheduled transfers are not erased. Older encrypted
+transfer data may still need its original key.
 
 Content filtering and encrypted local storage do not guarantee anonymity or
 make all files downloaded from the web safe.
@@ -162,11 +177,14 @@ background.
   text size and screen-reader integration on supported Linux desktops.
 - **Personalization:** light and dark themes, system theme and language
   integration, English and Spanish translations, editable themes and
-  languages, and configurable history columns and toolbar actions.
+  languages, and configurable history columns and toolbar actions. Generated
+  presentation examples advertise new schema fields without overwriting
+  existing custom values.
 - **Performance:** choose the interface renderer in **Settings → Performance**.
-  Radiance supports Vulkan, OpenGL and software rendering, with fallback
-  when hardware acceleration is unavailable. Browser GPU acceleration can
-  be configured separately.
+  Radiance supports Vulkan, OpenGL and software rendering. If Vulkan cannot
+  initialize, it tries OpenGL before software rendering without replacing
+  the saved renderer preference. Browser GPU acceleration can be configured
+  separately.
 
 System tray and notification behavior depend on the desktop environment.
 Radiance keeps its regular window available when a system tray is unavailable.
@@ -191,8 +209,8 @@ AppImage still requires compatible system libraries, drivers and services.
 | Feature | System runtime requirements |
 | --- | --- |
 | Desktop application | A compatible GNU/Linux C runtime, standard system fonts, a graphical desktop session, Wayland client libraries or X11 client libraries, and XKB keyboard libraries and data. |
-| Integrated browser | GTK 4.10 or newer, WebKitGTK 6.0 (WebKitGTK 2.40 or newer), Pixman, XKB, GLib, Pango, Cairo, GdkPixbuf, Graphene and libsoup 3. Use the distribution's WebKitGTK runtime with its auxiliary processes, GStreamer support and sandbox tools (`bubblewrap` and `xdg-dbus-proxy`). |
-| Persistent browser profiles | FUSE 3 with `/dev/fuse` and `fusermount3`, and an unlocked Secret Service-compatible system keyring. |
+| Integrated browser | GTK 4.10 or newer, WebKitGTK 6.0 (WebKitGTK 2.40 or newer), Pixman, XKB, GLib, Pango, Cairo, GdkPixbuf, Graphene and libsoup 3. Use the distribution's WebKitGTK runtime with its auxiliary processes, GStreamer support and sandbox tools (`bubblewrap`, `xdg-dbus-proxy` and `dbus-daemon`), and an unlocked Secret Service-compatible keyring with a default collection. |
+| Persistent browser profiles and native download spools | FUSE 3 with `/dev/fuse` and `fusermount3`, plus the integrated browser requirements. |
 | Saved site credentials | `secret-tool` and an available Secret Service-compatible keyring. |
 | Tray and desktop notifications | A user D-Bus session, a compatible desktop tray and notification service, and `notify-send` for pop-up notifications. |
 | Screen-reader integration | AT-SPI 2, including its registry service and `dbus-daemon` for integrated browser accessibility. |
@@ -218,8 +236,8 @@ These are the principal runtime packages, not a list of every transitive
 dependency. Install only the optional components needed for the features
 you use. For example, the browser can be disabled and the software renderer
 does not require a hardware GPU. A working keyring service is necessary
-for encrypted persistent profiles; the credential utility alone is not
-a replacement for that service.
+for the integrated browser; the credential utility alone is not a replacement
+for that service.
 
 The AppImage and encrypted browser storage have separate FUSE requirements.
 Running an AppImage without mounting the image does not remove the need for

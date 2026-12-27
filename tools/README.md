@@ -207,8 +207,10 @@ Move an old license directory aside if its contents differ; releases do not merg
 The builder never downloads
 or installs gocryptfs. Persistent browser profiles require working FUSE and an
 unlocked Linux Secret Service; data is not written to an unencrypted fallback.
-If the protected catalog cannot be opened, the user can explicitly choose a
-temporary browser session. Keep the browser host, `radiance-gocryptfs` and
+If the protected catalog has a storage error but the required services are
+available, the user may be offered a temporary browser session. This is not a
+fallback for an unavailable keyring or a missing original key. Keep the browser
+host, `radiance-gocryptfs` and
 its license directory next to `radiance` when distributing the complete build. Include `LICENSE` and `NOTICE` when distributing it.
 The [one-time native preparation](#preparing-the-locked-input-libraries) records
 only the explicit source path and pinned checksum in the ignored
@@ -237,6 +239,22 @@ name and landing-page identity. Session credentials are never persisted in the
 schedule. A queue containing only ordinary downloads needs no wallet. Ordinary
 download history and active transfer recovery journals are outside this browser
 storage format.
+
+The browser checks its prerequisites on demand, including an unlocked Secret
+Service default collection. The following synthetic tests exercise the missing,
+locked and unconfigured keyring cases without touching the desktop wallet:
+
+```sh
+dbus-run-session --config-file=tools/data/browser-fixtures/private-browser-bus.conf -- \
+    env RADIANCE_TEST_NO_KEYRING=1 cargo test --locked -p radiance-desktop \
+    --bin radiance absent_keyring_blocks_browser_and_protected_download_but_not_direct_http -- --ignored
+
+for mode in locked no-default; do
+    RADIANCE_TEST_KEYRING_FAILURE="$mode" tools/bash/verification/test-browser-vault.sh \
+        cargo test --locked -p radiance-desktop --bin radiance \
+        keyring_preflight_blocks_locked_or_unconfigured_collections -- --ignored
+done
+```
 
 The desktop-side controller and embedded Iced surface live in
 `crates/desktop/src/host/`. Iced owns the visible desktop toplevel for the
