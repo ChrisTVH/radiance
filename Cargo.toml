@@ -10,13 +10,13 @@ license = "Apache-2.0"
 
 # Prepare these pinned sources with tools/python/build/prepare-input-deps.py.
 [patch.crates-io]
-winit = { path = "target/input-deps/00f2717e3b027e93/winit-0.30.13" }
-iced_core = { path = "target/input-deps/00f2717e3b027e93/iced_core-0.14.0" }
-iced_winit = { path = "target/input-deps/00f2717e3b027e93/iced_winit-0.14.1" }
-smithay = { path = "target/input-deps/00f2717e3b027e93/smithay-0.7.1" }
-iced_widget = { path = "target/input-deps/00f2717e3b027e93/iced_widget-0.14.2" }
-iced_runtime = { path = "target/input-deps/00f2717e3b027e93/iced_runtime-0.14.0" }
-smithay-clipboard = { path = "target/input-deps/00f2717e3b027e93/smithay-clipboard-0.7.3" }
-accesskit_unix = { path = "target/input-deps/00f2717e3b027e93/accesskit_unix-0.24.2" }
-accesskit_atspi_common = { path = "target/input-deps/00f2717e3b027e93/accesskit_atspi_common-0.21.2" }
-wgpu-hal = { path = "target/input-deps/00f2717e3b027e93/wgpu-hal-27.0.4" }
+winit = { path = "target/input-deps/90b0a9579bd995ec/winit-0.30.13" }
+iced_core = { path = "target/input-deps/90b0a9579bd995ec/iced_core-0.14.0" }
+iced_winit = { path = "target/input-deps/90b0a9579bd995ec/iced_winit-0.14.1" }
+smithay = { path = "target/input-deps/90b0a9579bd995ec/smithay-0.7.1" }
+iced_widget = { path = "target/input-deps/90b0a9579bd995ec/iced_widget-0.14.2" }
+iced_runtime = { path = "target/input-deps/90b0a9579bd995ec/iced_runtime-0.14.0" }
+smithay-clipboard = { path = "target/input-deps/90b0a9579bd995ec/smithay-clipboard-0.7.3" }
+accesskit_unix = { path = "target/input-deps/90b0a9579bd995ec/accesskit_unix-0.24.2" }
+accesskit_atspi_common = { path = "target/input-deps/90b0a9579bd995ec/accesskit_atspi_common-0.21.2" }
+wgpu-hal = { path = "target/input-deps/90b0a9579bd995ec/wgpu-hal-27.0.4" }

@@ -26,8 +26,8 @@
   },
   "iced_winit-0.14.1": {
     "archive": "7589888c8e951899cc688247a69933bb7a0511f0b4b2e122ac3fcd5dacb37f72",
-    "patch": "5fba9c8e846ddc25247f1e4a119a82d079224cf90509277ff9eaa939ea71ab0f",
-    "tree": "2abf0d294693d3a388c050d5c80a22bb508139e67015c5c0fef2c4f819855963"
+    "patch": "a2dccaf98088b23d845da603789479e66643e2fb2a683dd03fa4a8b4a08cea2a",
+    "tree": "214e62a1e573559f08a5becf5d4258390354442121c650eb9c383cc592511cdd"
   },
   "smithay-0.7.1": {
     "archive": "ceb642472a691bf1bd765ec0373f82bbaf45e0f9437be27bf3daa1e7d1ddd05d",

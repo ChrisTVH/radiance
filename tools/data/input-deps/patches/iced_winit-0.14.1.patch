@@ -1563,7 +1563,98 @@
                              Control::ChangeFlow(flow) => {
                                  use winit::event_loop::ControlFlow;
  
-@@ -559,10 +559,10 @@
+@@ -492,6 +492,81 @@
+     SetAutomaticWindowTabbing(bool),
+ }
+ 
++// A native driver may panic while its first renderer is being initialized
++// (for example, WGSL validation against an incompatible GPU). The caller
++// discards the failed worker and selects another backend. Do not catch panics
++// when recreating a compositor after the application has already rendered.
++#[cfg(not(target_arch = "wasm32"))]
++async fn initialize_compositor<T>(
++    future: impl Future<Output = Result<T, graphics::Error>>,
++    first: bool,
++) -> Result<T, graphics::Error> {
++    use crate::futures::futures::FutureExt;
++    use std::panic::AssertUnwindSafe;
++
++    if first {
++        AssertUnwindSafe(future)
++            .catch_unwind()
++            .await
++            .unwrap_or_else(|_| {
++                Err(graphics::Error::BackendError(
++                    "renderer initialization panicked".to_owned(),
++                ))
++            })
++    } else {
++        future.await
++    }
++}
++
++#[cfg(all(test, not(target_arch = "wasm32"), panic = "unwind"))]
++mod compositor_initialization_tests {
++    use super::*;
++    use crate::futures::futures::FutureExt;
++
++    fn block_on<T>(future: impl Future<Output = T>) -> T {
++        future
++            .now_or_never()
++            .expect("synthetic compositor future is ready")
++    }
++
++    #[test]
++    fn first_initialization_preserves_success_and_normal_error() {
++        assert_eq!(
++            block_on(initialize_compositor(async { Ok(42) }, true)),
++            Ok(42)
++        );
++        assert_eq!(
++            block_on(initialize_compositor(
++                async { Err::<(), _>(graphics::Error::VersionNotSupported) },
++                true,
++            )),
++            Err(graphics::Error::VersionNotSupported)
++        );
++    }
++
++    #[test]
++    fn only_first_initialization_converts_panics_to_graphics_errors() {
++        let error = block_on(initialize_compositor(
++            async { panic!("synthetic unavailable shader capability") },
++            true,
++        ));
++        assert_eq!(
++            error,
++            Err::<(), _>(graphics::Error::BackendError(
++                "renderer initialization panicked".to_owned(),
++            ))
++        );
++
++        assert!(std::panic::catch_unwind(|| {
++            let _ = block_on(initialize_compositor::<()>(
++                async { panic!("synthetic later runtime failure") },
++                false,
++            ));
++        })
++        .is_err());
++    }
++}
++
+ async fn run_instance<P>(
+     mut program: program::Instance<P>,
+     mut runtime: Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
+@@ -514,6 +589,8 @@
+     let mut is_window_opening = !is_daemon;
+ 
+     let mut compositor = None;
++    #[cfg(not(target_arch = "wasm32"))]
++    let mut compositor_initialized = false;
+     let mut events = Vec::new();
+     let mut messages = Vec::new();
+     let mut actions = 0;
+@@ -559,10 +636,10 @@
  
      'next_event: loop {
          // Empty the queue if possible
@@ -1578,7 +1669,42 @@
          };
  
          let Some(event) = event else {
-@@ -704,6 +704,8 @@
+@@ -590,13 +667,21 @@
+                         async move {
+                             let shell = Shell::new(proxy.clone());
+ 
+-                            let mut compositor =
++                            let request =
+                                 <P::Renderer as compositor::Default>::Compositor::new(
+                                     graphics_settings,
+                                     display_handle,
+                                     window,
+                                     shell,
+-                                ).await;
++                                );
++                            #[cfg(not(target_arch = "wasm32"))]
++                            let mut compositor = initialize_compositor(
++                                request,
++                                !compositor_initialized,
++                            )
++                            .await;
++                            #[cfg(target_arch = "wasm32")]
++                            let mut compositor = request.await;
+ 
+                             if let Ok(compositor) = &mut compositor {
+                                 for font in default_fonts {
+@@ -634,6 +719,10 @@
+                     {
+                         Ok(new_compositor) => {
+                             compositor = Some(new_compositor);
++                            #[cfg(not(target_arch = "wasm32"))]
++                            {
++                                compositor_initialized = true;
++                            }
+                         }
+                         Err(error) => {
+                             let _ = control_sender
+@@ -704,6 +793,8 @@
                          position: window.position(),
                          size: window.logical_size(),
                      }),
@@ -1587,7 +1713,7 @@
                  ));
  
                  if clipboard.window_id().is_none() {
-@@ -1111,12 +1113,28 @@
+@@ -1111,12 +1202,28 @@
                                  &window_event,
                              );
  
@@ -1617,14 +1743,13 @@
                              }
                          }
                      }
-@@ -1138,10 +1156,16 @@
+@@ -1138,10 +1245,16 @@
                          for (id, window) in window_manager.iter_mut() {
                              let interact_span = debug::interact(id);
                              let mut window_events = vec![];
--
--                            events.retain(|(window_id, event)| {
 +                            let mut window_contexts = vec![];
-+
+ 
+-                            events.retain(|(window_id, event)| {
 +                            events.retain(|(window_id, event, context, sampled)| {
                                  if *window_id == id {
                                      window_events.push(event.clone());
@@ -1636,7 +1761,7 @@
                                      false
                                  } else {
                                      true
-@@ -1155,8 +1179,9 @@
+@@ -1155,8 +1268,9 @@
                              let (ui_state, statuses) = user_interfaces
                                  .get_mut(&id)
                                  .expect("Get user interface")
@@ -1647,7 +1772,7 @@
                                      window.state.cursor(),
                                      &mut window.renderer,
                                      &mut clipboard,
-@@ -1202,7 +1227,7 @@
+@@ -1202,7 +1316,7 @@
                              interact_span.finish();
                          }
  
@@ -1656,7 +1781,7 @@
                              runtime.broadcast(
                                  subscription::Event::Interaction {
                                      window: id,
-@@ -1348,7 +1373,7 @@
+@@ -1348,7 +1462,7 @@
      program: &'a program::Instance<P>,
      runtime: &mut Runtime<P::Executor, Proxy<P::Message>, Action<P::Message>>,
      compositor: &mut Option<C>,
@@ -1665,7 +1790,7 @@
      messages: &mut Vec<P::Message>,
      clipboard: &mut Clipboard,
      control_sender: &mut mpsc::UnboundedSender<Control>,
-@@ -1373,6 +1398,43 @@
+@@ -1373,6 +1487,43 @@
              messages.push(message);
          }
          Action::Clipboard(action) => match action {
@@ -1709,7 +1834,7 @@
              clipboard::Action::Read { target, channel } => {
                  let _ = channel.send(clipboard.read(target));
              }
-@@ -1413,6 +1475,8 @@
+@@ -1413,6 +1564,8 @@
                      events.push((
                          id,
                          core::Event::Window(core::window::Event::Closed),
