@@ -1,9 +1,12 @@
 //! Per-user XDG desktop-session autostart registration.
 use crate::fs::{self as native_fs, FileIdentity};
 use std::{
+    collections::HashSet,
     env,
+    ffi::OsString,
     fs::{self, File},
     io::{self, Read, Write},
+    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -23,7 +26,7 @@ pub fn is_enabled() -> io::Result<bool> {
 pub fn set_enabled(enabled: bool) -> io::Result<()> {
     let directory = autostart_dir()?;
     if enabled {
-        enable(&directory, &env::current_exe()?)
+        enable(&directory, &launch_executable(&env::current_exe()?)?)
     } else {
         disable(&directory)
     }
@@ -32,6 +35,236 @@ pub fn set_enabled(enabled: bool) -> io::Result<()> {
 /// Upgrade a previously enabled, managed launch to tray-only startup.
 pub fn refresh_registration() -> io::Result<()> {
     refresh(&autostart_dir()?)
+}
+
+const APPIMAGE_MARKER: &str = ".radiance-appimage";
+const APPIMAGE_MARKER_CONTENT: &[u8] = b"Radiance AppImage v1\n";
+
+fn untrusted_image() -> io::Error {
+    io::Error::other("Cannot establish a persistent, trusted AppImage launch path")
+}
+
+fn launch_executable(executable: &Path) -> io::Result<PathBuf> {
+    let Some(appdir) = executable
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .filter(|dir| executable == dir.join("usr/bin/radiance"))
+    else {
+        return Ok(executable.to_owned());
+    };
+    // Ordinary native installs ignore APPIMAGE and APPDIR, which may be inherited
+    // from an unrelated launcher. The packaged payload has its own marker.
+    let marker = appdir.join(APPIMAGE_MARKER);
+    match fs::symlink_metadata(&marker) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(executable.to_owned());
+        }
+        Ok(info) if info.is_file() && info.len() == APPIMAGE_MARKER_CONTENT.len() as u64 => {}
+        _ => return Err(untrusted_image()),
+    }
+    let mut content = Vec::new();
+    native_fs::open_regular_readonly(&marker)?
+        .take(APPIMAGE_MARKER_CONTENT.len() as u64 + 1)
+        .read_to_end(&mut content)?;
+    if content != APPIMAGE_MARKER_CONTENT {
+        return Err(untrusted_image());
+    }
+
+    // The pinned Type 2 runtime preserves a kernel pipe to its FUSE daemon
+    // across exec, plus an open descriptor for the mounted AppDir. In extract
+    // mode it retains the actual image as the waiting parent instead.
+    if let Some(source) =
+        appimage_mount_source(&fs::read_to_string("/proc/self/mountinfo")?, appdir)?
+    {
+        return mounted_image(appdir, source.as_deref());
+    }
+    let status = fs::read_to_string("/proc/self/status")?;
+    let parent: u32 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .and_then(|pid| pid.trim().parse().ok())
+        .filter(|&pid| pid > 1)
+        .ok_or_else(untrusted_image)?;
+    let parent_exe = PathBuf::from(format!("/proc/{parent}/exe"));
+    let identity = FileIdentity::from_metadata(&fs::metadata(&parent_exe)?);
+    let path = fs::read_link(parent_exe)?;
+    validate_image(&path, appdir, Some(identity))
+}
+
+fn decode_mount_path(field: &str) -> io::Result<PathBuf> {
+    let mut bytes = field.bytes();
+    let mut decoded = Vec::with_capacity(field.len());
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            decoded.push(byte);
+            continue;
+        }
+        decoded.push(match (bytes.next(), bytes.next(), bytes.next()) {
+            (Some(b'0'), Some(b'4'), Some(b'0')) => b' ',
+            (Some(b'0'), Some(b'1'), Some(b'1')) => b'\t',
+            (Some(b'0'), Some(b'1'), Some(b'2')) => b'\n',
+            (Some(b'1'), Some(b'3'), Some(b'4')) => b'\\',
+            _ => return Err(untrusted_image()),
+        });
+    }
+    Ok(PathBuf::from(OsString::from_vec(decoded)))
+}
+
+fn appimage_mount_source(mountinfo: &str, appdir: &Path) -> io::Result<Option<Option<PathBuf>>> {
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut fields = left.split_ascii_whitespace().skip(4);
+        let Some(point) = fields.next() else { continue };
+        if decode_mount_path(point)? != appdir {
+            continue;
+        }
+        if !fields
+            .next()
+            .is_some_and(|options| options.split(',').any(|opt| opt == "ro"))
+        {
+            return Err(untrusted_image());
+        }
+        let mut fields = right.split_ascii_whitespace();
+        if !matches!(fields.next(), Some("fuse.squashfuse")) {
+            return Err(untrusted_image());
+        }
+        let source = decode_mount_path(fields.next().ok_or_else(untrusted_image)?)?;
+        // libfuse may expose only a filesystem label, not the backing path.
+        return Ok(Some(source.is_absolute().then_some(source)));
+    }
+    Ok(None)
+}
+
+fn pipe_ends(process: &Path, access: u32) -> io::Result<HashSet<PathBuf>> {
+    let mut pipes = HashSet::new();
+    for entry in fs::read_dir(process.join("fd"))?.flatten() {
+        let Ok(link) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        if !link.as_os_str().as_encoded_bytes().starts_with(b"pipe:[") {
+            continue;
+        }
+        let Ok(info) = fs::read_to_string(process.join("fdinfo").join(entry.file_name())) else {
+            continue;
+        };
+        let flags = info
+            .lines()
+            .find_map(|line| line.strip_prefix("flags:"))
+            .and_then(|value| u32::from_str_radix(value.trim(), 8).ok());
+        if flags.is_some_and(|flags| flags & 3 == access) {
+            pipes.insert(link);
+        }
+    }
+    Ok(pipes)
+}
+
+fn mounted_image(appdir: &Path, reported_source: Option<&Path>) -> io::Result<PathBuf> {
+    // The upstream runtime duplicates its mount descriptor to fd 1023.
+    // Never infer identity from a directory name or an environment variable.
+    let root = fs::metadata(appdir)?;
+    if !root.is_dir() || !native_fs::same_file(&root, &fs::metadata("/proc/self/fd/1023")?) {
+        return Err(untrusted_image());
+    }
+    let readers = pipe_ends(Path::new("/proc/self"), 0)?;
+    if readers.is_empty() {
+        return Err(untrusted_image());
+    }
+    let owner = native_fs::owner_id(&fs::metadata("/proc/self")?);
+    let mut result = None;
+    for entry in fs::read_dir("/proc")?.flatten() {
+        let name = entry.file_name();
+        if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let process = entry.path();
+        let Ok(info) = entry.metadata() else { continue };
+        if native_fs::owner_id(&info) != owner {
+            continue;
+        }
+        let Ok(exe) = fs::read_link(process.join("exe")) else {
+            continue;
+        };
+        if reported_source.is_some_and(|source| source != exe) {
+            continue;
+        }
+        // Only consider the runtime daemon, not another application inheriting
+        // the reader. Match the actual write end using the kernel pipe inode.
+        let Ok(writers) = pipe_ends(&process, 1) else {
+            continue;
+        };
+        if readers.is_disjoint(&writers) {
+            continue;
+        }
+        let Ok(descriptors) = fs::read_dir(process.join("fd")) else {
+            continue;
+        };
+        if !descriptors
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == Path::new("/dev/fuse")))
+        {
+            continue;
+        }
+        let Ok(identity) =
+            fs::metadata(process.join("exe")).map(|info| FileIdentity::from_metadata(&info))
+        else {
+            continue;
+        };
+        let Ok(image) = validate_image(&exe, appdir, Some(identity)) else {
+            continue;
+        };
+        if result.as_ref().is_some_and(|path| path != &image) {
+            return Err(untrusted_image());
+        }
+        result = Some(image);
+    }
+    result.ok_or_else(untrusted_image)
+}
+
+fn validate_image(
+    path: &Path,
+    appdir: &Path,
+    expected: Option<FileIdentity>,
+) -> io::Result<PathBuf> {
+    if !path.is_absolute()
+        || path.starts_with(appdir)
+        || ["/tmp", "/var/tmp", "/run", "/dev/shm"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+        || path.canonicalize()? != path
+    {
+        return Err(untrusted_image());
+    }
+    let owner = native_fs::owner_id(&fs::metadata("/proc/self")?);
+    let root_owner = native_fs::owner_id(&fs::metadata("/")?);
+    let trusted_owner = |uid| uid == owner || uid == root_owner || uid == 0;
+    for directory in path.ancestors().skip(1) {
+        let info = fs::symlink_metadata(directory)?;
+        if !info.is_dir()
+            || !trusted_owner(native_fs::owner_id(&info))
+            || native_fs::unix_mode(&info) & 0o022 != 0
+        {
+            return Err(untrusted_image());
+        }
+    }
+    let mut file = native_fs::open_regular_readonly(path)?;
+    let info = file.metadata()?;
+    if !trusted_owner(native_fs::owner_id(&info))
+        || native_fs::unix_mode(&info) & 0o022 != 0
+        || native_fs::unix_mode(&info) & 0o111 == 0
+        || expected.is_some_and(|identity| identity != FileIdentity::from_metadata(&info))
+        || !FileIdentity::from_metadata(&info).matches(path)
+    {
+        return Err(untrusted_image());
+    }
+    let mut header = [0_u8; 11];
+    file.read_exact(&mut header)?;
+    if &header[..4] != b"\x7fELF" || &header[8..] != b"AI\x02" {
+        return Err(untrusted_image());
+    }
+    Ok(path.to_owned())
 }
 
 fn autostart_dir() -> io::Result<PathBuf> {
@@ -312,6 +545,74 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn appimage_mount_source_requires_kernel_reported_path() {
+        let root = Path::new("/tmp/.mount_Radiance 1");
+        let mount = r"10 9 0:1 / /tmp/.mount_Radiance\0401 ro,nodev - fuse.squashfuse /home/user/Radiance\040release.AppImage ro,user_id=1000";
+        assert_eq!(
+            appimage_mount_source(mount, root).unwrap(),
+            Some(Some(PathBuf::from("/home/user/Radiance release.AppImage")))
+        );
+        assert_eq!(
+            appimage_mount_source(
+                &mount.replace("/home/user/Radiance\\040release.AppImage", "squashfuse"),
+                root
+            )
+            .unwrap(),
+            Some(None)
+        );
+        assert!(appimage_mount_source(&mount.replace("ro,nodev", "rw,nodev"), root).is_err());
+        assert!(appimage_mount_source(&mount.replace("fuse.squashfuse", "ext4"), root).is_err());
+        assert_eq!(
+            appimage_mount_source(mount, Path::new("/elsewhere")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn process_pipe_matching_distinguishes_readers_from_writers() {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/usr/bin/sleep")
+            .arg("10")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let process = PathBuf::from(format!("/proc/{}", child.id()));
+        let reader = pipe_ends(Path::new("/proc/self"), 0).unwrap();
+        let writer = pipe_ends(&process, 1).unwrap();
+        let child_readers = pipe_ends(&process, 0).unwrap();
+        // Always retire the synthetic process before asserting.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!reader.is_disjoint(&writer));
+        assert!(writer.is_disjoint(&child_readers));
+    }
+
+    #[test]
+    #[ignore = "requires this test binary packaged as usr/bin/radiance in the AppImage fixture"]
+    fn appimage_launch_writes_outer_image_path() {
+        let executable = env::current_exe().unwrap();
+        let image = launch_executable(&executable).unwrap();
+        assert_ne!(image, executable);
+        assert_eq!(image, PathBuf::from(env::var_os("APPIMAGE").unwrap()));
+        let fixture = Fixture::new();
+        let directory = fixture.dir();
+        enable(&directory, &image).unwrap();
+        assert_eq!(
+            fs::read_to_string(directory.join(ENTRY_NAME)).unwrap(),
+            entry_content(&image).unwrap()
+        );
+    }
+
+    #[test]
+    fn native_executable_keeps_its_own_path_and_ephemeral_images_are_rejected() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("usr/bin/radiance");
+        assert_eq!(launch_executable(&path).unwrap(), path);
+        assert!(validate_image(Path::new("/tmp/Radiance.AppImage"), &fixture.0, None).is_err());
+        assert!(validate_image(Path::new("Radiance.AppImage"), &fixture.0, None).is_err());
     }
 
     #[test]
