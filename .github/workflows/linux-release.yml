@@ -78,7 +78,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends build-essential pkg-config git curl patch python3 \
             libgtk-4-dev libwebkitgtk-6.0-dev libpixman-1-dev libxkbcommon-dev libegl1-mesa-dev \
-            libgles2-mesa-dev libgbm-dev libdrm-dev libvulkan-dev python3-dbus python3-gi dbus-daemon fuse3 gnupg gpgv binutils
+            libgles2-mesa-dev libgbm-dev libdrm-dev libvulkan-dev python3-dbus python3-gi \
+            dbus-daemon bubblewrap xdg-dbus-proxy fuse3 gnupg gpgv binutils
           # Cosmic Text selects Open Sans by name; expose the reference font
           # on both disposable CI runners instead of relying on image fallbacks.
           sudo apt-get install --yes --no-install-recommends fonts-open-sans fonts-dejavu-core
@@ -98,6 +99,42 @@ jobs:
           fi
           cargo clippy --locked -p radiance-desktop --bin radiance --no-default-features --features browser-gpu -- -D warnings
           tools/bash/verification/test-browser-vault.sh cargo test --workspace --locked
+      - name: Verify renderer fallback and browser prerequisites
+        timeout-minutes: 45
+        run: |
+          # Cargo accepts an unmatched filter as success; require a test to have run.
+          run_case() {
+            "$@" | tee "$RUNNER_TEMP/radiance-targeted-test.log"
+            grep -Eq '^test result: ok[.] [1-9][0-9]* passed;' "$RUNNER_TEMP/radiance-targeted-test.log"
+          }
+          # Patched dependency tests do not run as part of --workspace.
+          run_case cargo test --locked -p iced_winit --lib compositor_initialization_tests
+          run_case dbus-run-session --config-file=tools/data/browser-fixtures/private-browser-bus.conf -- \
+            env RADIANCE_TEST_NO_KEYRING=1 cargo test --locked -p radiance-desktop \
+            --bin radiance absent_keyring_blocks_browser_and_protected_download_but_not_direct_http -- --ignored
+          for mode in locked no-default; do
+            RADIANCE_TEST_KEYRING_FAILURE="$mode" run_case tools/bash/verification/test-browser-vault.sh \
+              cargo test --locked -p radiance-desktop --bin radiance \
+              keyring_preflight_blocks_locked_or_unconfigured_collections -- --ignored
+          done
+          RADIANCE_TEST_KEYRING_FAILURE=aux-locked run_case tools/bash/verification/test-browser-vault.sh \
+            cargo test --locked -p radiance-platform --features desktop,browser-storage \
+              --lib hidden_collection_does_not_authorize_missing_key_recovery -- --ignored
+          for mode in allow deny-create deny-unlock wrong-item wrong-unlock; do
+            RADIANCE_TEST_KEYRING_PROMPT="$mode" run_case tools/bash/verification/test-browser-vault.sh \
+              cargo test --locked -p radiance-platform --features desktop,browser-storage \
+              --lib interactive_keyring_roundtrip_and_denial -- --ignored
+          done
+          for mode in scoped-delete scoped-delete-denied; do
+            RADIANCE_TEST_KEYRING_PROMPT="$mode" run_case tools/bash/verification/test-browser-vault.sh \
+              cargo test --locked -p radiance-platform --features desktop,browser-storage \
+                --lib scoped_native_keys_are_retired_exactly_without_deleting_legacy_credentials -- --ignored
+          done
+          run_case tools/bash/verification/test-browser-vault.sh cargo test --locked -p radiance-desktop \
+            --bin radiance explicit_keyring_reset_selects_new_generation_without_losing_transfers -- --ignored
+          RADIANCE_TEST_KEYRING_PROMPT=deny-create run_case tools/bash/verification/test-browser-vault.sh \
+            cargo test --locked -p radiance-desktop --bin radiance \
+              cancelled_keyring_reset_never_activates_unpublished_generation -- --ignored
       - name: Verify history with the fallback font
         run: |
           # Isolate the DejaVu system-font fallback without modifying the
