@@ -40,7 +40,10 @@ read_releases() {
     # An API/network/auth failure must not be interpreted as a missing release.
     gh api --paginate --slurp "$api?per_page=100" > "$work/releases.json"
     jq -e 'type == "array" and all(.[]; type == "array")' "$work/releases.json" >/dev/null
-    jq --arg version "$version" '[.[][] | select(.tag_name == $version)]' "$work/releases.json" > "$work/current.json"
+    jq --arg version "$version" --arg marker "$marker" '
+        [.[][] | select(.tag_name == $version or
+            (.draft == true and ((.body // "") | contains($marker))))]
+    ' "$work/releases.json" > "$work/current.json"
     [[ $(jq 'length' "$work/current.json") -le 1 ]] || fail 'Ambiguous release identity.'
     # Prevent an older manually dispatched run from becoming the latest release.
     jq -r '.[][] | select(.draft == false and .prerelease == false) | .tag_name |
@@ -50,15 +53,37 @@ read_releases() {
 
 }
 
+validate_draft() {
+    local file=$1
+    jq -e '.draft == true and .prerelease == false' "$file" >/dev/null ||
+        fail 'This version already has a published release. Nothing will be overwritten.'
+    jq -e --arg marker "$marker" --arg version "$version" '
+        (.body | type == "string" and contains($marker)) and
+        ((.tag_name // "") | . == $version or . == "" or test("^untagged-[0-9a-f]+$"))
+    ' "$file" >/dev/null || fail 'Existing draft is not owned by this release transaction.'
+    draft_id=$(jq -er '.id | select(type == "number")' "$file")
+    [[ $draft_id =~ ^[1-9][0-9]*$ ]] || fail 'Invalid draft ID.'
+}
+
 check_current() {
     release_id=''
     if [[ $(jq 'length' "$work/current.json") == 0 ]]; then return; fi
-    jq -e '.[0].draft == true and .[0].prerelease == false' "$work/current.json" >/dev/null ||
-        fail 'This version already has a published release. Nothing will be overwritten.'
-    jq -e --arg marker "$marker" '.[0].body | type == "string" and contains($marker)' "$work/current.json" >/dev/null ||
-        fail 'Existing draft is not owned by this release transaction.'
-    release_id=$(jq -er '.[0].id | select(type == "number")' "$work/current.json")
-    [[ $release_id =~ ^[0-9]+$ ]] || fail 'Invalid draft ID.'
+    jq '.[0]' "$work/current.json" > "$work/current-draft.json"
+    validate_draft "$work/current-draft.json"
+    release_id=$draft_id
+}
+
+verify_draft_identity() {
+    local previous_id=$release_id
+    read_releases
+    check_current
+    # The list can lag creation. A conflicting ID is never acceptable, and
+    # the exact resource must still be an owned draft when fetched by ID.
+    [[ -z $release_id || $release_id == "$previous_id" ]] || fail 'Draft identity changed.'
+    release_id=$previous_id
+    gh api "$api/$release_id" > "$work/current-draft.json"
+    validate_draft "$work/current-draft.json"
+    [[ $draft_id == "$release_id" ]] || fail 'Draft identity changed.'
 }
 
 read_releases
@@ -98,12 +123,33 @@ printf '\n\n%s\n' "$marker" >> "$work/notes.md"
 # matrix jobs and local artifact/notes checks succeeded.
 "$tag_tool" "$version" "$commit"
 if [[ -z $release_id ]]; then
-    gh release create "$version" --repo "$repo" --draft --verify-tag --target "$commit" \
-        --title "Radiance $version" --notes-file "$work/notes.md"
-    read_releases
-    check_current
-    [[ -n $release_id ]] || fail 'Draft was not created.'
+    # Use the creation response rather than resolving a transient draft URL
+    # or assuming the release list already contains the new resource.
+    jq -n --rawfile body "$work/notes.md" --arg title "Radiance $version" \
+        --arg tag "$version" --arg commit "$commit" \
+        '{body:$body,name:$title,tag_name:$tag,target_commitish:$commit,draft:true,prerelease:false}' \
+        > "$work/create.json"
+    gh api --method POST "$api" --input "$work/create.json" > "$work/created.json"
+    validate_draft "$work/created.json"
+    release_id=$draft_id
 fi
+verify_draft_identity
+
+upload_asset() {
+    local name=$1 encoded_name
+    encoded_name=$(jq -nr --arg name "$name" '$name | @uri')
+    # The numeric release ID is authoritative, even while the draft has an
+    # untagged URL. Send credentials only to the fixed GitHub uploads host.
+    printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\n' "$GH_TOKEN" |
+        curl -q --silent --show-error --fail-with-body --proto '=https' \
+            --request POST --header @- --header 'Content-Type: application/octet-stream' \
+            --data-binary "@$assets_dir/$name" \
+            --output "$work/uploaded.json" \
+            "https://uploads.github.com/$api/$release_id/assets?name=$encoded_name"
+    jq -e --arg name "$name" --arg digest "${hashes[$name]}" \
+        '.name == $name and .state == "uploaded" and .digest == $digest' \
+        "$work/uploaded.json" >/dev/null || fail "Uploaded asset could not be verified: $name."
+}
 
 read_assets() {
     gh api --paginate --slurp "$api/$release_id/assets?per_page=100" > "$work/remote-assets.json"
@@ -124,7 +170,7 @@ read_assets
 verify_uploaded
 for name in "${!hashes[@]}"; do
     if [[ ! ${uploaded[$name]+present} ]]; then
-        gh release upload "$version" --repo "$repo" "$assets_dir/$name"
+        upload_asset "$name"
     fi
 done
 # Confirm the actual server-side digests before the draft becomes public.
@@ -132,12 +178,11 @@ read_assets
 verify_uploaded
 (( ${#uploaded[@]} == ${#hashes[@]} )) || fail 'Draft asset set is incomplete.'
 "$tag_tool" --require "$version" "$commit"
-read_releases
-previous_id=$release_id
-check_current
-[[ $release_id == "$previous_id" ]] || fail 'Draft identity changed.'
+verify_draft_identity
 jq -n --rawfile body "$work/notes.md" --arg title "Radiance $version" \
-    '{body:$body,name:$title,draft:false,prerelease:false}' > "$work/publish.json"
+    --arg tag "$version" --arg commit "$commit" \
+    '{body:$body,name:$title,tag_name:$tag,target_commitish:$commit,draft:false,prerelease:false}' \
+    > "$work/publish.json"
 gh api --method PATCH "$api/$release_id" --input "$work/publish.json" > "$work/published.json"
 jq -e --arg version "$version" --argjson id "$release_id" \
     '.id == $id and .tag_name == $version and .draft == false and .prerelease == false' \
