@@ -82,7 +82,8 @@ impl StatusItem {
             "",
             Vec::new(),
             "Radiance",
-            super::super::markup::text(&self.0.display.lock().unwrap().tooltip),
+            super::super::markup::text(&self.0.display.lock().unwrap().tooltip)
+                .replace('\n', "<br/>"),
         )
     }
 

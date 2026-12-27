@@ -8,6 +8,9 @@ impl App {
         attempt: AttemptId,
         notice: Notice,
     ) -> Task<Message> {
+        // Native WebKit callbacks can bypass App::update; schedule the same
+        // coalesced tray projection for both engines.
+        self.invalidate_tray_summary();
         if matches!(notice, Notice::SingleAttemptAdmissionFailed) {
             if !self.entries.iter().any(|entry| {
                 entry.transfer.id() == id

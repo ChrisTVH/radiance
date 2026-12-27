@@ -1,3 +1,4 @@
+mod summary;
 #[cfg(test)]
 mod tests;
 mod window_lifecycle;
@@ -11,7 +12,7 @@ use crate::runtime::{
 };
 use iced::{Point, Size, window};
 use radiance_desktop::i18n::Language;
-use radiance_platform::tray::{MAX_TEXT_BYTES, MenuLabels};
+use radiance_platform::tray::{MAX_TEXT_BYTES, MAX_TOOLTIP_BYTES, MenuLabels};
 use std::time::Instant;
 
 // The login task can run before the panel. Allow multiple watcher probes,
@@ -33,6 +34,7 @@ pub(super) struct State {
     probes: u8,
     pending: PendingNotices,
     activity: Activity,
+    summary: summary::Summary,
 }
 
 #[derive(Default)]
@@ -156,7 +158,33 @@ impl App {
         } else {
             Subscription::none()
         };
-        Subscription::batch([windows, probes, startup, quit, activity])
+        let summary = if self.tray.backend.is_some() {
+            self.tray
+                .summary
+                .deadline(Instant::now())
+                .map_or_else(Subscription::none, |deadline| {
+                    use iced::futures::StreamExt;
+                    Subscription::run_with(deadline, |at| {
+                        super::message::clock_ticks(
+                            at.saturating_duration_since(Instant::now())
+                                .max(Duration::from_millis(1)),
+                        )
+                        .take(1)
+                        .map(|_| Message::TraySummaryTick)
+                    })
+                })
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([windows, probes, startup, quit, activity, summary])
+    }
+
+    pub(super) fn tray_record(&mut self, kind: NotificationKind, focused: bool) {
+        self.tray.summary.record(kind, focused);
+    }
+
+    pub(in crate::app) fn invalidate_tray_summary(&mut self) {
+        self.tray.summary.invalidate();
     }
 
     pub(super) fn tray_alert(&mut self, kind: NotificationKind) {
@@ -166,6 +194,7 @@ impl App {
     }
 
     pub(super) fn clear_tray_alerts(&mut self) {
+        self.tray.summary.acknowledge();
         if self.tray.pending.clear() {
             self.refresh_tray_icon();
         }
@@ -183,22 +212,40 @@ impl App {
                 .values()
                 .any(|stop| !stop.load(std::sync::atomic::Ordering::Relaxed));
         let animate = self.tray_registered();
-        if self.tray.activity.advance(active, animate, Instant::now()) {
-            self.refresh_tray_icon();
+        let now = Instant::now();
+        self.tray.summary.invalidate();
+        let icon_changed = self.tray.activity.advance(active, animate, now);
+        let summary_changed = self.tray.summary.due(now) && self.refresh_tray_summary(now);
+        if icon_changed || summary_changed {
+            self.publish_tray_icon();
         }
     }
 
-    pub(super) fn refresh_tray_icon(&self) {
+    fn refresh_tray_summary(&mut self, now: Instant) -> bool {
+        let (text, timed) = summary::describe(
+            self,
+            &self.tray.summary,
+            now,
+            super::scheduled::now_seconds(),
+        );
+        self.tray.summary.refresh(text, timed, now)
+    }
+
+    pub(super) fn refresh_tray_icon(&mut self) {
+        if self.tray.backend.is_some() {
+            self.refresh_tray_summary(Instant::now());
+            self.publish_tray_icon();
+        }
+    }
+
+    fn publish_tray_icon(&self) {
         if let Some(backend) = &self.tray.backend {
             let enabled = NotificationKind::ALL.map(|kind| self.notification_enabled(kind));
             let pending = self.tray.pending.urgent(enabled);
-            let title = pending.map_or("Radiance", |kind| {
-                super::notifications::message(kind, &self.language).0
-            });
             let catalog = self.language.catalog();
             backend.set_icon(
                 tray_icons::icons(pending, self.tray.activity.frame),
-                bounded_tray_text(title, "Radiance"),
+                bounded_text(&self.tray.summary.text, "Radiance", MAX_TOOLTIP_BYTES),
                 MenuLabels {
                     open: bounded_tray_text(
                         catalog.desktop_tray_open.as_ref(),
@@ -218,12 +265,16 @@ impl App {
 /// Native tray registration must remain available even when an editable
 /// translation exceeds the D-Bus adapter's label budget.
 fn bounded_tray_text(text: &str, fallback: &str) -> String {
+    bounded_text(text, fallback, MAX_TEXT_BYTES)
+}
+
+fn bounded_text(text: &str, fallback: &str, limit: usize) -> String {
     let text = if text.trim().is_empty() || text.contains('\0') {
         fallback
     } else {
         text
     };
-    let mut end = text.len().min(MAX_TEXT_BYTES);
+    let mut end = text.len().min(limit);
     while !text.is_char_boundary(end) {
         end -= 1;
     }

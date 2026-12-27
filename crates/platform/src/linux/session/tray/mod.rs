@@ -26,8 +26,10 @@ pub enum Event {
 
 pub type Icons = &'static [(i32, &'static [u8])];
 
-/// Maximum UTF-8 byte length accepted for tooltip and menu labels.
+/// Maximum UTF-8 byte length accepted for menu labels.
 pub const MAX_TEXT_BYTES: usize = 256;
+/// Bounded multi-line status projection, independent of menu labels.
+pub const MAX_TOOLTIP_BYTES: usize = 2048;
 
 /// The consumer supplies resolved presentation labels; the tray has no locale policy.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -87,7 +89,7 @@ impl Tray {
 
     pub fn set_icon(&self, icons: Icons, tooltip: String, menu: MenuLabels, count: u16) {
         if (1..=4).contains(&icons.len())
-            && tooltip.len() <= MAX_TEXT_BYTES
+            && tooltip.len() <= MAX_TOOLTIP_BYTES
             && !tooltip.contains('\0')
             && menu.valid()
             && icons.iter().all(|&(size, rgba)| {
@@ -95,7 +97,15 @@ impl Tray {
             })
             && let Some(updates) = &self.updates
         {
-            let _ = updates.send(Some((icons, tooltip, menu, count)));
+            let next = Some((icons, tooltip, menu, count));
+            updates.send_if_modified(|current| {
+                if *current == next {
+                    false
+                } else {
+                    *current = next;
+                    true
+                }
+            });
         }
     }
 }

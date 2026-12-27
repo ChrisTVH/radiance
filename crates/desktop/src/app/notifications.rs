@@ -113,10 +113,11 @@ impl App {
     }
 
     pub(super) fn notify_background(&mut self, kind: NotificationKind) {
-        if self.engine != Engine::Real
-            || self.notifications.focused
-            || !self.notification_enabled(kind)
-        {
+        if self.engine != Engine::Real {
+            return;
+        }
+        self.tray_record(kind, self.notifications.focused);
+        if self.notifications.focused || !self.notification_enabled(kind) {
             return;
         }
         self.tray_alert(kind);

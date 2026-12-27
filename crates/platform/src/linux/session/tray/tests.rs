@@ -143,9 +143,10 @@ async fn tray_round_trips_over_dbus() {
     const UPDATED_ICONS: Icons = &[(1, &[0x21, 0x43, 0x65, 0x87])];
     let mut new_tip = item.receive_signal("NewToolTip").await.unwrap();
     let mut layout_updated = menu.receive_signal("LayoutUpdated").await.unwrap();
+    let extended = format!("Terminé <&>\n{}", "é".repeat(150));
     tray.set_icon(
         UPDATED_ICONS,
-        "Terminé <&>".to_owned(),
+        extended.clone(),
         MenuLabels {
             open: "Ouvrir_Radiance".to_owned(),
             quit: "Quitter Radiance".to_owned(),
@@ -158,7 +159,10 @@ async fn tray_round_trips_over_dbus() {
         .unwrap();
     let (_, _, _, tip): (String, Pixmaps, String, String) =
         item.get_property("ToolTip").await.unwrap();
-    assert_eq!(tip, "Terminé &lt;&amp;&gt;");
+    assert_eq!(
+        tip,
+        format!("Terminé &lt;&amp;&gt;<br/>{}", "é".repeat(150))
+    );
     let pixels: Pixmaps = item.get_property("IconPixmap").await.unwrap();
     assert_eq!(pixels, argb(UPDATED_ICONS));
     let open: OwnedVariant = menu.call("GetProperty", &(1i32, "label")).await.unwrap();

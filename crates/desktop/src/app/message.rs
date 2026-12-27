@@ -186,6 +186,7 @@ pub enum Message {
     TrayWindow(iced::window::Id, iced::window::Event),
     TrayProbe,
     TrayFrame,
+    TraySummaryTick,
     TrayMinimized(iced::window::Id, Option<bool>),
     TrayWindowReady(iced::window::Id),
     TestNotification,
@@ -360,6 +361,7 @@ impl fmt::Debug for Message {
             Self::TrayWindow(..) => "TrayWindow",
             Self::TrayProbe => "TrayProbe",
             Self::TrayFrame => "TrayFrame",
+            Self::TraySummaryTick => "TraySummaryTick",
             Self::TrayMinimized(..) => "TrayMinimized",
             Self::TrayWindowReady(_) => "TrayWindowReady",
             Self::TestNotification => "TestNotification",
@@ -582,7 +584,7 @@ impl App {
             Message::TrayStartupTimeout => return self.tray_startup_timeout(),
             Message::TrayWindow(id, event) => return self.tray_window_event(id, event),
             Message::TrayProbe => return self.tray_probe(),
-            Message::TrayFrame => {}
+            Message::TrayFrame | Message::TraySummaryTick => {}
             Message::TrayMinimized(id, minimized) => return self.tray_minimized(id, minimized),
             Message::TrayWindowReady(id) => {
                 return Task::batch([self.tray_window_ready(id), self.probe_next_schedule_name()]);
