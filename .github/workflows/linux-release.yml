@@ -79,6 +79,9 @@ jobs:
           sudo apt-get install --yes --no-install-recommends build-essential pkg-config git curl patch python3 \
             libgtk-4-dev libwebkitgtk-6.0-dev libpixman-1-dev libxkbcommon-dev libegl1-mesa-dev \
             libgles2-mesa-dev libgbm-dev libdrm-dev libvulkan-dev python3-dbus python3-gi dbus-daemon fuse3 gnupg gpgv binutils
+          # Cosmic Text selects Open Sans by name; expose the reference font
+          # on both disposable CI runners instead of relying on image fallbacks.
+          sudo apt-get install --yes --no-install-recommends fonts-open-sans fonts-dejavu-core
           tools/bash/packaging/prepare-ci-toolchain.sh
       - name: Prepare pinned sources
         run: |
@@ -95,6 +98,17 @@ jobs:
           fi
           cargo clippy --locked -p radiance-desktop --bin radiance --no-default-features --features browser-gpu -- -D warnings
           tools/bash/verification/test-browser-vault.sh cargo test --workspace --locked
+      - name: Verify history with the fallback font
+        run: |
+          # Isolate the DejaVu system-font fallback without modifying the
+          # actual runner configuration or adding a runtime dependency.
+          cat > "$RUNNER_TEMP/radiance-fallback-font.conf" <<'XML'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+          <fontconfig><dir>/usr/share/fonts/truetype/dejavu</dir></fontconfig>
+          XML
+          FONTCONFIG_FILE="$RUNNER_TEMP/radiance-fallback-font.conf" \
+            tools/bash/verification/test-browser-vault.sh cargo test --workspace --locked ui::views::history::viewport_tests
 
   build:
     needs: version
