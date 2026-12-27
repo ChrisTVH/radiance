@@ -57,21 +57,26 @@ fn main() -> ExitCode {
         && mode
             .as_deref()
             .is_some_and(|arg| arg == "--export-presentation-examples")
-        && args.peek().is_none()
     {
-        return match presentation_examples::export() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!(
-                    "{}",
-                    render(
-                        catalog.desktop_cli_export_failed.as_ref(),
-                        &[("error", error.to_string().as_str())]
-                    )
-                );
-                ExitCode::FAILURE
-            }
-        };
+        let adopt_existing = args.peek().is_some_and(|arg| arg == "--adopt-existing");
+        if adopt_existing {
+            args.next();
+        }
+        if args.peek().is_none() {
+            return match presentation_examples::export(adopt_existing) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!(
+                        "{}",
+                        render(
+                            catalog.desktop_cli_export_failed.as_ref(),
+                            &[("error", error.to_string().as_str())]
+                        )
+                    );
+                    ExitCode::FAILURE
+                }
+            };
+        }
     }
     let login_start = mode.as_deref().is_some_and(|arg| arg == AUTOSTART_ARG);
     let engine_mode = if login_start { None } else { mode.as_deref() };
@@ -84,7 +89,7 @@ fn main() -> ExitCode {
                 catalog.desktop_cli_usage.as_ref(),
                 &[(
                     "command",
-                    "radiance [--version | --export-presentation-examples | --autostart | --demo | --demo=unknown | --demo=error]"
+                    "radiance [--version | --export-presentation-examples [--adopt-existing] | --autostart | --demo | --demo=unknown | --demo=error]"
                 )]
             )
         );

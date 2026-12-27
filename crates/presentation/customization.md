@@ -7,6 +7,8 @@ Radiance reads custom presentation resources from this configuration directory:
 
 Built-in resources are always available. Radiance never replaces an existing custom file. Examples are derived directly from the built-in English translation and dark and light palettes. To generate missing examples, run radiance --export-presentation-examples.
 
+Radiance also checks its managed examples at these three fixed paths for new schema keys. It only adds previously unoffered keys as commented assignments, without rewriting any existing value, whitespace or comments. Missing or commented keys continue to inherit the currently built-in defaults. To override a new option, copy its assignment to the document root (before the [meta] table) and uncomment it. Keep the generated schema inventory comments so Radiance remembers which keys have already been offered, even if you remove an override or hint. Files created by the user at other paths are not modified; old examples are adopted only if their exact shipped content can be verified. Otherwise they remain read-only to the automatic updater and inherit missing values as usual. To adopt an edited, valid example at one of the three fixed paths, explicitly run radiance --export-presentation-examples --adopt-existing. This advertises its currently missing keys once, without changing active overrides; future updates only advertise newly introduced keys. Remove a managed example to regenerate it from the current defaults.
+
 ## Create a language
 
 1. Copy or rename locales/custom-en.toml to a unique filename, such as fr.toml or pt-br.toml. Use lowercase ASCII letters, digits, hyphens or underscores; do not use en, es or system.

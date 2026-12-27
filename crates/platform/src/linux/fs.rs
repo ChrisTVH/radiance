@@ -1,5 +1,11 @@
 //! Filesystem primitives used by the Linux backend.
+#[cfg(feature = "desktop")]
+mod owned;
 mod staging;
+#[cfg(feature = "desktop")]
+pub use owned::OwnedDirectory;
+#[cfg(all(feature = "desktop", feature = "browser-storage"))]
+pub use owned::sha256_hex;
 pub use staging::PrivateStage;
 use std::{
     ffi::{OsStr, OsString},

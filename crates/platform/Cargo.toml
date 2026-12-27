@@ -12,7 +12,7 @@ browser-client = ["dep:wayland-client", "dep:tempfile", "dep:rustix", "rustix/ev
 offscreen = ["browser-client", "dep:smithay"]
 offscreen-gpu = ["offscreen", "dep:radiance-gpu-context", "smithay/renderer_gl"]
 locale = []
-desktop = ["locale", "dep:rustix", "dep:tokio", "dep:zbus", "dep:accesskit", "dep:accesskit_unix"]
+desktop = ["locale", "dep:rustix", "rustix/process", "dep:tokio", "dep:zbus", "dep:accesskit", "dep:accesskit_unix"]
 browser-storage = ["dep:tokio", "dep:zbus", "dep:ring", "dep:zeroize", "dep:tempfile"]
 browser = ["browser-storage", "dep:webkit6", "dep:gtk4", "dep:url"]
 
