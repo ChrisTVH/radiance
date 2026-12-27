@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="240" viewBox="0 0 1600 240" role="img" aria-labelledby="title desc">
+<title id="title">Compatibility &amp; FAQ</title><desc id="desc">Common questions, Linux compatibility and system requirements.</desc>
+<defs>
+<pattern id="hatch" width="10" height="10" patternUnits="userSpaceOnUse"><path d="M-2 10L10 -2M8 12L12 8" stroke="#5a4d56" stroke-width="1.8"/></pattern>
+<pattern id="progress" width="10" height="10" patternUnits="userSpaceOnUse"><rect width="10" height="10" fill="#8bb0c0"/><path d="M-2 10L10 -2M8 12L12 8" stroke="#e0e0e0" opacity=".5" stroke-width="2"/></pattern>
+</defs><rect x="1" y="1" width="1598" height="238" fill="#1e181c" stroke="#5a4d56" stroke-width="2"/>
+<g font-family="Noto Sans, DejaVu Sans, sans-serif">
+<rect x="64" y="46" width="5" height="133" fill="#8bb0c0"/>
+<text x="92" y="109" font-size="55" fill="#e0e0e0" font-weight="300" text-anchor="start">Compatibility &amp; FAQ</text>
+<text x="95" y="155" font-size="26" fill="#9a9198" font-weight="400" text-anchor="start">Check your system and find answers.</text>
+<rect x="64" y="205" width="1472" height="5" fill="url(#hatch)"/>
+<rect x="843" y="39" width="693" height="151" fill="#282127" stroke="#5a4d56" stroke-width="1.5"/><rect x="843" y="39" width="4" height="151" fill="#8bb0c0"/><g transform="translate(881 65) scale(2.6)"><path d="M9 9Q9 0 18 0Q28 0 28 9Q28 14 19 20V23 M18 31V32" fill="none" stroke="#8bb0c0" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></g><path d="M1005 55V174" fill="none" stroke="#5a4d56" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M1035 68h19" fill="none" stroke="#8bb0c0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><text x="1071" y="76" font-size="23" fill="#e0e0e0" font-weight="400" text-anchor="start">Linux compatibility</text><path d="M1035 111h19" fill="none" stroke="#8bb0c0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><text x="1071" y="119" font-size="23" fill="#e0e0e0" font-weight="400" text-anchor="start">System requirements</text><path d="M1035 154h19" fill="none" stroke="#8bb0c0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><text x="1071" y="162" font-size="23" fill="#e0e0e0" font-weight="400" text-anchor="start">Common questions</text>
+</g></svg>

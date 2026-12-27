@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="240" viewBox="0 0 1600 240" role="img" aria-labelledby="title desc">
+<title id="title">Get started</title><desc id="desc">Paste a link, choose a destination and start a download.</desc>
+<defs>
+<pattern id="hatch" width="10" height="10" patternUnits="userSpaceOnUse"><path d="M-2 10L10 -2M8 12L12 8" stroke="#5a4d56" stroke-width="1.8"/></pattern>
+<pattern id="progress" width="10" height="10" patternUnits="userSpaceOnUse"><rect width="10" height="10" fill="#8bb0c0"/><path d="M-2 10L10 -2M8 12L12 8" stroke="#e0e0e0" opacity=".5" stroke-width="2"/></pattern>
+</defs><rect x="1" y="1" width="1598" height="238" fill="#1e181c" stroke="#5a4d56" stroke-width="2"/>
+<g font-family="Noto Sans, DejaVu Sans, sans-serif">
+<rect x="64" y="46" width="5" height="133" fill="#8bb0c0"/>
+<text x="92" y="109" font-size="55" fill="#e0e0e0" font-weight="300" text-anchor="start">Get started</text>
+<text x="95" y="155" font-size="26" fill="#9a9198" font-weight="400" text-anchor="start">From a link to your files, in three steps.</text>
+<rect x="64" y="205" width="1472" height="5" fill="url(#hatch)"/>
+<rect x="843" y="39" width="693" height="151" fill="#282127" stroke="#5a4d56" stroke-width="1.5"/><rect x="843" y="39" width="4" height="151" fill="#8bb0c0"/><g transform="translate(955 64) scale(1.35)"><path d="M14 10L20 4Q28 -4 35 3Q42 10 34 18L26 26 M21 25L15 31Q7 39 0 32Q-7 25 1 17L9 9 M10 25L25 10" fill="none" stroke="#8bb0c0" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></g><text x="981" y="164" font-size="19" fill="#e0e0e0" font-weight="400" text-anchor="middle">Paste link</text><g transform="translate(1167 64) scale(1.35)"><path d="M0 6V-1H14L19 5H37V30H0Z M0 12H37" fill="none" stroke="#8bb0c0" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></g><text x="1193" y="164" font-size="19" fill="#e0e0e0" font-weight="400" text-anchor="middle">Choose destination</text><g transform="translate(1379 64) scale(1.35)"><path d="M18 -1V24 M7 13L18 24L29 13 M0 25V34H36V25" fill="none" stroke="#8bb0c0" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></g><text x="1405" y="164" font-size="19" fill="#e0e0e0" font-weight="400" text-anchor="middle">Start download</text><path d="M1040 99h43 m-10 -9l10 9l-10 9" fill="none" stroke="#9a9198" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M1256 99h43 m-10 -9l10 9l-10 9" fill="none" stroke="#9a9198" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+</g></svg>
