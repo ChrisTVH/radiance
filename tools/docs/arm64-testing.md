@@ -2,7 +2,7 @@
 
 Use `aarch64-unknown-linux-gnu` for the graphical build. Radiance loads Wayland or X11 libraries at runtime, so a static musl executable or a successful `cargo check` alone does not verify the desktop.
 
-The main desktop executable does not link WebKitGTK; the default build includes the separate on-demand browser host. Both the normal build and the full workspace tests require the development libraries and pkg-config metadata for GTK 4.10 or newer (`gtk4`) and WebKitGTK 2.40 or newer (`webkitgtk-6.0`), plus Pixman and XKB development libraries (`pixman-1`, `xkbcommon`). The legacy `webkit2gtk-4.1` ABI is not interchangeable.
+The verification script builds the Iced client and the on-demand browser host in separate Cargo invocations. It checks that the main executable does not link WebKitGTK, GTK or Pixman. Both the normal build and the full workspace tests require the development libraries and pkg-config metadata for GTK 4.10 or newer (`gtk4`) and WebKitGTK 2.40 or newer (`webkitgtk-6.0`), plus Pixman and XKB development libraries (`pixman-1`, `xkbcommon`). The legacy `webkit2gtk-4.1` ABI is not interchangeable.
 
 The script prepares the [pinned input sources](../README.md#preparing-the-locked-input-libraries) before building. GNU patch and the original registry archives listed in the pinned manifest are required on the build host.
 

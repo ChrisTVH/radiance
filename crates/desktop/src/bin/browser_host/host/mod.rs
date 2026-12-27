@@ -22,8 +22,8 @@ fn private_compositor(sink: &EventSink, size: [u32; 2]) -> io::Result<Compositor
 fn gpu_smoke_requested() -> bool {
     let requested = std::env::var("RADIANCE_GTK_SMOKE_GPU").as_deref() == Ok("1");
     assert!(
-        !requested || cfg!(feature = "browser-gpu"),
-        "GPU smoke test requires the browser-gpu feature"
+        !requested || cfg!(feature = "browser-host-gpu"),
+        "GPU smoke test requires the browser-host-gpu feature"
     );
     requested
 }
@@ -130,9 +130,9 @@ fn start_compositor(sink: &EventSink, size: [u32; 2], gpu: bool) -> io::Result<C
         CompositorEvent::Failed(_) => sink.fail("The private browser compositor stopped."),
     };
     if gpu {
-        #[cfg(feature = "browser-gpu")]
+        #[cfg(feature = "browser-host-gpu")]
         return Compositor::start_gpu(&path, size, callback);
-        #[cfg(not(feature = "browser-gpu"))]
+        #[cfg(not(feature = "browser-host-gpu"))]
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "GPU browser backend is not compiled in",

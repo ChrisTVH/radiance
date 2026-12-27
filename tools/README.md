@@ -167,13 +167,14 @@ Build from the working tree:
 
 ```sh
 tools/python/build/prepare-input-deps.py
-cargo build --locked --release -p radiance-desktop --bins
+cargo build --locked --release -p radiance-desktop --no-default-features --features browser-gpu --bin radiance
+cargo build --locked --release -p radiance-desktop --no-default-features --features browser-host-gpu --bin radiance-browser-host
 ```
 
 Launch `target/release/radiance`. The preparation step restores the configured
 helper automatically, including after a clean.
 
-The default `browser-gpu` feature includes the software browser and the
+The default `browser-host-gpu` feature includes the software browser and the
 EGL/OpenGL ES compositor. Smithay loads `libEGL.so.1` at runtime; the system
 needs a hardware EGL/OpenGL ES 3 driver with DMA-BUF texture import support
 for the GPU path. Browser GPU acceleration is enabled by default when the
@@ -188,12 +189,15 @@ same bounded RGBA frame transport. Iced's GPU renderer can reuse a texture
 for these frames; its software renderer uses the image allocation path.
 The integrated browser itself can be disabled from Settings. No separate
 lightweight or software-only release is needed. Developer-only reduced
-builds must explicitly use `--no-default-features` (add `--features browser`
+builds must explicitly use `--no-default-features` (add `--features browser-host`
 for a software-only browser) and a separate `--target-dir` to avoid replacing
 the normal runnable pair.
 
-The clean release builder always packages both matching Radiance ELF
-executables with the same version and the separate `radiance-gocryptfs` helper.
+The clean release builder compiles the Iced client with `browser-gpu` and
+the private browser host with `browser-host-gpu` in separate Cargo invocations,
+so the client does not inherit native WebKitGTK or Pixman dependencies. It
+always packages both matching Radiance ELF executables with the same version
+and the separate `radiance-gocryptfs` helper.
 The native build uses the standard `target/release/` directory; explicitly
 targeted builds use `target/<target>/release/`. Close Radiance before replacing
 the runnable pair. The tool reports the actual artifact directory.

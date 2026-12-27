@@ -5,7 +5,7 @@ use iced::widget::column;
 use iced::widget::{Row, image, scrollable, tooltip};
 use radiance_desktop::browser_chrome::labels::{document_title, domain, safe_label};
 use radiance_desktop::i18n::render;
-use radiance_platform::browser::BrowserMemory;
+use radiance_platform::browser_client::BrowserMemory;
 use state::Menu;
 
 pub(super) const ADD_TAB: &str = "radiance-browser-add-tab";

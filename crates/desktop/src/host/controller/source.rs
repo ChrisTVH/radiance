@@ -194,7 +194,10 @@ impl Desktop {
         let size = self.presentation.frame()?.size();
         let framebuffer = [size.width, size.height];
         if framebuffer
-            != radiance_platform::offscreen::frame_size(self.viewport.size, self.viewport.scale)
+            != radiance_platform::browser_client::frame_size(
+                self.viewport.size,
+                self.viewport.scale,
+            )
         {
             return None;
         }

@@ -8,6 +8,10 @@ pub mod storage;
 #[cfg(feature = "browser-storage")]
 mod vault;
 
+#[cfg(feature = "browser-client")]
+pub mod client;
+#[cfg(any(feature = "browser", feature = "browser-client"))]
+mod process_memory;
 #[cfg(feature = "browser")]
 pub mod webview;
 
@@ -17,6 +21,6 @@ pub mod offscreen;
 #[cfg(all(
     feature = "browser-storage",
     feature = "desktop",
-    feature = "offscreen"
+    feature = "browser-client"
 ))]
 pub mod source_bus;

@@ -3,17 +3,16 @@ mod downloads;
 mod filter_cache;
 mod filters;
 mod navigation;
-mod process_memory;
 mod session;
 #[cfg(test)]
 mod tests;
 
+pub use super::process_memory::{
+    BrowserMemory, BrowserMemorySource, browser_memory, native_network_metadata_isolated,
+};
 use super::storage::ProfileLease;
 pub use filters::PreparedFilter;
 use navigation::navigation_uri;
-pub use process_memory::{
-    BrowserMemory, BrowserMemorySource, browser_memory, native_network_metadata_isolated,
-};
 use session::SharedSession;
 use std::{
     cell::{Cell, RefCell},

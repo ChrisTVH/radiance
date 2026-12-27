@@ -76,8 +76,12 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
-cargo "${config[@]}" build --locked --release --target "$target" \
-    -p radiance-desktop --bins --message-format=json-render-diagnostics >"$work/build.jsonl"
+build=(build --locked --release --target "$target" -p radiance-desktop
+    --no-default-features --message-format=json-render-diagnostics)
+{
+    cargo "${config[@]}" "${build[@]}" --bin radiance --features browser-gpu
+    cargo "${config[@]}" "${build[@]}" --bin radiance-browser-host --features browser-host-gpu
+} >"$work/build.jsonl"
 tools/python/build/cargo-artifacts.py arm64 "$work/build.jsonl" >"$work/artifacts"
 mapfile -d '' -t artifacts <"$work/artifacts"
 for artifact in "${artifacts[@]}"; do
@@ -87,6 +91,13 @@ for artifact in "${artifacts[@]}"; do
     segments=$(LC_ALL=C readelf --wide --program-headers -- "$artifact")
     grep -Eq '^[[:space:]]*\[Requesting program interpreter: /lib/ld-linux-aarch64[.]so[.]1\][[:space:]]*$' <<<"$segments" \
         || fail "$artifact does not use the expected ARM64 glibc loader"
+    if [[ ${artifact##*/} == radiance ]]; then
+        needed=$(LC_ALL=C readelf --dynamic -- "$artifact")
+        if grep -Eq 'NEEDED.*(libgtk-4|libwebkitgtk|libjavascriptcoregtk|libpixman-1)' <<< "$needed"; then
+            printf '%s\n' "$needed" >&2
+            fail 'The main executable links private browser libraries'
+        fi
+    fi
     printf 'Verified ARM64 glibc executable: %s\n' "$artifact"
 done
 if [[ $build_only == true ]]; then

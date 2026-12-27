@@ -17,9 +17,9 @@ use std::{
     time::Duration,
 };
 
-#[cfg(feature = "offscreen")]
+#[cfg(feature = "browser-client")]
 mod rights;
-#[cfg(feature = "offscreen")]
+#[cfg(feature = "browser-client")]
 pub use rights::CleanReader;
 
 /// One endpoint of a connected, anonymous Unix socket pair.
@@ -30,15 +30,15 @@ pub fn pair() -> io::Result<(Endpoint, Endpoint)> {
 }
 
 impl Endpoint {
-    #[cfg(feature = "offscreen")]
+    #[cfg(feature = "browser-client")]
     pub fn receive_marker(&self) -> io::Result<(u8, Option<[OwnedFd; 2]>)> {
         rights::receive_marker(&self.0)
     }
-    #[cfg(feature = "offscreen")]
+    #[cfg(feature = "browser-client")]
     pub fn clean_reader(&self) -> CleanReader<'_> {
         CleanReader(self.0.as_fd())
     }
-    #[cfg(feature = "offscreen")]
+    #[cfg(feature = "browser-client")]
     pub fn send_marker(&self, marker: u8, fds: [std::os::fd::BorrowedFd<'_>; 2]) -> io::Result<()> {
         rights::send_marker(&self.0, marker, fds)
     }
@@ -134,11 +134,11 @@ impl InheritedOutput {
             Ok(Self(Output::File(file)))
         }
     }
-    #[cfg(feature = "offscreen")]
+    #[cfg(feature = "browser-client")]
     pub fn supports_rights(&self) -> bool {
         matches!(self.0, Output::Socket(_))
     }
-    #[cfg(feature = "offscreen")]
+    #[cfg(feature = "browser-client")]
     pub fn send_marker(&self, marker: u8, fds: [std::os::fd::BorrowedFd<'_>; 2]) -> io::Result<()> {
         match &self.0 {
             Output::Socket(s) => rights::send_marker(s, marker, fds),
@@ -211,7 +211,7 @@ mod tests {
         assert!(child.wait().unwrap().success());
         assert_eq!(bytes, b"private fixture");
     }
-    #[cfg(feature = "offscreen")]
+    #[cfg(feature = "browser-client")]
     #[test]
     fn inherited_socket_can_send_rights_but_plain_file_cannot() {
         let (parent, child) = pair().unwrap();

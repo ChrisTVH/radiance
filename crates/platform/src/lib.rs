@@ -8,6 +8,8 @@ mod linux;
 pub use linux::browser::storage as browser_storage;
 pub use linux::fs;
 
+#[cfg(feature = "browser-client")]
+pub use linux::browser::client as browser_client;
 #[cfg(feature = "browser")]
 pub use linux::browser::webview as browser;
 
@@ -26,6 +28,6 @@ pub use linux::browser::offscreen;
 #[cfg(all(
     feature = "browser-storage",
     feature = "desktop",
-    feature = "offscreen"
+    feature = "browser-client"
 ))]
 pub use linux::browser::source_bus as browser_source;

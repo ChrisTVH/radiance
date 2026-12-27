@@ -1,7 +1,7 @@
 //! Only ephemeral UI state: identities, sessions and page capabilities belong to the controller.
 use super::*;
 use iced::widget::{image, operation};
-use radiance_platform::browser::{BrowserMemory, BrowserMemorySource};
+use radiance_platform::browser_client::{BrowserMemory, BrowserMemorySource};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},

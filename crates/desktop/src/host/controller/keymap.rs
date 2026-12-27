@@ -1,6 +1,6 @@
 //! Order the first focused input after the private seat installs its keymap.
 use super::*;
-use radiance_platform::offscreen::KeymapBackend;
+use radiance_platform::browser_client::KeymapBackend;
 use std::time::Duration;
 
 const MAX_INPUTS: usize = 64;
@@ -211,7 +211,7 @@ impl Desktop {
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
-                    radiance_platform::offscreen::system_keymap(backend)
+                    radiance_platform::browser_client::system_keymap(backend)
                 })
                 .await
                 .ok()

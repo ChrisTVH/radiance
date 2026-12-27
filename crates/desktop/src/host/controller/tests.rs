@@ -2160,7 +2160,8 @@ fn settings_preserves_the_native_pane_and_commits_only_the_restored_geometry() {
 
         // Only a replacement allocation, not the old dimension-matching
         // backdrop, may restore native interaction.
-        let [width, height] = radiance_platform::offscreen::frame_size(final_size, final_scale);
+        let [width, height] =
+            radiance_platform::browser_client::frame_size(final_size, final_scale);
         let rgba = vec![63; width as usize * height as usize * 4];
         let _ = state
             .presentation

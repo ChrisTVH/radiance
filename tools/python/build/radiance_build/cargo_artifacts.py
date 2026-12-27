@@ -15,7 +15,10 @@ from typing import cast
 from .elf import ELF_HEADER_SIZE, TARGET_MACHINES, matches_elf64
 
 NAMES = ("radiance", "radiance-browser-host")
-EXPECTED_FEATURES = {"default", "browser", "browser-gpu"}
+EXPECTED_FEATURES = {
+    "radiance": {"browser", "browser-gpu"},
+    "radiance-browser-host": {"browser", "browser-gpu", "browser-host", "browser-host-gpu"},
+}
 NATIVE_RELEASE_PARTS = 2
 TARGET_RELEASE_PARTS = 3
 
@@ -38,11 +41,13 @@ def _mapping(value: object) -> dict[object, object]:
     return cast("dict[object, object]", value)
 
 
-def _features_match(value: object) -> bool:
+def _features_match(name: str, value: object) -> bool:
     if not isinstance(value, list):
         return False
     features = cast("list[object]", value)
-    return all(isinstance(part, str) for part in features) and set(features) == EXPECTED_FEATURES
+    return (
+        all(isinstance(part, str) for part in features) and set(features) == EXPECTED_FEATURES[name]
+    )
 
 
 def _artifact(line: str, mode: Mode) -> tuple[str, object] | None:
@@ -58,11 +63,11 @@ def _artifact(line: str, mode: Mode) -> tuple[str, object] | None:
     if not isinstance(kind, list) or "bin" not in cast("list[object]", kind):
         return None
     features = record["features"]
-    if not _features_match(features):
+    if not _features_match(name, features):
         if mode is Mode.RELEASE:
             msg = (
                 f"Unexpected {name} build features: {features}; "
-                f"expected {sorted(EXPECTED_FEATURES)}."
+                f"expected {sorted(EXPECTED_FEATURES[name])}."
             )
         else:
             msg = f"Unexpected {name} build features."

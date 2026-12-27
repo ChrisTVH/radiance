@@ -363,7 +363,7 @@ impl Desktop {
         }
         let was_current = self.presentation.matches_viewport();
         self.presentation
-            .expect_size(radiance_platform::offscreen::frame_size(size, scale));
+            .expect_size(radiance_platform::browser_client::frame_size(size, scale));
         if was_current {
             // Release held input before changing the native page viewport.
             self.surface_epoch = self.surface_epoch.wrapping_add(1);

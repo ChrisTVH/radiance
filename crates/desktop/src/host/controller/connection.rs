@@ -9,7 +9,7 @@ use frame::{CreditLedger, release_frame};
 use crate::host::block_on;
 use iced::futures::{SinkExt, channel::mpsc};
 use radiance_desktop::browser_bridge::{self as wire, BrowserInput, HostCommand, HostEvent};
-use radiance_platform::offscreen::DisplaySocket;
+use radiance_platform::browser_client::DisplaySocket;
 use radiance_platform::process::ipc::{self, Endpoint, ParentChannel};
 use std::{
     collections::VecDeque,
@@ -201,7 +201,7 @@ pub(super) struct Connection {
     source: Option<radiance_platform::browser_source::SourceBus>,
     source_owner: Option<std::sync::mpsc::Sender<()>>,
     child: Option<Child>,
-    pub(super) memory_source: Option<radiance_platform::browser::BrowserMemorySource>,
+    pub(super) memory_source: Option<radiance_platform::browser_client::BrowserMemorySource>,
     control: Endpoint,
     outbox: Arc<Outbox>,
     display: Option<DisplaySocket>,
@@ -313,7 +313,8 @@ impl Connection {
         let latest_frame = Arc::new(Mutex::new(None));
         let frame_slot = latest_frame.clone();
         let frame_outbox = outbox.clone();
-        let memory_source = radiance_platform::browser::BrowserMemorySource::for_child(child.id());
+        let memory_source =
+            radiance_platform::browser_client::BrowserMemorySource::for_child(child.id());
         let this = Self {
             accepted: false,
             last_direct_intent: 0,

@@ -118,7 +118,7 @@ enum Msg {
     Keymap(keymap::Request, Option<String>),
     KeymapBackend(
         keymap::Request,
-        Option<radiance_platform::offscreen::KeymapBackend>,
+        Option<radiance_platform::browser_client::KeymapBackend>,
     ),
     KeymapDeadline(keymap::Request),
     SelectionDeadline(u64),

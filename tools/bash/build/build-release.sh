@@ -161,14 +161,19 @@ for candidate in "$build_target_dir" "$build_target_dir/release" \
     [[ ! -L $candidate && ( ! -e $candidate || -d $candidate ) ]] ||
         fail "Not a local release directory: $candidate"
 done
-args=(build --locked --release -p radiance-desktop --bins
+args=(build --locked --release -p radiance-desktop --no-default-features
     --target-dir "$build_target_dir" --message-format=json-render-diagnostics)
 if [[ -n $target ]]; then
     args+=(--target "$target")
 fi
 (
     cd "$scratch/source"
-    RADIANCE_BUILD_VERSION="$version" cargo "${args[@]}"
+    export RADIANCE_BUILD_VERSION="$version"
+    # Cargo unifies dependencies across targets of a single invocation.
+    # Build the GUI client without native WebKit/Pixman features, then the
+    # private browser process with its full compositor.
+    cargo "${args[@]}" --bin radiance --features browser-gpu
+    cargo "${args[@]}" --bin radiance-browser-host --features browser-host-gpu
 ) > "$scratch/build.jsonl"
 # Use Cargo's reported executable, not a guessed binary path. Verify the actual
 # target directory before running the artifact or reporting a release.
@@ -181,6 +186,10 @@ require_supported_target "$built_target"
 command -v readelf >/dev/null || fail 'readelf is required to verify browser linkage.'
 needed=$(LC_ALL=C readelf --dynamic -- "$artifact") || fail 'Cannot inspect Radiance dependencies.'
 if grep -Eq 'NEEDED.*(libgtk-4|libwebkitgtk|libjavascriptcoregtk|libpixman-1)' <<< "$needed"; then
+    printf '%s\n' "$needed" >&2
+    # Preserve the link boundary and report the symbols that might explain it.
+    LC_ALL=C readelf --dyn-syms --wide -- "$artifact" |
+        grep -E 'UND.*(gtk_|webkit_|jsc_|JS[A-Z]|pixman_)' >&2 || true
     fail 'The main Radiance executable must not link the private GTK/WebKit/Pixman browser libraries.'
 fi
 

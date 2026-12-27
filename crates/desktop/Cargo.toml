@@ -12,14 +12,16 @@ path = "src/main.rs"
 [[bin]]
 name = "radiance-browser-host"
 path = "src/bin/browser_host/main.rs"
-required-features = ["browser"]
+required-features = ["browser-host"]
 
 [features]
-default = ["browser-gpu"]
+default = ["browser-host-gpu"]
 clipboard-fixture = ["radiance-platform/clipboard-fixture"]
-browser = ["radiance-presentation/serde", "radiance-browser/webkit", "radiance-platform/offscreen", "iced/image-without-codecs", "dep:iced_runtime", "dep:iced_renderer", "dep:serde", "dep:serde_json", "dep:tokio"]
+browser = ["radiance-presentation/serde", "radiance-browser/blocking", "radiance-platform/browser-client", "iced/image-without-codecs", "dep:iced_runtime", "dep:iced_renderer", "dep:serde", "dep:serde_json", "dep:tokio"]
 
-browser-gpu = ["browser", "radiance-platform/offscreen-gpu", "dep:radiance-gpu-context"]
+browser-gpu = ["browser", "dep:radiance-gpu-context"]
+browser-host = ["browser", "radiance-browser/webkit", "radiance-platform/offscreen"]
+browser-host-gpu = ["browser-host", "browser-gpu", "radiance-platform/offscreen-gpu"]
 
 [dependencies]
 serde = { version = "=1.0.230", features = ["derive"], optional = true }
