@@ -88,6 +88,12 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          client_tree=$(cargo tree --locked -p radiance-desktop --no-default-features --features browser-gpu -e normal,build --prefix none)
+          if grep -Eq '^(gtk4|webkit6|javascriptcore6|pixman)(-sys)? v' <<< "$client_tree"; then
+            echo "::error::Native browser dependencies have entered the Iced client graph."
+            exit 1
+          fi
+          cargo clippy --locked -p radiance-desktop --bin radiance --no-default-features --features browser-gpu -- -D warnings
           tools/bash/verification/test-browser-vault.sh cargo test --workspace --locked
 
   build:
@@ -181,11 +187,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: radiance-${{ needs.version.outputs.version }}-${{ matrix.family }}-${{ matrix.arch }}
-          path: |
-            ${{ runner.temp }}/packages/*.deb
-            ${{ runner.temp }}/packages/*.rpm
-            ${{ runner.temp }}/packages/*.AppImage
-            ${{ runner.temp }}/packages/*.sha256
+          path: ${{ runner.temp }}/packages/
+          compression-level: 0
           if-no-files-found: error
 
   verify:
@@ -227,8 +230,28 @@ jobs:
       - name: Verify checksums and installed runtime
         env:
           IMAGE: ${{ steps.platform.outputs.image }}
+          ARCH: ${{ steps.platform.outputs.arch }}
         run: |
-          (cd release-assets; sha256sum --check --strict ./*.sha256)
+          (
+            cd release-assets
+            case "$ARCH" in
+              x86_64) deb_arch=amd64 ;;
+              aarch64) deb_arch=arm64 ;;
+              *) exit 1 ;;
+            esac
+            shopt -s nullglob dotglob
+            files=(*)
+            [[ ${#files[@]} == 6 ]]
+            packages=(
+              "radiance-download-manager_${RELEASE_VERSION}_${deb_arch}.deb"
+              "radiance-download-manager-$RELEASE_VERSION-1.fc45.$ARCH.rpm"
+              "Radiance-$RELEASE_VERSION-$ARCH.AppImage"
+            )
+            for package in "${packages[@]}"; do
+              [[ -f "$package" && ! -L "$package" && -f "$package.sha256" && ! -L "$package.sha256" ]]
+              [[ $(<"$package.sha256") == "$(sha256sum -- "$package")" ]]
+            done
+          )
           docker run --rm -e RADIANCE_CI_CONTAINER=1 --mount "type=bind,src=$PWD/release-assets,dst=/packages,readonly" \
             --mount "type=bind,src=$PWD/tools/bash/packaging,dst=/verification,readonly" \
             "$IMAGE" bash /verification/verify-installed.sh "$TARGET_OS" "$RELEASE_VERSION" /packages
