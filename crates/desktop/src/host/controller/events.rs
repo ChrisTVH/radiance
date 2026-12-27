@@ -76,7 +76,7 @@ impl Desktop {
             HostEvent::Hide => self.message(Message::HideBrowser),
             HostEvent::ExpandToggle => self.message(Message::ExpandBrowser),
             HostEvent::ManageProfiles if self.app.browser_enabled() => self.message(
-                Message::PreferencesPage(crate::ui::dialogs::settings::Page::Browser),
+                Message::PreferencesPage(crate::ui::dialogs::settings::Page::BrowserProfiles),
             ),
             HostEvent::Quit => self.message(Message::Quit),
             HostEvent::Close => self.message(Message::HideBrowser),

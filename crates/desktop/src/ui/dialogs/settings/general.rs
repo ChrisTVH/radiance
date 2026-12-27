@@ -15,7 +15,10 @@ use iced::{
     Element,
     widget::{column, row, text},
 };
-use radiance_desktop::{i18n::Catalog, theme::Colors};
+use radiance_desktop::{
+    i18n::{ByteUnits, Catalog},
+    theme::Colors,
+};
 
 pub(super) fn language_options(editor: &Editor, catalog: &Catalog) -> ResourceGroups {
     let mut languages = editor.available_languages.iter().collect::<Vec<_>>();
@@ -50,45 +53,6 @@ pub(super) fn general<'a>(
     colors: Colors,
     width: f32,
 ) -> Element<'a, Message> {
-    let layout = editor.values.history_layout;
-    let columns = catalog
-        .columns
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(index, label)| {
-            let checked = layout.column(index);
-            let action = Message::SettingsHistoryColumn(index, !checked);
-            control(
-                checkbox(label.clone(), checked, action.clone(), colors),
-                Some(action),
-                Semantic::new(
-                    format!("settings.history-column.{index}"),
-                    Role::CheckBox,
-                    label.as_ref(),
-                )
-                .checked(checked),
-                colors,
-            )
-        });
-    let actions = crate::ui::views::toolbar_labels(catalog)
-        .into_iter()
-        .enumerate()
-        .map(|(index, label)| {
-            let checked = layout.action(index);
-            let action = Message::SettingsToolbarAction(index, !checked);
-            control(
-                checkbox(label.clone(), checked, action.clone(), colors),
-                Some(action),
-                Semantic::new(
-                    format!("settings.toolbar-action.{index}"),
-                    Role::CheckBox,
-                    label.as_ref(),
-                )
-                .checked(checked),
-                colors,
-            )
-        });
     let startup_message = |message| text(message).size(13).color(color(colors.muted));
     let mut startup = column![].spacing(5);
     if let Some(checked) = editor.autostart.checked() {
@@ -119,6 +83,29 @@ pub(super) fn general<'a>(
     column![
         heading(catalog.autostart_settings.clone()),
         startup,
+        hatched_rule(colors),
+        heading(catalog.tray_settings.clone()),
+        control(
+            checkbox(
+                catalog.tray_minimize_enabled.clone(),
+                editor.values.minimize_to_tray,
+                Message::SettingsMinimizeToTray(!editor.values.minimize_to_tray),
+                colors
+            ),
+            Some(Message::SettingsMinimizeToTray(
+                !editor.values.minimize_to_tray
+            )),
+            Semantic::new(
+                "settings.tray-minimize",
+                Role::CheckBox,
+                catalog.tray_minimize_enabled.as_ref()
+            )
+            .checked(editor.values.minimize_to_tray),
+            colors,
+        ),
+        text(catalog.tray_fallback.clone())
+            .size(13)
+            .color(color(colors.muted)),
         hatched_rule(colors),
         heading(catalog.language.clone()),
         language_options(editor, catalog).view(width, colors),
@@ -164,36 +151,50 @@ pub(super) fn general<'a>(
         text(catalog.ui_settings_clock_hint.clone())
             .size(13)
             .color(color(colors.muted)),
-        hatched_rule(colors),
-        heading(catalog.tray_settings.clone()),
-        control(
-            checkbox(
-                catalog.tray_minimize_enabled.clone(),
-                editor.values.minimize_to_tray,
-                Message::SettingsMinimizeToTray(!editor.values.minimize_to_tray),
-                colors
-            ),
-            Some(Message::SettingsMinimizeToTray(
-                !editor.values.minimize_to_tray
-            )),
-            Semantic::new(
-                "settings.tray-minimize",
-                Role::CheckBox,
-                catalog.tray_minimize_enabled.as_ref()
-            )
-            .checked(editor.values.minimize_to_tray),
-            colors,
-        ),
-        text(catalog.tray_fallback.clone())
-            .size(13)
-            .color(color(colors.muted)),
     ]
     .push(hatched_rule(colors))
-    .push(heading(catalog.ui_settings_history_columns.clone()))
-    .extend(columns)
-    .push(hatched_rule(colors))
-    .push(heading(catalog.ui_settings_toolbar_buttons.clone()))
-    .extend(actions)
+    .push(
+        column![
+            heading(catalog.units.clone()),
+            row![
+                control(
+                    item(
+                        catalog.units_iec.clone(),
+                        editor.values.units == ByteUnits::Iec,
+                        Message::SettingsUnits(ByteUnits::Iec),
+                        colors
+                    ),
+                    Some(Message::SettingsUnits(ByteUnits::Iec)),
+                    Semantic::new(
+                        "settings.units.iec",
+                        Role::RadioButton,
+                        catalog.units_iec.as_ref()
+                    )
+                    .checked(editor.values.units == ByteUnits::Iec),
+                    colors,
+                ),
+                control(
+                    item(
+                        catalog.units_si.clone(),
+                        editor.values.units == ByteUnits::Si,
+                        Message::SettingsUnits(ByteUnits::Si),
+                        colors
+                    ),
+                    Some(Message::SettingsUnits(ByteUnits::Si)),
+                    Semantic::new(
+                        "settings.units.si",
+                        Role::RadioButton,
+                        catalog.units_si.as_ref()
+                    )
+                    .checked(editor.values.units == ByteUnits::Si),
+                    colors,
+                ),
+            ]
+            .spacing(5)
+            .wrap()
+        ]
+        .spacing(5),
+    )
     .spacing(5)
     .into()
 }

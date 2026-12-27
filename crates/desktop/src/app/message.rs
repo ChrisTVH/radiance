@@ -125,6 +125,7 @@ pub enum Message {
     Preferences,
     PreferencesPage(SettingsPage),
     SettingsPage(SettingsPage),
+    SettingsIndex,
     SettingsLanguage(Option<LanguageId>),
     SettingsTheme(Option<ThemeId>),
     RefreshPresentation,
@@ -307,6 +308,7 @@ impl fmt::Debug for Message {
             Self::Preferences => "Preferences",
             Self::PreferencesPage(_) => "PreferencesPage",
             Self::SettingsPage(_) => "SettingsPage",
+            Self::SettingsIndex => "SettingsIndex",
             Self::SettingsLanguage(_) => "SettingsLanguage",
             Self::SettingsTheme(_) => "SettingsTheme",
             Self::RefreshPresentation => "RefreshPresentation",
@@ -516,6 +518,7 @@ impl App {
             | Message::Preferences
             | Message::PreferencesPage(..)
             | Message::SettingsPage(..)
+            | Message::SettingsIndex
             | Message::SettingsClockFormat(..)
             | Message::SettingsAutostart(..)
             | Message::SettingsLanguage(..)

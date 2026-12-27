@@ -458,7 +458,7 @@ impl Desktop {
             ui_chrome::Effect::ToggleNativeMode => self.toggle_native_mode(),
             ui_chrome::Effect::Hide => self.message(Message::HideBrowser),
             ui_chrome::Effect::ManageProfiles => self.message(Message::PreferencesPage(
-                crate::ui::dialogs::settings::Page::Browser,
+                crate::ui::dialogs::settings::Page::BrowserProfiles,
             )),
             ui_chrome::Effect::Action(action) => self.chrome_action(action),
         }

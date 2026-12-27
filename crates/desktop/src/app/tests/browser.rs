@@ -40,7 +40,10 @@ fn browser_profiles_are_editable_and_deletion_requires_confirmation() {
             .is_none()
     );
 
-    drive_catalog_message(&mut app, Message::SettingsPage(SettingsPage::Browser));
+    drive_catalog_message(
+        &mut app,
+        Message::SettingsPage(SettingsPage::BrowserProfiles),
+    );
     let _ = app.update(action(ProfileAction::New));
     let _ = app.update(action(ProfileAction::Name("Games".into())));
     let _ = app.update(action(ProfileAction::Mode(ProfileMode::Persistent)));
@@ -179,7 +182,7 @@ fn browser_profiles_are_editable_and_deletion_requires_confirmation() {
     assert!(!reloaded.browser_access.requested());
     drive_catalog_message(
         &mut reloaded,
-        Message::PreferencesPage(SettingsPage::Browser),
+        Message::PreferencesPage(SettingsPage::BrowserProfiles),
     );
     assert_eq!(reloaded.browser_profiles.as_ref(), Some(&saved));
     std::fs::remove_dir_all(root).unwrap();
@@ -247,7 +250,7 @@ fn profile_form_scope_binds_current_opaque_target_not_private_name() {
     use radiance_browser::ProfileDraft;
     let mut app = App::with_profile(Engine::Demo(crate::runtime::worker::Demo::Complete), None);
     let mut settings = Editor::new(app.preferences.clone(), app.graphics, Category::Archive);
-    settings.page = SettingsPage::Browser;
+    settings.page = SettingsPage::BrowserProfiles;
     app.settings = Some(settings);
     let base = app.accessibility_scope();
     let draft = |id| Some((id, ProfileDraft::default()));
@@ -392,7 +395,10 @@ fn browser_security_rejects_unencrypted_catalog_and_allows_explicit_temporary_se
     assert!(app.browser_profiles.is_none());
     drive_catalog_message(&mut app, Message::ToggleBrowser);
     assert_eq!(app.browser_panel, BrowserPanelMode::Hidden);
-    assert_eq!(app.settings.as_ref().unwrap().page, SettingsPage::Browser);
+    assert_eq!(
+        app.settings.as_ref().unwrap().page,
+        SettingsPage::BrowserProfiles
+    );
     let retry = app
         .update_browser_security(Action::Retry)
         .expect("explicit retry");
@@ -494,7 +500,7 @@ fn browser_catalog_is_not_loaded_until_requested() {
     assert!(!app.browser_access.requested());
 
     let _ = app.update(Message::Preferences);
-    let _ = app.update(Message::SettingsPage(SettingsPage::Theme));
+    let _ = app.update(Message::SettingsPage(SettingsPage::Interface));
     assert!(!app.browser_access.requested());
     assert!(app.browser_profiles.is_none());
     let _ = app.update(Message::CloseAdd);
@@ -569,7 +575,7 @@ fn failed_refresh_keeps_authenticated_snapshot_without_permission_to_create_sess
 
     let legacy = root.join("browser-profiles.json");
     std::fs::write(&legacy, b"unreadable legacy catalog").unwrap();
-    let task = app.update(Message::PreferencesPage(SettingsPage::Browser));
+    let task = app.update(Message::PreferencesPage(SettingsPage::BrowserProfiles));
     assert!(app.browser_catalog_loading());
     assert!(!app.browser_catalog_available());
     assert_eq!(app.browser_profiles, old);

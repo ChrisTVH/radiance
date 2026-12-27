@@ -61,7 +61,7 @@ fn browser_shortcut_editor_fits_the_options_scroller_at_wide_and_scaled_widths()
         Backend::Software,
         Category::Document,
     );
-    editor.page = Page::Browser;
+    editor.page = Page::BrowserShortcuts;
     for (size, scale) in [
         (Size::new(1110.0, 720.0), 1.0),
         (Size::new(555.0, 360.0), 2.0),
@@ -166,7 +166,7 @@ fn browser_shortcut_actions_grow_for_long_custom_translations() {
         Backend::Software,
         Category::Document,
     );
-    editor.page = Page::Browser;
+    editor.page = Page::BrowserShortcuts;
     // Both buttons must be available to keyboard navigation.
     editor
         .shortcut_draft

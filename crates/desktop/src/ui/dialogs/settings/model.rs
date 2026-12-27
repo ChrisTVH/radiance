@@ -37,6 +37,7 @@ pub struct Editor {
     pub(crate) sound_editor: SoundEditor,
     pub active: Category,
     pub page: Page,
+    pub(crate) compact_index: bool,
     pub write_error: bool,
     pub(crate) native_transfer_active: bool,
     pub(crate) autostart: Autostart,
@@ -78,6 +79,7 @@ impl Editor {
             sound_editor: SoundEditor::default(),
             active,
             page: Page::General,
+            compact_index: false,
             write_error: false,
             native_transfer_active: false,
             autostart: Autostart::Unavailable,
@@ -239,40 +241,70 @@ impl ConnectionField {
 pub enum Page {
     #[default]
     General,
+    Interface,
+    Notifications,
     Downloads,
+    DownloadFiles,
+    Categories,
     Connection,
+    Proxy,
     Credentials,
     Browser,
-    Notifications,
-    Theme,
-    Graphics,
-    Categories,
+    BrowserProfiles,
+    BrowserShortcuts,
+    Performance,
 }
 
 impl Page {
-    pub(super) const ALL: [Self; 9] = [
-        Self::General,
-        Self::Downloads,
-        Self::Connection,
-        Self::Credentials,
-        Self::Browser,
-        Self::Notifications,
-        Self::Theme,
-        Self::Graphics,
-        Self::Categories,
+    pub(super) const GROUPS: [&'static [Self]; 3] = [
+        &[Self::General, Self::Interface, Self::Notifications],
+        &[Self::Downloads, Self::Connection, Self::Credentials],
+        &[Self::Browser, Self::Performance],
     ];
+
+    pub(super) fn root(self) -> Self {
+        match self {
+            Self::DownloadFiles | Self::Categories => Self::Downloads,
+            Self::Proxy => Self::Connection,
+            Self::BrowserProfiles | Self::BrowserShortcuts => Self::Browser,
+            page => page,
+        }
+    }
+
+    pub(super) fn tabs(self) -> &'static [Self] {
+        match self.root() {
+            Self::Downloads => &[Self::Downloads, Self::DownloadFiles, Self::Categories],
+            Self::Connection => &[Self::Connection, Self::Proxy],
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::Browser => &[Self::Browser, Self::BrowserProfiles, Self::BrowserShortcuts],
+            _ => &[],
+        }
+    }
+
+    pub(super) fn tab_label(self, catalog: &Catalog) -> LocalizedText {
+        match self {
+            Self::Downloads => catalog.ui_settings_behavior.clone(),
+            Self::Connection => catalog.ui_settings_transfers.clone(),
+            Self::Browser => catalog.settings_general.clone(),
+            page => page.label(catalog),
+        }
+    }
 
     pub(super) fn label(self, catalog: &Catalog) -> LocalizedText {
         match self {
             Self::General => catalog.settings_general.clone(),
+            Self::Interface => catalog.ui_settings_interface.clone(),
+            Self::Notifications => catalog.settings_notifications.clone(),
             Self::Downloads => catalog.settings_downloads.clone(),
+            Self::DownloadFiles => catalog.ui_settings_files.clone(),
+            Self::Categories => catalog.category_settings.clone(),
             Self::Connection => catalog.settings_connection.clone(),
+            Self::Proxy => catalog.proxy_heading.clone(),
             Self::Credentials => catalog.ui_settings_credentials.clone(),
             Self::Browser => catalog.settings_browser.clone(),
-            Self::Notifications => catalog.settings_notifications.clone(),
-            Self::Theme => catalog.theme.clone(),
-            Self::Graphics => catalog.settings_graphics.clone(),
-            Self::Categories => catalog.category_settings.clone(),
+            Self::BrowserProfiles => catalog.ui_settings_profiles.clone(),
+            Self::BrowserShortcuts => catalog.ui_settings_shortcuts.clone(),
+            Self::Performance => catalog.ui_settings_performance.clone(),
         }
     }
 }

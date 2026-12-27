@@ -1,6 +1,6 @@
 use super::{
     Editor,
-    controls::{ResourceGroups, choice, heading, item, named_step_button, resource_order},
+    controls::{ResourceGroups, heading, item, named_step_button, resource_order},
 };
 use crate::{
     app::Message,
@@ -8,13 +8,14 @@ use crate::{
     graphics::{Backend, TextSize},
     ui::{
         components::hatched_rule,
+        dialogs::checkbox,
         interaction::{Role, Semantic, control},
         views::control_style,
     },
 };
 use iced::{
     Alignment, Element, Length, Pixels,
-    widget::{button, column, container, row, text},
+    widget::{button, column, row, text},
 };
 use radiance_desktop::{
     i18n::Catalog,
@@ -57,13 +58,54 @@ pub(super) fn theme_options(editor: &Editor, catalog: &Catalog) -> ResourceGroup
     options
 }
 
-pub(super) fn theme<'a>(
+pub(super) fn interface<'a>(
     editor: &'a Editor,
     catalog: &Catalog,
     colors: Colors,
     width: f32,
+    compact: bool,
 ) -> Element<'a, Message> {
-    column![
+    let layout = editor.values.history_layout;
+    let columns = catalog
+        .columns
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(index, label)| {
+            let checked = layout.column(index);
+            let action = Message::SettingsHistoryColumn(index, !checked);
+            control(
+                checkbox(label.clone(), checked, action.clone(), colors),
+                Some(action),
+                Semantic::new(
+                    format!("settings.history-column.{index}"),
+                    Role::CheckBox,
+                    label.as_ref(),
+                )
+                .checked(checked),
+                colors,
+            )
+        });
+    let actions = crate::ui::views::toolbar_labels(catalog)
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let checked = layout.action(index);
+            let action = Message::SettingsToolbarAction(index, !checked);
+            control(
+                checkbox(label.clone(), checked, action.clone(), colors),
+                Some(action),
+                Semantic::new(
+                    format!("settings.toolbar-action.{index}"),
+                    Role::CheckBox,
+                    label.as_ref(),
+                )
+                .checked(checked),
+                colors,
+            )
+        });
+
+    let mut form = column![
         heading(catalog.theme.clone()),
         theme_options(editor, catalog).view(width, colors),
         control(
@@ -82,23 +124,48 @@ pub(super) fn theme<'a>(
             colors,
         ),
     ]
+    .spacing(5);
+    if !compact {
+        form = form
+            .push(hatched_rule(colors))
+            .push(text_size_controls(editor, catalog, colors, false));
+    }
+    let columns = column![
+        heading(catalog.ui_settings_history_columns.clone()).wrapping(text::Wrapping::WordOrGlyph)
+    ]
+    .extend(columns)
     .spacing(5)
-    .into()
+    .width(Length::Fill);
+    let actions = column![
+        heading(catalog.ui_settings_toolbar_buttons.clone()).wrapping(text::Wrapping::WordOrGlyph)
+    ]
+    .extend(actions)
+    .spacing(5)
+    .width(Length::Fill);
+    let history_controls: Element<'_, Message> = if width >= 580.0 {
+        row![columns, actions].spacing(20).into()
+    } else {
+        column![columns, hatched_rule(colors), actions]
+            .spacing(5)
+            .into()
+    };
+    form.push(hatched_rule(colors))
+        .push(history_controls)
+        .into()
 }
 
-pub(super) fn graphics<'a>(
+pub(super) fn performance<'a>(
     editor: &'a Editor,
     catalog: &Catalog,
     colors: Colors,
-    compact: bool,
 ) -> Element<'a, Message> {
-    let mut options = column![].spacing(3);
+    let mut options = row![].spacing(5);
     for backend in Backend::ALL {
         let label = backend.label(catalog);
         let selected = editor.values.graphics == backend;
         let action = Message::SettingsGraphics(backend);
         options = options.push(control(
-            choice(label.clone(), selected, action.clone(), colors),
+            item(label.clone(), selected, action.clone(), colors),
             Some(action),
             Semantic::new(
                 format!("settings.graphics.{}", backend.id()),
@@ -110,14 +177,9 @@ pub(super) fn graphics<'a>(
         ));
     }
     let mut form = column![].spacing(9);
-    if !compact {
-        form = form
-            .push(text_size_controls(editor, catalog, colors, false))
-            .push(hatched_rule(colors));
-    }
     form = form
-        .push(heading(catalog.settings_graphics.clone()))
-        .push(container(options).max_width(295))
+        .push(heading(catalog.ui_settings_desktop_render.clone()))
+        .push(options.wrap())
         .push(
             text(radiance_desktop::i18n::render(
                 catalog.ui_settings_graphics_in_use.as_ref(),
@@ -127,6 +189,7 @@ pub(super) fn graphics<'a>(
                 ],
             ))
             .size(14)
+            .color(color(colors.success))
             .wrapping(text::Wrapping::WordOrGlyph),
         )
         .push(
@@ -141,6 +204,13 @@ pub(super) fn graphics<'a>(
                 .size(14)
                 .color(color(colors.warning)),
         );
+    }
+    #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
+    if editor.values.browser_enabled {
+        form = form
+            .push(hatched_rule(colors))
+            .push(heading(catalog.ui_settings_browser_render.clone()))
+            .push(super::browser::gpu::view(editor, catalog, colors));
     }
     form.into()
 }

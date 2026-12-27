@@ -45,7 +45,7 @@ fn browser_shortcut_drafts_apply_atomically_and_restore_defaults() {
     let _ = app.update(binding(ShortcutAction::NewTab, ""));
     let _ = app.update(action(ShortcutEdit::Apply));
     assert_eq!(app.preferences.browser_shortcuts, defaults);
-    let _ = app.update(Message::SettingsPage(SettingsPage::Browser));
+    let _ = app.update(Message::SettingsPage(SettingsPage::BrowserShortcuts));
     assert_eq!(
         app.settings
             .as_ref()
@@ -85,7 +85,7 @@ fn browser_shortcut_drafts_apply_atomically_and_restore_defaults() {
     let _ = app.update(binding(ShortcutAction::NewTab, "F7"));
     let _ = app.update(Message::SettingsBrowserMemorySaver(false));
     let _ = app.update(Message::CloseAdd);
-    let _ = app.update(Message::PreferencesPage(SettingsPage::Browser));
+    let _ = app.update(Message::PreferencesPage(SettingsPage::BrowserShortcuts));
     assert_eq!(
         app.settings.as_ref().unwrap().shortcut_draft.candidate(),
         Some(saved.clone())
@@ -93,7 +93,7 @@ fn browser_shortcut_drafts_apply_atomically_and_restore_defaults() {
     let _ = app.update(Message::CloseAdd);
     let mut reopened = App::with_profile(demo, Some(profile.clone()));
     let _ = reopened.update(Message::Preferences);
-    let _ = reopened.update(Message::SettingsPage(SettingsPage::Browser));
+    let _ = reopened.update(Message::SettingsPage(SettingsPage::BrowserShortcuts));
     assert_eq!(reopened.preferences.browser_shortcuts, saved);
     assert_eq!(
         reopened
@@ -105,11 +105,15 @@ fn browser_shortcut_drafts_apply_atomically_and_restore_defaults() {
         Some(saved.clone())
     );
 
+    let _ = reopened.update(Message::SettingsPage(SettingsPage::Browser));
     let _ = reopened.update(Message::SettingsBrowserEnabled(false));
+    let _ = reopened.update(Message::SettingsPage(SettingsPage::BrowserShortcuts));
     let _ = reopened.update(action(ShortcutEdit::Defaults));
     let _ = reopened.update(action(ShortcutEdit::Apply));
     assert_eq!(reopened.preferences.browser_shortcuts, saved);
+    let _ = reopened.update(Message::SettingsPage(SettingsPage::Browser));
     let _ = reopened.update(Message::SettingsBrowserEnabled(true));
+    let _ = reopened.update(Message::SettingsPage(SettingsPage::BrowserShortcuts));
     let _ = reopened.update(action(ShortcutEdit::Defaults));
     assert_eq!(reopened.preferences.browser_shortcuts, saved);
     assert_eq!(
@@ -143,7 +147,7 @@ fn browser_shortcut_write_failure_preserves_active_bindings_and_retryable_draft(
     let obstruction = fixture.0.join("categories");
     std::fs::create_dir(&obstruction).unwrap();
     let _ = app.update(Message::Preferences);
-    let _ = app.update(Message::SettingsPage(SettingsPage::Browser));
+    let _ = app.update(Message::SettingsPage(SettingsPage::BrowserShortcuts));
     let _ = app.update(Message::SettingsBrowserShortcut(ShortcutEdit::Binding(
         ShortcutAction::Reload,
         "F6".into(),

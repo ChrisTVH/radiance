@@ -100,10 +100,9 @@ impl App {
         {
             return None;
         }
-        let editor = self
-            .settings
-            .as_mut()
-            .filter(|editor| editor.page == SettingsPage::Browser && self.picker.is_none())?;
+        let editor = self.settings.as_mut().filter(|editor| {
+            editor.page == SettingsPage::BrowserProfiles && self.picker.is_none()
+        })?;
         let previous = self.browser_profiles.as_ref()?;
         let state = &mut editor.browser_profiles;
         let finish_edit = matches!(

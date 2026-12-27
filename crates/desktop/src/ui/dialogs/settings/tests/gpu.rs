@@ -48,7 +48,7 @@ fn browser_gpu_option_fits_wide_and_scaled_dialogs_when_available() {
         Backend::Software,
         Category::Document,
     );
-    editor.page = Page::Browser;
+    editor.page = Page::Performance;
     for enabled in [true, false] {
         editor.values.browser_enabled = enabled;
         for language in [Language::English, Language::Spanish] {

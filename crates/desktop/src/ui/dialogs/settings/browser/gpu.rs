@@ -14,7 +14,7 @@ use super::super::Editor;
 
 const GPU_SECTION: &str = "radiance.browser-gpu.section";
 
-pub(super) fn view(
+pub(in crate::ui::dialogs::settings) fn view(
     editor: &Editor,
     catalog: &Catalog,
     colors: Colors,

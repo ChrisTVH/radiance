@@ -1,7 +1,6 @@
 use super::{
     Concurrency, ConnectionField, Editor,
     controls::{heading, item, named_step_button},
-    proxy,
 };
 use crate::{
     app::Message,
@@ -14,7 +13,7 @@ use crate::{
     },
 };
 use iced::{
-    Alignment, Element,
+    Alignment, Element, Length,
     widget::{column, row, text},
 };
 use radiance_desktop::{
@@ -245,8 +244,40 @@ pub(super) fn connection<'a>(
         hatched_rule(colors),
         quota,
         hatched_rule(colors),
-        proxy::view(editor, catalog, colors),
+        user_agent(editor, catalog, colors),
     ]
     .spacing(8)
     .into()
+}
+
+fn user_agent<'a>(editor: &'a Editor, catalog: &Catalog, colors: Colors) -> Element<'a, Message> {
+    let mut form = column![
+        heading(catalog.download_user_agent.clone()),
+        super::super::described_input(
+            flat_input(
+                radiance_http::DEFAULT_USER_AGENT,
+                &editor.values.user_agent,
+                colors
+            )
+            .width(Length::Fill)
+            .on_input(Message::SettingsUserAgent),
+            "settings-user-agent",
+            catalog.download_user_agent.as_ref(),
+            &editor.values.user_agent,
+            catalog,
+            colors,
+        ),
+        text(catalog.download_user_agent_hint.clone())
+            .size(13)
+            .color(color(colors.muted)),
+    ]
+    .spacing(8);
+    if !editor.user_agent_valid {
+        form = form.push(
+            text(catalog.download_user_agent_invalid.clone())
+                .size(14)
+                .color(color(colors.error)),
+        );
+    }
+    form.into()
 }

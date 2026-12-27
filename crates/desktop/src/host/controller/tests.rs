@@ -281,7 +281,7 @@ fn manage_profiles_event_opens_browser_settings_without_discarding_the_pane() {
     let _ = state.native(HostEvent::ManageProfiles);
     assert_eq!(
         state.app.settings.as_ref().unwrap().page,
-        crate::ui::dialogs::settings::Page::Browser
+        crate::ui::dialogs::settings::Page::BrowserProfiles
     );
     assert_eq!(state.app.browser_panel, BrowserPanelMode::Split);
     // Repeated requests must not reset a modal already being edited.

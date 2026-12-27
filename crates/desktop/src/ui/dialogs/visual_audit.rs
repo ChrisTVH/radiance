@@ -295,6 +295,17 @@ fn capture_download_storage_modes_with_synthetic_data() {
         .flatten()
         .expect("software renderer");
 
+    let compact_index = Fixture {
+        appearance: Appearance::Dark,
+        language: Language::Spanish,
+        scale: 1.0,
+        pixels: Size::new(480, 700),
+        label: "compact-index-es",
+    };
+    let mut app = compact_index.app();
+    let _ = app.update(Message::Preferences);
+    compact_index.capture(&output, &mut renderer, "settings-index", &app, false);
+
     for fixture in [
         Fixture {
             appearance: Appearance::Dark,
@@ -313,7 +324,7 @@ fn capture_download_storage_modes_with_synthetic_data() {
     ] {
         let mut app = fixture.app();
         let _ = app.update(Message::Preferences);
-        let _ = app.update(Message::SettingsPage(Page::Downloads));
+        let _ = app.update(Message::SettingsPage(Page::DownloadFiles));
         for (mode, name) in [
             (StorageMode::Continuous, "settings-downloads"),
             (StorageMode::Parts, "settings-downloads-parts"),
@@ -496,16 +507,20 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
         for (page, name) in [
             (Page::General, "general"),
             (Page::Downloads, "downloads"),
+            (Page::DownloadFiles, "download-files"),
             (Page::Connection, "connection"),
+            (Page::Proxy, "proxy"),
             (Page::Credentials, "credentials"),
             (Page::Browser, "browser"),
+            (Page::BrowserProfiles, "browser-profiles"),
+            (Page::BrowserShortcuts, "browser-shortcuts"),
             (Page::Notifications, "notifications"),
-            (Page::Theme, "theme"),
-            (Page::Graphics, "rendering"),
+            (Page::Interface, "theme"),
+            (Page::Performance, "rendering"),
             (Page::Categories, "categories"),
         ] {
             let _ = app.update(Message::SettingsPage(page));
-            if page == Page::Browser {
+            if page == Page::BrowserProfiles {
                 use crate::ui::dialogs::settings::ProfileAction;
                 use radiance_browser::{ProfileCatalog, ProfileColor, ProfileMode};
                 let empty = ProfileCatalog::default();
@@ -539,7 +554,7 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
                 }
                 let id = app.browser_profiles.as_ref().unwrap().profiles()[0].id();
                 let _ = app.update(action(ProfileAction::Default(Some(id))));
-                capture("settings-browser", &app, false);
+                capture("settings-browser-profiles", &app, false);
                 if fixture.label == "desktop-dark-es" {
                     capture("settings-browser-menu", &app, false);
                 }
@@ -578,7 +593,7 @@ fn capture_dialogs_and_settings_with_synthetic_data() {
             let mut app = fixture.app();
             app.preferences.proxy = proxy;
             let _ = app.update(Message::Preferences);
-            let _ = app.update(Message::SettingsPage(Page::Connection));
+            let _ = app.update(Message::SettingsPage(Page::Proxy));
             capture(&format!("proxy-{name}-end"), &app, true);
             if name == "manual" {
                 let _ = app.update(Message::SettingsProxy(ProxyAction::OpenCredentials(
@@ -740,7 +755,7 @@ fn capture_browser_security_with_synthetic_data() {
         },
     ] {
         let mut app = fixture.app();
-        let _ = app.update(Message::PreferencesPage(Page::Browser));
+        let _ = app.update(Message::PreferencesPage(Page::BrowserProfiles));
         let state = &mut app.settings.as_mut().unwrap().browser_profiles;
         state.catalog = None;
         fixture.capture(&output, &mut renderer, "locked", &app, false);

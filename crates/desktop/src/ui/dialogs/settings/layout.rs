@@ -1,11 +1,11 @@
 use super::{
     Editor, Page,
-    appearance::{graphics, text_size_controls, theme},
+    appearance::{interface, performance, text_size_controls},
     browser::browser,
     categories::categories,
     connection::connection,
-    controls::{back_button, named_step_button},
-    downloads::downloads,
+    controls::back_button,
+    downloads::{downloads, files},
     general::general,
     notifications::notifications,
 };
@@ -15,11 +15,12 @@ use crate::{
     ui::views::{HEADING, control_style, flat_panel, flat_scrollbar},
     ui::{
         components::hatched_rule,
-        interaction::{Role, Semantic, control},
+        interaction::{Role, Semantic, control, describe},
     },
 };
 use iced::{
-    Alignment, Element, Length, Pixels,
+    Alignment, Element, Font, Length, Pixels,
+    font::Weight,
     widget::{
         Button, button, column, container, opaque, responsive, row, rule, scrollable, stack, text,
     },
@@ -40,6 +41,7 @@ pub(crate) fn view<'a>(
                 colors,
                 site_rules,
                 (size.width - 36.0).max(0.0),
+                size.height,
             )
         } else {
             wide(
@@ -48,7 +50,7 @@ pub(crate) fn view<'a>(
                 colors,
                 site_rules,
                 size.height < 500.0,
-                ((size.width - 130.0).max(0.0) * 2.0 / 3.0 - 24.0).max(0.0),
+                size.width,
             )
         };
         let authentication = editor.proxy_draft.authentication.as_ref();
@@ -73,32 +75,45 @@ fn wide<'a>(
     tight: bool,
     width: f32,
 ) -> Element<'a, Message> {
-    let mut navigation = column![hatched_rule(colors)].spacing(if tight { 1 } else { 2 });
-    for page in Page::ALL {
-        navigation = navigation.push(control(
-            navigation_button(page, editor.page == page, catalog, colors, tight),
-            Some(Message::SettingsPage(page)),
-            Semantic::new(
-                format!("settings.page.{page:?}"),
-                Role::Button,
-                page.label(catalog).as_ref(),
-            )
-            .selected(editor.page == page),
-            colors,
-        ));
+    let sidebar_width = (width * 0.23).clamp(154.0, 220.0);
+    let content_width = (width - sidebar_width - 148.0).max(0.0);
+    let navigation = navigation(editor, catalog, colors, tight);
+    let fixed = !tight && header_fits(editor.page, catalog, content_width);
+    let options = options_panel(
+        editor,
+        catalog,
+        colors,
+        false,
+        site_rules,
+        content_width,
+        fixed,
+    );
+    let mut right = column![]
+        .spacing(8)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    if fixed {
+        right = right.push(page_header(editor.page, catalog, colors, true));
     }
-    let options = options_panel(editor, catalog, colors, false, site_rules, width);
+    right = right.push(
+        options_scroll(options, editor.page)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(flat_scrollbar(colors)),
+    );
     let body = row![
         scrollable(navigation)
-            .width(Length::FillPortion(1))
+            .width(sidebar_width)
             .height(Length::Fill)
             .style(flat_scrollbar(colors)),
-        options_scroll(options, editor.page)
-            .width(Length::FillPortion(2))
-            .height(Length::Fill)
-            .style(flat_scrollbar(colors)),
+        rule::vertical(1).style(move |theme| rule::Style {
+            color: color(colors.rule),
+            snap: true,
+            ..rule::default(theme)
+        }),
+        right,
     ]
-    .spacing(22)
+    .spacing(16)
     .height(Length::Fill);
     let panel = container(
         column![
@@ -139,54 +154,127 @@ fn compact<'a>(
     colors: Colors,
     site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
     width: f32,
+    height: f32,
 ) -> Element<'a, Message> {
-    let current = Page::ALL
-        .iter()
-        .position(|&page| page == editor.page)
-        .unwrap_or_default();
-    let direction = |label, id, delta: usize| {
-        let index = (current + delta) % Page::ALL.len();
-        named_step_button(
-            label,
-            Page::ALL[index].label(catalog).as_ref(),
-            id,
-            Some(Message::SettingsPage(Page::ALL[index])),
+    let index = editor.compact_index && editor.proxy_draft.authentication.is_none();
+    let content = if index {
+        column![
+            text(catalog.settings.clone()).font(HEADING).size(26),
+            hatched_rule(colors),
+            scrollable(navigation(editor, catalog, colors, false))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(flat_scrollbar(colors)),
+            back_button(catalog, colors, true),
+        ]
+        .spacing(6)
+    } else {
+        let action = Message::SettingsIndex;
+        let index_button = control(
+            button(
+                text(catalog.settings.clone())
+                    .size(16)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            )
+            .padding([3, 8])
+            .style(move |_, status| control_style(colors, status, false)),
+            Some(action),
+            Semantic::new(
+                "settings.index",
+                Role::Button,
+                catalog.ui_settings_index.as_ref(),
+            ),
             colors,
+        );
+        let header = row![
+            index_button,
+            text(editor.page.root().label(catalog))
+                .size(16)
+                .line_height(Pixels(19.0))
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+            back_button(catalog, colors, true),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        let mut content = column![header].spacing(6);
+        if editor.page == Page::Interface {
+            // A large scale must always be reversible without scrolling.
+            content = content.push(text_size_controls(editor, catalog, colors, true));
+        }
+        let fixed = height >= 360.0 && header_fits(editor.page, catalog, width);
+        if fixed {
+            content = content.push(page_header(editor.page, catalog, colors, false));
+        }
+        content.push(
+            options_scroll(
+                options_panel(editor, catalog, colors, true, site_rules, width, fixed),
+                editor.page,
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(flat_scrollbar(colors)),
         )
     };
-    let navigation = row![
-        back_button(catalog, colors, true),
-        direction("‹", "settings.page.previous", Page::ALL.len() - 1),
-        text(editor.page.label(catalog))
-            .size(16)
-            .line_height(Pixels(19.0))
-            .wrapping(text::Wrapping::WordOrGlyph)
-            .width(Length::Fill)
-            .align_x(Alignment::Center),
-        direction("›", "settings.page.next", 1),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
-    let mut content = column![navigation].spacing(6);
-    if editor.page == Page::Graphics {
-        // Keep the control needed to undo a large scale outside the scroll pane.
-        content = content.push(text_size_controls(editor, catalog, colors, true));
-    }
-    content = content.push(
-        options_scroll(
-            options_panel(editor, catalog, colors, true, site_rules, width),
-            editor.page,
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(flat_scrollbar(colors)),
-    );
     container(content)
         .padding(8)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(flat_panel(colors))
         .into()
+}
+
+fn navigation<'a>(
+    editor: &Editor,
+    catalog: &Catalog,
+    colors: Colors,
+    tight: bool,
+) -> iced::widget::Column<'a, Message> {
+    let names = [
+        ("settings.group.application", &catalog.ui_settings_group_app),
+        (
+            "settings.group.transfers",
+            &catalog.ui_settings_group_transfer,
+        ),
+        (
+            "settings.group.navigation",
+            &catalog.ui_settings_group_navigation,
+        ),
+    ];
+    let mut navigation = column![].spacing(if tight { 1 } else { 2 });
+    for (index, (pages, (id, name))) in Page::GROUPS.into_iter().zip(names).enumerate() {
+        if index != 0 {
+            navigation = navigation.push(iced::widget::Space::new().height(7));
+        }
+        navigation = navigation.push(describe(
+            text(name.clone())
+                .size(16)
+                .line_height(Pixels(22.0))
+                .font(Font {
+                    weight: Weight::Semibold,
+                    ..Font::DEFAULT
+                })
+                .color(color(colors.text))
+                .wrapping(text::Wrapping::WordOrGlyph),
+            Semantic::new(id, Role::StaticText, name.as_ref()),
+        ));
+        for &page in pages {
+            let selected = editor.page.root() == page;
+            navigation = navigation.push(control(
+                navigation_button(page, selected, catalog, colors, tight),
+                Some(Message::SettingsPage(page)),
+                Semantic::new(
+                    format!("settings.page.{page:?}"),
+                    Role::Button,
+                    page.label(catalog).as_ref(),
+                )
+                .selected(selected),
+                colors,
+            ));
+        }
+    }
+    navigation
 }
 
 fn options_scroll(
@@ -217,24 +305,30 @@ fn options_panel<'a>(
     compact: bool,
     site_rules: (&'a [crate::profile::site_rules::SiteRule], bool),
     width: f32,
+    fixed_header: bool,
 ) -> iced::widget::Column<'a, Message> {
     let selected = match editor.page {
         Page::General => general(editor, catalog, colors, width),
         Page::Downloads => downloads(editor, catalog, colors),
+        Page::DownloadFiles => files(editor, catalog, colors),
         Page::Connection => connection(editor, catalog, colors),
+        Page::Proxy => super::proxy::view(editor, catalog, colors),
         Page::Credentials => {
             super::super::credentials::settings(site_rules.0, site_rules.1, catalog, colors)
         }
-        Page::Browser => browser(editor, catalog, colors, width),
+        Page::Browser | Page::BrowserProfiles | Page::BrowserShortcuts => {
+            browser(editor, catalog, colors, width)
+        }
         Page::Notifications => notifications(editor, catalog, colors, compact),
-        Page::Theme => theme(editor, catalog, colors, width),
-        Page::Graphics => graphics(editor, catalog, colors, compact),
+        Page::Interface => interface(editor, catalog, colors, width, compact),
+        Page::Performance => performance(editor, catalog, colors),
         Page::Categories => categories(editor, catalog, colors),
     };
-    let mut options = column![hatched_rule(colors), selected]
-        .width(Length::Fill)
-        .spacing(10)
-        .padding([0, 4]);
+    let mut options = column![].width(Length::Fill).spacing(10).padding([0, 4]);
+    if !fixed_header {
+        options = options.push(page_header(editor.page, catalog, colors, !compact));
+    }
+    options = options.push(selected);
     let hint = if editor.write_error {
         Some(catalog.settings_write_error.clone())
     } else if !editor.categories_valid {
@@ -248,6 +342,68 @@ fn options_panel<'a>(
     options
 }
 
+// A translated title or tab set that cannot comfortably fit must stay
+// scrollable rather than consuming the options viewport.
+fn header_fits(page: Page, catalog: &Catalog, width: f32) -> bool {
+    let total = page
+        .tabs()
+        .iter()
+        .map(|p| p.tab_label(catalog).chars().count() * 9 + 24)
+        .sum::<usize>();
+    page.root().label(catalog).chars().count() as f32 * 16.0 < width && total as f32 <= width
+}
+
+fn page_header<'a>(
+    route: Page,
+    catalog: &Catalog,
+    colors: Colors,
+    title: bool,
+) -> iced::widget::Column<'a, Message> {
+    let mut options = column![].width(Length::Fill).spacing(8).padding([0, 4]);
+    if title {
+        options = options.push(
+            text(route.root().label(catalog))
+                .font(HEADING)
+                .size(29)
+                .line_height(Pixels(36.0))
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    let tabs = route.tabs();
+    if !tabs.is_empty() {
+        let mut links = row![].spacing(4);
+        for &page in tabs {
+            let label = page.tab_label(catalog);
+            let current = route == page;
+            let action = Message::SettingsPage(page);
+            links = links.push(control(
+                button(
+                    text(label.clone())
+                        .size(14)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                )
+                .padding([5, 9])
+                .style(move |_, status| control_style(colors, status, current)),
+                Some(action),
+                Semantic::new(format!("settings.tab.{page:?}"), Role::Tab, label.as_ref())
+                    .parent("settings.tabs")
+                    .selected(current),
+                colors,
+            ));
+        }
+        options = options.push(describe(
+            links.wrap(),
+            Semantic::new(
+                "settings.tabs",
+                Role::TabList,
+                route.root().label(catalog).as_ref(),
+            ),
+        ));
+    }
+    options = options.push(hatched_rule(colors));
+    options
+}
+
 pub(super) fn navigation_button(
     page: Page,
     selected: bool,
@@ -257,8 +413,8 @@ pub(super) fn navigation_button(
 ) -> Button<'static, Message> {
     button(
         text(page.label(catalog))
-            .size(if tight { 17 } else { 20 })
-            .line_height(Pixels(if tight { 21.0 } else { 25.0 }))
+            .size(if tight { 16 } else { 17 })
+            .line_height(Pixels(if tight { 20.0 } else { 23.0 }))
             .wrapping(text::Wrapping::WordOrGlyph),
     )
     .width(Length::Fill)

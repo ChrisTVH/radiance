@@ -79,19 +79,6 @@ pub(super) fn label(value: impl Into<LocalizedText>) -> iced::widget::Text<'stat
     text(value.into()).size(14).line_height(Pixels(20.0))
 }
 
-pub(super) fn choice(
-    label: impl Into<LocalizedText>,
-    selected: bool,
-    message: Message,
-    colors: Colors,
-) -> Button<'static, Message> {
-    button(container(text(label.into()).size(21).line_height(Pixels(26.0))).center_y(35))
-        .width(Length::Fill)
-        .padding([0, 15])
-        .style(move |_, state| control_style(colors, state, selected))
-        .on_press(message)
-}
-
 pub(super) fn item(
     value: impl Into<String>,
     selected: bool,

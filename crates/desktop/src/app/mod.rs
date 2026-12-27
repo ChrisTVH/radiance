@@ -457,7 +457,7 @@ impl App {
         } else if let Some(settings) = &self.settings {
             if let Some((slot, _)) = &settings.proxy_draft.authentication {
                 (11, None, *slot as u64)
-            } else if settings.page == SettingsPage::Browser {
+            } else if settings.page == SettingsPage::BrowserProfiles && !settings.compact_index {
                 let editor = &settings.browser_profiles;
                 // Profile form actions address the current draft. A switch to
                 // another opaque target must retire previous native controls
@@ -470,10 +470,18 @@ impl App {
                         None => (15, None, 0),
                     }
                 } else {
-                    (9, None, settings.page as u64)
+                    (
+                        9,
+                        None,
+                        ((settings.page as u64) << 1) | u64::from(settings.compact_index),
+                    )
                 }
             } else {
-                (9, None, settings.page as u64)
+                (
+                    9,
+                    None,
+                    ((settings.page as u64) << 1) | u64::from(settings.compact_index),
+                )
             }
         } else {
             (10, self.selected, 0)

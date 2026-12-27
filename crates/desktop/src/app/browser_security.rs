@@ -229,7 +229,8 @@ impl App {
                         self.browser_temporary_session = false;
                         self.browser_panel = BrowserPanelMode::Split;
                     } else {
-                        return self.update(Message::PreferencesPage(SettingsPage::Browser));
+                        return self
+                            .update(Message::PreferencesPage(SettingsPage::BrowserProfiles));
                     }
                 }
                 Some(Intent::Replacement(id)) => {
@@ -276,7 +277,8 @@ impl App {
             return None;
         }
         let editor = self.settings.as_ref().filter(|editor| {
-            editor.page == SettingsPage::Browser && editor.browser_profiles.catalog.is_none()
+            editor.page == SettingsPage::BrowserProfiles
+                && editor.browser_profiles.catalog.is_none()
         })?;
         if self.browser_catalog_available() {
             return None;
@@ -309,14 +311,14 @@ impl App {
             return Task::none();
         }
         if self.browser_access.status == Status::Failed && !self.browser_access.busy() {
-            return self.update(Message::PreferencesPage(SettingsPage::Browser));
+            return self.update(Message::PreferencesPage(SettingsPage::BrowserProfiles));
         }
         let job = self.start_browser_catalog_read(Intent::Open, false);
         if !self.browser_access.busy() {
             if self.profile.is_none() && self.browser_profiles.is_none() {
                 self.browser_access.status = Status::Failed;
             }
-            return self.update(Message::PreferencesPage(SettingsPage::Browser));
+            return self.update(Message::PreferencesPage(SettingsPage::BrowserProfiles));
         }
         job.map_or_else(Task::none, |job| Task::future(job.run()))
     }

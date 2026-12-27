@@ -11,7 +11,7 @@ fn settings_apply_and_persist_without_leaving_the_dialog() {
 
     let _ = app.update(Message::Search("keep this filter".into()));
     let _ = app.update(Message::Preferences);
-    let _ = app.update(Message::SettingsPage(SettingsPage::Theme));
+    let _ = app.update(Message::SettingsPage(SettingsPage::Interface));
     let _ = app.update(Message::SettingsTheme(Some(
         radiance_desktop::theme::ThemeResource::builtin(chosen_theme).id,
     )));
@@ -19,15 +19,17 @@ fn settings_apply_and_persist_without_leaving_the_dialog() {
     let _ = app.update(Message::SettingsPage(SettingsPage::General));
     let _ = app.update(Message::SettingsLanguage(Some(chosen_language.id())));
     assert_eq!(app.language, chosen_language);
-    let _ = app.update(Message::SettingsPage(SettingsPage::Downloads));
+    let _ = app.update(Message::SettingsPage(SettingsPage::Connection));
     let _ = app.update(Message::SettingsConnections(chosen_limit));
     assert_eq!(app.preferences.max_connections, chosen_limit);
+    let _ = app.update(Message::SettingsPage(SettingsPage::General));
     let _ = app.update(Message::SettingsUnits(ByteUnits::Si));
     assert_eq!(app.preferences.units, ByteUnits::Si);
-    assert_eq!(app.settings.as_ref().unwrap().page, SettingsPage::Downloads);
+    assert_eq!(app.settings.as_ref().unwrap().page, SettingsPage::General);
 
-    let _ = app.update(Message::SettingsPage(SettingsPage::Graphics));
+    let _ = app.update(Message::SettingsPage(SettingsPage::Performance));
     let _ = app.update(Message::SettingsGraphics(crate::graphics::Backend::OpenGl));
+    let _ = app.update(Message::SettingsPage(SettingsPage::Interface));
     let _ = app.update(Message::SettingsTextSize(crate::graphics::TextSize::P150));
     assert_eq!(app.preferences.text_size.factor(), 1.5);
     assert_eq!(
@@ -36,7 +38,7 @@ fn settings_apply_and_persist_without_leaving_the_dialog() {
     );
     assert_eq!(app.graphics, crate::graphics::Backend::Software);
     assert_eq!(app.preferences.graphics, crate::graphics::Backend::OpenGl);
-    assert_eq!(app.settings.as_ref().unwrap().page, SettingsPage::Graphics);
+    assert_eq!(app.settings.as_ref().unwrap().page, SettingsPage::Interface);
 
     let _ = app.update(Message::SettingsPage(SettingsPage::Categories));
     let _ = app.update(Message::EditCategory(Category::Document));
@@ -93,7 +95,7 @@ fn download_user_agent_is_saved_invalid_drafts_do_not_apply_and_blank_restores_d
     let profile = Profile::open(&root).unwrap();
     let mut app = App::with_profile(Engine::Real, Some(profile.clone()));
     let _ = app.update(Message::Preferences);
-    let _ = app.update(Message::SettingsPage(SettingsPage::Downloads));
+    let _ = app.update(Message::SettingsPage(SettingsPage::Connection));
     assert!(app.preferences.user_agent.is_empty());
     let agent = "Mozilla/5.0 (Example client)".to_owned();
     let _ = app.update(Message::SettingsUserAgent(agent.clone()));
@@ -117,7 +119,7 @@ fn graphics_restart_notice_only_expires_for_the_current_selection() {
 
     let mut app = App::new(Engine::Demo(crate::runtime::worker::Demo::Complete));
     let _ = app.update(Message::Preferences);
-    let _ = app.update(Message::SettingsPage(SettingsPage::Graphics));
+    let _ = app.update(Message::SettingsPage(SettingsPage::Performance));
     assert!(app.settings.as_ref().unwrap().graphics_notice.is_none());
 
     let _ = app.update(Message::SettingsGraphics(Backend::OpenGl));
@@ -186,9 +188,11 @@ fn download_file_settings_save_selected_folder_and_support_reset() {
     assert_eq!(app.preferences.storage_mode, StorageMode::Continuous);
     let _ = app.update(Message::BrowsePartialDirectory);
     assert!(app.picker.is_none());
-    let _ = app.update(Message::SettingsPage(SettingsPage::Downloads));
+    let _ = app.update(Message::SettingsPage(SettingsPage::DownloadFiles));
     let _ = app.update(Message::SettingsStorageMode(StorageMode::Parts));
+    let _ = app.update(Message::SettingsPage(SettingsPage::Downloads));
     let _ = app.update(Message::SettingsPreserveRemoteModified(true));
+    let _ = app.update(Message::SettingsPage(SettingsPage::DownloadFiles));
     let _ = app.update(Message::BrowsePartialDirectory);
     assert_eq!(
         app.picker.as_ref().unwrap().purpose,

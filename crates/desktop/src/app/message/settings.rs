@@ -15,16 +15,17 @@ use radiance_platform::autostart;
 
 impl App {
     #[cfg(all(feature = "browser", target_os = "linux"))]
-    fn browser_settings_open(&self) -> bool {
+    fn browser_settings_open(&self, page: SettingsPage) -> bool {
         self.picker.is_none()
             && self
                 .settings
                 .as_ref()
-                .is_some_and(|editor| editor.page == SettingsPage::Browser)
+                .is_some_and(|editor| editor.page == page)
     }
 
     pub(super) fn update_settings(&mut self, message: Message) -> Task<Message> {
         // Ordinary and page-specific entry points share the same editor.
+        let compact_index = matches!(message, Message::Preferences);
         let message = match message {
             Message::Preferences => Message::PreferencesPage(SettingsPage::General),
             other => other,
@@ -48,7 +49,7 @@ impl App {
             }
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Message::SettingsBrowserEnabled(enabled) => {
-                if self.browser_settings_open()
+                if self.browser_settings_open(SettingsPage::Browser)
                     && self.edit_preferences_checked(|prefs, _| prefs.browser_enabled = enabled)
                     && !enabled
                 {
@@ -60,7 +61,7 @@ impl App {
                 } else if let Some(editor) = &mut self.settings {
                     editor.values.browser_enabled = self.preferences.browser_enabled;
                 }
-                if self.browser_settings_open() && self.browser_enabled() {
+                if self.browser_settings_open(SettingsPage::Browser) && self.browser_enabled() {
                     return self.request_browser_editor_catalog();
                 }
             }
@@ -68,7 +69,7 @@ impl App {
             Message::SettingsBrowserGpu(enabled) => {
                 // This choice is read only when a new browser helper starts.
                 // Changing it must neither close the panel nor retire a host.
-                if self.browser_settings_open()
+                if self.browser_settings_open(SettingsPage::Performance)
                     && self.browser_enabled()
                     && !self.edit_preferences_checked(|prefs, _| prefs.browser_gpu = enabled)
                     && let Some(editor) = &mut self.settings
@@ -78,7 +79,7 @@ impl App {
             }
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Message::SettingsBrowserMemorySaver(enabled) => {
-                if self.browser_settings_open()
+                if self.browser_settings_open(SettingsPage::Browser)
                     && self.browser_enabled()
                     && !self
                         .edit_preferences_checked(|prefs, _| prefs.browser_memory_saver = enabled)
@@ -89,7 +90,7 @@ impl App {
             }
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Message::SettingsBrowserMemoryMode(mode) => {
-                if self.browser_settings_open()
+                if self.browser_settings_open(SettingsPage::Browser)
                     && self.browser_memory_saver().is_some()
                     && !self.edit_preferences_checked(|prefs, _| prefs.browser_memory_mode = mode)
                     && let Some(editor) = &mut self.settings
@@ -116,7 +117,7 @@ impl App {
                 }
                 if reveal
                     && self.settings.as_ref().is_some_and(|editor| {
-                        editor.page == SettingsPage::Browser
+                        editor.page == SettingsPage::BrowserProfiles
                             && editor.browser_profiles.draft.is_some()
                     })
                 {
@@ -145,12 +146,13 @@ impl App {
                     self.engine == Engine::Real && self.profile.is_some();
                 editor.notification_sound_busy = self.sound_import.is_pending();
                 editor.page = page;
+                editor.compact_index = compact_index;
                 editor.set_presentation_resources(
                     self.presentation.languages.clone(),
                     self.presentation.themes.clone(),
                 );
                 self.settings = Some(editor);
-                if page == SettingsPage::Browser {
+                if page == SettingsPage::BrowserProfiles {
                     return Task::batch([
                         crate::ui::dialogs::settings::reveal_form(
                             crate::ui::dialogs::settings::PROFILE_SECTION,
@@ -158,7 +160,7 @@ impl App {
                         self.request_browser_editor_catalog(),
                     ]);
                 }
-                if matches!(page, SettingsPage::General | SettingsPage::Theme) {
+                if matches!(page, SettingsPage::General | SettingsPage::Interface) {
                     return self.refresh_presentation();
                 }
             }
@@ -166,7 +168,11 @@ impl App {
                 if self.picker.is_none()
                     && let Some(editor) = &mut self.settings
                 {
+                    if editor.proxy_draft.authentication.is_some() {
+                        return Task::none();
+                    }
                     editor.page = page;
+                    editor.compact_index = false;
                     if page == SettingsPage::General {
                         editor.autostart = startup_status(self.engine);
                     }
@@ -174,13 +180,22 @@ impl App {
                         crate::ui::dialogs::settings::OPTIONS_SCROLL,
                         iced::widget::scrollable::RelativeOffset::START,
                     );
-                    return if matches!(page, SettingsPage::General | SettingsPage::Theme) {
+                    return if matches!(page, SettingsPage::General | SettingsPage::Interface) {
                         Task::batch([scroll, self.refresh_presentation()])
-                    } else if page == SettingsPage::Browser {
+                    } else if page == SettingsPage::BrowserProfiles {
                         Task::batch([scroll, self.request_browser_editor_catalog()])
                     } else {
                         scroll
                     };
+                }
+            }
+            Message::SettingsIndex => {
+                if self.picker.is_none()
+                    && let Some(editor) = &mut self.settings
+                    && editor.proxy_draft.authentication.is_none()
+                {
+                    editor.compact_index = true;
+                    editor.page = SettingsPage::General;
                 }
             }
             Message::SettingsAutostart(enabled) => {
@@ -212,7 +227,7 @@ impl App {
                 if self
                     .settings
                     .as_ref()
-                    .is_some_and(|editor| editor.page == SettingsPage::Graphics)
+                    .is_some_and(|editor| editor.page == SettingsPage::Interface)
                 {
                     self.edit_preferences(|prefs, _| prefs.text_size = value);
                 }
@@ -270,7 +285,12 @@ impl App {
             Message::SettingsStorageMode(mode) if self.download_settings_open() => {
                 self.edit_preferences(|prefs, _| prefs.storage_mode = mode);
             }
-            Message::SettingsPreserveRemoteModified(enabled) if self.download_settings_open() => {
+            Message::SettingsPreserveRemoteModified(enabled)
+                if self
+                    .settings
+                    .as_ref()
+                    .is_some_and(|editor| editor.page == SettingsPage::Downloads) =>
+            {
                 self.edit_preferences(|prefs, _| prefs.preserve_remote_modified = enabled);
             }
             Message::SettingsResetPartialDirectory if self.download_settings_open() => {
@@ -348,7 +368,7 @@ impl App {
         use crate::ui::dialogs::settings::ShortcutEdit;
         use radiance_browser::ShortcutSet;
 
-        if !self.browser_settings_open() || !self.browser_enabled() {
+        if !self.browser_settings_open(SettingsPage::BrowserShortcuts) || !self.browser_enabled() {
             return;
         }
         match action {
@@ -394,7 +414,7 @@ impl App {
         let Some(editor) = self
             .settings
             .as_mut()
-            .filter(|editor| self.picker.is_none() && editor.page == SettingsPage::Connection)
+            .filter(|editor| self.picker.is_none() && editor.page == SettingsPage::Proxy)
         else {
             return Task::none();
         };

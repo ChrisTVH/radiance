@@ -1,4 +1,4 @@
-use super::{Editor, controls::heading};
+use super::Editor;
 use crate::{
     app::Message,
     color,
@@ -93,7 +93,6 @@ pub(super) fn notifications(
         colors,
     ));
     let mut form = column![
-        heading(catalog.settings_notifications.clone()),
         text(catalog.settings_notifications_hint.clone())
             .size(14)
             .color(color(colors.muted)),

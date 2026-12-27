@@ -134,7 +134,7 @@ EGL/OpenGL ES compositor. Smithay loads `libEGL.so.1` at runtime; the system
 needs a hardware EGL/OpenGL ES 3 driver with DMA-BUF texture import support
 for the GPU path. Browser GPU acceleration is enabled by default when the
 build and hardware support it, independently of the main Iced renderer.
-Disable it in the browser settings to use software the next time the
+Disable it under Settings → Performance to use software the next time the
 integrated browser opens; changing the setting does not restart an active
 browser session. GPU compositor initialization occurs only in the on-demand
 browser companion. After a recoverable GPU backend failure, Radiance retires

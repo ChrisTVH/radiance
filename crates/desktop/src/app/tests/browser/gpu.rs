@@ -28,7 +28,7 @@ fn browser_gpu_settings_are_scoped_and_leave_the_open_panel_unchanged() {
     let _ = app.update(Message::Preferences);
     let _ = app.update(Message::SettingsBrowserGpu(false));
     assert!(app.preferences.browser_gpu);
-    drive_catalog_message(&mut app, Message::SettingsPage(SettingsPage::Browser));
+    drive_catalog_message(&mut app, Message::SettingsPage(SettingsPage::Performance));
 
     // Force a publication failure before the effective GPU preference changes.
     let record = profile.directory().join("categories");
@@ -47,16 +47,19 @@ fn browser_gpu_settings_are_scoped_and_leave_the_open_panel_unchanged() {
     assert_eq!(app.preferences.graphics, graphics);
     assert!(!Preferences::load(&profile).unwrap().browser_gpu);
 
+    let _ = app.update(Message::SettingsPage(SettingsPage::Browser));
     let _ = app.update(Message::SettingsBrowserEnabled(false));
+    let _ = app.update(Message::SettingsPage(SettingsPage::Performance));
     let _ = app.update(Message::SettingsBrowserGpu(true));
     assert!(!app.preferences.browser_gpu);
+    let _ = app.update(Message::SettingsPage(SettingsPage::Browser));
     drive_catalog_message(&mut app, Message::SettingsBrowserEnabled(true));
     let _ = app.update(Message::CloseAdd);
     drop(app);
     let mut reopened = App::with_profile(demo, Some(profile.clone()));
     drive_catalog_message(
         &mut reopened,
-        Message::PreferencesPage(SettingsPage::Browser),
+        Message::PreferencesPage(SettingsPage::Performance),
     );
     assert!(!reopened.settings.as_ref().unwrap().values.browser_gpu);
     let _ = reopened.update(Message::SettingsBrowserGpu(true));

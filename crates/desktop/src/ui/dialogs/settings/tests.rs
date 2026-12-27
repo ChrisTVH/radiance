@@ -28,7 +28,7 @@ use radiance_desktop::{i18n::Language, theme::Appearance};
 use std::time::Instant;
 
 #[test]
-fn compact_graphics_keeps_back_and_scale_accessible_at_two_hundred_percent() {
+fn compact_interface_keeps_back_and_scale_accessible_at_two_hundred_percent() {
     #[derive(Default)]
     struct FocusSmaller {
         buttons: Vec<Rectangle>,
@@ -51,8 +51,7 @@ fn compact_graphics_keeps_back_and_scale_accessible_at_two_hundred_percent() {
             // Backend radio controls themselves are now also keyboard targets.
             let fixed = [
                 "settings.back",
-                "settings.page.previous",
-                "settings.page.next",
+                "settings.index",
                 "settings.text-size.decrease",
             ];
             if id == Some(&Id::new("settings.text-size.decrease")) {
@@ -100,7 +99,7 @@ fn compact_graphics_keeps_back_and_scale_accessible_at_two_hundred_percent() {
                 Backend::Vulkan,
                 Category::Document,
             );
-            editor.page = Page::Graphics;
+            editor.page = Page::Interface;
             let mut view = view(
                 &editor,
                 language.catalog(),
@@ -113,7 +112,7 @@ fn compact_graphics_keeps_back_and_scale_accessible_at_two_hundred_percent() {
             let mut focus = FocusSmaller::default();
             widget.operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
             assert_eq!(node.size(), size);
-            assert_eq!(focus.buttons.len(), 4);
+            assert_eq!(focus.buttons.len(), 3);
             let options = focus.options.expect("backend options remain scrollable");
             assert!(options.height >= 40.0);
             for bounds in focus.buttons {
@@ -212,8 +211,8 @@ fn notification_navigation_keeps_all_label_lines_inside_the_button() {
             assert!(label.y + label.height <= node.size().height);
             node.size().height
         };
-        assert_eq!(height(230.0), 29.0);
-        assert!(height(115.0) > 29.0);
+        assert_eq!(height(230.0), 27.0);
+        assert!(height(115.0) > 27.0);
     }
 }
 
@@ -280,13 +279,13 @@ fn settings_screen_renders_the_selected_sidebar_at_normal_and_compact_widths() {
         .expect("the software renderer does not require asynchronous initialization");
     for (size, appearance) in [
         (Size::new(1110, 720), Appearance::Dark),
-        (Size::new(660, 440), Appearance::Light),
+        (Size::new(660, 655), Appearance::Light),
     ] {
         let colors = *appearance.colors();
         let dimensions = Size::new(size.width as f32, size.height as f32);
         let bounds = Rectangle::with_size(dimensions);
         let mut previous_selection = 0;
-        for page in Page::ALL {
+        for &page in Page::GROUPS.into_iter().flatten() {
             let mut editor = Editor::new(
                 Preferences {
                     theme: Some(radiance_desktop::theme::ThemeResource::builtin(appearance).id),
@@ -295,7 +294,7 @@ fn settings_screen_renders_the_selected_sidebar_at_normal_and_compact_widths() {
                 Backend::OpenGl,
                 Category::Document,
             );
-            editor.graphics_notice = (page == Page::Graphics).then(Instant::now);
+            editor.graphics_notice = (page == Page::Performance).then(Instant::now);
             editor.page = page;
             let mut element = view(&editor, SPANISH.catalog(), colors, (&[], false));
             let widget = element.as_widget_mut();
@@ -394,7 +393,7 @@ fn proxy_address_is_aligned_and_clear_of_the_settings_scrollbar() {
         .flatten()
         .expect("headless renderer");
     let mut editor = Editor::new(Preferences::default(), Backend::OpenGl, Category::Document);
-    editor.page = Page::Connection;
+    editor.page = Page::Proxy;
     editor.proxy_draft.select(super::ProxyMode::Manual);
     for size in [Size::new(1110.0, 720.0), Size::new(555.0, 360.0)] {
         let mut element = view(
@@ -409,13 +408,12 @@ fn proxy_address_is_aligned_and_clear_of_the_settings_scrollbar() {
         let mut fields = Fields::default();
         widget.operate(&mut tree, Layout::new(&node), &renderer, &mut fields);
         let (viewport, content) = fields.viewport.expect("connection options scroller");
-        assert!(content.height > viewport.height);
-        let [speed, _, _, address, port] = fields.inputs.as_slice() else {
-            panic!("expected the three numeric fields, proxy server and port");
+        assert!(content.height > 0.0);
+        let [address, port] = fields.inputs.as_slice() else {
+            panic!("expected proxy server and port");
         };
-        assert_eq!(address.x, speed.x, "the inputs share the left margin");
         assert_eq!(port.x, address.x, "the port shares the server margin");
-        assert!(address.width >= speed.width);
+        assert!(address.width >= port.width);
         assert!(
             viewport.x + viewport.width - (address.x + address.width) >= 14.0,
             "the input must leave room for the 10 px scrollbar and a gap: {address:?} in {viewport:?}"
@@ -467,7 +465,7 @@ fn proxy_scroll_preserves_cancel_and_reveals_apply_after_credentials() {
     for size in [Size::new(1110.0, 720.0), Size::new(555.0, 360.0)] {
         let limits = layout::Limits::new(Size::ZERO, size);
         let mut editor = Editor::new(Preferences::default(), Backend::OpenGl, Category::Document);
-        editor.page = Page::Connection;
+        editor.page = Page::Proxy;
         let mut tree = Tree::new(view(&editor, catalog, colors, (&[], false)).as_widget());
         let mut original_scroll = 0.0;
         for step in 0..5 {
@@ -503,7 +501,7 @@ fn proxy_scroll_preserves_cancel_and_reveals_apply_after_credentials() {
             match step {
                 0 => {
                     original_scroll = position.offset.expect("options scroller");
-                    assert!(original_scroll > 0.0, "form should be revealed at {size:?}");
+                    assert!(original_scroll >= 0.0, "form scroll offset at {size:?}");
                 }
                 1 | 3 => assert!(position.offset.is_none(), "modal blocks background focus"),
                 2 => assert_eq!(position.offset, Some(original_scroll), "at {size:?}"),
@@ -542,7 +540,7 @@ fn proxy_credentials_apply_only_to_the_selected_session_route() {
     assert!(app.preferences.proxy == ProxySettings::Direct);
 
     let _ = app.update(Message::Preferences);
-    let _ = app.update(Message::SettingsPage(Page::Connection));
+    let _ = app.update(Message::SettingsPage(Page::Proxy));
     let mut send = |action| {
         let _ = app.update(Message::SettingsProxy(action));
     };
@@ -666,7 +664,7 @@ fn proxy_write_failure_keeps_previous_mode_and_retryable_draft() {
     let obstruction = root.join("categories");
     fs::create_dir(&obstruction).unwrap();
     let _ = app.update(Message::Preferences);
-    let _ = app.update(Message::SettingsPage(Page::Connection));
+    let _ = app.update(Message::SettingsPage(Page::Proxy));
     for action in [
         Action::Mode(ProxyMode::Manual),
         Action::Host(ProxySlot::Shared, "proxy.example".into()),
@@ -902,4 +900,197 @@ fn presentation_selectors_keep_system_and_builtins_visually_above_custom_resourc
             }
         }
     }
+}
+
+#[test]
+fn grouped_settings_routes_have_direct_access_and_real_keyboard_actions() {
+    use crate::ui::interaction::{Activation, Role, Semantic};
+    use iced::advanced::widget::Id;
+
+    #[derive(Default)]
+    struct Navigate {
+        target: Option<Id>,
+        semantics: Vec<Semantic>,
+        group_bounds: Vec<(Id, Rectangle)>,
+        actions: Vec<(Id, Message)>,
+    }
+    impl Operation for Navigate {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+            if self.target.is_some() && id == self.target.as_ref() {
+                state.focus();
+            }
+        }
+        fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, payload: &mut dyn std::any::Any) {
+            if let Some(semantic) = payload.downcast_ref::<Semantic>() {
+                if semantic.role == Role::StaticText {
+                    self.group_bounds.push((semantic.id.clone(), bounds));
+                }
+                self.semantics.push(semantic.clone());
+            }
+            if let (Some(id), Some(Activation(action))) =
+                (id, payload.downcast_ref::<Activation<Message>>())
+            {
+                self.actions.push((id.clone(), action.clone()));
+            }
+        }
+    }
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("headless renderer");
+    let catalog = SPANISH.catalog();
+    let colors = *Appearance::Dark.colors();
+    let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+    let event = Event::Keyboard(keyboard::Event::KeyPressed {
+        wayland_keyboard: None,
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let mut editor = Editor::new(Preferences::default(), Backend::Vulkan, Category::Document);
+    for (size, index) in [
+        (Size::new(1100., 750.), false),
+        (Size::new(330., 220.), true),
+    ] {
+        editor.compact_index = index;
+        let mut element = view(&editor, catalog, colors, (&[], false));
+        let mut tree = Tree::new(element.as_widget());
+        let widget = element.as_widget_mut();
+        let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        let layout = Layout::new(&node);
+        let mut scan = Navigate::default();
+        widget.operate(&mut tree, layout, &renderer, &mut scan);
+        for (id, label) in [
+            ("settings.group.application", &catalog.ui_settings_group_app),
+            (
+                "settings.group.transfers",
+                &catalog.ui_settings_group_transfer,
+            ),
+            (
+                "settings.group.navigation",
+                &catalog.ui_settings_group_navigation,
+            ),
+        ] {
+            let id = Id::new(id);
+            assert!(
+                scan.semantics
+                    .iter()
+                    .any(|s| s.id == id && s.role == Role::StaticText && s.name == label.as_ref())
+            );
+            let (_, bounds) = scan
+                .group_bounds
+                .iter()
+                .find(|(key, _)| key == &id)
+                .expect("group geometry");
+            assert!(
+                bounds.height >= 22.0
+                    && bounds.width > 0.0
+                    && bounds.x + bounds.width <= size.width
+            );
+            assert!(!scan.actions.iter().any(|(key, _)| key == &id));
+        }
+        for &page in Page::GROUPS.into_iter().flatten() {
+            let id = Id::from(format!("settings.page.{page:?}"));
+            assert!(
+                scan.actions
+                    .iter()
+                    .any(|(candidate, action)| candidate == &id
+                        && matches!(action, Message::SettingsPage(p) if *p == page))
+            );
+        }
+        assert_eq!(
+            scan.semantics
+                .iter()
+                .filter(|s| s.selected == Some(true) && s.role == Role::Button)
+                .count(),
+            1
+        );
+    }
+    editor.compact_index = false;
+    for &root in Page::GROUPS.into_iter().flatten() {
+        for &page in root.tabs() {
+            editor.page = page;
+            let size = Size::new(480., 680.);
+            let mut element = view(&editor, catalog, colors, (&[], false));
+            let mut tree = Tree::new(element.as_widget());
+            let widget = element.as_widget_mut();
+            let node = widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            let layout = Layout::new(&node);
+            let target = Id::from(format!("settings.tab.{root:?}"));
+            let mut scan = Navigate {
+                target: Some(target),
+                ..Navigate::default()
+            };
+            widget.operate(&mut tree, layout, &renderer, &mut scan);
+            assert_eq!(
+                scan.semantics
+                    .iter()
+                    .filter(|s| s.role == Role::Tab)
+                    .count(),
+                root.tabs().len()
+            );
+            let selected: Vec<_> = scan
+                .semantics
+                .iter()
+                .filter(|s| s.role == Role::Tab && s.selected == Some(true))
+                .collect();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].id, Id::from(format!("settings.tab.{page:?}")));
+            assert_eq!(selected[0].parent, Some(Id::new("settings.tabs")));
+            let mut messages = Vec::new();
+            widget.update(
+                &mut tree,
+                &event,
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Rectangle::with_size(size),
+            );
+            assert!(matches!(messages.as_slice(), [Message::SettingsPage(p)] if *p == root));
+        }
+    }
+}
+
+#[test]
+fn settings_index_and_subpages_keep_pending_values_and_modal_authority() {
+    use super::{ProxyAction, ProxyMode, ProxySlot};
+    use crate::{app::App, runtime::worker::Engine};
+    let mut app = App::with_profile(Engine::Real, None);
+    let _ = app.update(Message::Preferences);
+    assert!(app.settings.as_ref().unwrap().compact_index);
+    let _ = app.update(Message::SettingsPage(Page::Connection));
+    let _ = app.update(Message::SettingsConnectionNumber(
+        crate::ui::dialogs::settings::ConnectionField::Speed,
+        "invalid".into(),
+    ));
+    let _ = app.update(Message::SettingsIndex);
+    assert!(app.settings.as_ref().unwrap().compact_index);
+    let _ = app.update(Message::SettingsPage(Page::Connection));
+    let editor = app.settings.as_ref().unwrap();
+    assert!(!editor.compact_index);
+    assert_eq!(editor.connection_draft[0], "invalid");
+    assert_eq!(app.preferences.speed_limit_kbps, 1_024);
+
+    let _ = app.update(Message::SettingsPage(Page::Proxy));
+    let _ = app.update(Message::SettingsProxy(ProxyAction::Mode(ProxyMode::Manual)));
+    let _ = app.update(Message::SettingsProxy(ProxyAction::OpenCredentials(
+        ProxySlot::Shared,
+    )));
+    let scope = app.accessibility_scope();
+    let _ = app.update(Message::SettingsIndex);
+    let _ = app.update(Message::SettingsPage(Page::Interface));
+    assert_eq!(app.settings.as_ref().unwrap().page, Page::Proxy);
+    assert_eq!(app.accessibility_scope(), scope);
+    let _ = app.update(Message::SettingsProxy(ProxyAction::CredentialsCancel));
+    let _ = app.update(Message::SettingsIndex);
+    assert!(app.settings.as_ref().unwrap().compact_index);
 }

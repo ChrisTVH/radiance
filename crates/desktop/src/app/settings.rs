@@ -4,7 +4,7 @@ impl App {
     pub(super) fn download_settings_open(&self) -> bool {
         self.settings
             .as_ref()
-            .is_some_and(|editor| editor.page == SettingsPage::Downloads)
+            .is_some_and(|editor| editor.page == SettingsPage::DownloadFiles)
     }
 
     pub(super) fn edit_preferences(&mut self, change: impl Fn(&mut Preferences, Category)) {

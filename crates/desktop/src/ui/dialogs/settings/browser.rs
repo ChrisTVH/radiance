@@ -26,7 +26,7 @@ use radiance_desktop::{
 use std::fmt;
 
 #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
-mod gpu;
+pub(super) mod gpu;
 #[cfg(all(feature = "browser", target_os = "linux"))]
 mod security;
 #[cfg(all(feature = "browser", target_os = "linux"))]
@@ -100,6 +100,24 @@ pub(super) fn browser<'a>(
 ) -> Element<'a, Message> {
     #[cfg(all(feature = "browser", target_os = "linux"))]
     {
+        if editor.page == super::Page::BrowserProfiles
+            || editor.page == super::Page::BrowserShortcuts
+        {
+            if !editor.values.browser_enabled {
+                return text(catalog.browser_disabled_hint.clone())
+                    .size(14)
+                    .color(color(colors.muted))
+                    .into();
+            }
+            return if editor.page == super::Page::BrowserProfiles {
+                container(browser_profiles(editor, catalog, colors))
+                    .id(PROFILE_SECTION)
+                    .into()
+            } else {
+                shortcuts::view(editor, catalog, colors, width)
+            };
+        }
+
         let enabled = editor.values.browser_enabled;
         let action = Message::SettingsBrowserEnabled(!enabled);
         let toggle = control(
@@ -128,18 +146,26 @@ pub(super) fn browser<'a>(
         ]
         .spacing(8);
         if enabled {
-            #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
+            options = options.push(memory_saver(editor, catalog, colors));
+            #[cfg(feature = "browser-gpu")]
             {
-                options = options
-                    .push(gpu::view(editor, catalog, colors))
-                    .push(hatched_rule(colors));
+                let action = Message::SettingsPage(super::Page::Performance);
+                options = options.push(hatched_rule(colors)).push(control(
+                    item(
+                        catalog.ui_settings_open_performance.clone(),
+                        false,
+                        action.clone(),
+                        colors,
+                    ),
+                    Some(action),
+                    Semantic::new(
+                        "settings.browser.gpu-link",
+                        Role::Button,
+                        catalog.ui_settings_open_performance.as_ref(),
+                    ),
+                    colors,
+                ));
             }
-            options = options
-                .push(memory_saver(editor, catalog, colors))
-                .push(hatched_rule(colors))
-                .push(container(browser_profiles(editor, catalog, colors)).id(PROFILE_SECTION))
-                .push(hatched_rule(colors))
-                .push(shortcuts::view(editor, catalog, colors, width));
         } else {
             options = options.push(
                 text(catalog.browser_disabled_hint.clone())

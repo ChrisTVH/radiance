@@ -7,21 +7,64 @@ use crate::{
     color,
     ui::{
         components::hatched_rule,
-        dialogs::{checkbox, dialog_button, flat_input},
+        dialogs::{checkbox, dialog_button},
         interaction::{Role, Semantic, control},
     },
 };
 use iced::{
-    Element, Length,
+    Element,
     widget::{column, row, text},
 };
-use radiance_desktop::{
-    i18n::{ByteUnits, Catalog},
-    theme::Colors,
-};
+use radiance_desktop::{i18n::Catalog, theme::Colors};
 use radiance_storage::StorageMode;
 
 pub(super) fn downloads<'a>(
+    editor: &'a Editor,
+    catalog: &Catalog,
+    colors: Colors,
+) -> Element<'a, Message> {
+    let form = column![control(
+        checkbox(
+            catalog.clipboard_autofill.clone(),
+            editor.values.clipboard_autofill,
+            Message::SettingsClipboardAutofill(!editor.values.clipboard_autofill),
+            colors
+        ),
+        Some(Message::SettingsClipboardAutofill(
+            !editor.values.clipboard_autofill
+        )),
+        Semantic::new(
+            "settings.download.clipboard-autofill",
+            Role::CheckBox,
+            catalog.clipboard_autofill.as_ref()
+        )
+        .checked(editor.values.clipboard_autofill),
+        colors,
+    )]
+    .spacing(8);
+    form.push(hatched_rule(colors))
+        .push(control(
+            checkbox(
+                catalog.preserve_remote_modified.clone(),
+                editor.values.preserve_remote_modified,
+                Message::SettingsPreserveRemoteModified(!editor.values.preserve_remote_modified),
+                colors,
+            ),
+            Some(Message::SettingsPreserveRemoteModified(
+                !editor.values.preserve_remote_modified,
+            )),
+            Semantic::new(
+                "settings.download.preserve-remote-modified",
+                Role::CheckBox,
+                catalog.preserve_remote_modified.as_ref(),
+            )
+            .checked(editor.values.preserve_remote_modified),
+            colors,
+        ))
+        .into()
+}
+
+pub(super) fn files<'a>(
     editor: &'a Editor,
     catalog: &Catalog,
     colors: Colors,
@@ -39,44 +82,6 @@ pub(super) fn downloads<'a>(
             .wrapping(text::Wrapping::WordOrGlyph)
             .color(color(colors.muted)),
         hatched_rule(colors),
-        heading(catalog.units.clone()),
-        row![
-            control(
-                item(
-                    catalog.units_iec.clone(),
-                    editor.values.units == ByteUnits::Iec,
-                    Message::SettingsUnits(ByteUnits::Iec),
-                    colors
-                ),
-                Some(Message::SettingsUnits(ByteUnits::Iec)),
-                Semantic::new(
-                    "settings.units.iec",
-                    Role::RadioButton,
-                    catalog.units_iec.as_ref()
-                )
-                .checked(editor.values.units == ByteUnits::Iec),
-                colors,
-            ),
-            control(
-                item(
-                    catalog.units_si.clone(),
-                    editor.values.units == ByteUnits::Si,
-                    Message::SettingsUnits(ByteUnits::Si),
-                    colors
-                ),
-                Some(Message::SettingsUnits(ByteUnits::Si)),
-                Semantic::new(
-                    "settings.units.si",
-                    Role::RadioButton,
-                    catalog.units_si.as_ref()
-                )
-                .checked(editor.values.units == ByteUnits::Si),
-                colors,
-            ),
-        ]
-        .spacing(5)
-        .wrap(),
-        hatched_rule(colors),
         control(
             checkbox(
                 catalog.remember_folder.clone(),
@@ -92,72 +97,9 @@ pub(super) fn downloads<'a>(
             )
             .checked(editor.values.remember),
             colors,
-        ),
-        hatched_rule(colors),
-        control(
-            checkbox(
-                catalog.clipboard_autofill.clone(),
-                editor.values.clipboard_autofill,
-                Message::SettingsClipboardAutofill(!editor.values.clipboard_autofill),
-                colors
-            ),
-            Some(Message::SettingsClipboardAutofill(
-                !editor.values.clipboard_autofill
-            )),
-            Semantic::new(
-                "settings.download.clipboard-autofill",
-                Role::CheckBox,
-                catalog.clipboard_autofill.as_ref()
-            )
-            .checked(editor.values.clipboard_autofill),
-            colors,
-        ),
-        hatched_rule(colors),
-        heading(catalog.download_user_agent.clone()),
-        super::super::described_input(
-            flat_input(
-                radiance_http::DEFAULT_USER_AGENT,
-                &editor.values.user_agent,
-                colors
-            )
-            .width(Length::Fill)
-            .on_input(Message::SettingsUserAgent),
-            "settings-user-agent",
-            catalog.download_user_agent.as_ref(),
-            &editor.values.user_agent,
-            catalog,
-            colors,
-        ),
-        text(catalog.download_user_agent_hint.clone())
-            .size(13)
-            .color(color(colors.muted)),
+        )
     ]
     .spacing(8);
-    if !editor.user_agent_valid {
-        form = form.push(
-            text(catalog.download_user_agent_invalid.clone())
-                .size(14)
-                .color(color(colors.error)),
-        );
-    }
-    form = form.push(hatched_rule(colors)).push(control(
-        checkbox(
-            catalog.preserve_remote_modified.clone(),
-            editor.values.preserve_remote_modified,
-            Message::SettingsPreserveRemoteModified(!editor.values.preserve_remote_modified),
-            colors,
-        ),
-        Some(Message::SettingsPreserveRemoteModified(
-            !editor.values.preserve_remote_modified,
-        )),
-        Semantic::new(
-            "settings.download.preserve-remote-modified",
-            Role::CheckBox,
-            catalog.preserve_remote_modified.as_ref(),
-        )
-        .checked(editor.values.preserve_remote_modified),
-        colors,
-    ));
     let directory = editor.values.partial_directory.as_deref();
     form = form
         .push(hatched_rule(colors))
