@@ -96,7 +96,17 @@ impl App {
                     if radiance_platform::browser_storage::recover_stale_native_spools(&root).is_err() {
                         eprintln!("Radiance: a native download vault is still mounted.");
                     }
-                    if radiance_platform::browser_storage::recover_stale_vaults(&root).is_err() {
+                    let recovery = crate::profile::browser_recovery::active_root(&root).and_then(|active| {
+                        let current = radiance_platform::browser_storage::recover_stale_vaults(&active);
+                        if active != root {
+                            // A legacy manager may have used generation zero.
+                            let legacy = radiance_platform::browser_storage::recover_stale_vaults(&root);
+                            current.and(legacy)
+                        } else {
+                            current
+                        }
+                    });
+                    if recovery.is_err() {
                         eprintln!("Radiance: an encrypted browser vault could not be closed; it will not be reused until normal cleanup succeeds.");
                     }
                 });

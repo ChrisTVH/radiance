@@ -1,5 +1,7 @@
 //! Bounded versioned framing; RGBA bytes are never embedded in JSON.
-use super::types::{BrowserFrame, BrowserInput, HostCommand, HostEvent, SELECTION_TEXT_LIMIT};
+use super::types::{
+    BrowserFrame, BrowserInput, CHROME_NOTICE_LIMIT, HostCommand, HostEvent, SELECTION_TEXT_LIMIT,
+};
 use radiance_platform::process::ipc::{Endpoint, InheritedOutput};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -7,7 +9,7 @@ use std::{
     os::fd::{AsFd, OwnedFd},
 };
 
-const GREETING: &[u8; 13] = b"RadianceGUI\0\x18";
+const GREETING: &[u8; 13] = b"RadianceGUI\0\x19";
 pub(super) const CONTROL_LIMIT: usize = 2 * 1024 * 1024;
 const PIXEL_LIMIT: usize = 16_777_216;
 
@@ -95,6 +97,7 @@ fn valid_command(command: &HostCommand) -> bool {
         HostCommand::NativeDownloadGrant(grant) => grant.valid(),
         HostCommand::NativeDownloadCancel(ticket) => *ticket != 0,
         HostCommand::ChromeAction(action) => action.valid(),
+        HostCommand::PageZoom { tab, action } => *tab != 0 && action.is_page_zoom(),
         HostCommand::ChromeReplacement { serial, origin } => {
             *serial != 0 && origin.profile_id != Some(0) && origin.valid()
         }
@@ -123,6 +126,10 @@ fn valid_event(event: &HostEvent) -> bool {
         HostEvent::SourceInvalidated(revision) => *revision != 0,
         HostEvent::SourceReply(reply) => reply.valid(),
         HostEvent::ChromeState(state) => state.valid(),
+        HostEvent::WebProcessTerminated { tab, .. } => *tab != 0,
+        HostEvent::ChromeNotice(notice) => notice
+            .as_ref()
+            .is_none_or(|text| !text.is_empty() && text.len() <= CHROME_NOTICE_LIMIT),
         HostEvent::NativeDownloadOffer(offer) => offer.valid(),
         HostEvent::NativeDownloadProgress { ticket, .. }
         | HostEvent::NativeDownloadFinished { ticket, .. } => *ticket != 0,

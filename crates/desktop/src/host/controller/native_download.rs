@@ -1,7 +1,10 @@
 //! Bind live native offers to a single private host generation, reserve a
 //! manager transfer before granting an encrypted spool, then publish locally.
 use super::*;
-use crate::app::native_download::Admission;
+use crate::{
+    app::native_download::Admission,
+    runtime::{Diagnostic, browser_issue::BrowserIssue},
+};
 use radiance_core::download::Failure;
 use radiance_desktop::browser_bridge::{
     MAX_NATIVE_OFFERS, NativeDownloadGrant, NativeDownloadOffer,
@@ -33,8 +36,8 @@ enum Stage {
 
 pub(super) enum Prepared {
     Ready(NativeSpool),
-    ClaimFailed,
-    StorageFailed,
+    ClaimFailed(Option<BrowserIssue>),
+    StorageFailed(Option<BrowserIssue>),
 }
 
 pub(super) struct Published {
@@ -159,7 +162,10 @@ impl Desktop {
                     .is_none_or(|connection| connection.native_policy_sent != Some(true))
             {
                 let _ = self.send(HostCommand::NativeDownloadCancel(ticket));
-                return self.app.native_admission_failed(&admission).map(Msg::App);
+                return self
+                    .app
+                    .native_admission_failed(&admission, None)
+                    .map(Msg::App);
             }
             let generation = self.gen_id;
             let reserved = self.native_downloads.jobs.values().fold(0_u64, |sum, job| {
@@ -176,15 +182,19 @@ impl Desktop {
             );
             return Task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    if admission.stop.load(Ordering::Acquire)
-                        || crate::profile::sources::claim_single_attempt(
-                            &admission.profile,
-                            admission.id,
-                            &admission.history,
-                        )
-                        .is_err()
-                    {
-                        return Prepared::ClaimFailed;
+                    if admission.stop.load(Ordering::Acquire) {
+                        return Prepared::ClaimFailed(None);
+                    }
+                    if let Err(error) = crate::profile::sources::claim_single_attempt(
+                        &admission.profile,
+                        admission.id,
+                        &admission.history,
+                    ) {
+                        let issue = match BrowserIssue::storage(&error) {
+                            issue @ BrowserIssue::Keyring(_) => Some(issue),
+                            _ => None,
+                        };
+                        return Prepared::ClaimFailed(issue);
                     }
                     if !radiance_platform::browser_storage::native_spool_has_space(
                         admission.profile.directory(),
@@ -194,15 +204,15 @@ impl Desktop {
                     )
                     .unwrap_or(false)
                     {
-                        return Prepared::StorageFailed;
+                        return Prepared::StorageFailed(None);
                     }
                     match NativeSpool::create(admission.profile.directory(), admission.id.0) {
                         Ok(spool) => Prepared::Ready(spool),
-                        Err(_) => Prepared::StorageFailed,
+                        Err(error) => Prepared::StorageFailed(Some(BrowserIssue::storage(&error))),
                     }
                 })
                 .await
-                .unwrap_or(Prepared::StorageFailed);
+                .unwrap_or(Prepared::StorageFailed(None));
                 Msg::NativePrepared(generation, ticket, result)
             });
         }
@@ -276,9 +286,9 @@ impl Desktop {
                     let _ = self.send(HostCommand::NativeDownloadCancel(ticket));
                 }
                 match result {
-                    Prepared::ClaimFailed => self
+                    Prepared::ClaimFailed(issue) => self
                         .app
-                        .native_admission_failed(&job.admission)
+                        .native_admission_failed(&job.admission, issue)
                         .map(Msg::App),
                     Prepared::Ready(spool) => Task::batch([
                         self.app
@@ -286,10 +296,17 @@ impl Desktop {
                             .map(Msg::App),
                         retire_ungranted(spool),
                     ]),
-                    _ => self
-                        .app
-                        .native_fail(&job.admission, Failure::Storage)
-                        .map(Msg::App),
+                    Prepared::StorageFailed(issue) => {
+                        if let Some(issue) = issue {
+                            self.app.native_diagnostic(
+                                &job.admission,
+                                Diagnostic::BrowserStorage(issue),
+                            );
+                        }
+                        self.app
+                            .native_fail(&job.admission, Failure::Storage)
+                            .map(Msg::App)
+                    }
                 }
             }
         }

@@ -20,10 +20,13 @@ pub enum ShortcutAction {
     Back,
     Forward,
     Expand,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 impl ShortcutAction {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
         Self::NewTab,
         Self::CloseTab,
         Self::NextTab,
@@ -42,10 +45,48 @@ impl ShortcutAction {
         Self::Back,
         Self::Forward,
         Self::Expand,
+        Self::ZoomIn,
+        Self::ZoomOut,
+        Self::ZoomReset,
     ];
+
+    /// Persisted identity; never rename or reuse an ID for a different action.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::NewTab => "new-tab",
+            Self::CloseTab => "close-tab",
+            Self::NextTab => "next-tab",
+            Self::PreviousTab => "previous-tab",
+            Self::Tab1 => "tab-1",
+            Self::Tab2 => "tab-2",
+            Self::Tab3 => "tab-3",
+            Self::Tab4 => "tab-4",
+            Self::Tab5 => "tab-5",
+            Self::Tab6 => "tab-6",
+            Self::Tab7 => "tab-7",
+            Self::Tab8 => "tab-8",
+            Self::LastTab => "last-tab",
+            Self::FocusAddress => "focus-address",
+            Self::Reload => "reload",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::Expand => "expand",
+            Self::ZoomIn => "zoom-in",
+            Self::ZoomOut => "zoom-out",
+            Self::ZoomReset => "zoom-reset",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.id() == id)
+    }
 
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    pub const fn is_page_zoom(self) -> bool {
+        matches!(self, Self::ZoomIn | Self::ZoomOut | Self::ZoomReset)
     }
 
     /// Position in displayed tab order, not a persisted tab identifier.

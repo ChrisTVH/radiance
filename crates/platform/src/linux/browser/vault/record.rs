@@ -130,8 +130,7 @@ pub fn seal_record(
     encrypt(id, &key, purpose, plaintext)
 }
 
-/// Bounded private regular-file read used for ciphertext.
-pub fn read_private_record(path: &Path, limit: u64) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+fn open_private_record(path: &Path, limit: u64) -> io::Result<Option<fs::File>> {
     let before = match fs::symlink_metadata(path) {
         Ok(info) => info,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -146,11 +145,36 @@ pub fn read_private_record(path: &Path, limit: u64) -> io::Result<Option<Zeroizi
     if !valid(&before) {
         return Err(invalid());
     }
+    #[cfg(feature = "desktop")]
+    let file = native_fs::open_regular_readonly(path)?;
+    #[cfg(not(feature = "desktop"))]
     let file = fs::File::open(path)?;
     let after = file.metadata()?;
     if !valid(&after) || !native_fs::same_file(&before, &after) {
         return Err(invalid());
     }
+    Ok(Some(file))
+}
+
+/// Check only whether the recorded key is known to the selected provider.
+/// This neither reads the secret nor grants access to data: consumers still
+/// authenticate the complete record and obtain consent at the point of use.
+#[cfg(feature = "desktop")]
+pub fn check_record_key_presence(path: &Path, limit: u64) -> io::Result<bool> {
+    let Some(mut file) = open_private_record(path, limit)? else {
+        return Ok(false);
+    };
+    let mut header = [0; HEADER + TAG];
+    file.read_exact(&mut header)?;
+    keys::check_present(identity(&header)?)?;
+    Ok(true)
+}
+
+/// Bounded private regular-file read used for ciphertext.
+pub fn read_private_record(path: &Path, limit: u64) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let Some(file) = open_private_record(path, limit)? else {
+        return Ok(None);
+    };
     let mut bytes = Zeroizing::new(Vec::new());
     file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {

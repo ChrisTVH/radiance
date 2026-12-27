@@ -8,6 +8,7 @@ use std::rc::Weak;
 pub(in crate::panel) struct Publisher {
     panel: Weak<Inner>,
     pub(super) initialized: Cell<bool>,
+    pub(super) loading: Cell<bool>,
     pub(super) last_action_serial: Cell<u64>,
     queued: Cell<bool>,
     previous: RefCell<Option<ChromeSnapshot>>,
@@ -21,6 +22,7 @@ impl Publisher {
         Self {
             panel,
             initialized: Cell::new(false),
+            loading: Cell::new(false),
             last_action_serial: Cell::new(0),
             queued: Cell::new(false),
             previous: Default::default(),
@@ -54,12 +56,7 @@ impl Inner {
             .tabs
             .entries()
             .iter()
-            .map(|tab| {
-                let mut row = tab.chrome_row();
-                row.has_page |= Some(tab.id) == active && self.ui.status.is_visible();
-                row.restorable &= !row.has_page;
-                row
-            })
+            .map(|tab| tab.chrome_row())
             .collect::<Vec<_>>();
         if active.is_none() != tabs.is_empty() {
             return;
@@ -127,7 +124,7 @@ impl Tab {
             uri,
             icon: self.icon.snapshot(),
             loading: pending || view.is_some_and(|v| v.is_loading()),
-            has_page: pending || view.is_some(),
+            has_page: view.is_some(),
             restorable: !pending
                 && view.is_none()
                 && !self.hibernated.get()

@@ -78,13 +78,17 @@ fn seeded_page_only_host_loads_once_after_explicit_navigation() {
     };
     let mut invalid = bootstrap.clone();
     invalid.tabs[0].pin_id = Some(99);
-    assert!(
-        !host.panel.bootstrap(invalid),
-        "absent pin may not be authorized by a seed"
-    );
+    let rejected = Rc::new(Cell::new(false));
+    let observed = Rc::clone(&rejected);
+    assert!(host.panel.bootstrap(invalid, move || observed.set(true)));
+    wait_for("absent pin may not be authorized by a seed", || {
+        rejected.get()
+    });
     host.command(HostCommand::ChromeBootstrap(bootstrap.clone()));
     assert!(
-        !host.panel.bootstrap(bootstrap),
+        !host
+            .panel
+            .bootstrap(bootstrap, || panic!("duplicate bootstrap started a worker")),
         "only one seed inventory per helper"
     );
     let initial = sink.chrome_state().unwrap();
@@ -279,6 +283,68 @@ fn seeded_page_only_host_loads_once_after_explicit_navigation() {
 }
 
 #[test]
+#[ignore = "requires private GTK/WebKit display and a loopback server"]
+fn terminated_ordinary_page_keeps_its_tab_and_requires_explicit_navigation() {
+    if isolated(
+        "external_chrome::terminated_ordinary_page_keeps_its_tab_and_requires_explicit_navigation",
+    ) {
+        return;
+    }
+    let (host, sink, _, fixture, root) = setup();
+    let url = format!("{}popup-ad", fixture.url);
+    host.command(HostCommand::ChromeBootstrap(ChromeBootstrap {
+        tabs: vec![seed(17), seed(3)],
+        active: Some(17),
+        next_id: 45,
+    }));
+    host.command(HostCommand::Present);
+    host.command(HostCommand::ChromeAction(ChromeActionRequest {
+        serial: 1,
+        action: Action::Navigate {
+            id: 17,
+            text: url.clone(),
+        },
+    }));
+    wait_for("ordinary page committed", || {
+        active_web(&host).is_some_and(|web| {
+            !web.is_loading() && web.title().as_deref() == Some("Radiance Wayland fixture")
+        })
+    });
+    let before = fixture.popup_requests.load(Ordering::SeqCst);
+    active_web(&host).unwrap().terminate_web_process();
+    wait_for("terminated ordinary page returns to local Home", || {
+        sink.web_process_exit(17) == Some(bridge::WebProcessExit::Requested)
+            && sink.chrome_state().is_some_and(|s| {
+                s.active == Some(17)
+                    && s.tabs.len() == 2
+                    && s.tabs
+                        .iter()
+                        .any(|t| t.id == 17 && !t.has_page && !t.dormant)
+                    && s.tabs.iter().any(|t| t.id == 3 && !t.has_page)
+            })
+    });
+    assert!(active_web(&host).is_none());
+    assert_eq!(fixture.popup_requests.load(Ordering::SeqCst), before);
+    host.command(HostCommand::ChromeAction(ChromeActionRequest {
+        serial: 2,
+        action: Action::Navigate { id: 17, text: url },
+    }));
+    wait_for(
+        "explicit navigation works after process termination",
+        || {
+            active_web(&host).is_some_and(|web| {
+                !web.is_loading() && web.title().as_deref() == Some("Radiance Wayland fixture")
+            })
+        },
+    );
+    assert_eq!(sink.chrome_state().unwrap().active, Some(17));
+    host.retire();
+    host.window.destroy();
+    drop(host);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 #[ignore = "requires isolated test keyring, private GTK/WebKit and a loopback server"]
 fn active_pin_seed_stays_dormant_until_selected() {
     if isolated("external_chrome::active_pin_seed_stays_dormant_until_selected") {
@@ -304,7 +370,9 @@ fn active_pin_seed_stays_dormant_until_selected() {
         next_id: 44,
     }));
     host.command(HostCommand::Present);
-    wait_for("mapped but not restored", || host.window.is_mapped());
+    wait_for("mapped with authenticated pin inventory", || {
+        host.window.is_mapped() && sink.chrome_state().is_some()
+    });
     let seeded = sink.chrome_state().unwrap();
     assert_eq!(seeded.active, Some(18));
     assert!(
@@ -321,12 +389,40 @@ fn active_pin_seed_stays_dormant_until_selected() {
         serial: 1,
         action: Action::Select(18),
     }));
+    let selected = sink
+        .chrome_state()
+        .expect("explicit pin selection acknowledged");
+    assert_eq!(selected.last_action_serial, 1);
+    assert!(
+        selected.tabs.iter().any(|t| t.id == 18 && t.loading),
+        "explicit pin selection did not prepare its saved document; notice = {:?}",
+        sink.chrome_notice()
+    );
+    wait_for("explicit pin selection attaches a WebView", || {
+        let attached = active_web(&host).is_some();
+        // A settled failure is immediately distinguishable from preparation.
+        assert!(
+            attached
+                || sink
+                    .chrome_state()
+                    .is_some_and(|s| { s.tabs.iter().any(|t| t.id == 18 && t.loading) }),
+            "explicit pin preparation stopped before attachment; notice = {:?}",
+            sink.chrome_notice()
+        );
+        attached
+    });
     wait_for(
-        "explicit pin selection loads only its saved document",
+        "explicitly selected pin commits its fixture document",
         || {
             active_web(&host).is_some_and(|web| {
                 !web.is_loading() && web.title().as_deref() == Some("Radiance Wayland fixture")
-            }) && sink.chrome_state().is_some_and(|s| {
+            })
+        },
+    );
+    wait_for(
+        "explicitly selected pin publishes hibernation metadata",
+        || {
+            sink.chrome_state().is_some_and(|s| {
                 s.tabs
                     .iter()
                     .any(|t| t.id == 18 && !t.dormant && t.can_hibernate && t.uri == url)
@@ -339,11 +435,60 @@ fn active_pin_seed_stays_dormant_until_selected() {
     }));
     wait_for("pin hibernates without restoring another page", || {
         sink.chrome_state().is_some_and(|s| {
-            s.active == Some(9) && s.tabs[0].dormant && !s.tabs[0].has_page && !s.tabs[0].restorable
-        })
+            s.active == Some(9)
+                && s.tabs[0].dormant
+                && !s.tabs[0].has_page
+                && !s.tabs[0].restorable
+                && s.tabs.iter().any(|t| t.id == 9 && !t.has_page)
+        }) && sink.chrome_notice().as_deref()
+            == Some(
+                Language::English
+                    .catalog()
+                    .browser_ui_tab_hibernated
+                    .as_ref(),
+            )
     });
+    // Terminate an actual private WebKit process after a deliberate restore.
+    // No reload or pin rewrite may occur as part of the crash recovery.
     host.command(HostCommand::ChromeAction(ChromeActionRequest {
         serial: 3,
+        action: Action::Select(18),
+    }));
+    wait_for("explicitly restored pin", || {
+        active_web(&host).is_some_and(|web| {
+            !web.is_loading() && web.title().as_deref() == Some("Radiance Wayland fixture")
+        })
+    });
+    let before = fixture.popup_requests.load(Ordering::SeqCst);
+    let persisted = PinnedStore::new(&root).load().unwrap();
+    active_web(&host).unwrap().terminate_web_process();
+    wait_for(
+        "terminated pin is dormant and the blank tab is active",
+        || {
+            sink.web_process_exit(18) == Some(bridge::WebProcessExit::Requested)
+                && sink.chrome_state().is_some_and(|s| {
+                    s.active == Some(9)
+                        && s.tabs
+                            .iter()
+                            .any(|t| t.id == 18 && t.dormant && !t.has_page)
+                        && s.tabs.iter().any(|t| t.id == 9 && !t.has_page)
+                })
+        },
+    );
+    assert!(active_web(&host).is_none());
+    assert_eq!(fixture.popup_requests.load(Ordering::SeqCst), before);
+    assert_eq!(PinnedStore::new(&root).load().unwrap(), persisted);
+    assert_eq!(
+        sink.chrome_notice().as_deref(),
+        Some(
+            Language::English
+                .catalog()
+                .browser_web_process_terminated
+                .as_ref()
+        )
+    );
+    host.command(HostCommand::ChromeAction(ChromeActionRequest {
+        serial: 4,
         action: Action::Unpin(18),
     }));
     wait_for(
@@ -357,7 +502,7 @@ fn active_pin_seed_stays_dormant_until_selected() {
         },
     );
     assert!(PinnedStore::new(&root).load().unwrap().is_empty());
-    assert_eq!(fixture.popup_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.popup_requests.load(Ordering::SeqCst), before);
     host.retire();
     host.window.destroy();
     drop(host);

@@ -21,7 +21,7 @@ impl App {
             .map_or(0, |time| time.as_nanos() as u64);
         let preferences = profile
             .as_ref()
-            .map(Preferences::load_for_transfers)
+            .map(Preferences::load_for_desktop)
             .unwrap_or_default();
         let connection = ConnectionControl::default();
         connection.configure(connection_limits(&preferences));

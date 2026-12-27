@@ -130,14 +130,11 @@ pub enum Message {
     SettingsTheme(Option<ThemeId>),
     RefreshPresentation,
     PresentationLoaded(u64, super::presentation::PresentationResources),
-    BrowserProfileWritten(
-        u64,
-        Box<Result<radiance_browser::ProfileCatalog, Option<radiance_browser::ProfileCatalog>>>,
-    ),
+    BrowserProfileWritten(u64, Box<super::browser_profiles::WriteResult>),
     SettingsBrowserProfile(crate::ui::dialogs::settings::ProfileAction),
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserSecurity(crate::ui::dialogs::settings::BrowserSecurityAction),
-    BrowserSecurityFinished(u64, Box<Result<radiance_browser::ProfileCatalog, ()>>),
+    BrowserSecurityFinished(u64, Box<super::browser_security::CatalogResult>),
     #[cfg(all(feature = "browser", target_os = "linux"))]
     BrowserReplacementOriginLoaded(
         u64,
@@ -208,6 +205,7 @@ pub enum Message {
     CopyOriginalLink,
     RedownloadMissing,
     SourceActionResolved(u64, super::source_actions::Resolution),
+    SourceCopyDelivered(std::sync::Arc<std::fs::File>),
 }
 
 impl fmt::Debug for Message {
@@ -382,6 +380,7 @@ impl fmt::Debug for Message {
             Self::RestartChanged => "RestartChanged",
             Self::CopyOriginalLink => "CopyOriginalLink",
             Self::RedownloadMissing => "RedownloadMissing",
+            Self::SourceCopyDelivered(_) => "SourceCopyDelivered",
             Self::SourceActionResolved(..) => "SourceActionResolved",
         })
     }
@@ -426,6 +425,10 @@ impl App {
 
     fn dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::SourceCopyDelivered(guard) => {
+                drop(guard);
+                return Task::none();
+            }
             Message::DismissModal(..) => return Task::none(),
             Message::RefreshPresentation => return self.refresh_presentation(),
             Message::PresentationLoaded(generation, resources) => {

@@ -59,6 +59,26 @@ enum Phase {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureOrigin {
+    Inventory,
+    Transport,
+    Renderer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recovery {
+    Stop,
+    RetryGpu,
+    Software,
+}
+
+impl Recovery {
+    fn keep_pane(self) -> bool {
+        self != Self::Stop
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReapOutcome {
     Exited,
     Unconfirmed,
@@ -87,8 +107,11 @@ enum Msg {
         Result<iced_runtime::image::Allocation, iced_runtime::image::Error>,
     ),
     Deadline(u64),
+    FirstFrameDeadline(u64, u64),
+    InventoryDeadline(u64),
+    ProfilePreparationDeadline(u64),
     OpenBrowser(u64),
-    BrowserOpened(u64, Option<connection::Opened>),
+    BrowserOpened(u64, Result<connection::Opened, connection::OpenFailure>),
     SourceMeasured(source::Key, Option<iced::Rectangle>),
     SourceReveal(source::Key),
     SourceAnchor(
@@ -217,6 +240,14 @@ struct Desktop {
     recovering: bool,
     gpu_active: bool,
     gpu_failed: bool,
+    // Retry an uncertain runtime failure once; a second failure falls back.
+    gpu_retry_spent: bool,
+    // One deliberate reconnect after a normally closed software helper.
+    gpu_reprobe_spent: bool,
+    gpu_reprobe_pending: bool,
+    recovery_plan: Option<Recovery>,
+    first_frame_watch_started: bool,
+    startup_watch: Option<iced_runtime::task::Handle>,
     /// The helper's storage identity is fixed during its lifetime.
     temporary_host: bool,
     gen_id: u64,
@@ -586,6 +617,12 @@ impl Desktop {
             recovering: false,
             gpu_active: false,
             gpu_failed: false,
+            gpu_retry_spent: false,
+            gpu_reprobe_spent: false,
+            gpu_reprobe_pending: false,
+            recovery_plan: None,
+            first_frame_watch_started: false,
+            startup_watch: None,
             temporary_host: false,
             gen_id: 0,
             surface_epoch: 0,
@@ -783,6 +820,12 @@ impl Desktop {
     }
 
     fn frame_completed(&mut self, task: Task<Msg>, failed: bool) -> Task<Msg> {
+        if self.first_frame_watch_started
+            && self.startup_watch.is_some()
+            && self.presentation.matches_viewport()
+        {
+            self.startup_watch = None;
+        }
         if let Some(t) = &mut self.transition
             && t.target_synced
             && t.progress.is_none()
@@ -1033,6 +1076,12 @@ impl Desktop {
             Msg::Reaped(g, outcome) if g == self.gen_id && self.phase == Phase::Reaping => {
                 self.phase = match outcome {
                     ReapOutcome::Exited => {
+                        if std::mem::take(&mut self.gpu_reprobe_pending) {
+                            self.gpu_reprobe_spent = true;
+                            self.gpu_retry_spent = true;
+                            self.gpu_failed = false;
+                            self.app.browser_gpu_fallback = false;
+                        }
                         self.app.browser_has_protected_host = false;
                         self.app.browser_has_temporary_host = false;
                         self.temporary_host = false;
@@ -1062,16 +1111,32 @@ impl Desktop {
             Msg::BrowserOpened(g, opened) if g == self.gen_id && self.opening => {
                 self.finish_open(opened)
             }
-            Msg::Deadline(g)
+            Msg::Deadline(g) if g == self.gen_id && self.phase == Phase::Booting => {
+                self.disconnected()
+            }
+            Msg::InventoryDeadline(g)
+                if g == self.gen_id && self.phase == Phase::Native && !self.chrome.acknowledged =>
+            {
+                self.presentation_failure(FailureOrigin::Inventory)
+            }
+            Msg::ProfilePreparationDeadline(g)
                 if g == self.gen_id
-                    && (self.phase == Phase::Booting
-                        || (self.phase == Phase::Native
-                            && self.visible()
-                            && self.chrome_needs_page()
-                            // The explicit keymap retry pane has no surface
-                            // primitive to prepare until the user retries.
-                            && !self.keymap_probe.failed
-                            && self.presentation.frame().is_none())) =>
+                    && self.phase == Phase::Native
+                    && self.chrome.acknowledged
+                    && self.visible()
+                    && !self.first_frame_watch_started
+                    && self.chrome_needs_page() =>
+            {
+                self.presentation_failure(FailureOrigin::Inventory)
+            }
+            Msg::FirstFrameDeadline(g, tab)
+                if g == self.gen_id
+                    && self.phase == Phase::Native
+                    && self.visible()
+                    && self.chrome.snapshot.active == Some(tab)
+                    && self.chrome.active_page()
+                    && !self.keymap_probe.failed
+                    && self.presentation.frame().is_none() =>
             {
                 self.disconnected()
             }

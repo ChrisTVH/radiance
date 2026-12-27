@@ -48,8 +48,12 @@ pub(super) fn download_layout<'a>(
         .browser_catalog_opening()
         .then_some(catalog.browser_security_working.as_ref())
         .or_else(|| {
-            app.browser_host_failed
-                .then_some(catalog.browser_host_failed.as_ref())
+            app.browser_host_failed.then(|| {
+                app.browser_access_issue()
+                    .map_or(catalog.browser_host_failed.as_ref(), |issue| {
+                        issue.label(catalog)
+                    })
+            })
         })
         .or_else(|| {
             (app.preferences.browser_gpu && app.browser_gpu_fallback)

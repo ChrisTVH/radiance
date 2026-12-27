@@ -91,6 +91,33 @@ fn shortcuts_wrap_but_never_navigate_under_a_menu_or_create_a_session_on_focus()
     assert!(!state.menu_open());
 }
 #[test]
+fn zoom_shortcuts_target_only_the_current_live_page() {
+    let mut state = State::default();
+    let mut s = snapshot();
+    let p = ProfileCatalog::default();
+    assert!(state.shortcut(ShortcutAction::ZoomIn, &s, &p).0.is_none());
+    s.active = Some(2);
+    s.tabs[1].has_page = true;
+    assert!(matches!(
+        state.shortcut(ShortcutAction::ZoomIn, &s, &p).0,
+        Some(Effect::Action(ChromeAction::ZoomIn(2)))
+    ));
+    assert!(matches!(
+        state.shortcut(ShortcutAction::ZoomOut, &s, &p).0,
+        Some(Effect::Action(ChromeAction::ZoomOut(2)))
+    ));
+    assert!(matches!(
+        state.shortcut(ShortcutAction::ZoomReset, &s, &p).0,
+        Some(Effect::Action(ChromeAction::ZoomReset(2)))
+    ));
+    let _ = state.update(Event::Menu(state::Menu::Profiles), &s, &p, None);
+    assert!(state.shortcut(ShortcutAction::ZoomIn, &s, &p).0.is_none());
+    let _ = state.update(Event::Dismiss, &s, &p, None);
+    s.tabs[1].has_page = false;
+    s.tabs[1].restorable = true;
+    assert!(state.shortcut(ShortcutAction::ZoomIn, &s, &p).0.is_none());
+}
+#[test]
 fn retired_hover_and_closed_tab_ids_cannot_reopen_a_card() {
     let mut state = State::default();
     let mut s = snapshot();
@@ -405,6 +432,46 @@ fn chrome_operations_follow_visibility_and_keyboard_targets_are_local() {
                 Event::KeyboardMenu(state::Menu::Tab(1), _, true)
             ]
         ));
+    }
+    // While authenticated pins are pending, display the usual empty tab
+    // and its address field, without exporting synthetic tab authority.
+    let pending = ChromeSnapshot {
+        revision: 1,
+        last_action_serial: 0,
+        tabs: Vec::new(),
+        active: None,
+    };
+    for regular in [false, true] {
+        let pending_view = View {
+            snapshot: &pending,
+            regular,
+            ready: false,
+            ..v
+        };
+        let mut element = view(&state, pending_view, None, std::convert::identity);
+        let mut tree = Tree::new(element.as_widget());
+        let layout = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut scan = Scan::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&layout), &renderer, &mut scan);
+        let tabs: Vec<_> = scan.nodes.iter().filter(|s| s.role == Role::Tab).collect();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].selected, Some(true));
+        assert!(tabs[0].disabled);
+        assert_eq!(tabs[0].id, Id::new("radiance-browser-pending-tab"));
+        let address = scan
+            .nodes
+            .iter()
+            .find(|s| s.id == Id::new("radiance-browser-pending-address"))
+            .unwrap();
+        assert!(address.disabled);
+        assert!(scan.field_text.is_empty());
+        assert!(!scan.focusables.contains(&address.id));
+        assert!(!scan.focusables.contains(&tabs[0].id));
+        assert!(pending.tabs.is_empty() && pending.active.is_none());
     }
     let inspect = |state: &State, v| {
         let mut element = view(

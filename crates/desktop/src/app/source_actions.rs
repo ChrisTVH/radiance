@@ -13,7 +13,7 @@ enum Action {
 
 #[derive(Clone)]
 pub enum Resolution {
-    Copy(Option<String>),
+    Copy(Option<sources::OriginalLink>),
     Download {
         target: PathBuf,
         availability: Availability,
@@ -79,15 +79,30 @@ impl App {
         if !self.original_link_dialog_is_visible() || self.source_action_pending() {
             return Task::none();
         }
-        let Some(id) = self.selected_entry().map(|entry| entry.transfer.id()) else {
+        let Some(id) = self
+            .selected_entry()
+            .filter(|entry| !entry.single_attempt)
+            .map(|entry| entry.transfer.id())
+        else {
             return Task::none();
         };
+        let known_sensitive = self.known_sensitive_source(id);
         let in_memory = self.original_sources.get(&id).cloned();
         let profile = self.profile.clone();
         self.begin_source_action(id, Action::Copy, move || {
-            Resolution::Copy(
-                in_memory.or_else(|| sources::load_original(profile.as_ref()?, id).ok().flatten()),
-            )
+            // A cache hit cannot outrank an active generation or a single-use claim.
+            Resolution::Copy(match profile {
+                Some(profile) => {
+                    sources::load_original_with_cache(&profile, id, in_memory, known_sensitive)
+                        .ok()
+                        .flatten()
+                }
+                None if !known_sensitive => in_memory.map(|url| sources::OriginalLink {
+                    url,
+                    generation: None,
+                }),
+                None => None,
+            })
         })
     }
 
@@ -104,13 +119,18 @@ impl App {
         let id = entry.transfer.id();
         let profile = self.profile.clone();
         let current = self.sources.get(&id).cloned();
-        let known_sensitive =
-            self.browser_contexts.contains_key(&id) || self.protected_checkpoint_unverified(id);
-        #[cfg(all(feature = "browser", target_os = "linux"))]
-        let known_sensitive = known_sensitive || self.browser_origins.contains_key(&id);
+        let known_sensitive = self.known_sensitive_source(id);
         self.begin_source_action(id, Action::Download, move || {
             resolve_redownload(profile.as_ref(), id, target, current, known_sensitive)
         })
+    }
+
+    fn known_sensitive_source(&self, id: DownloadId) -> bool {
+        let sensitive =
+            self.browser_contexts.contains_key(&id) || self.protected_checkpoint_unverified(id);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let sensitive = sensitive || self.browser_origins.contains_key(&id);
+        sensitive
     }
 
     fn begin_source_action(
@@ -153,7 +173,16 @@ impl App {
                     && self.selected == Some(id) =>
             {
                 self.source_actions.copied = Some(source.is_some());
-                source.map_or_else(Task::none, iced::clipboard::write)
+                source.map_or_else(Task::none, |link| {
+                    let write = iced::clipboard::write(link.url);
+                    if let Some(guard) = link.generation {
+                        // Iced delivers these actions in order. Keep the generation
+                        // leased through the clipboard write, not just the lookup.
+                        write.chain(Task::done(Message::SourceCopyDelivered(guard)))
+                    } else {
+                        write
+                    }
+                })
             }
             Resolution::Download {
                 target,
@@ -594,15 +623,20 @@ mod tests {
         app.showing_properties = true;
         app.source_actions.pending = Some((1, ID, Action::Copy));
         let _ = app.update(Message::CloseAdd);
-        let result = Resolution::Copy(Some(
-            "https://example.test/fixture.zip?secret=redacted".into(),
-        ));
+        let result = copy_result("https://example.test/fixture.zip?secret=redacted");
         assert_eq!(
             format!("{:?}", Message::SourceActionResolved(1, result.clone())),
             "SourceActionResolved"
         );
         assert_eq!(app.finish_source_action(1, result).units(), 0);
         assert_eq!(app.original_link_feedback(), None);
+    }
+
+    fn copy_result(url: &str) -> Resolution {
+        Resolution::Copy(Some(sources::OriginalLink {
+            url: url.into(),
+            generation: None,
+        }))
     }
 
     #[test]
@@ -612,10 +646,50 @@ mod tests {
         app.showing_properties = true;
         app.source_actions.pending = Some((1, ID, Action::Copy));
         app.showing_progress = Some(ID);
-        let result = Resolution::Copy(Some("https://example.test/fixture.zip".into()));
+        let result = copy_result("https://example.test/fixture.zip");
         assert_eq!(app.finish_source_action(1, result).units(), 0);
         assert_eq!(app.copy_original_link().units(), 0);
         assert_eq!(app.original_link_feedback(), None);
+    }
+
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    #[test]
+    fn protected_copy_holds_generation_until_clipboard_delivery() {
+        use iced::futures::StreamExt;
+        let (mut app, _) = missing_completed();
+        app.showing_progress = None;
+        app.showing_properties = true;
+        app.source_actions.pending = Some((1, ID, Action::Copy));
+        let base = std::env::temp_dir().join(format!(
+            "radiance-copy-lease-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        radiance_platform::fs::create_private_directories(&base).unwrap();
+        let guard = crate::profile::browser_recovery::lease(&base, &base).unwrap();
+        let lock = std::fs::File::open(base.join(".browser-generation-v1.lock")).unwrap();
+        let result = Resolution::Copy(Some(sources::OriginalLink {
+            url: "https://example.test/file.zip".into(),
+            generation: Some(std::sync::Arc::new(guard)),
+        }));
+        let task = app.finish_source_action(1, result);
+        let mut actions = iced_runtime::task::into_stream(task).unwrap();
+        assert!(matches!(
+            crate::host::block_on(actions.next()),
+            Some(iced_runtime::Action::Clipboard(_))
+        ));
+        assert!(lock.try_lock().is_err());
+        let Some(iced_runtime::Action::Output(release)) = crate::host::block_on(actions.next())
+        else {
+            panic!("generation release must follow the write");
+        };
+        assert!(lock.try_lock().is_err());
+        let _ = app.update(release);
+        lock.try_lock().unwrap();
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -624,7 +698,7 @@ mod tests {
         app.showing_progress = None;
         app.showing_properties = true;
         app.source_actions.pending = Some((1, ID, Action::Copy));
-        let result = Resolution::Copy(Some("https://example.test/file.zip?token=a%2Bb".into()));
+        let result = copy_result("https://example.test/file.zip?token=a%2Bb");
         assert_eq!(app.finish_source_action(1, result).units(), 1);
         assert_eq!(
             app.original_link_feedback(),

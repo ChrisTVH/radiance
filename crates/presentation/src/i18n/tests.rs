@@ -112,6 +112,36 @@ fn formats_durations_without_wrapping_days_or_rounding_to_zero() {
 }
 
 #[test]
+fn legacy_custom_shortcut_translations_inherit_new_zoom_labels() {
+    // The existing custom language's 18-element list must remain valid when
+    // actions are added; the new labels are individual optional overrides.
+    let labels = (0..18)
+        .map(|i| format!("\"Label {i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!("browser_shortcut_actions = [{labels}]");
+    let locale = LocaleResource::parse_custom(LanguageId::parse("fr").unwrap(), &source).unwrap();
+    let catalog = &locale.catalog;
+    assert_eq!(catalog.browser_shortcut_actions[17], "Label 17");
+    assert_eq!(
+        catalog.browser_shortcut_zoom_in,
+        Language::English.catalog().browser_shortcut_zoom_in
+    );
+    assert_eq!(
+        catalog.browser_shortcut_zoom_out,
+        Language::English.catalog().browser_shortcut_zoom_out
+    );
+    assert_eq!(
+        catalog.browser_shortcut_zoom_reset,
+        Language::English.catalog().browser_shortcut_zoom_reset
+    );
+    assert_eq!(
+        catalog.browser_keyring_missing,
+        Language::English.catalog().browser_keyring_missing
+    );
+}
+
+#[test]
 fn custom_locale_owns_strings_and_inherits_missing_english_labels() {
     let id = LanguageId::parse("fr").unwrap();
     let locale = LocaleResource::parse_custom(

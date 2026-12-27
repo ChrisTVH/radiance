@@ -1,6 +1,9 @@
 //! Key custody and encrypted browser storage on Linux.
 mod keys;
 mod record;
+pub use keys::{KeyringError, check_keyring};
+#[cfg(feature = "desktop")]
+pub use record::check_record_key_presence;
 pub use record::{
     OVERHEAD, RecordCipher, open_record, read_private_record, reject_legacy, seal_record,
 };

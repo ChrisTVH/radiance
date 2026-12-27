@@ -71,11 +71,15 @@ fn browser_shortcut_drafts_apply_atomically_and_restore_defaults() {
 
     let _ = app.update(binding(ShortcutAction::NewTab, "shift+f6, ctrl+n"));
     let _ = app.update(binding(ShortcutAction::Tab8, ""));
+    let _ = app.update(binding(ShortcutAction::ZoomIn, "Ctrl+Shift+F8"));
+    let _ = app.update(binding(ShortcutAction::ZoomOut, ""));
     assert_eq!(app.preferences.browser_shortcuts, defaults);
     let _ = app.update(action(ShortcutEdit::Apply));
     let saved = app.preferences.browser_shortcuts.clone();
     assert_eq!(saved.binding(ShortcutAction::NewTab), "Shift+F6, Ctrl+N");
     assert!(saved.binding(ShortcutAction::Tab8).is_empty());
+    assert_eq!(saved.binding(ShortcutAction::ZoomIn), "Ctrl+Shift+F8");
+    assert!(saved.binding(ShortcutAction::ZoomOut).is_empty());
     assert_eq!(
         Preferences::load(&profile).unwrap().browser_shortcuts,
         saved
@@ -131,6 +135,10 @@ fn browser_shortcut_drafts_apply_atomically_and_restore_defaults() {
         Preferences::load(&profile).unwrap().browser_shortcuts,
         defaults
     );
+    assert_eq!(
+        fs::read_to_string(profile.directory().join("browser-shortcuts")).unwrap(),
+        "radiance-browser-shortcuts:1\n"
+    );
     drop(app);
     drop(reopened);
 }
@@ -144,7 +152,7 @@ fn browser_shortcut_write_failure_preserves_active_bindings_and_retryable_draft(
         Some(profile.clone()),
     );
     let defaults = ShortcutSet::default();
-    let obstruction = fixture.0.join("categories");
+    let obstruction = fixture.0.join("browser-shortcuts");
     std::fs::create_dir(&obstruction).unwrap();
     let _ = app.update(Message::Preferences);
     let _ = app.update(Message::SettingsPage(SettingsPage::BrowserShortcuts));
@@ -174,4 +182,64 @@ fn browser_shortcut_write_failure_preserves_active_bindings_and_retryable_draft(
         app.preferences.browser_shortcuts
     );
     drop(app);
+}
+
+#[test]
+fn typing_then_clearing_a_suppressed_default_is_an_explicit_disable() {
+    let fixture = Fixture::new("suppressed");
+    let profile = Profile::open(&fixture.0).unwrap();
+    let path = profile.directory().join("browser-shortcuts");
+    fs::write(&path, "radiance-browser-shortcuts:1\nnew-tab=Ctrl+0\n").unwrap();
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+
+    let mut app = App::with_profile(
+        Engine::Demo(crate::runtime::worker::Demo::Complete),
+        Some(profile),
+    );
+    let _ = app.update(Message::Preferences);
+    let _ = app.update(Message::SettingsPage(SettingsPage::BrowserShortcuts));
+    assert_eq!(
+        app.preferences
+            .browser_shortcuts
+            .binding(ShortcutAction::ZoomReset),
+        ""
+    );
+    for value in ["F7", ""] {
+        let _ = app.update(Message::SettingsBrowserShortcut(ShortcutEdit::Binding(
+            ShortcutAction::ZoomReset,
+            value.into(),
+        )));
+    }
+    let editor = app.settings.as_ref().unwrap();
+    assert!(
+        editor
+            .shortcut_draft
+            .dirty(&app.preferences.browser_shortcuts)
+    );
+    let _ = app.update(Message::SettingsBrowserShortcut(ShortcutEdit::Apply));
+    assert!(fs::read_to_string(&path).unwrap().contains("zoom-reset=\n"));
+
+    let _ = app.update(Message::SettingsBrowserShortcut(ShortcutEdit::Binding(
+        ShortcutAction::NewTab,
+        "Ctrl+T".into(),
+    )));
+    let _ = app.update(Message::SettingsBrowserShortcut(ShortcutEdit::Apply));
+    assert_eq!(
+        app.preferences
+            .browser_shortcuts
+            .binding(ShortcutAction::ZoomReset),
+        ""
+    );
+    let _ = app.update(Message::SettingsBrowserShortcut(ShortcutEdit::Defaults));
+    let _ = app.update(Message::SettingsBrowserShortcut(ShortcutEdit::Apply));
+    assert_eq!(
+        app.preferences
+            .browser_shortcuts
+            .binding(ShortcutAction::ZoomReset),
+        "Ctrl+0"
+    );
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "radiance-browser-shortcuts:1\n"
+    );
 }

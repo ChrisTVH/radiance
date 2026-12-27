@@ -5,7 +5,10 @@ use std::{
     fs::{self, File, Metadata},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use radiance_core::download::DownloadId;
@@ -15,6 +18,23 @@ use radiance_desktop::resume::Profile;
 use radiance_desktop::browser_bridge::BrowserOrigin;
 
 mod browser;
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub(crate) fn check_browser_bundle(root: &Path) -> io::Result<()> {
+    let directory = native_fs::open_directory(root)?;
+    directory.lock_shared()?;
+    browser::check_bundle(root)
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub(crate) fn authenticate_browser_bundle_locked(root: &Path) -> io::Result<()> {
+    browser::check_removal(root)
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub(crate) fn initialize_browser_bundle(root: &Path) -> io::Result<()> {
+    browser::initialize_bundle(root)
+}
 
 /// A browser offer is protected before the engine starts, without recording
 /// its unverified URL. Existing protected downloads use the same check.
@@ -310,17 +330,50 @@ pub(crate) fn load_unprotected(profile: &Profile, id: DownloadId) -> io::Result<
     read_source(&filename(profile, id))
 }
 
-pub fn load_original(profile: &Profile, id: DownloadId) -> io::Result<Option<String>> {
-    let directory = native_fs::open_directory(profile.directory())?;
+#[cfg(test)]
+pub(crate) fn load_original(profile: &Profile, id: DownloadId) -> io::Result<Option<String>> {
+    Ok(load_original_with_cache(profile, id, None, false)?.map(|link| link.url))
+}
+
+#[derive(Clone)]
+pub(crate) struct OriginalLink {
+    pub(crate) url: String,
+    pub(crate) generation: Option<Arc<File>>,
+}
+
+pub(crate) fn load_original_with_cache(
+    profile: &Profile,
+    id: DownloadId,
+    cached: Option<String>,
+    known_sensitive: bool,
+) -> io::Result<Option<OriginalLink>> {
+    let base = profile.directory();
+    let directory = native_fs::open_directory(base)?;
     directory.lock_shared()?;
-    if browser::protected(profile.directory(), id)? {
-        return browser::load(profile.directory(), id, true);
+    browser::reject_claim(base, id)?;
+    if browser::protected(base, id)? {
+        let current = super::browser_recovery::active_root(base)?;
+        let generation = Arc::new(super::browser_recovery::lease(base, &current)?);
+        return Ok(browser::load(base, id, true)?.map(|url| OriginalLink {
+            url,
+            generation: Some(generation),
+        }));
     }
-    browser::reject_claim(profile.directory(), id)?;
-    match read_source(&original_filename(profile, id))? {
-        Some(original) => Ok(Some(original)),
-        None => read_source(&filename(profile, id)),
+    if known_sensitive || Profile::protected_journal(&profile.journal(id.0))? {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
+    let url = if cached.is_some() {
+        cached
+    } else {
+        match read_source(&original_filename(profile, id))? {
+            Some(original) => Some(original),
+            None => read_source(&filename(profile, id))?,
+        }
+    };
+    Ok(url.map(|url| OriginalLink {
+        url,
+        generation: None,
+    }))
 }
 
 fn read_source(path: &Path) -> io::Result<Option<String>> {
@@ -547,6 +600,24 @@ mod tests {
         assert!(save_browser(profile, ID, URL, Some(&invalid)).is_err());
         assert_eq!(load_browser_origin(profile, ID).unwrap(), Some(origin));
         assert_eq!(fs::read_to_string(filename(profile, ID)).unwrap(), original);
+        // Recovery preserves the ordinary file and routing marker, but
+        // neither that file nor the app cache can revive a retired URL.
+        let generation = profile.directory().join("browser-generation-1");
+        native_fs::create_private_directories(&generation).unwrap();
+        initialize_browser_bundle(&generation).unwrap();
+        native_fs::create_new_private(&profile.directory().join(".browser-generation-v1"))
+            .unwrap()
+            .write_all(b"1")
+            .unwrap();
+        assert!(prepare_protection(profile, ID, true).unwrap());
+        assert_eq!(
+            load_original_with_cache(profile, ID, Some(original.into()), true)
+                .unwrap()
+                .map(|link| link.url),
+            None
+        );
+        assert_eq!(load(profile, ID).unwrap(), None);
+        assert_eq!(fs::read_to_string(filename(profile, ID)).unwrap(), original);
         remove(profile, ID).unwrap();
         assert!(!filename(profile, ID).exists());
         assert!(!browser::marker_path(profile.directory(), ID).exists());
@@ -652,7 +723,7 @@ mod tests {
         assert!(prepare_protection(&reopened, ID, true).is_err());
         assert!(save(&reopened, ID, URL).is_err());
         assert_eq!(load(&reopened, ID).unwrap(), None);
-        assert_eq!(load_original(&reopened, ID).unwrap(), None);
+        assert!(load_original_with_cache(&reopened, ID, Some(URL.into()), true).is_err());
         assert!(load_for_redownload(&reopened, ID, Some(URL.into()), true).is_err());
         assert!(!filename(&reopened, ID).exists());
         assert!(!original_filename(&reopened, ID).exists());

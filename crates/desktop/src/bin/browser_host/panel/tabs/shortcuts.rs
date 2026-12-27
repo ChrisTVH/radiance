@@ -61,6 +61,9 @@ impl Inner {
             ShortcutAction::Reload => self.web_action(WebAction::Reload),
             ShortcutAction::Back => self.web_action(WebAction::Back),
             ShortcutAction::Forward => self.web_action(WebAction::Forward),
+            ShortcutAction::ZoomIn => self.web_action(WebAction::ZoomIn),
+            ShortcutAction::ZoomOut => self.web_action(WebAction::ZoomOut),
+            ShortcutAction::ZoomReset => self.web_action(WebAction::ZoomReset),
             ShortcutAction::Expand => (self.on_event)(PanelEvent::ExpandToggle),
             other => {
                 let id = {

@@ -2,6 +2,7 @@
 
 mod model;
 mod read;
+mod shortcuts;
 mod write;
 
 #[cfg(test)]

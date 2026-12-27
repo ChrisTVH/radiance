@@ -1,7 +1,7 @@
 //! Serialize preferences and publish the record durably in the private profile.
 
 use crate::{app::schedule_time::ClockFormat, profile::proxy::ProxySettings};
-use radiance_browser::ShortcutAction;
+use radiance_browser::ShortcutOverrides;
 use radiance_desktop::{i18n::ByteUnits, resume::Profile};
 use radiance_platform::fs as native_fs;
 use std::{
@@ -16,6 +16,17 @@ use super::{
 
 impl Preferences {
     pub fn save(&self, profile: &Profile) -> io::Result<()> {
+        self.save_record(profile, None)
+    }
+
+    // Legacy fixtures model records written by previous releases, not the
+    // current settings UI.
+    #[cfg(test)]
+    pub(super) fn save_legacy_fixture(&self, profile: &Profile) -> io::Result<()> {
+        self.save_record(profile, Some(self.browser_shortcuts.draft().join("|")))
+    }
+
+    fn save_record(&self, profile: &Profile, legacy_fixture: Option<String>) -> io::Result<()> {
         if !self.valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -24,12 +35,26 @@ impl Preferences {
         }
         let mut temp = native_fs::PrivateStage::begin(profile.directory(), "preferences")?;
         (|| {
+            // Preserve the old field as written by an older binary, not the
+            // effective sidecar bindings. Ordinary preference saves never
+            // create, reconcile or replace the independent shortcut file.
+            let legacy = legacy_fixture.or_else(|| {
+                Self::read_record(profile).ok().and_then(|raw| {
+                    Self::parse(&raw)?;
+                    super::shortcuts::legacy_field(&raw).map(str::to_owned)
+                })
+            });
+            let legacy_customized = legacy
+                .as_deref()
+                .and_then(ShortcutOverrides::from_legacy)
+                .is_some_and(|overrides| !overrides.is_empty());
+
             // Keep the older record layouts when the new setting is at its default.
             let version = if self.storage_mode == radiance_storage::StorageMode::Parts {
                 23
             } else if !self.browser_gpu {
                 22
-            } else if !self.browser_shortcuts.is_default() {
+            } else if legacy_customized {
                 21
             } else if self.theme.as_ref().is_none_or(|id| !id.is_builtin())
                 || self.language.as_ref().is_some_and(|id| !id.is_builtin())
@@ -74,9 +99,11 @@ impl Preferences {
                 )?;
             }
             if version >= 21 {
-                let bindings =
-                    ShortcutAction::ALL.map(|action| self.browser_shortcuts.binding(action));
-                writeln!(temp, "{}", bindings.join("|"))?;
+                writeln!(
+                    temp,
+                    "{}",
+                    legacy.unwrap_or_else(ShortcutOverrides::legacy_defaults_record),
+                )?;
             }
             if version >= 22 {
                 writeln!(temp, "{}", u8::from(self.browser_gpu))?;

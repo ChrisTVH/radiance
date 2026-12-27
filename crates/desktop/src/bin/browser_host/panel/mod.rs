@@ -61,14 +61,30 @@ pub(crate) enum PanelEvent {
     Hide,
     LastTabClosed,
     ChromeState(radiance_desktop::browser_bridge::ChromeSnapshot),
+    ChromeNotice(Option<String>),
+    WebProcessTerminated {
+        tab: u64,
+        reason: radiance_desktop::browser_bridge::WebProcessExit,
+    },
     ChromeFocusAddress,
-    ChromeReplacementRejected { serial: u64 },
+    ChromeReplacementRejected {
+        serial: u64,
+    },
     DownloadOffer(radiance_desktop::browser_bridge::DownloadOffer),
     NativeDownloadOffer(radiance_desktop::browser_bridge::NativeDownloadOffer),
-    NativeDownloadProgress { ticket: u64, received: u64 },
-    NativeDownloadFinished { ticket: u64, success: bool },
+    NativeDownloadProgress {
+        ticket: u64,
+        received: u64,
+    },
+    NativeDownloadFinished {
+        ticket: u64,
+        success: bool,
+    },
     DirectDownloadIntent(radiance_desktop::browser_bridge::DirectDownloadIntent),
-    ChooseUpload { id: u64, multiple: bool },
+    ChooseUpload {
+        id: u64,
+        multiple: bool,
+    },
     CancelUpload(u64),
     ExpandToggle,
     ManageProfiles,
@@ -176,7 +192,15 @@ impl BrowserPanel {
             let weak = Rc::downgrade(&panel);
             panel.ui.status.connect_visible_notify(move |_| {
                 if let Some(p) = weak.upgrade() {
-                    p.chrome_changed();
+                    p.publish_chrome_notice();
+                }
+            });
+            let weak = Rc::downgrade(&panel);
+            panel.ui.status.connect_label_notify(move |label| {
+                if label.is_visible()
+                    && let Some(p) = weak.upgrade()
+                {
+                    p.publish_chrome_notice();
                 }
             });
             return Self(panel);
@@ -229,7 +253,18 @@ impl BrowserPanel {
     }
 
     pub(crate) fn shortcut(&self, action: radiance_browser::ShortcutAction) {
-        if self.0.ui.controls.is_some() || self.0.chrome_state.ready() {
+        // Only the legacy native-chrome diagnostic path can zoom without a
+        // tab identity. The parent-integrated browser must target its page.
+        if self.0.ui.controls.is_some() || (self.0.chrome_state.ready() && !action.is_page_zoom()) {
+            self.0.shortcut(action);
+        }
+    }
+
+    pub(crate) fn page_zoom(&self, tab: u64, action: radiance_browser::ShortcutAction) {
+        if action.is_page_zoom()
+            && self.0.tabs.active() == Some(tab)
+            && (self.0.ui.controls.is_some() || self.0.chrome_state.ready())
+        {
             self.0.shortcut(action);
         }
     }
@@ -639,6 +674,22 @@ impl Inner {
             .borrow()
             .as_ref()
             .is_some_and(|c| c.catalog_available)
+    }
+
+    fn publish_chrome_notice(&self) {
+        if !self.chrome_state.ready() || self.retiring.get() || self.owner_gone.get() {
+            return;
+        }
+        let notice = self.ui.status.is_visible().then(|| {
+            let mut text = self.ui.status.label().to_string();
+            text.truncate(
+                text.floor_char_boundary(radiance_desktop::browser_bridge::CHROME_NOTICE_LIMIT),
+            );
+            text
+        });
+        (self.on_event)(PanelEvent::ChromeNotice(
+            notice.filter(|text| !text.is_empty()),
+        ));
     }
 
     fn pending_notice(&self, text: fn(&Catalog) -> &str) {

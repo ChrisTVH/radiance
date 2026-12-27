@@ -30,8 +30,21 @@ const MAX_RECORD: u64 = 65_536;
 
 impl Preferences {
     pub fn load(profile: &Profile) -> Option<Self> {
-        let raw = Self::read_record(profile).ok()?;
-        Self::parse(&raw)
+        match Self::read_record(profile) {
+            Ok(raw) => Some(Self::parse(&raw)?.with_shortcut_file(profile)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // The independent shortcut record can be the first setting
+                // ever saved on a fresh profile.
+                super::shortcuts::load(profile)
+                    .ok()
+                    .flatten()
+                    .map(|overrides| Self {
+                        browser_shortcuts: overrides.resolve().unwrap_or_default(),
+                        ..Self::default()
+                    })
+            }
+            Err(_) => None,
+        }
     }
 
     pub(crate) fn load_for_transfers(profile: &Profile) -> Self {
@@ -40,6 +53,23 @@ impl Preferences {
             Ok(raw) => Self::parse(&raw).unwrap_or_else(Self::unknown_routing),
             Err(_) => Self::unknown_routing(),
         }
+    }
+
+    pub(crate) fn load_for_desktop(profile: &Profile) -> Self {
+        Self::load_for_transfers(profile).with_shortcut_file(profile)
+    }
+
+    fn with_shortcut_file(mut self, profile: &Profile) -> Self {
+        match super::shortcuts::load(profile) {
+            Ok(Some(overrides)) => {
+                self.browser_shortcuts = overrides.resolve().unwrap_or_default();
+            }
+            Ok(None) => {}
+            // A damaged or unfamiliar sidecar is not evidence that the user
+            // chose to restore an obsolete positional map. Don't overwrite it.
+            Err(_) => self.browser_shortcuts = ShortcutSet::default(),
+        }
+        self
     }
 
     /// A fresh profile can use direct routing. A damaged or unreadable
@@ -51,11 +81,11 @@ impl Preferences {
         }
     }
 
-    fn read_record(profile: &Profile) -> io::Result<String> {
+    pub(super) fn read_record(profile: &Profile) -> io::Result<String> {
         crate::profile::read_regular(&profile.directory().join(FILE_NAME), MAX_RECORD)
     }
 
-    fn parse(raw: &str) -> Option<Self> {
+    pub(super) fn parse(raw: &str) -> Option<Self> {
         let mut v = raw.lines();
         let record = v.next()?;
         // Browser preferences precede the version 17 fields in newer layouts.
@@ -72,7 +102,7 @@ impl Preferences {
         let browser_shortcuts = if matches!(record, "21" | "22" | "23") {
             // A malformed optional binding must not reset unrelated settings
             // or change the saved routing policy.
-            ShortcutSet::from_draft(v.next()?.split('|')).unwrap_or_default()
+            ShortcutSet::from_stored(v.next()?).unwrap_or_default()
         } else {
             ShortcutSet::default()
         };

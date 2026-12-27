@@ -93,6 +93,50 @@ fn configured_shortcuts_use_native_browser_actions() {
         })
     });
     let web = active_web(&host).unwrap();
+    let zoom = |action| host.command(HostCommand::PageZoom { tab: 2, action });
+    host.command(HostCommand::PageZoom {
+        tab: 1,
+        action: Action::ZoomIn,
+    });
+    assert_eq!(
+        web.zoom_level(),
+        1.0,
+        "a stale tab identity must not change the active page"
+    );
+    let width = javascript(&web, "String(window.innerWidth)")
+        .parse::<u32>()
+        .unwrap();
+    assert_eq!(web.zoom_level(), 1.0);
+    zoom(Action::ZoomIn);
+    assert_eq!(web.zoom_level(), 1.1);
+    wait_for("zoomed document", || {
+        javascript(&web, "String(window.innerWidth)")
+            .parse::<u32>()
+            .unwrap()
+            < width
+    });
+    zoom(Action::ZoomOut);
+    assert_eq!(web.zoom_level(), 1.0);
+    zoom(Action::ZoomOut);
+    assert_eq!(web.zoom_level(), 0.9);
+    for _ in 0..20 {
+        zoom(Action::ZoomIn);
+    }
+    assert_eq!(web.zoom_level(), 3.0);
+    for _ in 0..20 {
+        zoom(Action::ZoomOut);
+    }
+    assert_eq!(web.zoom_level(), 0.5);
+    zoom(Action::ZoomReset);
+    assert_eq!(web.zoom_level(), 1.0);
+    // An empty tab neither starts navigation nor modifies the other page.
+    shortcut(Action::NewTab);
+    assert!(active_web(&host).is_none());
+    zoom(Action::ZoomIn);
+    assert!(active_web(&host).is_none());
+    shortcut(Action::CloseTab);
+    assert_eq!(web.zoom_level(), 1.0);
+    assert_eq!(active_web(&host).as_ref(), Some(&web));
     let address = named(&host, "radiance-browser-address")[0]
         .clone()
         .downcast::<gtk::Entry>()
@@ -127,6 +171,8 @@ fn configured_shortcuts_use_native_browser_actions() {
     };
     wait_for("address context menu", || open_menu().is_some());
     shortcut(Action::CloseTab);
+    zoom(Action::ZoomIn);
+    assert_eq!(web.zoom_level(), 1.0);
     assert_eq!(tabs().len(), 2, "the menu owns the close-tab chord");
     open_menu().unwrap().popdown();
     wait_for("dismissed address menu", || open_menu().is_none());
@@ -169,6 +215,8 @@ fn configured_shortcuts_use_native_browser_actions() {
     assert!(sink.shortcut_events().0);
     config.blocked = true;
     host.command(HostCommand::Configure(Box::new(config.clone())));
+    zoom(Action::ZoomIn);
+    assert_eq!(web.zoom_level(), 1.0);
     shortcut(Action::NewTab);
     assert_eq!(tabs().len(), 2);
     shortcut(Action::CloseTab);

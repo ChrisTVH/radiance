@@ -1,12 +1,13 @@
 //! Apply browsing profile edits to the private catalog.
 
 use super::{App, Message, SettingsPage};
+use crate::runtime::browser_issue::BrowserIssue;
 use crate::ui::dialogs::settings::{ProfileAction, ProfileFeedback};
 use iced::futures::channel::oneshot;
 use radiance_browser::{ProfileCatalog, ProfileDraft, ProfileStore};
 use std::path::PathBuf;
 
-type WriteResult = Result<ProfileCatalog, Option<ProfileCatalog>>;
+pub(super) type WriteResult = Result<ProfileCatalog, (Option<ProfileCatalog>, BrowserIssue)>;
 
 enum Mutation {
     Delete(u64),
@@ -17,17 +18,50 @@ pub(super) struct WriteJob {
     serial: u64,
     mutation: Mutation,
     root: PathBuf,
+    base: PathBuf,
     previous: ProfileCatalog,
 }
 
 impl WriteJob {
     pub(super) fn execute(self) -> Message {
         let store = ProfileStore::new(&self.root);
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let _lease = match crate::profile::browser_recovery::lease(&self.base, &self.root) {
+            Ok(lease) => lease,
+            Err(error) => {
+                return Message::BrowserProfileWritten(
+                    self.serial,
+                    Box::new(Err((None, BrowserIssue::storage(&error)))),
+                );
+            }
+        };
+        #[cfg(not(all(feature = "browser", target_os = "linux")))]
+        if crate::profile::browser_recovery::active_root(&self.base)
+            .ok()
+            .as_ref()
+            != Some(&self.root)
+        {
+            return Message::BrowserProfileWritten(
+                self.serial,
+                Box::new(Err((None, BrowserIssue::Storage))),
+            );
+        }
         let result = match self.mutation {
             Mutation::Delete(id) => store.delete(&self.previous, id),
             Mutation::Replace(next) => store.replace(&self.previous, &next).map(|()| next),
         }
-        .map_err(|_| store.load().ok());
+        .map_err(|error| {
+            let issue = BrowserIssue::storage(&error);
+            // Never ask for access again immediately after a rejected keyring
+            // operation. A fresh user-initiated retry reauthenticates the catalog.
+            if matches!(issue, BrowserIssue::Keyring(_)) {
+                return (None, issue);
+            }
+            match store.load() {
+                Ok(latest) => (Some(latest), issue),
+                Err(read_error) => (None, BrowserIssue::storage(&read_error)),
+            }
+        });
         Message::BrowserProfileWritten(self.serial, Box::new(result))
     }
 
@@ -40,9 +74,9 @@ impl WriteJob {
             .spawn(move || {
                 let _ = send.send(self.execute());
             });
-        receive
-            .await
-            .unwrap_or_else(|_| Message::BrowserProfileWritten(serial, Box::new(Err(None))))
+        receive.await.unwrap_or_else(|_| {
+            Message::BrowserProfileWritten(serial, Box::new(Err((None, BrowserIssue::Storage))))
+        })
     }
 }
 
@@ -70,6 +104,7 @@ impl Deletion {
     fn start(
         &mut self,
         root: PathBuf,
+        base: PathBuf,
         previous: ProfileCatalog,
         mutation: Mutation,
         finish_edit: bool,
@@ -86,6 +121,7 @@ impl Deletion {
             serial,
             mutation,
             root,
+            base,
             previous,
         }
     }
@@ -181,6 +217,10 @@ impl App {
                 }
                 if let Some(profile) = &self.profile {
                     let job = self.browser_deletion.start(
+                        self.browser_access
+                            .root
+                            .clone()
+                            .unwrap_or_else(|| profile.directory().to_owned()),
                         profile.directory().to_owned(),
                         previous.clone(),
                         Mutation::Delete(id),
@@ -196,6 +236,10 @@ impl App {
         }
         if let Some(profile) = &self.profile {
             let job = self.browser_deletion.start(
+                self.browser_access
+                    .root
+                    .clone()
+                    .unwrap_or_else(|| profile.directory().to_owned()),
                 profile.directory().to_owned(),
                 previous.clone(),
                 Mutation::Replace(next),
@@ -229,12 +273,15 @@ impl App {
 
     fn finish_profile_write(&mut self, result: WriteResult, finish_edit: bool) {
         let saved = result.is_ok();
+        let issue = result.as_ref().err().map(|(_, issue)| *issue);
         let latest = match result {
-            Ok(catalog) | Err(Some(catalog)) => catalog,
-            Err(None) => {
-                self.browser_access.status = super::browser_security::Status::Failed;
+            Ok(catalog) | Err((Some(catalog), _)) => catalog,
+            Err((None, issue)) => {
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                self.record_write_issue(issue);
+                self.browser_access.status = super::browser_security::Status::Failed(issue);
                 if let Some(editor) = self.settings.as_mut() {
-                    editor.browser_profiles.feedback = Some(ProfileFeedback::WriteFailed);
+                    editor.browser_profiles.feedback = Some(ProfileFeedback::WriteFailed(issue));
                     // A fresh authentication is required before any subsequent
                     // mutation. Do not carry an old confirmation or draft onto
                     // an unknown catalog.
@@ -252,7 +299,9 @@ impl App {
             } else if changed {
                 Some(ProfileFeedback::Changed)
             } else {
-                Some(ProfileFeedback::WriteFailed)
+                Some(ProfileFeedback::WriteFailed(
+                    issue.unwrap_or(BrowserIssue::Storage),
+                ))
             };
             if saved && finish_edit {
                 state.draft = None;

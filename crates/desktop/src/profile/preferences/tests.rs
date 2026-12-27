@@ -755,7 +755,7 @@ fn custom_browser_shortcuts_round_trip_and_reset_to_the_previous_layout() {
 
         let mut settings = legacy.clone();
         settings.browser_shortcuts = custom.clone();
-        settings.save(&profile).unwrap();
+        settings.save_legacy_fixture(&profile).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.starts_with("21\n0\n0\nmaximum\n"));
         assert_eq!(
@@ -778,7 +778,7 @@ fn custom_browser_shortcuts_round_trip_and_reset_to_the_previous_layout() {
 
         // Restoring defaults returns the file to the exact prior format.
         settings.browser_shortcuts = ShortcutSet::default();
-        settings.save(&profile).unwrap();
+        settings.save_legacy_fixture(&profile).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), earlier);
         assert!(Preferences::load(&profile).unwrap() == legacy);
     }
@@ -827,7 +827,7 @@ fn browser_gpu_defaults_on_and_preserves_explicit_disable() {
         if custom_shortcuts {
             previous.browser_shortcuts = ShortcutSet::from_draft(&draft).unwrap();
         }
-        previous.save(&profile).unwrap();
+        previous.save_legacy_fixture(&profile).unwrap();
         let original = fs::read_to_string(&path).unwrap();
         assert!(original.starts_with(if custom_shortcuts { "21\n" } else { "20\n" }));
         assert!(Preferences::load(&profile).unwrap() == previous);
@@ -905,7 +905,7 @@ fn parts_storage_mode_round_trips_without_changing_previous_preferences() {
     };
 
     assert_eq!(settings.storage_mode, StorageMode::Continuous);
-    settings.save(&profile).unwrap();
+    settings.save_legacy_fixture(&profile).unwrap();
     let old = fs::read_to_string(&path).unwrap();
     assert!(old.starts_with("22\n"));
     assert!(Preferences::load(&profile).unwrap() == settings);
@@ -922,4 +922,264 @@ fn parts_storage_mode_round_trips_without_changing_previous_preferences() {
     settings.save(&profile).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), old);
     fs::remove_dir_all(root).unwrap();
+}
+
+struct ShortcutProfileFixture(PathBuf);
+
+impl ShortcutProfileFixture {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "radiance-shortcut-sidecar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        Self(path)
+    }
+}
+
+impl Drop for ShortcutProfileFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn shortcut_sidecar_preserves_legacy_snapshot_and_resolves_new_defaults() {
+    use crate::profile::proxy::ProxySettings;
+    use radiance_browser::ShortcutOverrides;
+
+    let directory = ShortcutProfileFixture::new();
+    let profile = Profile::open(&directory.0).unwrap();
+    let categories = profile.directory().join("categories");
+    let sidecar = profile.directory().join(super::shortcuts::FILE_NAME);
+
+    let mut legacy_prefs = Preferences {
+        proxy: ProxySettings::System,
+        ..Preferences::default()
+    };
+    let mut draft = ShortcutSet::default().draft();
+    draft[ShortcutAction::ZoomReset.index()].clear();
+    draft[ShortcutAction::NewTab.index()] = "Ctrl+0".into();
+    draft[ShortcutAction::CloseTab.index()].clear();
+    legacy_prefs.browser_shortcuts = ShortcutSet::from_draft(draft).unwrap();
+    legacy_prefs.save_legacy_fixture(&profile).unwrap();
+    let raw = fs::read_to_string(&categories).unwrap();
+    let mut lines: Vec<_> = raw.lines().collect();
+    let old_field = lines[4].split('|').take(18).collect::<Vec<_>>().join("|");
+    lines[4] = &old_field;
+    let original = format!("{}\n", lines.join("\n"));
+    fs::write(&categories, &original).unwrap();
+
+    let mut prefs = Preferences::load_for_desktop(&profile);
+    assert!(prefs == legacy_prefs);
+    assert!(!sidecar.exists());
+    assert_eq!(fs::read_to_string(&categories).unwrap(), original);
+
+    let mut draft = prefs.browser_shortcuts.draft();
+    draft[ShortcutAction::Reload.index()] = "F6".into();
+    let modified = ShortcutSet::from_draft(draft).unwrap();
+    prefs.browser_shortcuts = Preferences::save_browser_shortcuts(
+        &profile,
+        &prefs.browser_shortcuts,
+        &modified,
+        false,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(prefs.browser_shortcuts, modified);
+    assert_eq!(fs::read_to_string(&categories).unwrap(), original);
+    let saved = fs::read_to_string(&sidecar).unwrap();
+    assert!(saved.contains("new-tab=Ctrl+0\n"));
+    assert!(saved.contains("close-tab=\n"));
+    assert!(saved.contains("reload=F6\n"));
+    assert!(!saved.contains("zoom-reset"));
+    assert!(Preferences::load_for_desktop(&profile) == prefs);
+    assert!(Preferences::load_for_transfers(&profile) == legacy_prefs);
+    // A second instance loaded before the first change cannot overwrite it
+    // with a stale draft, even though the old positional field is untouched.
+    assert!(
+        Preferences::save_browser_shortcuts(
+            &profile,
+            &legacy_prefs.browser_shortcuts,
+            &ShortcutSet::default(),
+            true,
+            &[],
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), saved);
+
+    // General saves preserve the old positional bytes and leave the sidecar
+    // alone. Old readers can keep using and modifying their independent view.
+    prefs.quota_enabled = true;
+    prefs.save(&profile).unwrap();
+    let raw = fs::read_to_string(&categories).unwrap();
+    assert_eq!(raw.lines().nth(4), Some(old_field.as_str()));
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), saved);
+    let mut downgraded = Preferences::load_for_transfers(&profile);
+    assert!(downgraded.proxy == ProxySettings::System);
+    downgraded.clipboard_autofill = false;
+    downgraded.save_legacy_fixture(&profile).unwrap();
+    let reopened = Preferences::load_for_desktop(&profile);
+    assert!(!reopened.clipboard_autofill);
+    assert_eq!(reopened.browser_shortcuts, modified);
+
+    // Unknown future fields are preserved on a normal edit and an explicit
+    // reset. Removing the known overrides never resurrects the legacy values.
+    let with_future = format!("{saved}future-action=Unknown+Key\n");
+    fs::write(&sidecar, &with_future).unwrap();
+    let restored = Preferences::save_browser_shortcuts(
+        &profile,
+        &modified,
+        &ShortcutSet::default(),
+        true,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(restored, ShortcutSet::default());
+    let final_record = fs::read_to_string(&sidecar).unwrap();
+    assert_eq!(
+        final_record,
+        "radiance-browser-shortcuts:1\nfuture-action=Unknown+Key\n"
+    );
+    assert_eq!(
+        ShortcutOverrides::parse(&final_record).unwrap().resolve(),
+        Some(restored),
+    );
+    let mut reopened = Preferences::load_for_desktop(&profile);
+    reopened.quota_enabled = false;
+    reopened.save(&profile).unwrap();
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), final_record);
+    assert!(
+        Preferences::load_for_desktop(&profile)
+            .browser_shortcuts
+            .is_default()
+    );
+    // Idempotent reapplication must not replace the durable inode.
+    let before = fs::metadata(&sidecar).unwrap();
+    Preferences::save_browser_shortcuts(
+        &profile,
+        &ShortcutSet::default(),
+        &ShortcutSet::default(),
+        true,
+        &[],
+    )
+    .unwrap();
+    assert!(radiance_platform::fs::same_file(
+        &before,
+        &fs::metadata(&sidecar).unwrap()
+    ));
+}
+
+#[test]
+fn corrupt_or_linked_shortcut_sidecar_never_overwrites_or_resets_proxy() {
+    use crate::profile::proxy::ProxySettings;
+    use std::os::unix::fs::symlink;
+    let directory = ShortcutProfileFixture::new();
+    let profile = Profile::open(&directory.0).unwrap();
+    let sidecar = profile.directory().join(super::shortcuts::FILE_NAME);
+    let defaults = ShortcutSet::default();
+    let mut old = Preferences {
+        proxy: ProxySettings::System,
+        ..Preferences::default()
+    };
+    let mut draft = defaults.draft();
+    draft[ShortcutAction::Reload.index()] = "F6".into();
+    old.browser_shortcuts = ShortcutSet::from_draft(draft).unwrap();
+    old.save_legacy_fixture(&profile).unwrap();
+
+    for corrupt in [
+        "radiance-browser-shortcuts:2\n",
+        "radiance-browser-shortcuts:1\nreload=Ctrl+Q\n",
+    ] {
+        fs::write(&sidecar, corrupt).unwrap();
+        fs::set_permissions(
+            &sidecar,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let mut loaded = Preferences::load_for_desktop(&profile);
+        assert_eq!(loaded.browser_shortcuts, defaults);
+        assert!(loaded.proxy == ProxySettings::System);
+        loaded.quota_enabled = true;
+        loaded.save(&profile).unwrap();
+        assert!(
+            Preferences::save_browser_shortcuts(
+                &profile,
+                &defaults,
+                &old.browser_shortcuts,
+                false,
+                &[]
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&sidecar).unwrap(), corrupt);
+        assert!(Preferences::load_for_transfers(&profile).proxy == ProxySettings::System);
+    }
+
+    fs::remove_file(&sidecar).unwrap();
+    let target = profile.directory().join("unrelated");
+    fs::write(&target, "preserve").unwrap();
+    symlink(&target, &sidecar).unwrap();
+    assert!(
+        Preferences::save_browser_shortcuts(
+            &profile,
+            &defaults,
+            &old.browser_shortcuts,
+            false,
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "preserve");
+
+    fs::remove_file(&sidecar).unwrap();
+    fs::set_permissions(&target, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    fs::hard_link(&target, &sidecar).unwrap();
+    assert!(
+        Preferences::save_browser_shortcuts(
+            &profile,
+            &defaults,
+            &old.browser_shortcuts,
+            false,
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "preserve");
+}
+
+#[test]
+fn interrupted_shortcut_publication_still_loads_the_committed_bindings() {
+    let directory = ShortcutProfileFixture::new();
+    let profile = Profile::open(&directory.0).unwrap();
+    let sidecar = profile.directory().join(super::shortcuts::FILE_NAME);
+    let staging = profile
+        .directory()
+        .join(".radiance-browser-shortcuts-stage-v1.tmp");
+    let defaults = ShortcutSet::default();
+    let mut draft = defaults.draft();
+    draft[ShortcutAction::Reload.index()] = "F6".into();
+    let custom = ShortcutSet::from_draft(draft).unwrap();
+    Preferences::save_browser_shortcuts(&profile, &defaults, &custom, false, &[]).unwrap();
+    let unrelated = profile.directory().join("other");
+    fs::hard_link(&sidecar, &unrelated).unwrap();
+    std::os::unix::fs::symlink(&unrelated, &staging).unwrap();
+    assert!(super::shortcuts::load(&profile).is_err());
+    fs::remove_file(&staging).unwrap();
+    fs::rename(&unrelated, &staging).unwrap(); // crash immediately after publication
+    assert_eq!(
+        Preferences::load_for_desktop(&profile).browser_shortcuts,
+        custom
+    );
+    assert!(staging.exists()); // loading is read-only
+    Preferences::save_browser_shortcuts(&profile, &custom, &defaults, true, &[]).unwrap();
+    assert!(!staging.exists());
+    assert_eq!(
+        Preferences::load_for_desktop(&profile).browser_shortcuts,
+        defaults
+    );
 }

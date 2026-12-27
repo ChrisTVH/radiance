@@ -29,14 +29,20 @@ pub(super) fn view<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
         }
         if !tiny {
             center = center.push(
-                text(l.browser_ui_address_prompt.as_ref())
-                    .size(if compact { 14 } else { 16 })
-                    .center()
-                    .color(color(c.muted)),
+                text(if v.awaiting_inventory() {
+                    l.browser_loading.as_ref()
+                } else {
+                    l.browser_ui_address_prompt.as_ref()
+                })
+                .size(if compact { 14 } else { 16 })
+                .center()
+                .color(color(c.muted)),
             );
         }
         if let Some(t) = v.active() {
             center = center.push(controls::field(state, v, t, true, true));
+        } else if v.awaiting_inventory() {
+            center = center.push(controls::pending_field(v));
         }
         let main = container(
             center

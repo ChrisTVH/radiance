@@ -351,6 +351,10 @@ pub enum HostCommand {
     },
     Input(BrowserInput),
     Shortcut(ShortcutAction),
+    PageZoom {
+        tab: u64,
+        action: ShortcutAction,
+    },
     UploadResult {
         id: u64,
         files: UploadFiles,
@@ -367,12 +371,30 @@ pub enum HostCommand {
     Stop,
 }
 
+/// Bound application-owned notices independently of page and clipboard data.
+pub const CHROME_NOTICE_LIMIT: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WebProcessExit {
+    Crash,
+    MemoryLimit,
+    Requested,
+    Other,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum HostEvent {
     FocusExited(super::FocusTravel),
     SourceInvalidated(u64),
     SourceReply(super::source::SourceReply),
     ChromeState(ChromeSnapshot),
+    ChromeNotice(Option<String>),
+    WebProcessTerminated {
+        tab: u64,
+        reason: WebProcessExit,
+    },
+    RendererFailed,
+    InventoryUnavailable,
     /// A replacement did not enter navigation; receipt follows in ChromeState.
     ChromeReplacementRejected {
         serial: u64,
@@ -498,6 +520,10 @@ impl std::fmt::Debug for HostEvent {
             Self::SourceInvalidated(_) => "SourceInvalidated",
             Self::SourceReply(_) => "SourceReply([private])",
             Self::ChromeState(state) => return state.fmt(f),
+            Self::ChromeNotice(_) => "ChromeNotice",
+            Self::WebProcessTerminated { .. } => "WebProcessTerminated",
+            Self::InventoryUnavailable => "InventoryUnavailable",
+            Self::RendererFailed => "RendererFailed",
             Self::ChromeReplacementRejected { .. } => "ChromeReplacementRejected",
             Self::ChromeFocusAddress => "ChromeFocusAddress",
             Self::Ready => "Ready",

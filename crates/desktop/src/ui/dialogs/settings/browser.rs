@@ -63,7 +63,7 @@ pub(crate) const PROFILE_DEFAULT_SELECTOR: &str = "radiance.browser-profile.defa
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProfileFeedback {
-    WriteFailed,
+    WriteFailed(crate::runtime::browser_issue::BrowserIssue),
     Changed,
     RemovedDraft,
 }
@@ -287,7 +287,7 @@ fn browser_profiles<'a>(
     let feedback = || {
         state.feedback.map(|status| {
             text(match status {
-                ProfileFeedback::WriteFailed => catalog.browser_profile_error.clone(),
+                ProfileFeedback::WriteFailed(issue) => issue.label(catalog).to_owned().into(),
                 ProfileFeedback::Changed => catalog.browser_profile_changed.clone(),
                 ProfileFeedback::RemovedDraft => catalog.browser_profile_removed_draft.clone(),
             })

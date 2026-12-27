@@ -416,9 +416,19 @@ impl App {
 
     #[cfg(all(feature = "browser", target_os = "linux"))]
     pub(crate) fn browser_profile_root(&self) -> Option<PathBuf> {
-        self.profile
-            .as_ref()
-            .map(|profile| profile.directory().to_owned())
+        self.browser_access.root.clone().or_else(|| {
+            self.profile.as_ref().and_then(|profile| {
+                crate::profile::browser_recovery::active_root(profile.directory()).ok()
+            })
+        })
+    }
+
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    pub(crate) fn browser_generation_paths(&self) -> Option<(PathBuf, PathBuf)> {
+        Some((
+            self.profile.as_ref()?.directory().to_owned(),
+            self.browser_profile_root()?,
+        ))
     }
 
     pub fn history_is_local(&self) -> bool {

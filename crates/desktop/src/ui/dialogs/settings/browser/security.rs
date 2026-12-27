@@ -20,13 +20,20 @@ use radiance_desktop::{
 pub enum Action {
     Retry,
     Temporary,
+    RequestReset,
+    KeepData,
+    ConfirmReset,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct State {
     pub(crate) busy: bool,
     pub(crate) failed: bool,
+    pub(crate) issue: Option<crate::runtime::browser_issue::BrowserIssue>,
     pub(crate) temporary_allowed: bool,
+    pub(crate) reset_allowed: bool,
+    pub(crate) reset_failure: Option<crate::runtime::browser_issue::BrowserIssue>,
+    pub(crate) reset_confirming: bool,
 }
 
 pub(super) fn view<'a>(state: &State, catalog: &Catalog, colors: Colors) -> Element<'a, Message> {
@@ -48,13 +55,20 @@ pub(super) fn view<'a>(state: &State, catalog: &Catalog, colors: Colors) -> Elem
     }
     if state.failed {
         content = content.push(message(
-            catalog.browser_security_failed.clone(),
+            state.issue.map_or_else(
+                || catalog.browser_security_failed.clone(),
+                |issue| issue.label(catalog).to_owned().into(),
+            ),
             colors.error,
         ));
     }
     content = content
         .push(message(
-            catalog.browser_security_locked.clone(),
+            if state.issue.is_some() {
+                catalog.browser_security_no_plaintext.clone()
+            } else {
+                catalog.browser_security_locked.clone()
+            },
             colors.muted,
         ))
         .push(control(
@@ -67,6 +81,71 @@ pub(super) fn view<'a>(state: &State, catalog: &Catalog, colors: Colors) -> Elem
             ),
             colors,
         ));
+    if let Some(issue) = state.reset_failure {
+        content = content
+            .push(message(catalog.browser_reset_failed.clone(), colors.error))
+            .push(message(
+                issue.label(catalog).to_owned().into(),
+                colors.error,
+            ));
+    }
+    if state.reset_allowed {
+        content = content.push(message(catalog.browser_reset_hint.clone(), colors.muted));
+        if state.reset_confirming {
+            content = content
+                .push(message(catalog.browser_reset_warning.clone(), colors.error))
+                .push(control(
+                    fitted_dialog_button(catalog.browser_reset_keep.clone(), colors),
+                    Some(action(Action::KeepData)),
+                    Semantic::new(
+                        "settings.browser.security.keep",
+                        Role::Button,
+                        catalog.browser_reset_keep.as_ref(),
+                    ),
+                    colors,
+                ))
+                .push(control(
+                    fitted_dialog_button(catalog.browser_reset_confirm.clone(), colors),
+                    Some(action(Action::ConfirmReset)),
+                    Semantic::new(
+                        "settings.browser.security.confirm",
+                        Role::Button,
+                        catalog.browser_reset_confirm.as_ref(),
+                    ),
+                    colors,
+                ));
+        } else {
+            content = content
+                .push(control(
+                    fitted_dialog_button(catalog.browser_reset_keep.clone(), colors),
+                    Some(action(Action::KeepData)),
+                    Semantic::new(
+                        "settings.browser.security.keep",
+                        Role::Button,
+                        catalog.browser_reset_keep.as_ref(),
+                    ),
+                    colors,
+                ))
+                .push(control(
+                    fitted_dialog_button(catalog.browser_reset_request.clone(), colors),
+                    Some(action(Action::RequestReset)),
+                    Semantic::new(
+                        "settings.browser.security.reset",
+                        Role::Button,
+                        catalog.browser_reset_request.as_ref(),
+                    ),
+                    colors,
+                ));
+        }
+    }
+    if !state.reset_allowed
+        && state.issue
+            == Some(crate::runtime::browser_issue::BrowserIssue::Keyring(
+                radiance_platform::browser_storage::KeyringError::KeyMissing,
+            ))
+    {
+        content = content.push(message(catalog.browser_reset_busy.clone(), colors.muted));
+    }
     if state.temporary_allowed {
         // Never suggest a replacement temporary browser while an existing
         // authenticated browser session is still open.
@@ -135,15 +214,46 @@ mod tests {
         let temporary = Id::new("settings.browser.security.temporary");
         let language = Language::English;
         let colors = *Appearance::Dark.colors();
-        for (busy, allowed, expected) in [
-            (false, false, vec![retry.clone()]),
-            (false, true, vec![retry.clone(), temporary.clone()]),
-            (true, true, vec![]),
+        let keep = Id::new("settings.browser.security.keep");
+        let reset = Id::new("settings.browser.security.reset");
+        let confirm = Id::new("settings.browser.security.confirm");
+        for (busy, allowed, reset_allowed, reset_confirming, expected) in [
+            (false, false, false, false, vec![retry.clone()]),
+            (
+                false,
+                true,
+                false,
+                false,
+                vec![retry.clone(), temporary.clone()],
+            ),
+            (true, true, false, false, vec![]),
+            (
+                false,
+                false,
+                true,
+                false,
+                vec![retry.clone(), keep.clone(), reset],
+            ),
+            (
+                false,
+                false,
+                true,
+                true,
+                vec![retry.clone(), keep.clone(), confirm],
+            ),
         ] {
             let state = State {
                 busy,
                 failed: true,
+                issue: reset_allowed.then_some(
+                    crate::runtime::browser_issue::BrowserIssue::Keyring(
+                        radiance_platform::browser_storage::KeyringError::KeyMissing,
+                    ),
+                ),
                 temporary_allowed: allowed,
+                reset_allowed,
+                reset_confirming,
+                ..State::default()
             };
             let mut element = view(&state, language.catalog(), colors);
             let mut tree = Tree::new(element.as_widget());
@@ -169,7 +279,9 @@ mod tests {
         let mut state = State {
             busy: false,
             failed: true,
+            issue: None,
             temporary_allowed: false,
+            ..State::default()
         };
         // Failure and recovery hint, plus retry; no temporary session.
         assert_eq!(count(&state), 3);

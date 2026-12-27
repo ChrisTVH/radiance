@@ -9,6 +9,7 @@ mod memory;
 mod native_strip;
 mod navigation;
 mod pinned;
+mod recovery;
 pub(super) mod sessions;
 mod shortcuts;
 #[cfg(test)]
@@ -47,6 +48,9 @@ pub(super) enum WebAction {
     Back,
     Forward,
     Reload,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 pub(super) struct Tab {
     id: u64,
@@ -65,6 +69,7 @@ pub(super) struct Tab {
     hibernated: Cell<bool>,
     ticket: Cell<u64>,
     pub browser: RefCell<Option<Rc<Browser>>>,
+    page_zoom: Cell<f64>,
     source_document: Cell<u64>,
     source_popup: Cell<bool>,
     native_option_menu: RefCell<Option<gtk::glib::WeakRef<webkit::OptionMenu>>>,
@@ -457,6 +462,7 @@ impl Inner {
             hibernated: Default::default(),
             ticket: Cell::new(0),
             browser: Default::default(),
+            page_zoom: Cell::new(1.0),
             source_document: Cell::new(0),
             source_popup: Cell::new(false),
             native_option_menu: Default::default(),

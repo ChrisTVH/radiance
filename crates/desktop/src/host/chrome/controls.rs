@@ -16,6 +16,42 @@ pub(super) fn card(colors: Colors) -> container::Style {
         ..Default::default()
     }
 }
+fn home_padding(v: View<'_>) -> [u16; 2] {
+    let compact = if v.expanded {
+        !v.regular
+    } else {
+        v.history_search.map_or(!v.regular, |(_, compact)| compact)
+    };
+    // Identical height and inset to history::search_and_sort.
+    if compact { [4, 6] } else { [9, 11] }
+}
+
+/// A visual-only address field while authenticated tab inventory is pending.
+/// No text-input widget or synthetic tab identity can acquire focus or submit.
+pub(super) fn pending_field<'a>(v: View<'a>) -> Element<'a, Event> {
+    let c = v.colors;
+    let prompt = v.language.catalog().browser_ui_address_prompt.as_ref();
+    let label =
+        ui::dialogs::marquee::ellipsized_label(prompt.to_owned(), 16., 20., Some(color(c.muted)))
+            .map(|_| Event::Dismiss);
+    let line = row![Glyph::Search.text(16.).color(color(c.muted)), label]
+        .spacing(5)
+        .height(20)
+        .align_y(Alignment::Center);
+    let field = container(line)
+        .width(Length::Fill)
+        .padding(home_padding(v))
+        .style(move |_| container::Style {
+            background: Some(color(c.background).into()),
+            border: control_border(color(c.rule), 1.),
+            snap: true,
+            ..Default::default()
+        });
+    let mut semantic = Semantic::new("radiance-browser-pending-address", Role::TextInput, prompt);
+    semantic.disabled = true;
+    describe(field, semantic)
+}
+
 pub(super) fn field<'a>(
     state: &'a State,
     v: View<'a>,
@@ -36,13 +72,7 @@ pub(super) fn field<'a>(
     )
     .id(field_id.clone())
     .padding(if home {
-        let compact = if v.expanded {
-            !v.regular
-        } else {
-            v.history_search.map_or(!v.regular, |(_, compact)| compact)
-        };
-        // Identical height and inset to history::search_and_sort.
-        if compact { [4, 6] } else { [9, 11] }
+        home_padding(v)
     } else {
         [geometry::TOOLBAR_VERTICAL_PADDING, 8]
     })

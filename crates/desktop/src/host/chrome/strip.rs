@@ -36,6 +36,10 @@ pub(super) fn header<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
                 strip = strip.push(container(controls::swatch(ink, 1., 20.)).padding([0, 3]));
             }
         }
+        if v.awaiting_inventory() {
+            strip = strip.push(placeholder(v, slot));
+            strip = strip.push(container(controls::swatch(c.background, 1., 20.)).padding([0, 3]));
+        }
         let add = controls::square(
             Glyph::BrowserPlus.text(24.),
             36.,
@@ -132,6 +136,79 @@ pub(super) fn header<'a>(state: &'a State, v: View<'a>) -> Element<'a, Event> {
     .height(u32::from(geometry::HEADER_HEIGHT))
     .into()
 }
+// Render the normal selected-tab geometry without manufacturing a tab ID,
+// dispatching an action, or exposing the protected inventory prematurely.
+fn placeholder<'a>(v: View<'a>, width: f32) -> Element<'a, Event> {
+    let c = v.colors;
+    let l = v.language.catalog();
+    let title = l.browser_ui_new_tab.as_ref();
+    let label =
+        ui::dialogs::marquee::ellipsized_label(title.to_owned(), 13., 18., Some(color(c.text)))
+            .map(|_| Event::Dismiss);
+    let line = row![Glyph::Globe.text(16.).color(color(c.text)), label]
+        .spacing(6)
+        .align_y(Alignment::Center);
+    let select = tab_select(
+        line,
+        None,
+        Semantic::new("radiance-browser-pending-tab", Role::Tab, title)
+            .parent(TAB_LIST)
+            .selected(true),
+        c,
+    );
+    let close = controls::square(
+        text("×").size(16),
+        34.,
+        None,
+        Semantic::new(
+            "radiance-browser-pending-close",
+            Role::Button,
+            format!("{}: {title}", l.browser_ui_close_tab.as_ref()),
+        ),
+        c,
+    );
+    let body = row![select, close].align_y(Alignment::Center);
+    tab_shell(body, ordinary_width(width, title), c.panel, c.action).into()
+}
+
+fn tab_select<'a>(
+    line: Row<'a, Event>,
+    action: Option<Event>,
+    semantic: Semantic,
+    c: Colors,
+) -> Element<'a, Event> {
+    control(
+        button(container(line).center(Length::Fill))
+            .padding([0, 6])
+            .width(Length::Fill)
+            .height(u32::from(geometry::TOOLBAR_HEIGHT))
+            .clip(true)
+            .style(move |_, s| ui::views::control_style(c, s, false)),
+        action,
+        semantic,
+        c,
+    )
+}
+
+fn tab_shell<'a>(
+    body: Row<'a, Event>,
+    width: f32,
+    background: [u8; 3],
+    accent: [u8; 3],
+) -> iced::widget::Container<'a, Event> {
+    let bar = container(Space::new())
+        .height(2)
+        .width(Length::Fill)
+        .style(move |_| container::Style::default().background(color(accent)));
+    container(column![body, bar])
+        .width(width)
+        .style(move |_| container::Style::default().background(color(background)))
+}
+
+fn ordinary_width(width: f32, title: &str) -> f32 {
+    width.min((title.chars().count().min(15) as f32 * 8. + 72.).clamp(96., 192.))
+}
+
 fn tab_button<'a>(
     state: &'a State,
     v: View<'a>,
@@ -183,17 +260,8 @@ fn tab_button<'a>(
             .map(|_| Event::Dismiss),
         );
     }
-    let select = control(
-        button(
-            container(line)
-                .center_y(Length::Fill)
-                .center_x(Length::Fill),
-        )
-        .padding([0, 6])
-        .width(Length::Fill)
-        .height(u32::from(geometry::TOOLBAR_HEIGHT))
-        .clip(true)
-        .style(move |_, s| ui::views::control_style(c, s, false)),
+    let select = tab_select(
+        line,
         (!v.blocked).then_some(Event::Action(ChromeAction::Select(t.id))),
         Semantic::new(tab_id(t.id), Role::Tab, title.clone())
             .parent(TAB_LIST)
@@ -214,42 +282,38 @@ fn tab_button<'a>(
             c,
         ));
     }
-    let bar = container(Space::new())
-        .height(2)
-        .width(Length::Fill)
-        .style(move |_| {
-            container::Style::default().background(color(if !selected && !pinned {
-                c.background
-            } else if t.dormant {
-                Colors {
-                    action: c.muted,
-                    ..c
-                }
-                .blend(
-                    Colors {
-                        action: accent,
-                        ..c
-                    },
-                    0.4,
-                )
-                .action
-            } else {
-                accent
-            }))
-        });
-    let control = container(column![body, bar])
-        .width(if pinned {
+    let bar_color = if !selected && !pinned {
+        c.background
+    } else if t.dormant {
+        Colors {
+            action: c.muted,
+            ..c
+        }
+        .blend(
+            Colors {
+                action: accent,
+                ..c
+            },
+            0.4,
+        )
+        .action
+    } else {
+        accent
+    };
+    let control = tab_shell(
+        body,
+        if pinned {
             40.
         } else {
-            width.min((title.chars().count().min(15) as f32 * 8. + 72.).clamp(96., 192.))
-        })
-        .style(move |_| {
-            container::Style::default().background(color(if selected || pinned {
-                c.panel
-            } else {
-                c.background
-            }))
-        });
+            ordinary_width(width, &title)
+        },
+        if selected || pinned {
+            c.panel
+        } else {
+            c.background
+        },
+        bar_color,
+    );
     if v.blocked {
         return control.into();
     }

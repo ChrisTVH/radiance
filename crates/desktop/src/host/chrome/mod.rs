@@ -54,6 +54,12 @@ pub(super) struct View<'a> {
 }
 
 impl<'a> View<'a> {
+    // A visual-only empty tab keeps the chrome stable while its protected
+    // inventory is being loaded. It is not a navigable or persisted tab.
+    fn awaiting_inventory(self) -> bool {
+        !self.ready && self.snapshot.tabs.is_empty()
+    }
+
     fn active(self) -> Option<&'a ChromeTab> {
         self.snapshot
             .tabs

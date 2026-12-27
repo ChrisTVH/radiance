@@ -204,6 +204,8 @@ impl Desktop {
         self.keymap_probe.cancel();
         self.app.browser_host_failed = false;
         self.app.browser_gpu_fallback = false;
+        self.recovery_plan = None;
+        self.first_frame_watch_started = false;
         self.gen_id = self.gen_id.wrapping_add(1);
         self.surface_epoch = self.surface_epoch.wrapping_add(1);
         self.gpu_active =
@@ -213,13 +215,24 @@ impl Desktop {
         self.opening = true;
         self.opening_cancelled = false;
         let generation = self.gen_id;
-        let result = Connection::begin_open(self.gpu_active);
+        let generation_paths = (!self.temporary_host)
+            .then(|| self.app.browser_generation_paths())
+            .flatten();
+        let result = Connection::begin_open(self.gpu_active, generation_paths);
         Task::future(async move {
-            Msg::BrowserOpened(generation, result.await.ok().and_then(Result::ok))
+            Msg::BrowserOpened(
+                generation,
+                result
+                    .await
+                    .unwrap_or(Err(connection::OpenFailure::Transport)),
+            )
         })
     }
 
-    pub(super) fn finish_open(&mut self, opened: Option<connection::Opened>) -> Task<Msg> {
+    pub(super) fn finish_open(
+        &mut self,
+        opened: Result<connection::Opened, connection::OpenFailure>,
+    ) -> Task<Msg> {
         self.opening = false;
         let cancelled = std::mem::take(&mut self.opening_cancelled)
             || !self.app.browser_enabled()
@@ -231,7 +244,7 @@ impl Desktop {
         if cancelled {
             // No Configure or accepted native transfer has been sent. Reap
             // without touching an unrelated protected profile.
-            if let Some((connection, events)) = opened {
+            if let Ok((connection, events)) = opened {
                 drop(events);
                 self.connection = Some(connection);
                 return self.wait_for_exit(true);
@@ -241,8 +254,16 @@ impl Desktop {
             self.gpu_active = false;
             return self.reconcile();
         }
-        let Some((connection, events)) = opened else {
-            return self.restore(true, false);
+        let (connection, events) = match opened {
+            Ok(opened) => opened,
+            Err(connection::OpenFailure::Prerequisite(issue)) => {
+                self.app.block_browser_launch(issue);
+                // A missing dependency isn't a GPU failure, nor a reason to
+                // retry a pending navigation on a different rendering backend.
+                self.recovery_plan = Some(Recovery::Stop);
+                return self.restore(true, false);
+            }
+            Err(connection::OpenFailure::Transport) => return self.restore(true, false),
         };
         self.connection = Some(connection);
         self.presentation.new_host(self.gpu_active);
@@ -258,11 +279,19 @@ impl Desktop {
             self.reconcile(),
             self.refresh_keymap(),
             Task::run(events, move |e| Msg::Input(generation, e)),
-            Task::future(async move {
-                tokio::time::sleep(Duration::from_secs(20)).await;
-                Msg::Deadline(generation)
-            }),
+            self.watch_startup(Duration::from_secs(20), Msg::Deadline(generation)),
         ])
+    }
+    // Each stage replaces the previous timer. Closing a helper or accepting
+    // its first frame drops the remaining timer, including long prompt budgets.
+    pub(super) fn watch_startup(&mut self, timeout: Duration, msg: Msg) -> Task<Msg> {
+        let (task, handle) = Task::future(async move {
+            tokio::time::sleep(timeout).await;
+            msg
+        })
+        .abortable();
+        self.startup_watch = Some(handle.abort_on_drop());
+        task
     }
     pub(super) fn send(&self, cmd: HostCommand) -> bool {
         self.connection.as_ref().is_some_and(|c| c.send(cmd))
@@ -275,6 +304,10 @@ impl Desktop {
         })
     }
     pub(super) fn transport_failure(&mut self) -> Task<Msg> {
+        self.presentation_failure(FailureOrigin::Transport)
+    }
+
+    pub(super) fn presentation_failure(&mut self, origin: FailureOrigin) -> Task<Msg> {
         self.revoke_source_view();
         if self.phase == Phase::Draining {
             // The reader may still deliver an accepted offer after the write half fails.
@@ -284,15 +317,20 @@ impl Desktop {
             return Task::none();
         }
         if !matches!(self.phase, Phase::Native | Phase::Retiring) {
-            return self.disconnected();
+            return self.restore_with_origin(true, false, origin);
         }
         if self.recovering {
             return Task::none();
         }
         self.cancel_pending_upload();
-        let fallback = self.phase != Phase::Retiring && self.degrade_gpu();
+        let plan = if self.phase == Phase::Retiring {
+            Recovery::Stop
+        } else {
+            self.plan_recovery(origin)
+        };
+        self.recovery_plan = Some(plan);
         self.recovering = true;
-        if self.phase != Phase::Retiring && !fallback {
+        if self.phase != Phase::Retiring && !plan.keep_pane() {
             self.app.browser_panel = BrowserPanelMode::Hidden;
         }
         self.phase = Phase::Retiring;
@@ -310,6 +348,17 @@ impl Desktop {
     }
     pub(super) fn retire(&mut self) -> Task<Msg> {
         self.revoke_source_view();
+        // Only a deliberate close of a working software host permits another
+        // hardware probe. It remains gated on confirmed process/mount exit.
+        if self.phase == Phase::Native
+            && self.gpu_failed
+            && !self.gpu_active
+            && !self.gpu_reprobe_spent
+            && self.app.preferences.browser_gpu
+            && !self.app.shutdown_requested
+        {
+            self.gpu_reprobe_pending = true;
+        }
         self.cancel_pending_upload();
         self.phase = Phase::Retiring;
         self.presentation.clear();
@@ -342,6 +391,7 @@ impl Desktop {
             return Task::none();
         };
         // A closed IPC stream is not evidence that the process released its profile.
+        self.startup_watch = None;
         self.phase = Phase::Reaping;
         let generation = self.gen_id;
         let exited = connection.released();
@@ -374,23 +424,58 @@ impl Desktop {
         let root = self.vault_recovery_root(false);
         Task::future(async move { Msg::Reaped(generation, recover_vaults(root).await) })
     }
-    // Latch the fallback for this desktop process, not the stored preference.
-    // A later GPU failure must not cause repeated hardware launches.
-    fn degrade_gpu(&mut self) -> bool {
-        if !self.gpu_active || self.app.shutdown_requested || !self.app.browser_enabled() {
-            return false;
+    fn plan_recovery(&mut self, origin: FailureOrigin) -> Recovery {
+        if origin == FailureOrigin::Inventory
+            || !self.gpu_active
+            || self.app.shutdown_requested
+            || !self.app.browser_enabled()
+        {
+            return Recovery::Stop;
         }
-        if !self.gpu_failed {
-            self.gpu_failed = true;
-            eprintln!("Radiance: GPU browser failed; falling back to software rendering.");
+        // A renderer startup failure is distinct from a live host lost to
+        // transport or a page crash. The latter gets one hardware retry;
+        // never assert that the underlying device became unavailable.
+        if (self.phase != Phase::Booting || origin != FailureOrigin::Renderer)
+            && !self.gpu_retry_spent
+        {
+            self.gpu_retry_spent = true;
+            eprintln!("Radiance: browser presentation stopped; one GPU retry is allowed.");
+            return Recovery::RetryGpu;
         }
-        true
+        self.gpu_failed = true;
+        eprintln!("Radiance: browser presentation recovery will use software rendering.");
+        Recovery::Software
     }
 
     pub(super) fn restore(&mut self, failed: bool, drain: bool) -> Task<Msg> {
+        self.restore_with_origin(failed, drain, FailureOrigin::Transport)
+    }
+
+    fn restore_with_origin(
+        &mut self,
+        failed: bool,
+        drain: bool,
+        origin: FailureOrigin,
+    ) -> Task<Msg> {
         self.revoke_source_view();
-        let fallback =
-            failed && (self.phase != Phase::Retiring || self.gpu_failed) && self.degrade_gpu();
+        self.startup_watch = None;
+        let planned = self.recovery_plan.take();
+        let recovery = if failed {
+            planned.unwrap_or_else(|| {
+                if self.phase == Phase::Retiring {
+                    Recovery::Stop
+                } else {
+                    self.plan_recovery(origin)
+                }
+            })
+        } else {
+            Recovery::Stop
+        };
+        // Loss of an allegedly working software host is not a normal close.
+        if failed {
+            self.gpu_reprobe_pending = false;
+        }
+        let fallback = recovery.keep_pane();
         self.gpu_active = false;
         self.reset_chrome_host(fallback);
         // Only replay replacement navigation that has not yet been dispatched.
@@ -442,7 +527,7 @@ async fn recover_vaults(root: Option<std::path::PathBuf>) -> ReapOutcome {
     // The process is gone, but a fallback retirement may have left a mount.
     // Respect every profile lock and use only the normal unmount path.
     let recovered = tokio::task::spawn_blocking(move || {
-        radiance_platform::browser_storage::recover_stale_vaults(&root)
+        radiance_platform::browser_storage::recover_stale_vaults_after_exit(&root)
     })
     .await
     .is_ok_and(|result| result.is_ok());

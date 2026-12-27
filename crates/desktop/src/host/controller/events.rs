@@ -24,6 +24,17 @@ impl Desktop {
             HostEvent::Drained => self.disconnected(),
             HostEvent::ChooseUpload { id, multiple } => self.request_upload(id, multiple),
             HostEvent::CancelUpload(id) => self.cancel_upload_from_host(id),
+            HostEvent::InventoryUnavailable
+                if self.phase == Phase::Native && !self.chrome.acknowledged =>
+            {
+                self.app
+                    .block_browser_launch(crate::runtime::browser_issue::BrowserIssue::Storage);
+                self.presentation_failure(FailureOrigin::Inventory)
+            }
+            HostEvent::RendererFailed => {
+                eprintln!("Radiance: private browser renderer stopped.");
+                self.presentation_failure(FailureOrigin::Renderer)
+            }
             HostEvent::Failed(_) => {
                 // The helper may include private page or profile data in its reason.
                 eprintln!("Radiance: browser presentation failed");
@@ -61,6 +72,22 @@ impl Desktop {
             }
             _ if self.phase != Phase::Native => Task::none(),
             HostEvent::ChromeState(snapshot) => self.accept_chrome_snapshot(snapshot),
+            HostEvent::WebProcessTerminated { tab, reason } => {
+                eprintln!("Radiance: WebKit content process terminated ({reason:?}).");
+                if self.chrome.snapshot.active == Some(tab) {
+                    self.chrome.crashed_tab = Some(tab);
+                    self.revoke_source_view();
+                    self.presentation.clear();
+                    self.transition = None;
+                    self.resume_geometry = None;
+                    return self.revoke_page_input();
+                }
+                Task::none()
+            }
+            HostEvent::ChromeNotice(notice) => {
+                self.chrome.host_notice = notice;
+                Task::none()
+            }
             HostEvent::ChromeReplacementRejected { serial } => {
                 self.reject_chrome_replacement(serial)
             }

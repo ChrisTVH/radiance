@@ -455,7 +455,10 @@ fn encode_diagnostic(diagnostic: Diagnostic) -> String {
         Diagnostic::MissingProxyCredentials => "missing-proxy-credentials".into(),
         Diagnostic::SourceChanged => "source-changed".into(),
         Diagnostic::InvalidResponse => "invalid-response".into(),
-        Diagnostic::Storage => "storage".into(),
+        // Detailed startup errors are session-only; keep older readers compatible.
+        Diagnostic::Storage | Diagnostic::LocalState | Diagnostic::BrowserStorage(_) => {
+            "storage".into()
+        }
         Diagnostic::QuotaWarning => "-".into(),
         Diagnostic::QuotaReached => "quota-reached".into(),
     }

@@ -67,6 +67,25 @@ pub(super) fn address(input: &str) -> Option<String> {
     Some(format!("https://www.startpage.com/sp/search?query={query}"))
 }
 
+fn next_page_zoom(current: f64, action: WebAction) -> f64 {
+    const LEVELS: [f64; 12] = [
+        0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+    ];
+    match action {
+        WebAction::ZoomIn => LEVELS
+            .into_iter()
+            .find(|&level| level > current)
+            .unwrap_or(3.0),
+        WebAction::ZoomOut => LEVELS
+            .into_iter()
+            .rev()
+            .find(|&level| level < current)
+            .unwrap_or(0.5),
+        WebAction::ZoomReset => 1.0,
+        _ => current,
+    }
+}
+
 impl Inner {
     pub(super) fn update_view(&self, tab: &Tab, address_changed: bool) {
         let browser = tab.browser.borrow().clone();
@@ -111,6 +130,18 @@ impl Inner {
                 WebAction::Back => browser.widget().go_back(),
                 WebAction::Forward => browser.widget().go_forward(),
                 WebAction::Reload => browser.widget().reload(),
+                zoom @ (WebAction::ZoomIn | WebAction::ZoomOut | WebAction::ZoomReset) => {
+                    let view = browser.widget();
+                    let current = view.zoom_level();
+                    let level = next_page_zoom(current, zoom);
+                    if level != current {
+                        // Zoom changes native element bounds without navigating
+                        // or changing the selected tab's document identity.
+                        self.source_invalidated();
+                        tab.page_zoom.set(level);
+                        view.set_zoom_level(level);
+                    }
+                }
             }
         }
     }
@@ -155,6 +186,7 @@ impl Inner {
             tab.show_pin(config.text_scale_millis);
         }
         let view = browser.widget();
+        view.set_zoom_level(tab.page_zoom.get());
         tab.revoke_source_document(view);
         view.set_widget_name("radiance-browser-webview");
         view.set_hexpand(true);
@@ -510,15 +542,9 @@ impl Inner {
             false // retain WebKit's native select/option-menu behavior
         });
         let weak = Rc::downgrade(self);
-        view.connect_web_process_terminated(move |view, _| {
-            if let Some(p) = weak.upgrade()
-                && let Some(tab) = p.tab(id)
-                && p.owns_view(id, view)
-            {
-                tab.revoke_source_document(view);
-                if p.tabs.active() == Some(id) {
-                    p.source_invalidated();
-                }
+        view.connect_web_process_terminated(move |view, reason| {
+            if let Some(p) = weak.upgrade() {
+                p.web_process_terminated(id, view, reason);
             }
         });
         let weak = Rc::downgrade(self);

@@ -30,6 +30,7 @@ fn cost(event: &HostEvent) -> usize {
             s.len()
         }
         HostEvent::ChromeState(snapshot) => snapshot.byte_cost(),
+        HostEvent::ChromeNotice(notice) => notice.as_ref().map_or(0, String::len),
         HostEvent::SourceReply(reply) => reply.document.as_ref().map_or(0, |doc| doc.token.len()),
         HostEvent::DownloadOffer(offer) => offer.byte_cost(),
         HostEvent::NativeDownloadOffer(offer) => offer.suggested.len() + offer.host.len(),
@@ -121,6 +122,9 @@ impl EventSink {
                             | HostEvent::Quit
                             | HostEvent::Close
                             | HostEvent::Failed(_)
+                            | HostEvent::RendererFailed
+                            | HostEvent::InventoryUnavailable
+                            | HostEvent::WebProcessTerminated { .. }
                     )
                 });
                 state.bytes = state.events.iter().map(cost).sum();
@@ -221,6 +225,7 @@ impl EventSink {
         }
         let replace = match (state.events.back(), &event) {
             (Some(HostEvent::ChromeState(_)), HostEvent::ChromeState(_))
+            | (Some(HostEvent::ChromeNotice(_)), HostEvent::ChromeNotice(_))
             | (Some(HostEvent::BrowserCursor(_)), HostEvent::BrowserCursor(_)) => true,
             (Some(HostEvent::BrowserIme(Some(old))), HostEvent::BrowserIme(Some(new))) => {
                 old.generation == new.generation
@@ -254,7 +259,19 @@ impl EventSink {
         ready.notify_one();
     }
     pub(super) fn fail(&self, reason: &str) {
-        self.emit(HostEvent::Failed(reason.into()));
+        self.fail_event(HostEvent::Failed(reason.into()));
+    }
+
+    pub(super) fn inventory_failed(&self) {
+        self.fail_event(HostEvent::InventoryUnavailable);
+    }
+
+    pub(super) fn renderer_failed(&self) {
+        self.fail_event(HostEvent::RendererFailed);
+    }
+
+    fn fail_event(&self, event: HostEvent) {
+        self.emit(event);
         let (lock, _) = &*self.0;
         let mut state = lock.lock().expect("browser event queue");
         state.frames.clear();
@@ -277,6 +294,40 @@ impl EventSink {
                 HostEvent::ChromeState(state) => Some(state.clone()),
                 _ => None,
             })
+    }
+
+    #[cfg(test)]
+    pub(super) fn web_process_exit(
+        &self,
+        tab: u64,
+    ) -> Option<radiance_desktop::browser_bridge::WebProcessExit> {
+        self.0
+            .0
+            .lock()
+            .expect("browser events")
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                HostEvent::WebProcessTerminated { tab: id, reason } if *id == tab => Some(*reason),
+                _ => None,
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn chrome_notice(&self) -> Option<String> {
+        self.0
+            .0
+            .lock()
+            .expect("browser events")
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                HostEvent::ChromeNotice(notice) => Some(notice.clone()),
+                _ => None,
+            })
+            .flatten()
     }
 
     #[cfg(test)]

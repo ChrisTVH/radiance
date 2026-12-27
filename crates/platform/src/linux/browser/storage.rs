@@ -8,10 +8,12 @@ pub use super::native_spool::{
     recover_stale_native_spools, valid_native_spool_path,
 };
 use super::vault::MountedVault;
+#[cfg(feature = "desktop")]
+pub use super::vault::check_record_key_presence;
 pub use super::vault::{
-    OVERHEAD, RecordCipher, VaultActivity, begin_vault_operation, drain_pending_vaults,
-    open_record, quiesce_vaults_for_process_exit, read_private_record, reject_legacy, seal_record,
-    vault_operations_idle, vaults_drained,
+    KeyringError, OVERHEAD, RecordCipher, VaultActivity, begin_vault_operation, check_keyring,
+    drain_pending_vaults, open_record, quiesce_vaults_for_process_exit, read_private_record,
+    reject_legacy, seal_record, vault_operations_idle, vaults_drained,
 };
 use crate::fs as native_fs;
 use std::{
@@ -19,6 +21,38 @@ use std::{
     io,
     path::{Path, PathBuf},
 };
+
+/// Prepare a private, unpublished data directory. Refuse to replace any
+/// existing generation; only the temporary directory created here can be
+/// cleaned after an ordinary error or consent cancellation.
+#[cfg(feature = "desktop")]
+pub fn stage_generation<T>(
+    destination: &Path,
+    prepare: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let base = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    private_directory(base, false)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".radiance-browser-generation-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(base)?;
+    let handle = native_fs::open_directory(stage.path())?;
+    let identity = handle.metadata()?;
+    let result = prepare(stage.path());
+    if !fs::symlink_metadata(stage.path()).is_ok_and(|info| native_fs::same_file(&identity, &info))
+    {
+        // A removed or replaced name is no longer ours to clean up.
+        let _ = stage.keep();
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let result = result?;
+    native_fs::sync_directory_handle(&handle)?;
+    renameat_with(CWD, stage.path(), CWD, destination, RenameFlags::NOREPLACE)?;
+    let _ = stage.keep();
+    Ok(result)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileStorage {
@@ -135,7 +169,17 @@ pub fn has_profile_allocations(root: &Path) -> io::Result<bool> {
 /// lock means another session is still alive and must not be disturbed. This
 /// does not open the keyring or unlock any new vault.
 pub fn recover_stale_vaults(root: &Path) -> io::Result<()> {
-    use std::time::{Duration, Instant};
+    recover_stale_vaults_with_budget(root, std::time::Duration::from_secs(6))
+}
+
+/// After a confirmed helper exit, a WebKit child or system core dump may
+/// briefly retain a file in a stale mount. Keep the same normal unmount and
+/// per-profile lock checks, but allow the busy mount a bounded grace period.
+pub fn recover_stale_vaults_after_exit(root: &Path) -> io::Result<()> {
+    recover_stale_vaults_with_budget(root, std::time::Duration::from_secs(30))
+}
+
+fn recover_stale_vaults_with_budget(root: &Path, budget: std::time::Duration) -> io::Result<()> {
     private_directory(root, false)?;
     let base = root.join("browser-profiles");
     match private_directory(&base, false) {
@@ -165,15 +209,26 @@ pub fn recover_stale_vaults(root: &Path) -> io::Result<()> {
         }
     }
     pending.sort_unstable();
-    // A reaped browser host may have just disconnected its native WebKit
-    // children. Retry briefly without blocking startup or other profiles.
+    let result = recover_profiles(pending, budget, |id| recover_profile(root, id));
+    first_error.map_or(result, Err)
+}
+
+/// Only busy recognized mounts are retried. Never retry unsafe paths or
+/// bypass another owner's lock, even after the failed helper has exited.
+fn recover_profiles(
+    mut pending: Vec<u64>,
+    budget: std::time::Duration,
+    mut recover: impl FnMut(u64) -> io::Result<bool>,
+) -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    let mut first_error = None;
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(6);
-    let occupied_deadline = start + Duration::from_millis(500);
+    let deadline = start + budget;
+    let occupied_deadline = start + Duration::from_millis(500).min(budget);
     while !pending.is_empty() {
         let mut retry = Vec::new();
         for id in pending.drain(..) {
-            match recover_profile(root, id) {
+            match recover(id) {
                 Ok(true) => {}
                 // An occupied lock is not a recovery failure: the active
                 // owner may be another instance of Radiance.
@@ -283,7 +338,7 @@ fn ensure_private_file(path: &Path) -> io::Result<()> {
 
 /// Open a private file under an application-owned directory and keep an
 /// exclusive process lock without truncating existing contents.
-pub fn lock_private_file(path: &Path) -> io::Result<File> {
+fn open_private_lock(path: &Path) -> io::Result<File> {
     ensure_private_file(path)?;
     let before = fs::symlink_metadata(path)?;
     let file = native_fs::private_open_options()
@@ -298,8 +353,77 @@ pub fn lock_private_file(path: &Path) -> io::Result<File> {
             "browser lock changed",
         ));
     }
+    Ok(file)
+}
+
+pub fn lock_private_file(path: &Path) -> io::Result<File> {
+    let file = open_private_lock(path)?;
     file.try_lock()?;
     Ok(file)
+}
+
+/// Hold a stable shared lease without blocking another process's UI.
+pub fn lock_private_file_shared(path: &Path) -> io::Result<File> {
+    let file = open_private_lock(path)?;
+    file.try_lock_shared()?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod recovery_budget_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn generation_stage_cancellation_does_not_consume_names_or_replace_data() {
+        let base = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let published = base.path().join("generation");
+        for _ in 0..33 {
+            let result: io::Result<()> = stage_generation(&published, |stage| {
+                fs::write(stage.join("synthetic"), b"unpublished")?;
+                Err(io::ErrorKind::PermissionDenied.into())
+            });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+        stage_generation(&published, |dir| fs::write(dir.join("marker"), b"original")).unwrap();
+        assert_eq!(
+            stage_generation(&published, |dir| fs::write(dir.join("marker"), b"new"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(published.join("marker")).unwrap(), b"original");
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn retry_busy_mount_without_repeating_invalid_or_foreign_profiles() {
+        let mut calls = Vec::new();
+        let result = recover_profiles(vec![1, 2, 3], Duration::from_secs(1), |id| {
+            calls.push(id);
+            match id {
+                1 if calls.iter().filter(|&&value| value == 1).count() == 1 => {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+                2 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                _ => Ok(true),
+            }
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, [1, 2, 3, 1]);
+        let mut calls = 0;
+        let result = recover_profiles(vec![1], Duration::ZERO, |_| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(calls, 1);
+    }
 }
 
 #[cfg(test)]

@@ -81,6 +81,10 @@ impl Host {
                         HostEvent::SourceInvalidated(revision)
                     }
                     PanelEvent::ChromeState(state) => HostEvent::ChromeState(state),
+                    PanelEvent::ChromeNotice(notice) => HostEvent::ChromeNotice(notice),
+                    PanelEvent::WebProcessTerminated { tab, reason } => {
+                        HostEvent::WebProcessTerminated { tab, reason }
+                    }
                     PanelEvent::ChromeFocusAddress => HostEvent::ChromeFocusAddress,
                     PanelEvent::ChromeReplacementRejected { serial } => {
                         HostEvent::ChromeReplacementRejected { serial }
@@ -380,9 +384,9 @@ impl Host {
             }
             HostCommand::NativeDownloadGrant(grant) => self.panel.grant_native_download(grant),
             HostCommand::ChromeBootstrap(seed) => {
-                if !self.panel.bootstrap(seed) {
-                    self.sink
-                        .fail("Could not initialize browser tab inventory.");
+                let sink = self.sink.clone();
+                if !self.panel.bootstrap(seed, move || sink.inventory_failed()) {
+                    self.sink.inventory_failed();
                 }
             }
             HostCommand::ChromeAction(request) => {
@@ -595,6 +599,12 @@ impl Host {
                 self.revoke_selection(None);
                 if self.presented.get() && self.enabled_visible.get() {
                     self.panel.shortcut(action);
+                }
+            }
+            HostCommand::PageZoom { tab, action } => {
+                self.revoke_selection(None);
+                if self.presented.get() && self.enabled_visible.get() {
+                    self.panel.page_zoom(tab, action);
                 }
             }
             HostCommand::UploadResult { id, files } => self.panel.finish_upload(id, files),

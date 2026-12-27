@@ -36,12 +36,16 @@ pub enum ShortcutEdit {
 #[derive(Clone)]
 pub(crate) struct ShortcutEditor {
     draft: Vec<String>,
+    restoring_defaults: bool,
+    explicitly_disabled: [bool; ShortcutAction::ALL.len()],
 }
 
 impl ShortcutEditor {
     pub(crate) fn new(active: &ShortcutSet) -> Self {
         Self {
             draft: active.draft(),
+            restoring_defaults: false,
+            explicitly_disabled: [false; ShortcutAction::ALL.len()],
         }
     }
 
@@ -49,12 +53,38 @@ impl ShortcutEditor {
         // Allow incomplete or conflicting combinations while keeping pasted
         // drafts bounded. The model validates the entire map before any write.
         if value.len() <= 128 {
-            self.draft[action.index()] = value;
+            let index = action.index();
+            if value.trim().is_empty() {
+                // Typing and then clearing an already suppressed default is
+                // an explicit disable, not merely an unchanged empty field.
+                self.explicitly_disabled[index] |= !self.draft[index].trim().is_empty();
+            } else {
+                self.explicitly_disabled[index] = false;
+            }
+            self.draft[index] = value;
         }
     }
 
     pub(crate) fn reset(&mut self, bindings: &ShortcutSet) {
         self.draft = bindings.draft();
+        self.restoring_defaults = false;
+        self.explicitly_disabled.fill(false);
+    }
+
+    pub(crate) fn restore_defaults(&mut self) {
+        self.reset(&ShortcutSet::default());
+        self.restoring_defaults = true;
+    }
+
+    pub(crate) fn restoring_defaults(&self) -> bool {
+        self.restoring_defaults
+    }
+
+    pub(crate) fn explicitly_disabled(&self) -> Vec<ShortcutAction> {
+        ShortcutAction::ALL
+            .into_iter()
+            .filter(|action| self.explicitly_disabled[action.index()])
+            .collect()
     }
 
     pub(crate) fn candidate(&self) -> Option<ShortcutSet> {
@@ -66,9 +96,11 @@ impl ShortcutEditor {
     }
 
     pub(crate) fn dirty(&self, active: &ShortcutSet) -> bool {
-        ShortcutAction::ALL
-            .iter()
-            .any(|&action| self.binding(action) != active.binding(action))
+        self.restoring_defaults
+            || self.explicitly_disabled.iter().any(|flag| *flag)
+            || ShortcutAction::ALL
+                .iter()
+                .any(|&action| self.binding(action) != active.binding(action))
     }
 }
 
@@ -98,9 +130,17 @@ pub(super) fn view<'a>(
     .spacing(8)
     .width(Length::Fill);
 
-    let action_labels: &[_; ShortcutAction::ALL.len()] = &catalog.browser_shortcut_actions;
+    // Keep the original translation array's schema stable. Existing custom
+    // language files inherit the new scalar labels from their base catalog.
+    let action_labels: &[_; ShortcutAction::ZoomIn.index()] = &catalog.browser_shortcut_actions;
     for action in ShortcutAction::ALL {
-        let name = label(action_labels[action.index()].clone())
+        let action_label = match action {
+            ShortcutAction::ZoomIn => &catalog.browser_shortcut_zoom_in,
+            ShortcutAction::ZoomOut => &catalog.browser_shortcut_zoom_out,
+            ShortcutAction::ZoomReset => &catalog.browser_shortcut_zoom_reset,
+            _ => &action_labels[action.index()],
+        };
+        let name = label(action_label.clone())
             .width(Length::Fill)
             .wrapping(text::Wrapping::WordOrGlyph);
         let value = draft.binding(action);
@@ -111,7 +151,7 @@ pub(super) fn view<'a>(
                     Message::SettingsBrowserShortcut(ShortcutEdit::Binding(action, value))
                 }),
             field_id(action),
-            action_labels[action.index()].as_ref(),
+            action_label.as_ref(),
             value,
             catalog,
             colors,
@@ -135,9 +175,11 @@ pub(super) fn view<'a>(
     let valid = draft.candidate().is_some();
     let dirty = draft.dirty(&editor.values.browser_shortcuts);
     let apply = (valid && dirty).then_some(Message::SettingsBrowserShortcut(ShortcutEdit::Apply));
-    let reset = draft
-        .dirty(&defaults)
-        .then_some(Message::SettingsBrowserShortcut(ShortcutEdit::Defaults));
+    let reset = (ShortcutAction::ALL
+        .into_iter()
+        .any(|action| draft.binding(action) != defaults.binding(action))
+        || draft.explicitly_disabled.iter().any(|flag| *flag))
+    .then_some(Message::SettingsBrowserShortcut(ShortcutEdit::Defaults));
     if !valid {
         controls = controls.push(
             text(catalog.browser_shortcuts_invalid.clone())

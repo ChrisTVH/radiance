@@ -7,9 +7,11 @@
 mod action;
 mod bindings;
 mod chord;
+mod overrides;
 
 #[cfg(test)]
 mod tests;
 
 pub use action::ShortcutAction;
 pub use bindings::ShortcutSet;
+pub use overrides::ShortcutOverrides;

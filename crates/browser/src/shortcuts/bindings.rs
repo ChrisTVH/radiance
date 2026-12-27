@@ -4,7 +4,7 @@ use super::{
     chord::{make_chord, normalize_chord},
 };
 
-const DEFAULTS: [&str; ShortcutAction::ALL.len()] = [
+pub(super) const DEFAULTS: [&str; ShortcutAction::ALL.len()] = [
     "Ctrl+T",
     "Ctrl+W",
     "Ctrl+Tab, Ctrl+PageDown",
@@ -23,12 +23,15 @@ const DEFAULTS: [&str; ShortcutAction::ALL.len()] = [
     "Alt+Left",
     "Alt+Right",
     "F11",
+    "Ctrl++, Ctrl+=",
+    "Ctrl+-",
+    "Ctrl+0",
 ];
-const FIELD_LIMIT: usize = 96;
+pub(super) const FIELD_LIMIT: usize = 96;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutSet {
-    bindings: [String; ShortcutAction::ALL.len()],
+    pub(super) bindings: [String; ShortcutAction::ALL.len()],
 }
 
 impl Default for ShortcutSet {
@@ -56,24 +59,20 @@ impl ShortcutSet {
         let mut bindings = std::array::from_fn(|_| String::new());
         for binding in &mut bindings {
             let field = draft.next()?;
-            let input = field.as_ref();
-            if input.len() > FIELD_LIMIT || input.chars().any(char::is_control) {
-                return None;
-            }
-            if input.trim().is_empty() {
-                continue;
-            }
-            let mut aliases = Vec::new();
-            for part in input.split(',') {
-                let chord = normalize_chord(part)?;
-                if aliases.len() == 2 || !seen.insert(chord.clone()) {
+            *binding = normalize_binding(field.as_ref())?;
+            for chord in binding.split(", ").filter(|chord| !chord.is_empty()) {
+                if !seen.insert(chord.to_owned()) {
                     return None;
                 }
-                aliases.push(chord);
             }
-            *binding = aliases.join(", ");
         }
         draft.next().is_none().then_some(Self { bindings })
+    }
+
+    /// Preserve older customized maps; new actions acquire only unused default
+    /// chords. The complete map is validated exactly as a settings draft.
+    pub fn from_stored(raw: &str) -> Option<Self> {
+        super::ShortcutOverrides::from_legacy(raw)?.resolve()
     }
 
     pub fn is_default(&self) -> bool {
@@ -95,4 +94,22 @@ impl ShortcutSet {
                 .any(|alias| alias == chord)
         })
     }
+}
+
+pub(super) fn normalize_binding(input: &str) -> Option<String> {
+    if input.len() > FIELD_LIMIT || input.chars().any(char::is_control) {
+        return None;
+    }
+    if input.trim().is_empty() {
+        return Some(String::new());
+    }
+    let mut aliases = Vec::new();
+    for part in input.split(',') {
+        let chord = normalize_chord(part)?;
+        if aliases.len() == 2 || aliases.contains(&chord) {
+            return None;
+        }
+        aliases.push(chord);
+    }
+    Some(aliases.join(", "))
 }

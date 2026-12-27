@@ -45,17 +45,25 @@ fn key_name(key: &keyboard::Key) -> Option<&str> {
 pub(in crate::host) fn resolve(
     bindings: &ShortcutSet,
     key: &keyboard::Key,
+    modified_key: &keyboard::Key,
     modifiers: keyboard::Modifiers,
 ) -> Option<ShortcutAction> {
     if modifiers.logo() {
         return None;
     }
-    bindings.action_for(
-        modifiers.control(),
-        modifiers.alt(),
-        modifiers.shift(),
-        key_name(key)?,
-    )
+    // Preserve exact configurable combinations first. On layouts where '+'
+    // or '-' requires Shift, accept the produced symbol without treating
+    // its Shift as an extra accelerator modifier.
+    key_name(key)
+        .and_then(|key| {
+            bindings.action_for(modifiers.control(), modifiers.alt(), modifiers.shift(), key)
+        })
+        .or_else(|| {
+            let symbol = key_name(modified_key)?;
+            (modifiers.shift() && matches!(symbol, "+" | "-"))
+                .then(|| bindings.action_for(modifiers.control(), modifiers.alt(), false, symbol))
+                .flatten()
+        })
 }
 
 impl State {
@@ -70,6 +78,7 @@ impl State {
         }
         let Event::Keyboard(keyboard::Event::KeyPressed {
             key,
+            modified_key,
             modifiers,
             repeat,
             ..
@@ -77,7 +86,7 @@ impl State {
         else {
             return false;
         };
-        let Some(action) = resolve(shortcuts, key, *modifiers) else {
+        let Some(action) = resolve(shortcuts, key, modified_key, *modifiers) else {
             return false;
         };
         // Consume repetitions without repeating tab closures or opening a
@@ -145,21 +154,37 @@ mod tests {
             resolve(
                 &defaults,
                 &Key::Named(Named::Tab),
+                &Key::Named(Named::Tab),
                 Modifiers::CTRL | Modifiers::SHIFT
             ),
             Some(ShortcutAction::PreviousTab)
         );
         assert_eq!(
-            resolve(&defaults, &Key::Named(Named::F5), Modifiers::empty()),
+            resolve(
+                &defaults,
+                &Key::Named(Named::F5),
+                &Key::Named(Named::F5),
+                Modifiers::empty()
+            ),
             Some(ShortcutAction::Reload)
         );
         assert_eq!(
-            resolve(&defaults, &Key::Named(Named::ArrowLeft), Modifiers::ALT),
+            resolve(
+                &defaults,
+                &Key::Named(Named::ArrowLeft),
+                &Key::Named(Named::ArrowLeft),
+                Modifiers::ALT
+            ),
             Some(ShortcutAction::Back)
         );
         for key in ["q", "v", "c", "a"] {
             assert_eq!(
-                resolve(&defaults, &Key::Character(key.into()), Modifiers::CTRL),
+                resolve(
+                    &defaults,
+                    &Key::Character(key.into()),
+                    &Key::Character(key.into()),
+                    Modifiers::CTRL
+                ),
                 None
             );
         }
@@ -167,16 +192,81 @@ mod tests {
         draft[ShortcutAction::NewTab.index()] = "Ctrl+Shift+J".into();
         let custom = ShortcutSet::from_draft(&draft).unwrap();
         assert_eq!(
-            resolve(&custom, &Key::Character("t".into()), Modifiers::CTRL),
+            resolve(
+                &custom,
+                &Key::Character("t".into()),
+                &Key::Character("t".into()),
+                Modifiers::CTRL
+            ),
             None
         );
         assert_eq!(
             resolve(
                 &custom,
                 &Key::Character("j".into()),
+                &Key::Character("j".into()),
                 Modifiers::CTRL | Modifiers::SHIFT
             ),
             Some(ShortcutAction::NewTab)
+        );
+    }
+    #[test]
+    fn page_zoom_resolves_literal_plus_and_shifted_layouts_without_stealing_altgr() {
+        let set = ShortcutSet::default();
+        let resolve_key = |base: &str, modified: &str, modifiers| {
+            resolve(
+                &set,
+                &Key::Character(base.into()),
+                &Key::Character(modified.into()),
+                modifiers,
+            )
+        };
+        assert_eq!(
+            resolve_key("+", "+", Modifiers::CTRL),
+            Some(ShortcutAction::ZoomIn)
+        );
+        assert_eq!(
+            resolve_key("=", "+", Modifiers::CTRL | Modifiers::SHIFT),
+            Some(ShortcutAction::ZoomIn)
+        );
+        assert_eq!(
+            resolve_key("=", "=", Modifiers::CTRL),
+            Some(ShortcutAction::ZoomIn)
+        );
+        assert_eq!(
+            resolve_key("-", "-", Modifiers::CTRL),
+            Some(ShortcutAction::ZoomOut)
+        );
+        assert_eq!(
+            resolve_key("0", "0", Modifiers::CTRL),
+            Some(ShortcutAction::ZoomReset)
+        );
+        assert_eq!(
+            resolve_key("+", "+", Modifiers::CTRL | Modifiers::ALT),
+            None
+        );
+        assert_eq!(resolve_key("+", "+", Modifiers::empty()), None);
+        let mut custom = set.draft();
+        custom[ShortcutAction::ZoomIn.index()].clear();
+        custom[ShortcutAction::ZoomOut.index()] = "Ctrl+Shift+=".into();
+        let set = ShortcutSet::from_draft(custom).unwrap();
+        assert_eq!(
+            resolve(
+                &set,
+                &Key::Character("=".into()),
+                &Key::Character("+".into()),
+                Modifiers::CTRL | Modifiers::SHIFT
+            ),
+            Some(ShortcutAction::ZoomOut)
+        );
+        assert_eq!(
+            resolve(
+                &set,
+                &Key::Character("+".into()),
+                &Key::Character("+".into()),
+                Modifiers::CTRL
+            ),
+            None
         );
     }
 }

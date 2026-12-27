@@ -21,7 +21,7 @@ pub use profiles::{
     Profile, ProfileCatalog, ProfileColor, ProfileDraft, ProfileMode, ProfileStore, SessionProfile,
 };
 
-pub use shortcuts::{ShortcutAction, ShortcutSet};
+pub use shortcuts::{ShortcutAction, ShortcutOverrides, ShortcutSet};
 
 #[cfg(feature = "blocking")]
 pub use profiles::{PIN_ICON_BYTES, PIN_ICON_SIZE, PinnedPage, PinnedStore, PinnedTab};

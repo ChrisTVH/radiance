@@ -127,7 +127,7 @@ fn start_compositor(sink: &EventSink, size: [u32; 2], gpu: bool) -> io::Result<C
         }
         #[cfg(feature = "clipboard-fixture")]
         CompositorEvent::FixtureSelectionRead(_) => {}
-        CompositorEvent::Failed(_) => sink.fail("The private browser compositor stopped."),
+        CompositorEvent::Failed(_) => sink.renderer_failed(),
     };
     if gpu {
         #[cfg(feature = "browser-host-gpu")]
@@ -159,19 +159,20 @@ pub(super) fn run(gpu: bool) -> io::Result<()> {
     if gpu && diagnostics {
         eprintln!("Radiance: initializing GPU browser compositor.");
     }
-    let compositor = match start_compositor(&sink, config.size, gpu).and_then(|c| {
-        gtk::init().map_err(io::Error::other)?;
-        Ok(c)
-    }) {
+    let compositor = match start_compositor(&sink, config.size, gpu) {
         Ok(c) => c,
         Err(e) => {
-            let _ = bridge::write_event(
-                &mut output,
-                &HostEvent::Failed("Could not open the private browser display.".into()),
-            );
+            let _ = bridge::write_event(&mut output, &HostEvent::RendererFailed);
             return Err(e);
         }
     };
+    if let Err(error) = gtk::init() {
+        let _ = bridge::write_event(
+            &mut output,
+            &HostEvent::Failed("Could not open the private browser display.".into()),
+        );
+        return Err(io::Error::other(error));
+    }
 
     if diagnostics {
         if gpu {

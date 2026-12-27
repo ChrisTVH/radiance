@@ -46,6 +46,8 @@ fn diagnostic_text(diagnostic: Diagnostic, language: &Language) -> String {
             quota_label(value, language).unwrap_or_default().into()
         }
         Diagnostic::Storage => catalog.ui_transfer_storage_failed.to_string(),
+        Diagnostic::LocalState => catalog.dialog_add_local_state_error.to_string(),
+        Diagnostic::BrowserStorage(issue) => issue.label(catalog).to_owned(),
     }
 }
 

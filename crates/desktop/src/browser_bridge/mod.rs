@@ -28,7 +28,7 @@ pub use focus::{FocusDirection, FocusTravel};
 pub use native_download::{MAX_NATIVE_OFFERS, NativeDownloadGrant, NativeDownloadOffer};
 pub use source::{SourceDocument, SourceQuery, SourceReply};
 pub use types::{
-    BrowserFrame, BrowserInput, BrowserOrigin, Config, DirectDownloadIntent, DownloadOffer,
-    FilterRegion, HostCommand, HostEvent, ImeInput, ImeSpec, SELECTION_TEXT_LIMIT, SelectionKind,
-    SelectionPressInput, SelectionTicket, UploadFiles,
+    BrowserFrame, BrowserInput, BrowserOrigin, CHROME_NOTICE_LIMIT, Config, DirectDownloadIntent,
+    DownloadOffer, FilterRegion, HostCommand, HostEvent, ImeInput, ImeSpec, SELECTION_TEXT_LIMIT,
+    SelectionKind, SelectionPressInput, SelectionTicket, UploadFiles, WebProcessExit,
 };

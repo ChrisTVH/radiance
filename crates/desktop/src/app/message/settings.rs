@@ -365,8 +365,7 @@ impl App {
 
     #[cfg(all(feature = "browser", target_os = "linux"))]
     fn update_browser_shortcut(&mut self, action: crate::ui::dialogs::settings::ShortcutEdit) {
-        use crate::ui::dialogs::settings::ShortcutEdit;
-        use radiance_browser::ShortcutSet;
+        use crate::{profile::preferences::Preferences, ui::dialogs::settings::ShortcutEdit};
 
         if !self.browser_settings_open(SettingsPage::BrowserShortcuts) || !self.browser_enabled() {
             return;
@@ -379,31 +378,45 @@ impl App {
             }
             ShortcutEdit::Defaults => {
                 if let Some(editor) = &mut self.settings {
-                    editor.shortcut_draft.reset(&ShortcutSet::default());
+                    editor.shortcut_draft.restore_defaults();
                 }
             }
             ShortcutEdit::Apply => {
-                let Some(bindings) = self
-                    .settings
-                    .as_ref()
-                    .and_then(|editor| editor.shortcut_draft.candidate())
-                else {
+                let Some(editor) = &mut self.settings else {
                     return;
                 };
-                let saved = self.edit_preferences_checked(|prefs, _| {
-                    prefs.browser_shortcuts.clone_from(&bindings)
-                });
-                if let Some(editor) = &mut self.settings {
-                    // The editable draft remains retryable after a failed
-                    // publication; the displayed applied state stays honest.
-                    editor
-                        .values
-                        .browser_shortcuts
-                        .clone_from(&self.preferences.browser_shortcuts);
-                    if saved {
+                let Some(bindings) = editor.shortcut_draft.candidate() else {
+                    return;
+                };
+                let result = if let Some(profile) = &self.profile {
+                    Preferences::save_browser_shortcuts(
+                        profile,
+                        &self.preferences.browser_shortcuts,
+                        &bindings,
+                        editor.shortcut_draft.restoring_defaults(),
+                        &editor.shortcut_draft.explicitly_disabled(),
+                    )
+                } else {
+                    Ok(bindings)
+                };
+                match result {
+                    Ok(effective) => {
+                        self.preferences.browser_shortcuts = effective;
+                        editor
+                            .values
+                            .browser_shortcuts
+                            .clone_from(&self.preferences.browser_shortcuts);
                         editor
                             .shortcut_draft
                             .reset(&self.preferences.browser_shortcuts);
+                        if editor.values == self.preferences {
+                            editor.write_error = false;
+                        }
+                    }
+                    Err(_) => {
+                        // Keep both the unapplied draft and the last confirmed
+                        // active bindings available for a retry.
+                        editor.write_error = true;
                     }
                 }
             }

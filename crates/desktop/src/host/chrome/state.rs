@@ -396,6 +396,16 @@ impl State {
                 .filter(|t| t.can_forward)
                 .map(|t| Effect::Action(ChromeAction::Forward(t.id))),
             CloseTab => tab.map(|t| Effect::Action(ChromeAction::Close(t.id))),
+            ZoomIn | ZoomOut | ZoomReset => tab
+                .filter(|t| t.has_page && !t.dormant && !t.restorable)
+                .map(|t| {
+                    Effect::Action(match a {
+                        ZoomIn => ChromeAction::ZoomIn(t.id),
+                        ZoomOut => ChromeAction::ZoomOut(t.id),
+                        ZoomReset => ChromeAction::ZoomReset(t.id),
+                        _ => unreachable!("page zoom action"),
+                    })
+                }),
             other => {
                 let n = s.tabs.len();
                 if n == 0 {

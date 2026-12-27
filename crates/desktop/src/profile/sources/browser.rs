@@ -288,11 +288,13 @@ fn encode(sources: &Sources) -> io::Result<Vec<u8>> {
 
 fn read(root: &Path) -> io::Result<(Sources, Option<Vec<u8>>)> {
     let ready = ready_ids(root)?;
-    let Some(ciphertext) = read_private_record(&root.join(FILE), MAX_RECORD as u64 + OVERHEAD)?
+    let active = crate::profile::browser_recovery::active_root(root)?;
+    let Some(mut ciphertext) =
+        read_private_record(&active.join(FILE), MAX_RECORD as u64 + OVERHEAD)?
     else {
         // Once a bundle has existed, missing ciphertext is not permission to
         // create a fresh key, even when every download has been removed.
-        if ready.is_some() {
+        if ready.is_some() || active != root {
             return Err(invalid());
         }
         return Ok((Sources::default(), None));
@@ -305,7 +307,7 @@ fn read(root: &Path) -> io::Result<(Sources, Option<Vec<u8>>)> {
     }) {
         return Err(invalid());
     }
-    Ok((decoded, Some(ciphertext.to_vec())))
+    Ok((decoded, Some(std::mem::take(&mut *ciphertext))))
 }
 
 fn publish(
@@ -314,11 +316,12 @@ fn publish(
     sources: &Sources,
     previous: Option<&[u8]>,
 ) -> io::Result<()> {
+    let active = crate::profile::browser_recovery::active_root(root)?;
     let plaintext = encode(sources)?;
     let ciphertext = seal_record(PURPOSE, previous, &plaintext)?;
     let (mut file, temporary) = loop {
         let seq = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let path = root.join(format!(".browser-sources-{}-{seq}", std::process::id()));
+        let path = active.join(format!(".browser-sources-{}-{seq}", std::process::id()));
         match native_fs::create_new_private(&path) {
             Ok(file) => break (file, path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -329,10 +332,13 @@ fn publish(
         native_fs::set_private_file_permissions(&file)?;
         file.write_all(&ciphertext)?;
         file.sync_all()?;
-        fs::rename(&temporary, root.join(FILE))?;
+        fs::rename(&temporary, active.join(FILE))?;
+        if active != root {
+            native_fs::sync_directory(&active)?;
+        }
         native_fs::sync_directory_handle(directory)?;
         // Read back authenticated bytes before publishing the durable ready marker.
-        let result = read_private_record(&root.join(FILE), MAX_RECORD as u64 + OVERHEAD)?
+        let result = read_private_record(&active.join(FILE), MAX_RECORD as u64 + OVERHEAD)?
             .ok_or_else(invalid)?;
         if open_record(PURPOSE, &result)?.as_slice() != plaintext {
             return Err(invalid());
@@ -343,6 +349,29 @@ fn publish(
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub(super) fn check_bundle(root: &Path) -> io::Result<()> {
+    let active = crate::profile::browser_recovery::active_root(root)?;
+    if !radiance_platform::browser_storage::check_record_key_presence(
+        &active.join(FILE),
+        MAX_RECORD as u64 + OVERHEAD,
+    )? && (active != root || ready_ids(root)?.is_some())
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+pub(super) fn initialize_bundle(root: &Path) -> io::Result<()> {
+    let clear = encode(&Sources::default())?;
+    let ciphertext = seal_record(PURPOSE, None, &clear)?;
+    let mut stage = native_fs::PrivateStage::begin(root, "browser-source-generation")?;
+    stage.write_all(&ciphertext)?;
+    stage.publish(&root.join(FILE), false)?;
+    native_fs::sync_directory(root)
 }
 
 fn ordinary_source(root: &Path, id: DownloadId) -> io::Result<Source> {
@@ -395,7 +424,7 @@ pub(super) fn prepare(
     // A fresh browser download has no authoritative ordinary files. Mark it
     // before admission so no subsequent write can expose its sensitive URL.
     durable_marker(root, &marker, directory)?;
-    let (mut sources, previous) = read(root)?;
+    let (sources, previous) = read(root)?;
     if sources
         .records
         .get(&id.0)
@@ -403,17 +432,11 @@ pub(super) fn prepare(
     {
         return Err(invalid());
     }
-    let mut changed = previous.is_none();
-    if browser && !sources.records.contains_key(&id.0) {
-        let legacy = ordinary_source(root, id)?;
-        if legacy.current.is_some() || legacy.original.is_some() {
-            validate_source(&legacy)?;
-            sources.records.insert(id.0, legacy);
-            changed = true;
-        }
-    }
-    if changed {
-        publish(root, directory, &sources, previous.as_deref())?;
+    // From marker publication on, only the active authenticated record
+    // may supply a URL. A retained ordinary file belongs to a previous
+    // state, including when recovery selected a new, empty generation.
+    if previous.is_none() {
+        publish(root, directory, &sources, None)?;
     } else {
         ensure_ready(root, directory)?;
     }

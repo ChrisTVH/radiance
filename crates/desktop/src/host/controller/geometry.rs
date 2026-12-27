@@ -313,6 +313,7 @@ impl Desktop {
             SurfaceEvent::FocusArrival { stamp, direction } => self.focus_arrived(stamp, direction),
             SurfaceEvent::Shortcut(action)
                 if self.phase == Phase::Native
+                    && (!action.is_page_zoom() || self.chrome.active_page())
                     && self.visible()
                     && !self.chrome.state.menu_open()
                     && self.browser_focused
@@ -321,7 +322,18 @@ impl Desktop {
                     && self.transition.is_none() =>
             {
                 self.travel.retire();
-                self.ordered_input(HostCommand::Shortcut(action))
+                let command = if action.is_page_zoom() {
+                    let Some(tab) = self.chrome.snapshot.active else {
+                        return Task::none();
+                    };
+                    // A queued accelerator must never zoom a different tab
+                    // after a selection changes in the helper.
+                    self.revoke_source_view();
+                    HostCommand::PageZoom { tab, action }
+                } else {
+                    HostCommand::Shortcut(action)
+                };
+                self.ordered_input(command)
             }
             SurfaceEvent::Divider(ratio)
                 if ratio.is_finite()

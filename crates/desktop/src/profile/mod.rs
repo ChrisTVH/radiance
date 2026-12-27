@@ -1,3 +1,4 @@
+pub(crate) mod browser_recovery;
 pub(crate) mod formats;
 pub(crate) mod history;
 pub(crate) mod notification_sounds;

@@ -21,6 +21,12 @@ impl App {
             }
             // The ID may belong to another instance. Never persist this
             // provisional row, delete the other source, or reopen its URL.
+            let diagnostic = self
+                .entries
+                .iter()
+                .find(|entry| entry.transfer.id() == id)
+                .and_then(|entry| entry.telemetry.diagnostic)
+                .unwrap_or(Diagnostic::LocalState);
             self.entries.retain(|entry| entry.transfer.id() != id);
             *self.history_projection.borrow_mut() = Default::default();
             self.worker.remove(&id);
@@ -43,7 +49,7 @@ impl App {
                     self.draft = Some(Draft {
                         direct_available: self.profile.is_some(),
                         single_attempt: true,
-                        initial_issue: Some((Failure::Storage, Some(Diagnostic::Storage))),
+                        initial_issue: Some((Failure::Storage, Some(diagnostic))),
                         ..Draft::default()
                     });
                     return iced::widget::operation::focus(crate::ui::dialogs::URL_FIELD);

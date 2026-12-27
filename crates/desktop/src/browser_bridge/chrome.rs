@@ -86,6 +86,7 @@ pub struct ChromeTab {
     pub uri: String,
     pub icon: Option<Vec<u8>>,
     pub loading: bool,
+    /// An actual attached WebView, not pending authorization or filter preparation.
     pub has_page: bool,
     pub can_back: bool,
     pub can_forward: bool,
@@ -106,10 +107,10 @@ impl ChromeTab {
     pub fn valid(&self) -> bool {
         self.seed().valid()
             && (!self.dormant || self.pin_id.is_some())
-            && (!self.restorable || (!self.has_page && !self.dormant))
+            && (!self.restorable || (!self.has_page && !self.dormant && !self.loading))
             && (!self.can_pin || (self.pin_id.is_none() && self.has_page))
             && (!self.can_hibernate || (self.pin_id.is_some() && !self.dormant))
-            && (self.has_page || !(self.loading || self.can_back || self.can_forward))
+            && (self.has_page || !(self.can_back || self.can_forward))
             && valid_text(&self.title, CHROME_TITLE_LIMIT)
             && valid_text(&self.uri, CHROME_ADDRESS_LIMIT)
             && self
@@ -224,6 +225,9 @@ pub enum ChromeAction {
     Forward(u64),
     Reload(u64),
     Stop(u64),
+    ZoomIn(u64),
+    ZoomOut(u64),
+    ZoomReset(u64),
 }
 
 impl ChromeAction {
@@ -242,7 +246,10 @@ impl ChromeAction {
             | Self::Back(id)
             | Self::Forward(id)
             | Self::Reload(id)
-            | Self::Stop(id) => *id != 0,
+            | Self::Stop(id)
+            | Self::ZoomIn(id)
+            | Self::ZoomOut(id)
+            | Self::ZoomReset(id) => *id != 0,
         }
     }
 }
@@ -262,6 +269,9 @@ impl std::fmt::Debug for ChromeAction {
             Self::Forward(_) => "Forward",
             Self::Reload(_) => "Reload",
             Self::Stop(_) => "Stop",
+            Self::ZoomIn(_) => "ZoomIn",
+            Self::ZoomOut(_) => "ZoomOut",
+            Self::ZoomReset(_) => "ZoomReset",
         })
     }
 }

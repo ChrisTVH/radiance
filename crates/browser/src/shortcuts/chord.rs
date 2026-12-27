@@ -1,18 +1,34 @@
 //! Normalize shortcut spellings and protect editing and system input.
 pub(super) fn normalize_chord(raw: &str) -> Option<String> {
-    let mut segments = raw.split('+').map(str::trim);
+    // Split off the logical key without allocating a list for every chord.
+    // A final literal '+' has its own separator (e.g. "Ctrl + +").
+    let raw = raw.trim();
+    let (modifiers, key) = if let Some(prefix) = raw.strip_suffix('+') {
+        (Some(prefix.trim_end().strip_suffix('+')?), "+")
+    } else if let Some((prefix, key)) = raw.rsplit_once('+') {
+        (Some(prefix), key.trim())
+    } else {
+        (None, raw)
+    };
     let mut ctrl = false;
     let mut alt = false;
     let mut shift = false;
-    let mut key = segments.next()?;
-    for next in segments {
-        match key.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" if !ctrl => ctrl = true,
-            "alt" if !alt => alt = true,
-            "shift" if !shift => shift = true,
-            _ => return None,
+    for modifier in modifiers
+        .into_iter()
+        .flat_map(|part| part.split('+'))
+        .map(str::trim)
+    {
+        if !ctrl
+            && (modifier.eq_ignore_ascii_case("ctrl") || modifier.eq_ignore_ascii_case("control"))
+        {
+            ctrl = true;
+        } else if !alt && modifier.eq_ignore_ascii_case("alt") {
+            alt = true;
+        } else if !shift && modifier.eq_ignore_ascii_case("shift") {
+            shift = true;
+        } else {
+            return None;
         }
-        key = next;
     }
     make_chord(ctrl, alt, shift, key)
 }
@@ -38,6 +54,7 @@ pub(super) fn make_chord(ctrl: bool, alt: bool, shift: bool, key: &str) -> Optio
         "backspace" => "Backspace".to_owned(),
         "enter" => "Enter".to_owned(),
         "escape" | "esc" => "Escape".to_owned(),
+        "+" | "-" | "=" => lower,
         key if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() => {
             key.to_ascii_uppercase()
         }

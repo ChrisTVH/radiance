@@ -2,10 +2,13 @@
 use super::{App, Message};
 #[cfg(all(feature = "browser", target_os = "linux"))]
 use super::{BrowserPanelMode, DownloadId, SettingsPage};
+use crate::runtime::browser_issue::BrowserIssue;
 #[cfg(all(feature = "browser", target_os = "linux"))]
 use crate::ui::dialogs::settings::{BrowserSecurityAction as Action, BrowserSecurityState};
 use iced::{Task, futures::channel::oneshot};
-use radiance_browser::{ProfileCatalog, ProfileStore};
+use radiance_browser::ProfileCatalog;
+#[cfg(not(all(feature = "browser", target_os = "linux")))]
+use radiance_browser::ProfileStore;
 use std::path::PathBuf;
 
 #[derive(Default, Clone, Copy, Eq, PartialEq)]
@@ -13,7 +16,16 @@ pub(super) enum Status {
     #[default]
     Unrequested,
     Ready,
-    Failed,
+    Failed(BrowserIssue),
+}
+
+impl Status {
+    fn failure(self) -> Option<BrowserIssue> {
+        match self {
+            Self::Failed(issue) => Some(issue),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -40,6 +52,8 @@ struct Pending {
     serial: u64,
     operation: Operation,
     intent: Option<Intent>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    reset: bool,
 }
 
 #[derive(Default)]
@@ -47,6 +61,11 @@ pub(super) struct Access {
     serial: u64,
     pending: Option<Pending>,
     pub(super) status: Status,
+    pub(super) root: Option<PathBuf>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    reset_failure: Option<BrowserIssue>,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    missing_key_root: Option<PathBuf>,
 }
 
 impl Access {
@@ -86,14 +105,53 @@ impl Access {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct LoadedCatalog {
+    catalog: ProfileCatalog,
+    root: PathBuf,
+}
+
+pub(super) type CatalogResult = Result<LoadedCatalog, (BrowserIssue, Option<PathBuf>)>;
+
 pub(super) struct Job {
     serial: u64,
     root: PathBuf,
+    #[cfg(all(feature = "browser", target_os = "linux"))]
+    reset: Option<PathBuf>,
 }
 
 impl Job {
     pub(super) fn execute(self) -> Message {
-        let result = ProfileStore::new(&self.root).load().map_err(|_| ());
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let checked = BrowserIssue::prerequisites();
+        // Cargo's app test executable is not a packaged installation; the
+        // actual connection independently validates the helper before spawning.
+        #[cfg(all(feature = "browser", target_os = "linux", not(test)))]
+        let checked = checked.and_then(|()| BrowserIssue::helper().map(|_| ()));
+        #[cfg(not(all(feature = "browser", target_os = "linux")))]
+        let checked = BrowserIssue::keyring();
+        let storage_error = |error| (BrowserIssue::storage(&error), None);
+        let result = checked.map_err(|issue| (issue, None)).and_then(|()| {
+            use crate::profile::browser_recovery;
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            if let Some(expected) = self.reset {
+                let (root, catalog) =
+                    browser_recovery::reset(&self.root, &expected).map_err(storage_error)?;
+                return Ok(LoadedCatalog { root, catalog });
+            }
+            let root = browser_recovery::active_root(&self.root).map_err(storage_error)?;
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            let catalog = {
+                let _lease = browser_recovery::lease(&self.root, &root).map_err(storage_error)?;
+                browser_recovery::check_catalog(&self.root, &root)
+            };
+            #[cfg(not(all(feature = "browser", target_os = "linux")))]
+            let catalog = ProfileStore::new(&root).load();
+            match catalog {
+                Ok(catalog) => Ok(LoadedCatalog { root, catalog }),
+                Err(error) => Err((BrowserIssue::storage(&error), Some(root))),
+            }
+        });
         Message::BrowserSecurityFinished(self.serial, Box::new(result))
     }
 
@@ -105,9 +163,9 @@ impl Job {
             .spawn(move || {
                 let _ = send.send(self.execute());
             });
-        receive
-            .await
-            .unwrap_or_else(|_| Message::BrowserSecurityFinished(serial, Box::new(Err(()))))
+        receive.await.unwrap_or_else(|_| {
+            Message::BrowserSecurityFinished(serial, Box::new(Err((BrowserIssue::Storage, None))))
+        })
     }
 }
 
@@ -116,7 +174,7 @@ impl App {
     /// tabs after an access failure; it is not permission to create sessions.
     pub(crate) fn browser_catalog_available(&self) -> bool {
         self.browser_profiles.is_some()
-            && self.browser_access.status != Status::Failed
+            && self.browser_access.status.failure().is_none()
             && !self.browser_access.catalog_busy()
             && !self.browser_deletion.busy()
     }
@@ -124,6 +182,10 @@ impl App {
     #[cfg(all(test, feature = "browser", target_os = "linux"))]
     pub(crate) fn install_test_browser_catalog(&mut self, catalog: ProfileCatalog) {
         self.browser_profiles = Some(catalog);
+        self.browser_access.root = self
+            .profile
+            .as_ref()
+            .map(|profile| profile.directory().to_owned());
         self.browser_access.status = Status::Ready;
         self.sync_browser_editor();
     }
@@ -168,7 +230,7 @@ impl App {
             }
             return None;
         }
-        if self.browser_access.status == Status::Failed && !retry {
+        if self.browser_access.status.failure().is_some() && !retry {
             return None;
         }
         let root = self.profile.as_ref()?.directory().to_owned();
@@ -178,9 +240,23 @@ impl App {
             serial,
             operation: Operation::Catalog,
             intent: Some(intent),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            reset: false,
         });
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        {
+            self.browser_access.reset_failure = None;
+            if let Some(editor) = &mut self.settings {
+                editor.browser_profiles.security.reset_confirming = false;
+            }
+        }
         self.sync_browser_editor();
-        Some(Job { serial, root })
+        Some(Job {
+            serial,
+            root,
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            reset: None,
+        })
     }
 
     pub(super) fn request_browser_editor_catalog(&mut self) -> Task<Message> {
@@ -194,7 +270,7 @@ impl App {
         }
         let job = self.start_browser_catalog_read(Intent::Settings, false);
         if self.profile.is_none() && self.browser_profiles.is_none() {
-            self.browser_access.status = Status::Failed;
+            self.browser_access.status = Status::Failed(BrowserIssue::Storage);
         }
         self.sync_browser_editor();
         job.map_or_else(Task::none, |job| Task::future(job.run()))
@@ -203,20 +279,65 @@ impl App {
     pub(super) fn finish_browser_security(
         &mut self,
         serial: u64,
-        result: Result<ProfileCatalog, ()>,
+        result: CatalogResult,
     ) -> Task<Message> {
+        #[cfg(all(feature = "browser", target_os = "linux"))]
+        let resetting = self
+            .browser_access
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.serial == serial && pending.reset);
         let Some(intent) = self.browser_access.finish(serial, Operation::Catalog) else {
             return Task::none();
         };
         let success = result.is_ok();
-        if let Ok(catalog) = result {
-            self.browser_profiles = Some(catalog);
-            self.browser_access.status = Status::Ready;
-        } else {
-            // Keep the previous authenticated snapshot for an existing host;
-            // only its authorization is revoked. Never substitute an empty
-            // account catalog for active protected pages.
-            self.browser_access.status = Status::Failed;
+        match result {
+            Ok(loaded) => {
+                self.browser_access.root = Some(loaded.root);
+                self.browser_profiles = Some(loaded.catalog);
+                self.browser_access.status = Status::Ready;
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                {
+                    self.browser_access.missing_key_root = None;
+                    self.browser_host_failed = false;
+                    if resetting {
+                        // Old in-memory browser grants cannot cross generations.
+                        self.browser_origins.clear();
+                        self.browser_contexts.clear();
+                        self.replacement_contexts.clear();
+                        self.replacement_context = None;
+                        self.replacement_waiting_origin = None;
+                        self.browser_replacement_navigation = None;
+                        self.browser_offer_pending = None;
+                        self.browser_offer_unmatched = None;
+                        if let Some(editor) = &mut self.settings {
+                            editor.browser_profiles.draft = None;
+                            editor.browser_profiles.pending_delete = None;
+                            editor.browser_profiles.feedback = None;
+                        }
+                    }
+                }
+            }
+            Err((issue, checked_root)) => {
+                // Keep the previous authenticated snapshot for an existing host;
+                // only its authorization is revoked.
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                if resetting {
+                    // A failed reset never authorizes temporary use or revokes
+                    // the original missing-key recovery choice.
+                    self.browser_access.reset_failure = Some(issue);
+                    self.sync_browser_editor();
+                    return self.finish_shutdown();
+                }
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                {
+                    self.browser_access.missing_key_root =
+                        Self::missing_key_root(issue, checked_root);
+                }
+                #[cfg(not(all(feature = "browser", target_os = "linux")))]
+                let _ = checked_root;
+                self.browser_access.status = Status::Failed(issue);
+            }
         }
         self.sync_browser_editor();
         #[cfg(all(feature = "browser", target_os = "linux"))]
@@ -247,6 +368,31 @@ impl App {
 
 #[cfg(all(feature = "browser", target_os = "linux"))]
 impl App {
+    pub(super) fn record_write_issue(&mut self, issue: BrowserIssue) {
+        // Profile writes pin their authenticated generation under a shared lease.
+        self.browser_access.missing_key_root =
+            Self::missing_key_root(issue, self.browser_access.root.clone());
+    }
+
+    fn missing_key_root(issue: BrowserIssue, checked_root: Option<PathBuf>) -> Option<PathBuf> {
+        match issue {
+            BrowserIssue::Keyring(radiance_platform::browser_storage::KeyringError::KeyMissing) => {
+                checked_root
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn browser_access_issue(&self) -> Option<BrowserIssue> {
+        self.browser_access.status.failure()
+    }
+
+    pub(crate) fn block_browser_launch(&mut self, issue: BrowserIssue) {
+        self.browser_access.missing_key_root = None;
+        self.browser_access.status = Status::Failed(issue);
+        self.sync_browser_editor();
+    }
+
     pub(crate) fn browser_catalog_opening(&self) -> bool {
         self.browser_access.intent() == Some(Intent::Open)
     }
@@ -255,13 +401,45 @@ impl App {
         self.browser_access.catalog_busy()
     }
 
+    fn browser_reset_allowed(&self) -> bool {
+        use radiance_platform::browser_storage::KeyringError;
+        self.browser_access.status
+            == Status::Failed(BrowserIssue::Keyring(KeyringError::KeyMissing))
+            && self.browser_access.missing_key_root.is_some()
+            && self.profile.is_some()
+            && self.browser_panel == BrowserPanelMode::Hidden
+            && !self.browser_has_protected_host
+            && !self.browser_has_temporary_host
+            && !self.browser_access.busy()
+            && !self.browser_deletion.busy()
+            && !self.active()
+            && !self.source_action_pending()
+            && self.native_admission.is_none()
+            && self.native_active.is_empty()
+            && self.native_recovering.is_empty()
+            && self.schedule_running.is_empty()
+            && self.replacement_waiting.is_none()
+            && self.browser_offer_pending.is_none()
+            && !self.shutdown_requested
+    }
+
     pub(super) fn browser_security_state(&self) -> BrowserSecurityState {
+        let reset_allowed = self.browser_reset_allowed();
         BrowserSecurityState {
             busy: self.browser_catalog_loading(),
-            failed: self.browser_access.status == Status::Failed,
+            failed: self.browser_access.status.failure().is_some(),
+            issue: self.browser_access.status.failure(),
+            reset_allowed,
+            reset_failure: self.browser_access.reset_failure,
+            reset_confirming: reset_allowed
+                && self
+                    .settings
+                    .as_ref()
+                    .is_some_and(|editor| editor.browser_profiles.security.reset_confirming),
             temporary_allowed: self.browser_panel == BrowserPanelMode::Hidden
                 && !self.browser_has_protected_host
-                && self.browser_access.status == Status::Failed
+                && self.profile.is_some()
+                && self.browser_access.status == Status::Failed(BrowserIssue::Storage)
                 && !self.browser_access.busy()
                 && !self.browser_deletion.busy(),
         }
@@ -294,7 +472,47 @@ impl App {
                 None
             }
             Action::Temporary => None,
-            Action::Retry => self.start_browser_catalog_read(Intent::Settings, true),
+            Action::Retry => {
+                self.settings
+                    .as_mut()?
+                    .browser_profiles
+                    .security
+                    .reset_confirming = false;
+                self.start_browser_catalog_read(Intent::Settings, true)
+            }
+            Action::RequestReset if self.browser_reset_allowed() => {
+                self.settings
+                    .as_mut()?
+                    .browser_profiles
+                    .security
+                    .reset_confirming = true;
+                self.sync_browser_editor();
+                None
+            }
+            Action::KeepData if self.browser_reset_allowed() => {
+                self.browser_access.reset_failure = None;
+                self.settings = None;
+                self.reset_notification_test();
+                None
+            }
+            Action::ConfirmReset
+                if editor.browser_profiles.security.reset_confirming
+                    && self.browser_reset_allowed() =>
+            {
+                // Bind consent to the generation whose catalog actually failed.
+                // A later switch by another manager must require a fresh check.
+                let expected = self.browser_access.missing_key_root.clone()?;
+                self.settings
+                    .as_mut()?
+                    .browser_profiles
+                    .security
+                    .reset_confirming = false;
+                let mut job = self.start_browser_catalog_read(Intent::Settings, true)?;
+                job.reset = Some(expected);
+                self.browser_access.pending.as_mut()?.reset = true;
+                Some(job)
+            }
+            Action::KeepData | Action::RequestReset | Action::ConfirmReset => None,
         }
     }
 
@@ -305,18 +523,18 @@ impl App {
             self.browser_panel = BrowserPanelMode::Split;
             return Task::none();
         }
-        if self.browser_catalog_available() {
+        if self.profile.is_none() && self.browser_catalog_available() {
             self.browser_temporary_session = false;
             self.browser_panel = BrowserPanelMode::Split;
             return Task::none();
         }
-        if self.browser_access.status == Status::Failed && !self.browser_access.busy() {
+        if self.browser_access.status.failure().is_some() && !self.browser_access.busy() {
             return self.update(Message::PreferencesPage(SettingsPage::BrowserProfiles));
         }
         let job = self.start_browser_catalog_read(Intent::Open, false);
         if !self.browser_access.busy() {
             if self.profile.is_none() && self.browser_profiles.is_none() {
-                self.browser_access.status = Status::Failed;
+                self.browser_access.status = Status::Failed(BrowserIssue::Storage);
             }
             return self.update(Message::PreferencesPage(SettingsPage::BrowserProfiles));
         }
@@ -353,6 +571,24 @@ impl App {
     }
 
     pub(super) fn validate_browser_read_intent(&mut self) {
+        if let Some(editor) = &mut self.settings
+            && (editor.page != SettingsPage::BrowserProfiles || self.picker.is_some())
+        {
+            editor.browser_profiles.security.reset_confirming = false;
+        }
+        // Re-evaluate the visible recovery controls as transfers and sessions end.
+        // No catalog clone or filesystem access is needed on ordinary updates.
+        if self.browser_access.missing_key_root.is_some()
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|editor| editor.page == SettingsPage::BrowserProfiles)
+        {
+            let security = self.browser_security_state();
+            if let Some(editor) = &mut self.settings {
+                editor.browser_profiles.security = security;
+            }
+        }
         match self.browser_access.intent() {
             Some(Intent::Offer(id)) if !self.replacement_capture_allowed(id) => {
                 self.browser_access.cancel();
@@ -460,6 +696,8 @@ impl App {
             serial,
             operation,
             intent: Some(intent),
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            reset: false,
         });
         Task::future(async move {
             let (send, receive) = oneshot::channel();

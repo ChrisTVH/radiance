@@ -72,3 +72,149 @@ fn every_action_has_a_distinct_stable_position() {
         assert_eq!(action.index(), index);
     }
 }
+
+#[test]
+fn page_zoom_defaults_and_legacy_maps_preserve_custom_bindings() {
+    let default = ShortcutSet::default();
+    assert_eq!(
+        default.action_for(true, false, false, "+"),
+        Some(ShortcutAction::ZoomIn)
+    );
+    assert_eq!(
+        default.action_for(true, false, false, "="),
+        Some(ShortcutAction::ZoomIn)
+    );
+    assert_eq!(
+        default.action_for(true, false, false, "-"),
+        Some(ShortcutAction::ZoomOut)
+    );
+    assert_eq!(
+        default.action_for(true, false, false, "0"),
+        Some(ShortcutAction::ZoomReset)
+    );
+    let mut fields = default.draft();
+    fields[ShortcutAction::NewTab.index()] = "Ctrl+0".into();
+    fields.truncate(ShortcutAction::ZoomIn.index());
+    let restored = ShortcutSet::from_stored(&fields.join("|")).unwrap();
+    assert_eq!(restored.binding(ShortcutAction::NewTab), "Ctrl+0");
+    assert!(restored.binding(ShortcutAction::ZoomReset).is_empty());
+    assert_eq!(
+        restored.binding(ShortcutAction::ZoomIn),
+        default.binding(ShortcutAction::ZoomIn)
+    );
+    assert_eq!(
+        ShortcutSet::from_stored(&restored.draft().join("|")),
+        Some(restored)
+    );
+
+    let mut custom = default.draft();
+    custom[ShortcutAction::ZoomIn.index()] = "Ctrl + +".into();
+    let set = ShortcutSet::from_draft(&custom).unwrap();
+    assert_eq!(set.binding(ShortcutAction::ZoomIn), "Ctrl++");
+    for malformed in ["Ctrl+", "Ctrl+++", "Ctrl++T", "+", "Ctrl++, Ctrl++"] {
+        custom[ShortcutAction::ZoomIn.index()] = malformed.into();
+        assert!(ShortcutSet::from_draft(&custom).is_none(), "{malformed}");
+    }
+}
+
+#[test]
+fn stable_ids_and_sparse_defaults_are_independent_of_order() {
+    let mut ids = std::collections::BTreeSet::new();
+    for action in ShortcutAction::ALL {
+        assert!(ids.insert(action.id()));
+        assert_eq!(ShortcutAction::from_id(action.id()), Some(action));
+    }
+    let stored = ShortcutOverrides::parse(
+        "radiance-browser-shortcuts:1\nnew-tab=Ctrl+0\nclose-tab=\nfuture-action=Future+Key\n",
+    )
+    .unwrap();
+    let active = stored.resolve().unwrap();
+    assert_eq!(active.binding(ShortcutAction::NewTab), "Ctrl+0");
+    assert_eq!(active.binding(ShortcutAction::CloseTab), "");
+    // The newer default is inhibited, not intentionally disabled.
+    assert_eq!(active.binding(ShortcutAction::ZoomReset), "");
+    let mut draft = active.draft();
+    draft[ShortcutAction::NewTab.index()] = "Ctrl+T".into();
+    let updated = stored
+        .edited(&ShortcutSet::from_draft(draft).unwrap(), false, &[])
+        .unwrap();
+    assert_eq!(
+        updated
+            .resolve()
+            .unwrap()
+            .binding(ShortcutAction::ZoomReset),
+        "Ctrl+0"
+    );
+    assert_eq!(
+        updated.resolve().unwrap().binding(ShortcutAction::CloseTab),
+        ""
+    );
+    assert!(!updated.render().contains("zoom-reset"));
+    let reset = updated.edited(&ShortcutSet::default(), true, &[]).unwrap();
+    assert_eq!(reset.resolve().unwrap(), ShortcutSet::default());
+    assert_eq!(
+        reset.render(),
+        "radiance-browser-shortcuts:1\nfuture-action=Future+Key\n"
+    );
+    assert_eq!(ShortcutOverrides::parse(&reset.render()), Some(reset));
+}
+
+#[test]
+fn sparse_record_rejects_duplicate_conflicting_and_invalid_entries() {
+    for raw in [
+        "radiance-browser-shortcuts:2\n",
+        "radiance-browser-shortcuts:1",
+        "radiance-browser-shortcuts:1\nnew-tab=\nnew-tab=Ctrl+T\n",
+        "radiance-browser-shortcuts:1\nnew-tab=F6\nreload=F6\n",
+        "radiance-browser-shortcuts:1\nnew-tab=Ctrl+Q\n",
+        "radiance-browser-shortcuts:1\n../future-action=F6\n",
+    ] {
+        assert!(ShortcutOverrides::parse(raw).is_none(), "{raw}");
+    }
+    let too_many = (0..129).fold("radiance-browser-shortcuts:1\n".to_owned(), |mut s, n| {
+        use std::fmt::Write;
+        writeln!(s, "future-{n}=F6").unwrap();
+        s
+    });
+    assert!(ShortcutOverrides::parse(&too_many).is_none());
+}
+
+#[test]
+fn an_edit_cannot_take_a_recognized_chord_owned_by_a_future_action() {
+    let stored =
+        ShortcutOverrides::parse("radiance-browser-shortcuts:1\nfuture-action=Future+Key, F6\n")
+            .unwrap();
+    let mut draft = stored.resolve().unwrap().draft();
+    draft[ShortcutAction::Reload.index()] = "F6".into();
+    assert!(
+        stored
+            .edited(&ShortcutSet::from_draft(draft).unwrap(), false, &[])
+            .is_none()
+    );
+}
+
+#[test]
+fn deliberate_clear_of_an_already_suppressed_default_remains_disabled() {
+    let override_map =
+        ShortcutOverrides::parse("radiance-browser-shortcuts:1\nnew-tab=Ctrl+0\n").unwrap();
+    let active = override_map.resolve().unwrap();
+    assert_eq!(active.binding(ShortcutAction::ZoomReset), "");
+    let explicit = override_map
+        .edited(&active, false, &[ShortcutAction::ZoomReset])
+        .unwrap();
+    assert!(explicit.render().contains("zoom-reset=\n"));
+    let mut draft = active.draft();
+    draft[ShortcutAction::NewTab.index()] = "Ctrl+T".into();
+    let updated = explicit
+        .edited(&ShortcutSet::from_draft(draft).unwrap(), false, &[])
+        .unwrap();
+    // Releasing a conflicting chord no longer re-enables a deliberately
+    // disabled action.
+    assert_eq!(
+        updated
+            .resolve()
+            .unwrap()
+            .binding(ShortcutAction::ZoomReset),
+        ""
+    );
+}

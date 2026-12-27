@@ -3,6 +3,13 @@ use super::{Diagnostic, Failure};
 use std::io;
 pub(super) fn diagnostic(error: &io::Error, failure: Failure) -> Diagnostic {
     use radiance_http::Error as HttpError;
+    if let Some(keyring) = error.get_ref().and_then(|source| {
+        source.downcast_ref::<radiance_platform::browser_storage::KeyringError>()
+    }) {
+        return Diagnostic::BrowserStorage(crate::runtime::browser_issue::BrowserIssue::Keyring(
+            *keyring,
+        ));
+    }
 
     if error
         .get_ref()

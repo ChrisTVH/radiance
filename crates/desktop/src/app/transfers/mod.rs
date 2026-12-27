@@ -232,7 +232,9 @@ impl App {
             self.selected_by_click = false;
         }
         let journal = self.profile.as_ref().map(|profile| profile.journal(id.0));
-        if !draft.single_attempt {
+        // Browser URLs have an authenticated store. Do not retain a second,
+        // unscoped copy for history actions after the active generation changes.
+        if !draft.single_attempt && !draft.is_browser_offer() && draft.browser_context.is_none() {
             self.remember_source(id, &draft.url);
             self.original_sources
                 .insert(id, draft.url.trim().to_owned());

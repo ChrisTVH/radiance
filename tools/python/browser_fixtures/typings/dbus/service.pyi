@@ -23,4 +23,8 @@ def method(
     *,
     in_signature: str,
     out_signature: str,
+    sender_keyword: str | None = None,
+) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]: ...
+def signal(
+    dbus_interface: str, *, signature: str
 ) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]: ...

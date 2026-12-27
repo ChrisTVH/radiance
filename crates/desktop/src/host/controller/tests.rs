@@ -79,6 +79,21 @@ fn warm_blank_fixture(state: &mut Desktop) {
 }
 
 #[test]
+fn host_notice_does_not_convert_home_to_a_native_page() {
+    let mut state = open_demo();
+    warm_blank_fixture(&mut state);
+    assert!(!state.chrome_needs_page());
+    let _ = state.native(HostEvent::ChromeNotice(Some("Tab hibernated".into())));
+    assert_eq!(state.chrome_notice(), Some("Tab hibernated"));
+    assert!(!state.chrome_needs_page());
+    let _ = state.native(HostEvent::ChromeNotice(None));
+    assert_eq!(state.chrome_notice(), None);
+    let _ = state.native(HostEvent::ChromeNotice(Some("Older notice".into())));
+    state.reset_chrome_host(false);
+    assert_eq!(state.chrome_notice(), None);
+}
+
+#[test]
 fn a_cold_blank_bootstraps_only_for_a_page_and_sends_the_gesture_once() {
     use radiance_desktop::browser_bridge::ChromeAction;
     let mut state = open_demo();
@@ -1806,6 +1821,24 @@ fn shortcuts_are_forwarded_only_with_an_interactive_focused_browser() {
             .as_slice(),
         [HostCommand::Shortcut(ShortcutAction::NewTab)]
     ));
+    let previous_generation = state.frame_generation;
+    let _ = state.surface(SurfaceEvent::Shortcut(ShortcutAction::ZoomIn));
+    assert!(matches!(
+        state.connection.as_ref().unwrap().take_test_commands().as_slice(),
+        [HostCommand::PageZoom { tab: 1, action: ShortcutAction::ZoomIn }, HostCommand::FramePaintGeneration(generation)]
+            if *generation == previous_generation + 1
+    ));
+    assert!(state.browser_focused);
+    assert!(!state.presentation.matches_viewport());
+    let _ = state.surface(SurfaceEvent::Shortcut(ShortcutAction::ZoomOut));
+    assert!(
+        state
+            .connection
+            .as_ref()
+            .unwrap()
+            .take_test_commands()
+            .is_empty()
+    );
     let _ = state.message(Message::Preferences);
     let _ = state.connection.as_ref().unwrap().take_test_commands();
     let _ = state.surface(shortcut());
@@ -1860,7 +1893,7 @@ fn gpu_startup_failure_reopens_once_only_after_confirmed_cleanup() {
         profile_mode: radiance_browser::ProfileMode::Ephemeral,
     };
     state.replacement_navigation = Some(origin.clone());
-    let _ = state.update(Msg::Deadline(generation));
+    let _ = state.native(HostEvent::RendererFailed);
     assert_eq!(state.phase, Phase::Reaping);
     assert!(state.gpu_failed && !state.gpu_active);
     assert!(!state.app.browser_gpu_fallback && !state.app.browser_host_failed);
@@ -1899,6 +1932,7 @@ fn gpu_runtime_failure_drains_before_software_and_respects_closing_pane() {
     state.connection = Some(connection);
     mark_native(&mut state);
     state.gpu_active = true;
+    state.gpu_retry_spent = true;
     let generation = state.gen_id;
     let _ = state.transport_failure();
     assert_eq!(state.phase, Phase::Retiring);
@@ -1915,6 +1949,103 @@ fn gpu_runtime_failure_drains_before_software_and_respects_closing_pane() {
     assert_eq!(state.phase, Phase::Light);
     assert!(!state.can_open());
     assert!(state.app.preferences.browser_gpu);
+}
+
+#[test]
+fn runtime_transport_failure_allows_one_gpu_retry_without_replaying_a_page() {
+    let mut state = open_demo();
+    state.app.preferences.browser_enabled = true;
+    state.app.preferences.browser_gpu = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    state.app.browser_temporary_session = true;
+    state.temporary_host = true;
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    mark_native(&mut state);
+    state.gpu_active = true;
+    let generation = state.gen_id;
+    let _ = state.transport_failure();
+    assert_eq!(state.phase, Phase::Retiring);
+    assert_eq!(state.recovery_plan, Some(Recovery::RetryGpu));
+    assert!(state.gpu_retry_spent && !state.gpu_failed);
+    let _ = state.native(HostEvent::Retired);
+    let _ = state.native(HostEvent::Drained);
+    let _ = state.update(Msg::Reaped(generation, ReapOutcome::Exited));
+    assert_eq!(state.phase, Phase::Light);
+    assert!(state.app.preferences.browser_gpu && !state.gpu_failed);
+    assert!(!state.app.browser_gpu_fallback);
+    assert!(!state.can_open(), "never replay a dispatched document");
+    let _ = demand_page(&mut state);
+    assert!(
+        state.can_open(),
+        "explicit navigation authorizes a GPU retry"
+    );
+}
+
+#[test]
+fn terminated_web_process_does_not_degrade_the_renderer() {
+    let mut state = open_demo();
+    state.app.preferences.browser_enabled = true;
+    state.app.preferences.browser_gpu = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    mark_native(&mut state);
+    state.gpu_active = true;
+    let _ = state.native(HostEvent::WebProcessTerminated {
+        tab: 1,
+        reason: radiance_desktop::browser_bridge::WebProcessExit::Crash,
+    });
+    assert_eq!(state.phase, Phase::Native);
+    assert!(state.gpu_active && !state.gpu_failed && !state.gpu_retry_spent);
+    assert!(
+        !state.chrome_needs_page(),
+        "dead page cannot accept old frames"
+    );
+    assert!(state.chrome.crashed_tab == Some(1));
+    assert!(state.connection.is_some());
+}
+
+#[test]
+fn software_host_reprobes_gpu_only_after_confirmed_normal_cleanup() {
+    let mut state = open_demo();
+    state.app.preferences.browser_enabled = true;
+    state.app.preferences.browser_gpu = true;
+    state.app.browser_panel = BrowserPanelMode::Split;
+    let (connection, _peer) = Connection::test_connection().unwrap();
+    state.connection = Some(connection);
+    mark_native(&mut state);
+    state.gpu_failed = true;
+    let generation = state.gen_id;
+    let _ = state.retire();
+    assert!(state.gpu_reprobe_pending && state.gpu_failed);
+    let _ = state.native(HostEvent::Retired);
+    let _ = state.native(HostEvent::Drained);
+    let _ = state.update(Msg::Reaped(generation, ReapOutcome::CleanupFailed));
+    assert!(state.gpu_failed && state.gpu_reprobe_pending && !state.can_open());
+    state.phase = Phase::Reaping;
+    let _ = state.update(Msg::Reaped(generation, ReapOutcome::Exited));
+    assert!(state.gpu_reprobe_spent && !state.gpu_failed && !state.gpu_reprobe_pending);
+    assert!(state.gpu_retry_spent && !state.can_open());
+    assert!(state.app.preferences.browser_gpu);
+}
+
+#[test]
+fn inventory_authorization_is_not_a_render_failure() {
+    let mut state = open_demo();
+    warm_blank_fixture(&mut state);
+    state.gpu_active = true;
+    let generation = state.gen_id;
+    state.chrome.snapshot.tabs[0].loading = true;
+    assert!(state.chrome_needs_page() && !state.chrome.active_page());
+    let _ = state.update(Msg::Deadline(generation));
+    let _ = state.update(Msg::FirstFrameDeadline(generation, 1));
+    let _ = state.update(Msg::InventoryDeadline(generation)); // old stage, already acknowledged
+    assert!(state.phase == Phase::Native && !state.gpu_retry_spent);
+    state.chrome.acknowledged = false;
+    let _ = state.native(HostEvent::InventoryUnavailable);
+    assert_eq!(state.recovery_plan, Some(Recovery::Stop));
+    assert!(state.phase == Phase::Retiring && !state.gpu_retry_spent && !state.gpu_failed);
 }
 
 #[test]
@@ -2396,9 +2527,46 @@ fn cancelled_background_launch_reaps_without_configuring_or_replacing_profile() 
     assert_eq!(state.phase, Phase::Booting);
     let (connection, _peer) = Connection::test_connection().unwrap();
     let (_send, events) = iced::futures::channel::mpsc::channel(1);
-    let _ = state.finish_open(Some((connection, events)));
+    let _ = state.finish_open(Ok((connection, events)));
     assert!(!state.opening);
     assert!(!state.app.browser_has_protected_host);
     assert!(!state.app.browser_has_temporary_host);
     assert!(state.connection.is_none());
+}
+
+#[test]
+fn missing_browser_prerequisite_never_falls_back_to_software_or_replays_navigation() {
+    use crate::runtime::browser_issue::BrowserIssue;
+    use radiance_platform::browser_storage::KeyringError;
+    for issue in [
+        BrowserIssue::Keyring(KeyringError::ServiceMissing),
+        BrowserIssue::Helper,
+        BrowserIssue::Sandbox,
+    ] {
+        let mut state = open_demo();
+        state.app.preferences.browser_enabled = true;
+        state.app.preferences.browser_gpu = true;
+        state.app.browser_panel = BrowserPanelMode::Split;
+        state.app.browser_temporary_session = true;
+        let _ = state.reconcile();
+        let _ = demand_page(&mut state);
+        assert!(state.can_open());
+        state.temporary_host = true;
+        state.phase = Phase::Booting;
+        state.opening = true;
+        state.gpu_active = true;
+        state.replacement_navigation = Some(radiance_desktop::browser_bridge::BrowserOrigin {
+            page: "https://fixture.test/page".into(),
+            suggested: "file.zip".into(),
+            profile_id: None,
+            profile_mode: radiance_browser::ProfileMode::Ephemeral,
+        });
+        let _ = state.finish_open(Err(connection::OpenFailure::Prerequisite(issue)));
+        assert_eq!(state.phase, Phase::Light);
+        assert_eq!(state.app.browser_panel, BrowserPanelMode::Hidden);
+        assert_eq!(state.app.browser_access_issue(), Some(issue));
+        assert!(!state.gpu_failed && !state.gpu_retry_spent && !state.app.browser_gpu_fallback);
+        assert!(!state.can_open() && state.connection.is_none());
+        assert!(state.replacement_navigation.is_none());
+    }
 }

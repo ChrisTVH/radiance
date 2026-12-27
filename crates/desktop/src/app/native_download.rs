@@ -402,8 +402,14 @@ impl App {
         Task::batch([progress, publishing])
     }
 
-    pub(crate) fn native_admission_failed(&mut self, admission: &Admission) -> Task<Message> {
-        self.native_active.remove(&admission.id);
+    pub(crate) fn native_admission_failed(
+        &mut self,
+        admission: &Admission,
+        issue: Option<crate::runtime::browser_issue::BrowserIssue>,
+    ) -> Task<Message> {
+        if !self.native_active.remove(&admission.id) {
+            return Task::none();
+        }
         if let Some(editor) = self.settings.as_mut() {
             editor.native_transfer_active = !self.native_active.is_empty();
         }
@@ -421,8 +427,25 @@ impl App {
         {
             self.draft = None;
         }
+        if let Some(issue) = issue {
+            self.block_browser_launch(issue);
+            if !self.has_modal() && !self.shutdown_requested {
+                return self.update(Message::PreferencesPage(SettingsPage::BrowserProfiles));
+            }
+        }
         self.notify_background(crate::runtime::notifications::NotificationKind::ActionRequired);
         Task::none()
+    }
+
+    pub(crate) fn native_diagnostic(&mut self, admission: &Admission, diagnostic: Diagnostic) {
+        if self.native_active.contains(&admission.id)
+            && let Some(entry) = self.entries.iter_mut().find(|entry| {
+                entry.transfer.id() == admission.id
+                    && entry.transfer.active_attempt() == Some(admission.attempt)
+            })
+        {
+            entry.telemetry.diagnostic = Some(diagnostic);
+        }
     }
 
     pub(crate) fn native_fail(&mut self, admission: &Admission, reason: Failure) -> Task<Message> {

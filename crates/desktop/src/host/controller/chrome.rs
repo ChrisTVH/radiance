@@ -47,6 +47,8 @@ pub(super) struct Chrome {
     pub measured_page: bool,
     sequence: Option<ChromeSequence>,
     pub notice: Option<Notice>,
+    pub host_notice: Option<String>,
+    pub crashed_tab: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +85,8 @@ impl Default for Chrome {
             measured_page: false,
             sequence: None,
             notice: None,
+            host_notice: None,
+            crashed_tab: None,
         }
     }
 }
@@ -111,14 +115,18 @@ impl Chrome {
     }
 
     pub fn active_page(&self) -> bool {
-        self.snapshot
-            .tabs
-            .iter()
-            .any(|tab| Some(tab.id) == self.snapshot.active && tab.has_page)
+        self.snapshot.tabs.iter().any(|tab| {
+            Some(tab.id) == self.snapshot.active && self.crashed_tab != Some(tab.id) && tab.has_page
+        })
     }
 
     pub fn page_expected(&self) -> bool {
         self.active_page()
+            || self
+                .snapshot
+                .tabs
+                .iter()
+                .any(|tab| Some(tab.id) == self.snapshot.active && tab.loading)
             || self.page_pending.is_some()
             || self.pending.is_some()
             || self.replacement_pending.is_some()
@@ -153,6 +161,8 @@ impl Chrome {
         self.measured_page = false;
         self.sequence = None;
         self.notice = None;
+        self.host_notice = None;
+        self.crashed_tab = None;
         self.state.reset();
         self.publish_cold();
     }
@@ -207,6 +217,7 @@ impl Desktop {
             Phase::Light => self.chrome_can_launch(),
             Phase::Native => {
                 self.chrome.acknowledged
+                    && self.chrome.crashed_tab.is_none()
                     && self
                         .last_config
                         .as_ref()
@@ -228,10 +239,7 @@ impl Desktop {
     pub(super) fn cancel_cold_demand(&mut self) {
         self.chrome.pending = None;
         self.chrome.pending_source = None;
-        if !self.chrome.active_page()
-            && self.chrome.page_pending.is_none()
-            && self.chrome.replacement_pending.is_none()
-        {
+        if !self.chrome.page_expected() {
             self.chrome.measured_page = false;
         }
     }
@@ -249,14 +257,26 @@ impl Desktop {
     }
 
     pub(super) fn chrome_needs_page(&self) -> bool {
+        if self.chrome.crashed_tab.is_some()
+            && self.chrome.crashed_tab == self.chrome.snapshot.active
+        {
+            return false;
+        }
         self.chrome.page_expected() || self.replacement_navigation.is_some()
     }
 
     pub(super) fn chrome_notice(&self) -> Option<&str> {
         let catalog = self.app.language.catalog();
+        if matches!(
+            self.phase,
+            Phase::Retiring | Phase::Draining | Phase::Reaping
+        ) {
+            return Some(catalog.browser_waiting_for_exit.as_ref());
+        }
         match self.chrome.notice {
             Some(Notice::Pins) => Some(catalog.browser_ui_pin_save_failed.as_ref()),
             Some(Notice::Profile) => Some(catalog.browser_ui_profile_unavailable.as_ref()),
+            None if !self.chrome_needs_page() => self.chrome.host_notice.as_deref(),
             None => None,
         }
     }
@@ -314,15 +334,20 @@ impl Desktop {
         self.chrome.loading = Some((serial, source.clone()));
         self.chrome.refresh = false;
         self.chrome.notice = None;
-        let root = source.root.clone();
-        if root.is_none() {
+        let Some(root) = source.root.clone() else {
             return self.finish_chrome_load(serial, Ok(Vec::new()));
+        };
+        let Some((base, expected)) = self.app.browser_generation_paths() else {
+            return self.finish_chrome_load(serial, Err(()));
+        };
+        if root != expected {
+            return self.finish_chrome_load(serial, Err(()));
         }
         Task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                PinnedStore::new(&root.expect("checked root"))
-                    .load()
-                    .map_err(|_| ())
+                let _lease =
+                    crate::profile::browser_recovery::lease(&base, &root).map_err(|_| ())?;
+                PinnedStore::new(&root).load().map_err(|_| ())
             })
             .await
             .unwrap_or(Err(()));
@@ -557,9 +582,14 @@ impl Desktop {
                 expected,
                 close,
             } => {
-                let Some(root) = source.root.clone() else {
+                let (Some(root), Some((base, expected_root))) =
+                    (source.root.clone(), self.app.browser_generation_paths())
+                else {
                     return Task::none();
                 };
+                if root != expected_root {
+                    return self.reconcile();
+                }
                 let serial = self.chrome.serial();
                 let record = expected.clone();
                 self.chrome.editing = Some(PinEdit {
@@ -571,7 +601,10 @@ impl Desktop {
                 });
                 Task::future(async move {
                     let ok = tokio::task::spawn_blocking(move || {
-                        PinnedStore::new(&root).remove(&record).is_ok()
+                        // A stale cold workspace must never edit an archived generation.
+                        crate::profile::browser_recovery::lease(&base, &root)
+                            .and_then(|_lease| PinnedStore::new(&root).remove(&record))
+                            .is_ok()
                     })
                     .await
                     .unwrap_or(false);
@@ -620,8 +653,15 @@ impl Desktop {
         if !bootstrap.valid() || !self.send(HostCommand::ChromeBootstrap(bootstrap.clone())) {
             return self.transport_failure();
         }
+        let has_pins = bootstrap.tabs.iter().any(|tab| tab.pin_id.is_some());
         self.chrome.bootstrap = Some(bootstrap);
-        Task::none()
+        let generation = self.gen_id;
+        // Reading protected pins may need this helper's own keyring prompt.
+        let seconds = if has_pins { 300 } else { 20 };
+        self.watch_startup(
+            std::time::Duration::from_secs(seconds),
+            Msg::InventoryDeadline(generation),
+        )
     }
 
     pub(super) fn accept_chrome_snapshot(&mut self, snapshot: ChromeSnapshot) -> Task<Msg> {
@@ -631,7 +671,8 @@ impl Desktop {
         if snapshot.last_action_serial > self.chrome.last_sent_action {
             return self.transport_failure();
         }
-        if !self.chrome.acknowledged {
+        let first_snapshot = !self.chrome.acknowledged;
+        if first_snapshot {
             let Some(bootstrap) = self.chrome.bootstrap.take() else {
                 return self.transport_failure();
             };
@@ -676,25 +717,86 @@ impl Desktop {
         if replacement_handled {
             self.chrome.replacement_pending = None;
         }
+        let recovered = self.chrome.crashed_tab.is_some_and(|id| {
+            snapshot.active != Some(id)
+                || !snapshot.tabs.iter().any(|tab| tab.id == id && tab.has_page)
+        });
+        if recovered {
+            self.chrome.crashed_tab = None;
+        }
         self.chrome.snapshot = snapshot;
         self.chrome.state.sync(&self.chrome.snapshot);
-        let changed_page = old_active != self.chrome.snapshot.active
+        let changed_page = recovered
+            || old_active != self.chrome.snapshot.active
             || old_page != self.chrome.active_page()
             || (old_expected && !self.chrome_needs_page());
         let mut tasks = Vec::new();
-        if replacement_handled && !self.chrome.active_page() {
+        if first_snapshot {
+            // The initial user gesture may still need filter preparation and
+            // profile authorization. Bound a lost worker without misclassifying
+            // the operation as a GPU failure or starting the paint timer early.
+            let profile = match self.replacement_navigation.as_ref() {
+                Some(origin) => origin.profile_id,
+                None => self.chrome.pending.as_ref().and_then(|action| {
+                    let (ChromeAction::Select(id) | ChromeAction::Navigate { id, .. }) = action
+                    else {
+                        return None;
+                    };
+                    self.chrome
+                        .snapshot
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == *id)?
+                        .profile_id
+                }),
+            };
+            let seconds = profile.map_or(20, |id| {
+                // A named ephemeral profile still authenticates its catalog.
+                // Only a persistent profile also opens a protected vault.
+                if self
+                    .chrome_catalog()
+                    .get(id)
+                    .is_some_and(|p| p.mode() == radiance_browser::ProfileMode::Persistent)
+                {
+                    600
+                } else {
+                    300
+                }
+            });
+            let generation = self.gen_id;
+            tasks.push(self.watch_startup(
+                std::time::Duration::from_secs(seconds),
+                Msg::ProfilePreparationDeadline(generation),
+            ));
+        }
+        if replacement_handled && !self.chrome.page_expected() {
             tasks.push(self.app.cancel_browser_replacement().map(Msg::App));
         }
         if changed_page {
             tasks.push(self.revoke_page_input());
             if self.chrome.active_page() {
                 tasks.push(self.new_frame_generation(true));
+                // A profile mount or pin inventory may be awaiting keyring
+                // authorization. Start the paint deadline only for a real page.
+                if !self.first_frame_watch_started
+                    && let Some(tab) = self.chrome.snapshot.active
+                {
+                    self.first_frame_watch_started = true;
+                    let generation = self.gen_id;
+                    tasks.push(self.watch_startup(
+                        std::time::Duration::from_secs(20),
+                        Msg::FirstFrameDeadline(generation, tab),
+                    ));
+                }
             } else if self.chrome.pending.is_none() && self.replacement_navigation.is_none() {
                 self.presentation.clear();
                 self.last_viewport = None;
                 self.resume_geometry = None;
                 self.chrome.measured_page = false;
-                if self.panel_visible() && self.chrome.snapshot.active.is_some() {
+                if !self.chrome_needs_page()
+                    && self.panel_visible()
+                    && self.chrome.snapshot.active.is_some()
+                {
                     tasks.push(
                         ui_chrome::State::focus_address(&self.chrome.snapshot).map(Msg::Chrome),
                     );
@@ -807,6 +909,8 @@ impl Desktop {
 
     pub(super) fn reset_chrome_host(&mut self, fallback: bool) {
         self.chrome.acknowledged = false;
+        self.chrome.host_notice = None;
+        self.chrome.crashed_tab = None;
         self.chrome.bootstrap = None;
         self.chrome.page_pending = None;
         self.chrome.replacement_pending = None;

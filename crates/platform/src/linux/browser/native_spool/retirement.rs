@@ -254,14 +254,14 @@ fn remove_empty_dir(path: &Path) -> io::Result<()> {
 /// The numeric directory is atomically quarantined before removing leaves.
 /// Startup may move an empty scoped vault but never opens the keyring.
 pub(super) fn retire_empty(root: &Path, id: u64, allow_keyring: bool) -> io::Result<bool> {
-    retire_empty_inner(root, id, allow_keyring, false)
+    retire_empty_inner(root, id, allow_keyring, allow_keyring, false)
 }
 
 /// Called only after confirmation of deletion of an incomplete native
 /// history entry. Prove the vault is empty without mounting it; a locked
 /// keyring or a still-recoverable body must not authorize its removal.
 pub(super) fn discard_empty(root: &Path, id: u64) -> io::Result<bool> {
-    let result = retire_empty_inner(root, id, false, true)?;
+    let result = retire_empty_inner(root, id, false, false, true)?;
     // The user-authorized empty container may be quarantined even when its
     // scoped key must await a native background operation.
     if result {
@@ -274,6 +274,7 @@ fn retire_empty_inner(
     root: &Path,
     id: u64,
     allow_keyring: bool,
+    interactive: bool,
     explicit: bool,
 ) -> io::Result<bool> {
     let original = folder(root, id)?;
@@ -335,7 +336,7 @@ fn retire_empty_inner(
             if !allow_keyring {
                 return Ok(false);
             }
-            delete_scoped(id_bytes, expected)?;
+            delete_scoped(id_bytes, expected, interactive)?;
         }
         remove_leaf(&retired.join(NATIVE_KEY_SCOPE), owner)?;
         native::sync_directory(&retired)?;
@@ -398,7 +399,7 @@ pub(super) fn retry_one(root: &Path, except: u64) {
     let offset = (except % candidates.len() as u64) as usize;
     let rotated = candidates[offset..].iter().chain(&candidates[..offset]);
     for id in rotated.take(4) {
-        if matches!(retire_empty(root, *id, true), Ok(true)) {
+        if matches!(retire_empty_inner(root, *id, true, false, false), Ok(true)) {
             break;
         }
     }

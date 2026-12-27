@@ -296,7 +296,9 @@ impl Desktop {
             return Task::none();
         }
         let mut focus_hint = false;
+        let mut page_zoom = false;
         for command in queued {
+            page_zoom |= matches!(&command, HostCommand::PageZoom { .. });
             focus_hint |= native_focus_hint_input(
                 &command,
                 self.keymap_probe.raw_identity,
@@ -311,7 +313,11 @@ impl Desktop {
         if focus_hint {
             self.notify_source_focus_input();
         }
-        Task::none()
+        if page_zoom {
+            self.new_frame_generation(true)
+        } else {
+            Task::none()
+        }
     }
 
     pub(super) fn native_input_ready(&self) -> bool {
@@ -350,6 +356,7 @@ impl Desktop {
             }
             return Task::none();
         }
+        let page_zoom = matches!(&command, HostCommand::PageZoom { .. });
         let focus_hint = self.browser_focused
             && self.native_input_ready()
             && native_focus_hint_input(
@@ -365,7 +372,14 @@ impl Desktop {
         if focus_hint {
             self.notify_source_focus_input();
         }
-        Task::none()
+        // The helper will paint the new document bounds before this frame
+        // generation can restore authority. Send only after actual dispatch,
+        // never ahead of a shortcut waiting for the acknowledged keymap.
+        if page_zoom {
+            self.new_frame_generation(true)
+        } else {
+            Task::none()
+        }
     }
 
     pub(super) fn keymap_failure(&mut self) -> Task<Msg> {

@@ -2,7 +2,7 @@
 mod state;
 use super::*;
 use crate::panel::{BrowserPanel, PanelEvent};
-use radiance_browser::PinnedStore;
+use radiance_browser::{PinnedStore, PinnedTab};
 use radiance_desktop::browser_bridge::{
     BrowserOrigin, CHROME_TAB_LIMIT, ChromeAction, ChromeActionRequest, ChromeBootstrap,
 };
@@ -16,28 +16,67 @@ impl BrowserPanel {
 
     /// Seeds are presentation identities, never authority to restore a URL. Resolve
     /// persisted pages from authenticated storage before reserving even one ID.
-    pub(crate) fn bootstrap(&self, seed: ChromeBootstrap) -> bool {
+    pub(crate) fn bootstrap(&self, seed: ChromeBootstrap, failed: impl FnOnce() + 'static) -> bool {
         let p = &self.0;
-        if !self.external() || p.chrome_state.initialized.get() || p.retiring.get() || !seed.valid()
+        if !self.external()
+            || p.chrome_state.ready()
+            || p.chrome_state.loading.get()
+            || p.retiring.get()
+            || !seed.valid()
         {
             return false;
         }
+        let Some(config) = p
+            .current()
+            .filter(|c| c.enabled && c.visible && c.catalog_available)
+        else {
+            return false;
+        };
+        if !seed.tabs.iter().any(|s| s.pin_id.is_some()) {
+            return Self::finish_bootstrap(p, seed, Vec::new());
+        }
+        let Some(root) = config.profile_root else {
+            return false;
+        };
+        let epoch = p.catalog_epoch.get();
+        let weak = Rc::downgrade(p);
+        p.chrome_state.loading.set(true);
+        // The helper may need its own keyring authorization. Keep GTK and
+        // retirement responsive while authenticating the inventory off-thread.
+        let activity = radiance_platform::browser_storage::begin_vault_operation();
+        gtk::glib::spawn_future_local(async move {
+            let pins = gio::spawn_blocking(move || {
+                let _activity = activity;
+                PinnedStore::new(&root).load()
+            })
+            .await;
+            let Some(p) = weak.upgrade() else { return };
+            p.chrome_state.loading.set(false);
+            if p.retiring.get() || p.owner_gone.get() {
+                return;
+            }
+            let applied = p.catalog_epoch.get() == epoch
+                && pins
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some_and(|records| Self::finish_bootstrap(&p, seed, records));
+            if !applied {
+                failed();
+            }
+        });
+        true
+    }
+
+    // Keep this completion non-owning: dropping BrowserPanel shuts down
+    // its live inventory, while the async task only borrows the owner.
+    fn finish_bootstrap(p: &Rc<Inner>, seed: ChromeBootstrap, records: Vec<PinnedTab>) -> bool {
         let Some(c) = p
             .current()
             .filter(|c| c.enabled && c.visible && c.catalog_available)
         else {
             return false;
         };
-        let mut pins = HashMap::new();
-        if seed.tabs.iter().any(|s| s.pin_id.is_some()) {
-            let Some(root) = &c.profile_root else {
-                return false;
-            };
-            let Ok(records) = PinnedStore::new(root).load() else {
-                return false;
-            };
-            pins.extend(records.into_iter().map(|r| (r.id, r)));
-        }
+        let mut pins: HashMap<_, _> = records.into_iter().map(|r| (r.id, r)).collect();
         if seed.tabs.iter().any(|s| {
             let bad_profile = s
                 .profile_id
@@ -78,6 +117,7 @@ impl BrowserPanel {
         }
         p.chrome_state.initialized.set(true);
         p.publish_chrome();
+        p.publish_chrome_notice();
         true
     }
 
@@ -154,6 +194,15 @@ impl BrowserPanel {
             }
             ChromeAction::Reload(id) if p.tabs.active() == Some(id) => {
                 p.web_action(WebAction::Reload)
+            }
+            ChromeAction::ZoomIn(id) if p.tabs.active() == Some(id) => {
+                p.web_action(WebAction::ZoomIn)
+            }
+            ChromeAction::ZoomOut(id) if p.tabs.active() == Some(id) => {
+                p.web_action(WebAction::ZoomOut)
+            }
+            ChromeAction::ZoomReset(id) if p.tabs.active() == Some(id) => {
+                p.web_action(WebAction::ZoomReset)
             }
             ChromeAction::Stop(id) if p.tabs.active() == Some(id) => {
                 if let Some(tab) = p.tab(id) {

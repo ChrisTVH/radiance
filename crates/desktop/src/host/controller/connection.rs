@@ -6,7 +6,7 @@ pub(in crate::host) use frame::InFlightFrame;
 pub(super) use frame::ReceivedFrame;
 use frame::{CreditLedger, release_frame};
 
-use crate::host::block_on;
+use crate::{host::block_on, runtime::browser_issue::BrowserIssue};
 use iced::futures::{SinkExt, channel::mpsc};
 use radiance_desktop::browser_bridge::{self as wire, BrowserInput, HostCommand, HostEvent};
 use radiance_platform::browser_client::DisplaySocket;
@@ -189,6 +189,38 @@ fn receive_events(
 
 pub(super) type Opened = (Connection, mpsc::Receiver<Incoming>);
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum OpenFailure {
+    Prerequisite(BrowserIssue),
+    Transport,
+}
+
+/// The trusted executable must load its shared libraries before navigation
+/// can be enabled. This probe does not initialize GTK or a browser profile.
+fn browser_helper() -> Result<std::path::PathBuf, BrowserIssue> {
+    let host = BrowserIssue::helper()?;
+    let mut probe = Command::new(&host)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| BrowserIssue::Helper)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match probe.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(host),
+            Ok(Some(_)) => return Err(BrowserIssue::Helper),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = probe.kill();
+                let _ = probe.wait();
+                return Err(BrowserIssue::Helper);
+            }
+        }
+    }
+}
+
 pub(super) struct Connection {
     /// A validated shell may own an accepted native download. EOF retires it
     /// without a two-second kill deadline; still reap it when it finishes.
@@ -200,6 +232,7 @@ pub(super) struct Connection {
     metadata: Option<radiance_platform::browser_storage::NativeMetadataBoundary>,
     source: Option<radiance_platform::browser_source::SourceBus>,
     source_owner: Option<std::sync::mpsc::Sender<()>>,
+    generation_lease: Option<std::fs::File>,
     child: Option<Child>,
     pub(super) memory_source: Option<radiance_platform::browser_client::BrowserMemorySource>,
     control: Endpoint,
@@ -220,6 +253,7 @@ impl Connection {
                 metadata: None,
                 source: None,
                 source_owner: None,
+                generation_lease: None,
                 child: None,
                 memory_source: None,
                 control,
@@ -253,16 +287,32 @@ impl Connection {
     /// thread. Opening (including readiness timeout) never blocks Iced.
     pub(super) fn begin_open(
         gpu: bool,
-    ) -> iced::futures::channel::oneshot::Receiver<io::Result<Opened>> {
+        generation: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    ) -> iced::futures::channel::oneshot::Receiver<Result<Opened, OpenFailure>> {
         let (send, receive) = iced::futures::channel::oneshot::channel();
         let (owner, lifetime) = std::sync::mpsc::channel::<()>();
         let _ = thread::Builder::new()
             .name("browser-source-owner".into())
             .spawn(move || {
-                let opened = Self::open(gpu).map(move |(mut connection, events)| {
-                    connection.source_owner = Some(owner);
-                    (connection, events)
-                });
+                let lease = generation
+                    .map(|(base, expected)| {
+                        crate::profile::browser_recovery::lease(&base, &expected)
+                    })
+                    .transpose();
+                let opened = lease
+                    .map_err(|_| BrowserIssue::Storage)
+                    .and_then(|lease| BrowserIssue::prerequisites().map(|()| lease))
+                    .and_then(|lease| browser_helper().map(|host| (host, lease)))
+                    .map_err(OpenFailure::Prerequisite)
+                    .and_then(|(host, lease)| {
+                        Self::open(gpu, &host)
+                            .map(|(mut connection, events)| {
+                                connection.generation_lease = lease;
+                                connection.source_owner = Some(owner);
+                                (connection, events)
+                            })
+                            .map_err(|_| OpenFailure::Transport)
+                    });
                 // A dropped task drops the unconfigured Connection as well; its
                 // existing Drop/reap closes the helper and source before releasing
                 // this thread. No authority or profile is given before acceptance.
@@ -272,10 +322,9 @@ impl Connection {
         receive
     }
 
-    fn open(gpu: bool) -> io::Result<Opened> {
-        let host = radiance_platform::fs::trusted_sibling_executable("radiance-browser-host")?;
+    fn open(gpu: bool, host: &std::path::Path) -> io::Result<Opened> {
         let display = DisplaySocket::new()?;
-        let mut command = Command::new(&host);
+        let mut command = Command::new(host);
         command
             .arg("--stdio-private")
             .stderr(Stdio::inherit())
@@ -295,7 +344,7 @@ impl Connection {
             .path()
             .parent()
             .ok_or_else(|| io::Error::other("missing private browser directory"))?;
-        let source = radiance_platform::browser_source::SourceBus::start(directory, &host).ok();
+        let source = radiance_platform::browser_source::SourceBus::start(directory, host).ok();
         if let Some(source) = &source {
             source.configure(&mut command);
         } else {
@@ -323,6 +372,7 @@ impl Connection {
             metadata,
             source,
             source_owner: None,
+            generation_lease: None,
             child: Some(child),
             memory_source,
             control,
@@ -441,6 +491,8 @@ impl Connection {
         let metadata = self.metadata.take();
         let source = self.source.take();
         let source_owner = self.source_owner.take();
+        // An accepted download may keep the helper alive after IPC retirement.
+        let generation_lease = self.generation_lease.take();
         thread::spawn(move || {
             if !accepted {
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -462,6 +514,7 @@ impl Connection {
             drop(metadata);
             drop(display);
             drop(source_owner);
+            drop(generation_lease);
             if exited && let Some(done) = done {
                 let _ = done.send(());
             }
@@ -493,6 +546,40 @@ fn configure_renderer(command: &mut Command, gpu: bool) {
 mod tests {
     use super::*;
     use wire::BrowserFrame;
+    #[test]
+    fn retirement_holds_generation_lease_until_child_exits() {
+        let (mut connection, _peer) = Connection::test_connection().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "radiance-reaper-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let lease = std::fs::File::create_new(&path).unwrap();
+        let contender = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        lease.lock_shared().unwrap();
+        connection.generation_lease = Some(lease);
+        // EOF is controlled by the test, not a sleep or timing assumption.
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        connection.child = Some(child);
+        let exited = connection.released();
+        assert!(matches!(
+            contender.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(input);
+        block_on(exited).unwrap();
+        contender.try_lock().unwrap();
+    }
+
     #[test]
     fn write_half_close_reaches_parent_even_while_download_keeps_helper_open() {
         let (mut parent, child) = ipc::pair().unwrap();

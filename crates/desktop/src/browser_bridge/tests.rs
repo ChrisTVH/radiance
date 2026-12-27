@@ -21,6 +21,7 @@ fn rejects_wrong_version_without_accepting_commands() {
         b"RadianceGUI\0\x15",
         b"RadianceGUI\0\x16",
         b"RadianceGUI\0\x17",
+        b"RadianceGUI\0\x18",
     ] {
         let mut buf = greeting.to_vec();
         buf.extend_from_slice(&command);
@@ -236,6 +237,29 @@ fn shortcut_actions_roundtrip_as_a_bounded_enum() {
         assert!(
             matches!(read_command(&wire[..]), Ok(HostCommand::Shortcut(decoded)) if decoded == action)
         );
+    }
+}
+
+#[test]
+fn targeted_page_zoom_roundtrips_only_valid_actions_and_tabs() {
+    use radiance_browser::ShortcutAction;
+    for action in [
+        ShortcutAction::ZoomIn,
+        ShortcutAction::ZoomOut,
+        ShortcutAction::ZoomReset,
+    ] {
+        let mut wire = Vec::new();
+        write_command(&mut wire, &HostCommand::PageZoom { tab: 7, action }).unwrap();
+        assert!(
+            matches!(read_command(&wire[..]), Ok(HostCommand::PageZoom { tab: 7, action: decoded }) if decoded == action)
+        );
+    }
+    for (tab, action) in [(0, ShortcutAction::ZoomIn), (7, ShortcutAction::CloseTab)] {
+        assert!(write_command(Vec::new(), &HostCommand::PageZoom { tab, action }).is_err());
+        let json = serde_json::to_vec(&HostCommand::PageZoom { tab, action }).unwrap();
+        let mut wire = (json.len() as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(&json);
+        assert!(read_command(&wire[..]).is_err());
     }
 }
 
@@ -553,4 +577,53 @@ fn focus_travel_wire_roundtrip_and_invalid_receipts() {
         assert!(write_command(Vec::new(), &HostCommand::FocusEnter(invalid)).is_err());
         assert!(write_event(Vec::new(), &HostEvent::FocusExited(invalid)).is_err());
     }
+}
+
+#[test]
+fn chrome_notices_are_bounded_and_do_not_expose_message_in_diagnostics() {
+    let notice = "Synthetic notice";
+    let event = HostEvent::ChromeNotice(Some(notice.into()));
+    assert!(!format!("{event:?}").contains(notice));
+    let mut bytes = Vec::new();
+    write_event(&mut bytes, &event).unwrap();
+    assert!(matches!(
+        read_event(&bytes[..]).unwrap(),
+        HostEvent::ChromeNotice(Some(text)) if text == notice
+    ));
+    let mut bytes = Vec::new();
+    assert!(
+        write_event(
+            &mut bytes,
+            &HostEvent::ChromeNotice(Some("x".repeat(CHROME_NOTICE_LIMIT + 1))),
+        )
+        .is_err()
+    );
+    assert!(bytes.is_empty());
+}
+
+#[test]
+fn renderer_and_web_process_failures_are_distinct_wire_events() {
+    for event in [
+        HostEvent::RendererFailed,
+        HostEvent::WebProcessTerminated {
+            tab: 7,
+            reason: WebProcessExit::Crash,
+        },
+    ] {
+        let expected = format!("{event:?}");
+        let mut bytes = Vec::new();
+        write_event(&mut bytes, &event).unwrap();
+        let decoded = read_event(&bytes[..]).unwrap();
+        assert_eq!(format!("{decoded:?}"), expected);
+    }
+    assert!(
+        write_event(
+            Vec::new(),
+            &HostEvent::WebProcessTerminated {
+                tab: 0,
+                reason: WebProcessExit::Crash
+            },
+        )
+        .is_err()
+    );
 }

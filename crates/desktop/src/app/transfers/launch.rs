@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::browser_issue::BrowserIssue;
 
 impl App {
     pub(in crate::app) fn launch(
@@ -163,11 +164,17 @@ impl App {
                 if engine == Engine::Real && !stop.load(Ordering::Relaxed) {
                     options.proxy = crate::app::proxy::resolve(&proxy_settings, &proxy_credentials);
                 }
-                let storage_failure = || {
-                    let _ = send.unbounded_send(vec![Notice::Event(Event::Failed {
-                        attempt,
-                        reason: Failure::Storage,
-                    })]);
+                let storage_failure = |diagnostic| {
+                    let _ = send.unbounded_send(vec![
+                        Notice::Diagnostic(diagnostic),
+                        Notice::Event(Event::Failed {
+                            attempt,
+                            reason: Failure::Storage,
+                        }),
+                    ]);
+                };
+                let protected_failure = |error: &std::io::Error| {
+                    Diagnostic::BrowserStorage(BrowserIssue::storage(error))
                 };
                 let protected_source = if single_attempt {
                     let admit = || -> std::io::Result<()> {
@@ -182,8 +189,15 @@ impl App {
                         }
                         crate::profile::sources::claim_single_attempt(profile, id, record)
                     };
-                    if admit().is_err() {
-                        let _ = send.unbounded_send(vec![Notice::SingleAttemptAdmissionFailed]);
+                    if let Err(error) = admit() {
+                        let diagnostic = match BrowserIssue::storage(&error) {
+                            issue @ BrowserIssue::Keyring(_) => Diagnostic::BrowserStorage(issue),
+                            _ => Diagnostic::LocalState,
+                        };
+                        let _ = send.unbounded_send(vec![
+                            Notice::Diagnostic(diagnostic),
+                            Notice::SingleAttemptAdmissionFailed,
+                        ]);
                         return;
                     }
                     worker_admitted.store(true, Ordering::Release);
@@ -193,7 +207,7 @@ impl App {
                         Some(profile) => {
                             if crate::profile::sources::verify_replay_allowed(profile, id).is_err()
                             {
-                                storage_failure();
+                                storage_failure(Diagnostic::LocalState);
                                 return;
                             }
                             // The checkpoint or its anti-downgrade marker can be
@@ -201,7 +215,7 @@ impl App {
                             let durable = match Profile::protected_journal(&profile.journal(id.0)) {
                                 Ok(protected) => protected,
                                 Err(_) => {
-                                    storage_failure();
+                                    storage_failure(Diagnostic::LocalState);
                                     return;
                                 }
                             };
@@ -215,7 +229,7 @@ impl App {
                                         journal.symlink_metadata(),
                                         Err(error) if error.kind() == std::io::ErrorKind::NotFound
                                     ) {
-                                        storage_failure();
+                                        storage_failure(Diagnostic::LocalState);
                                         return;
                                     }
                                 } else {
@@ -229,8 +243,14 @@ impl App {
                                         Ok(true) => {}
                                         Ok(false)
                                             if matches!(&request, Request::Restart { .. }) => {}
-                                        _ => {
-                                            storage_failure();
+                                        Err(error) => {
+                                            storage_failure(protected_failure(&error));
+                                            return;
+                                        }
+                                        Ok(false) => {
+                                            storage_failure(Diagnostic::BrowserStorage(
+                                                BrowserIssue::Storage,
+                                            ));
                                             return;
                                         }
                                     }
@@ -240,14 +260,18 @@ impl App {
                                 profile, id, sensitive,
                             ) {
                                 Ok(protected) => protected,
-                                Err(_) => {
-                                    storage_failure();
+                                Err(error) => {
+                                    storage_failure(if sensitive {
+                                        protected_failure(&error)
+                                    } else {
+                                        Diagnostic::LocalState
+                                    });
                                     return;
                                 }
                             }
                         }
                         None if browser_derived => {
-                            storage_failure();
+                            storage_failure(Diagnostic::BrowserStorage(BrowserIssue::Storage));
                             return;
                         }
                         None => false,
@@ -272,33 +296,40 @@ impl App {
                         if !restart_source_prepared.get()
                             && (fresh || awaiting_source)
                             && let Some(url) = &source
-                            && persist_source(profile, url).is_err()
+                            && let Err(error) = persist_source(profile, url)
                             && protected_source
                         {
-                            return false;
+                            return Err(protected_failure(&error));
                         }
                         if let Some(history) = &history {
                             let _ = crate::profile::history::write_encoded(profile, id, history);
                         }
                     }
-                    true
+                    Ok(())
                 };
-                if !single_attempt && !awaiting_source && !write_start() {
-                    storage_failure();
+                if !single_attempt
+                    && !awaiting_source
+                    && let Err(diagnostic) = write_start()
+                {
+                    storage_failure(diagnostic);
                     return;
                 }
                 let mut awaiting_source = awaiting_source;
                 let mut batcher = NoticeBatcher::default();
                 let mut quota = crate::profile::quota::Writer::new(profile.as_ref());
                 let mut sent_terminal = false;
-                let mut source_failed = false;
+                let mut source_failed = None;
                 let restart_preflight = || {
                     if protected_source {
                         let (Some(profile), Some(url)) = (&profile, &source) else {
                             return Err(std::io::Error::other("missing protected restart source"));
                         };
-                        persist_source(profile, url).map_err(|_| {
-                            std::io::Error::other("could not protect restart source")
+                        persist_source(profile, url).map_err(|error| {
+                            if matches!(BrowserIssue::storage(&error), BrowserIssue::Keyring(_)) {
+                                error
+                            } else {
+                                std::io::Error::other("could not protect restart source")
+                            }
                         })?;
                         restart_source_prepared.set(true);
                     }
@@ -312,34 +343,31 @@ impl App {
                     restart_preflight,
                     |notice| {
                         let published = matches!(&notice, Notice::Event(Event::Published(_)));
-                        if !source_failed && awaiting_source && source_accepted(&notice) {
+                        if source_failed.is_none() && awaiting_source && source_accepted(&notice) {
                             awaiting_source = false;
-                            if !write_start() {
-                                source_failed = true;
-                            }
+                            source_failed = write_start().err();
                         }
-                        if !source_failed
+                        if source_failed.is_none()
                             && (matches!(&notice, Notice::VerifiedNewLink)
                                 || (!protected_source && matches!(&notice, Notice::Restarted)))
                             && let (Some(profile), Some(url)) = (&profile, &source)
-                            && persist_source(profile, url).is_err()
+                            && let Err(error) = persist_source(profile, url)
                             && protected_source
                         {
-                            source_failed = true;
+                            source_failed = Some(protected_failure(&error));
                         }
-                        if source_failed && !published {
+                        if source_failed.is_some() && !published {
                             stop.store(true, Ordering::Relaxed);
                         }
-                        if source_failed && !records_file_state(&notice) {
+                        if source_failed.is_some() && !records_file_state(&notice) {
                             return;
                         }
-                        if source_failed && published {
+                        if published && let Some(diagnostic) = source_failed.take() {
                             // An admitted zero-byte file (or a final publication
                             // racing cancellation) already exists. Never hide its
                             // successful publication behind a source-metadata error.
-                            source_failed = false;
-                            if let Some(batch) = batcher
-                                .push(Notice::Diagnostic(Diagnostic::Storage), Instant::now())
+                            if let Some(batch) =
+                                batcher.push(Notice::Diagnostic(diagnostic), Instant::now())
                             {
                                 let _ = send.unbounded_send(batch);
                             }
@@ -373,8 +401,8 @@ impl App {
                 if let Some(batch) = batcher.flush(Instant::now()) {
                     let _ = send.unbounded_send(batch);
                 }
-                if source_failed {
-                    storage_failure();
+                if let Some(diagnostic) = source_failed {
+                    storage_failure(diagnostic);
                 }
             });
         // If a worker stops without a terminal event, do not leave the row active.

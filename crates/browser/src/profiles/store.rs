@@ -100,6 +100,17 @@ impl ProfileStore {
         Ok(self.read_record()?.catalog)
     }
 
+    /// Freeze legacy writers and new persistent leases while a recovery
+    /// operation inspects this generation. Do not replay a pending deletion:
+    /// preserving the previous generation is part of the recovery contract.
+    pub fn lock_for_recovery(&self) -> io::Result<File> {
+        self.lock()
+    }
+
+    pub fn inspect_for_recovery(&self) -> io::Result<ProfileCatalog> {
+        Ok(self.read_record()?.catalog)
+    }
+
     pub fn load(&self) -> io::Result<ProfileCatalog> {
         let record = self.read_record()?;
         if record.pending_delete.is_none() {
@@ -171,6 +182,22 @@ impl ProfileStore {
         temp.publish(&self.path(), true)?;
         native_fs::sync_directory(&self.root)?;
         super::publication::record(&self.root, READY)
+    }
+
+    /// Initialize a fresh, unpublished navigation generation. Its ID range
+    /// must be distinct from the retired catalog; never replace an old record.
+    pub fn initialize_empty_generation(&self, next_id: u64) -> io::Result<ProfileCatalog> {
+        let _lock = self.lock()?;
+        if next_id <= 1
+            || self.path().try_exists()?
+            || self.read_record()?.catalog != ProfileCatalog::default()
+        {
+            return Err(invalid());
+        }
+        let mut catalog = ProfileCatalog::default();
+        catalog.next_id = next_id;
+        self.write(&catalog, None)?;
+        Ok(catalog)
     }
 
     /// Serialize edits and reject a stale catalog from a second instance.

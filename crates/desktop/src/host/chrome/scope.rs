@@ -221,6 +221,7 @@ impl<M> Widget<M, Theme, Renderer> for Scope<'_, M> {
         }
         if let IcedEvent::Keyboard(keyboard::Event::KeyPressed {
             key,
+            modified_key,
             modifiers,
             repeat,
             ..
@@ -247,8 +248,12 @@ impl<M> Widget<M, Theme, Renderer> for Scope<'_, M> {
                 } else {
                     None
                 };
-                let accelerator =
-                    crate::host::surface::resolve_shortcut(self.v.shortcuts, key, *modifiers);
+                let accelerator = crate::host::surface::resolve_shortcut(
+                    self.v.shortcuts,
+                    key,
+                    modified_key,
+                    *modifiers,
+                );
                 if context || move_tab.is_some() || accelerator.is_some() {
                     let mut focused = Focused::default();
                     self.body

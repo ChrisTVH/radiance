@@ -279,6 +279,8 @@ pub(super) fn add_form<'a>(
                 &[("code", &code.to_string())],
             ),
             (_, Some(Diagnostic::QuotaReached)) => catalog.dialog_add_quota_reached.to_string(),
+            (_, Some(Diagnostic::BrowserStorage(issue))) => issue.label(catalog).to_owned(),
+            (_, Some(Diagnostic::LocalState)) => catalog.dialog_add_local_state_error.to_string(),
             (Failure::DestinationExists, _) => catalog.dialog_add_destination_exists.to_string(),
             (Failure::Storage, _) => catalog.dialog_add_storage_error.to_string(),
             (Failure::TransientNetwork, _) => catalog.dialog_add_network_error.to_string(),
