@@ -131,6 +131,7 @@ pub enum Message {
     RefreshPresentation,
     PresentationLoaded(u64, super::presentation::PresentationResources),
     BrowserProfileWritten(u64, Box<super::browser_profiles::WriteResult>),
+    BrowserUploadHistoryRead(u64, u64, Box<super::browser_profiles::UploadResult>),
     SettingsBrowserProfile(crate::ui::dialogs::settings::ProfileAction),
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserSecurity(crate::ui::dialogs::settings::BrowserSecurityAction),
@@ -152,9 +153,9 @@ pub enum Message {
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserMemorySaver(bool),
     #[cfg(all(feature = "browser", target_os = "linux"))]
-    SettingsBrowserMemoryMode(crate::profile::preferences::BrowserMemoryMode),
     SettingsBrowserSearchEngine(radiance_browser::SearchEngine),
     #[cfg(all(feature = "browser", target_os = "linux"))]
+    SettingsBrowserMemoryMode(crate::profile::preferences::BrowserMemoryMode),
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserShortcut(crate::ui::dialogs::settings::ShortcutEdit),
     SettingsClockFormat(super::schedule_time::ClockFormat),
@@ -205,10 +206,10 @@ pub enum Message {
     RememberFolder,
     RestartChanged,
     CopyOriginalLink,
+    OpenDownloadLocation,
     RedownloadMissing,
     SourceActionResolved(u64, super::source_actions::Resolution),
     SourceCopyDelivered(std::sync::Arc<std::fs::File>),
-    OpenDownloadLocation,
 }
 
 impl fmt::Debug for Message {
@@ -316,6 +317,7 @@ impl fmt::Debug for Message {
             Self::RefreshPresentation => "RefreshPresentation",
             Self::PresentationLoaded(..) => "PresentationLoaded",
             Self::BrowserProfileWritten(..) => "BrowserProfileWritten",
+            Self::BrowserUploadHistoryRead(..) => "BrowserUploadHistoryRead",
             Self::SettingsBrowserProfile(_) => "SettingsBrowserProfile",
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserSecurity(_) => "SettingsBrowserSecurity",
@@ -331,9 +333,9 @@ impl fmt::Debug for Message {
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserMemorySaver(_) => "SettingsBrowserMemorySaver",
             #[cfg(all(feature = "browser", target_os = "linux"))]
-            Self::SettingsBrowserMemoryMode(_) => "SettingsBrowserMemoryMode",
-            #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserSearchEngine(_) => "SettingsBrowserSearchEngine",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::SettingsBrowserMemoryMode(_) => "SettingsBrowserMemoryMode",
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserShortcut(_) => "SettingsBrowserShortcut",
             Self::SettingsClockFormat(_) => "SettingsClockFormat",
@@ -384,13 +386,13 @@ impl fmt::Debug for Message {
             Self::RememberFolder => "RememberFolder",
             Self::RestartChanged => "RestartChanged",
             Self::CopyOriginalLink => "CopyOriginalLink",
+            Self::OpenDownloadLocation => "OpenDownloadLocation",
             Self::RedownloadMissing => "RedownloadMissing",
             Self::SourceCopyDelivered(_) => "SourceCopyDelivered",
             Self::SourceActionResolved(..) => "SourceActionResolved",
         })
     }
 }
-            Self::OpenDownloadLocation => "OpenDownloadLocation",
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusShortcut {
@@ -520,9 +522,9 @@ impl App {
             #[cfg(all(feature = "browser", target_os = "linux"))]
             message @ (Message::SettingsBrowserEnabled(_)
             | Message::SettingsBrowserMemorySaver(_)
+            | Message::SettingsBrowserSearchEngine(_)
             | Message::SettingsBrowserMemoryMode(_)
             | Message::SettingsBrowserShortcut(_)
-            | Message::SettingsBrowserSearchEngine(_)
             | Message::SettingsBrowserSecurity(_)) => return self.update_settings(message),
             #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
             message @ Message::SettingsBrowserGpu(_) => return self.update_settings(message),
@@ -536,6 +538,7 @@ impl App {
             | Message::SettingsLanguage(..)
             | Message::SettingsTheme(..)
             | Message::BrowserProfileWritten(..)
+            | Message::BrowserUploadHistoryRead(..)
             | Message::BrowserSecurityFinished(..)
             | Message::SettingsBrowserProfile(..)
             | Message::SettingsTextSize(..)
@@ -563,6 +566,7 @@ impl App {
             | Message::CategoryDefault
             | Message::RememberFolder) => return self.update_settings(message),
             message @ (Message::CopyOriginalLink
+            | Message::OpenDownloadLocation
             | Message::RedownloadMissing
             | Message::SourceActionResolved(..)
             | Message::RestartChanged
@@ -571,7 +575,6 @@ impl App {
             | Message::ShowDelete
             | Message::DeleteConfirmed
             | Message::ReplacementChanged(..)
-            | Message::OpenDownloadLocation
             | Message::OfferReplacement
             | Message::SubmitReplacement
             | Message::Pause

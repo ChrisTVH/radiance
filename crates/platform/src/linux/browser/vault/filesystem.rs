@@ -337,6 +337,20 @@ impl MountedVault {
     pub(in super::super) fn open(folder: &Path, lock: File) -> io::Result<Self> {
         Self::open_scoped(folder, lock, None)
     }
+    /// A metadata read may unlock a complete vault but never initialize one
+    /// or allocate a new key for an incomplete profile.
+    pub(in super::super) fn open_existing(folder: &Path, lock: File) -> io::Result<Self> {
+        if !private_control(&folder.join(READY))?
+            || !private_control(&folder.join(MARKER))?
+            || !private_control(&folder.join("ciphertext").join(CONFIG))?
+        {
+            return Err(failure(
+                "Incomplete browser vault; existing data is unchanged",
+            ));
+        }
+        Self::open(folder, lock)
+    }
+
     #[cfg(feature = "desktop")]
     pub(in super::super) fn open_native(
         folder: &Path,

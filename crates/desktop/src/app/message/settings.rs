@@ -43,6 +43,10 @@ impl App {
             Message::BrowserSecurityFinished(serial, result) => {
                 return self.finish_browser_security(serial, *result);
             }
+            Message::BrowserUploadHistoryRead(serial, id, result) => {
+                self.finish_upload_history(serial, id, *result);
+                return self.finish_shutdown();
+            }
             Message::BrowserProfileWritten(serial, result) => {
                 self.finish_browser_write(serial, *result);
                 return self.finish_shutdown();
@@ -57,6 +61,9 @@ impl App {
                     if let Some(editor) = &mut self.settings {
                         editor.browser_profiles.draft = None;
                         editor.browser_profiles.pending_delete = None;
+                        editor.browser_profiles.upload_request = None;
+                        editor.browser_profiles.upload_history = None;
+                        editor.browser_profiles.upload_clear_confirm = false;
                     }
                 } else if let Some(editor) = &mut self.settings {
                     editor.values.browser_enabled = self.preferences.browser_enabled;
@@ -78,13 +85,6 @@ impl App {
                 }
             }
             #[cfg(all(feature = "browser", target_os = "linux"))]
-            Message::SettingsBrowserMemorySaver(enabled) => {
-                if self.browser_settings_open(SettingsPage::Browser)
-                    && self.browser_enabled()
-                    && !self
-                        .edit_preferences_checked(|prefs, _| prefs.browser_memory_saver = enabled)
-                    && let Some(editor) = &mut self.settings
-                {
             Message::SettingsBrowserSearchEngine(engine) => {
                 if self.browser_settings_open(SettingsPage::Browser)
                     && self.browser_enabled()
@@ -96,6 +96,13 @@ impl App {
                 }
             }
             #[cfg(all(feature = "browser", target_os = "linux"))]
+            Message::SettingsBrowserMemorySaver(enabled) => {
+                if self.browser_settings_open(SettingsPage::Browser)
+                    && self.browser_enabled()
+                    && !self
+                        .edit_preferences_checked(|prefs, _| prefs.browser_memory_saver = enabled)
+                    && let Some(editor) = &mut self.settings
+                {
                     editor.values.browser_memory_saver = self.preferences.browser_memory_saver;
                 }
             }
@@ -182,6 +189,11 @@ impl App {
                     if editor.proxy_draft.authentication.is_some() {
                         return Task::none();
                     }
+                    if page != SettingsPage::BrowserProfiles {
+                        editor.browser_profiles.upload_request = None;
+                        editor.browser_profiles.upload_history = None;
+                        editor.browser_profiles.upload_clear_confirm = false;
+                    }
                     editor.page = page;
                     editor.compact_index = false;
                     if page == SettingsPage::General {
@@ -205,6 +217,9 @@ impl App {
                     && let Some(editor) = &mut self.settings
                     && editor.proxy_draft.authentication.is_none()
                 {
+                    editor.browser_profiles.upload_request = None;
+                    editor.browser_profiles.upload_history = None;
+                    editor.browser_profiles.upload_clear_confirm = false;
                     editor.compact_index = true;
                     editor.page = SettingsPage::General;
                 }

@@ -329,6 +329,45 @@ fn native_persistent_upload_chooser_releases_profile() {
         files: bridge::UploadFiles(vec![]),
     });
     config.blocked = false;
+    host.command(HostCommand::Configure(Box::new(config.clone())));
+    // A selection is recorded only after the native chooser receives a real
+    // confirmed regular file. Reading a file in the page still does not prove
+    // an HTTP upload; only the selected basename is expected in history.
+    let synthetic =
+        glib::mkdtemp(std::env::temp_dir().join("radiance-upload-history-XXXXXX")).unwrap();
+    let selected = synthetic.join("selected.txt");
+    std::fs::write(&selected, b"synthetic chooser bytes").unwrap();
+    let accepted = chooser(&host, &sink, &web, first);
+    host.command(HostCommand::UploadResult {
+        id: accepted,
+        files: bridge::UploadFiles(vec![selected.to_str().unwrap().to_owned()]),
+    });
+    wait_for("persistent chooser accepts synthetic file", || {
+        javascript(
+            &web,
+            "String(document.getElementById('single').files[0]?.name)",
+        ) == "selected.txt"
+    });
+    javascript(&web, "document.getElementById('single').value = ''; ''");
+    let second_file = synthetic.join("second.txt");
+    std::fs::write(&second_file, b"second synthetic selection").unwrap();
+    let second = chooser(&host, &sink, &web, accepted);
+    host.command(HostCommand::UploadResult {
+        id: second,
+        files: bridge::UploadFiles(vec![second_file.to_str().unwrap().to_owned()]),
+    });
+    wait_for("second selection was accepted", || {
+        javascript(
+            &web,
+            "String(document.getElementById('single').files[0]?.name)",
+        ) == "second.txt"
+    });
+    javascript(&web, "document.getElementById('single').value = ''; ''");
+    let cancel = chooser(&host, &sink, &web, second);
+    host.command(HostCommand::UploadResult {
+        id: cancel,
+        files: bridge::UploadFiles(vec![]),
+    });
     // A failed catalog refresh is not profile deletion. Keep the mounted
     // WebView, its real session and the original upload result while stale.
     let mut stale = config.clone();
@@ -394,7 +433,7 @@ fn native_persistent_upload_chooser_releases_profile() {
         .emit_clicked();
     assert_eq!(named(&host, "radiance-browser-select-tab").len(), count);
     eprintln!("Profile release: stale catalog retained original session and blocked new views");
-    let pending = chooser(&host, &sink, &web, first);
+    let pending = chooser(&host, &sink, &web, cancel);
     drop(web);
     eprintln!("Profile release: retiring with chooser {pending} pending");
     host.retire();
@@ -410,6 +449,35 @@ fn native_persistent_upload_chooser_releases_profile() {
     wait_for("retired upload host released WebKit children", || {
         webkit_children().is_empty()
     });
+    let history = store
+        .upload_selections(id)
+        .expect("read encrypted selection history");
+    assert_eq!(
+        history
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        ["selected.txt", "second.txt"],
+    );
+    assert!(history.iter().all(|row| row.selected_at > 0));
+    wait_for(
+        "history read released vault",
+        radiance_platform::browser_storage::vaults_drained,
+    );
+    store.clear_upload_selections(id).unwrap();
+    assert!(
+        selected.exists(),
+        "clearing history must not delete the local file"
+    );
+    wait_for(
+        "history clear released vault",
+        radiance_platform::browser_storage::vaults_drained,
+    );
+    assert!(store.upload_selections(id).unwrap().is_empty());
+    wait_for(
+        "empty history read released vault",
+        radiance_platform::browser_storage::vaults_drained,
+    );
     let lease = store
         .session(Some(id))
         .expect("profile available after upload retirement");
@@ -425,6 +493,9 @@ fn native_persistent_upload_chooser_releases_profile() {
             .get(id)
             .is_none()
     );
+    std::fs::remove_file(selected).unwrap();
+    std::fs::remove_file(second_file).unwrap();
+    std::fs::remove_dir(synthetic).unwrap();
     eprintln!(
         "Profile release: pending chooser host reported Drained, profile reopened and deleted"
     );
@@ -452,6 +523,7 @@ fn native_reopened_viewport_diagnostic() {
         external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: None,
@@ -523,7 +595,6 @@ fn native_reopened_viewport_diagnostic() {
     let reopened = viewport(&web);
     host.command(HostCommand::Viewport {
         size: [size[0] - 10, size[1]],
-        search_engine: Default::default(),
         scale: 1.,
         history_search: None,
     });

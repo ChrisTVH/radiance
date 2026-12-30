@@ -94,7 +94,7 @@ impl SharedSession {
         session.set_persistent_credential_storage_enabled(false);
         let resources = Rc::new(SessionResources {
             filter_store: RefCell::new(filter_store),
-            _profile_lease: profile_lease,
+            profile_lease: profile_lease.map(std::sync::Arc::new),
             active_downloads: Cell::new(0),
         });
         downloads::install(&session, &context, Rc::clone(&resources), on_download);
@@ -184,6 +184,10 @@ impl SharedSession {
     pub(super) fn manager(&self) -> &UserContentManager {
         &self.manager
     }
+    pub(super) fn persistent_data_lease(&self) -> Option<std::sync::Arc<ProfileLease>> {
+        self.resources.profile_lease.clone()
+    }
+
     pub(super) fn is_ephemeral(&self) -> bool {
         self.network.is_ephemeral()
     }

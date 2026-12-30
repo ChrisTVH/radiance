@@ -389,7 +389,7 @@ impl Inner {
         })
     }
 
-    fn tab(&self, id: u64) -> Option<Rc<Tab>> {
+    pub(super) fn tab(&self, id: u64) -> Option<Rc<Tab>> {
         self.tabs.get(id)
     }
     pub fn add_tab(self: &Rc<Self>, profile_id: Option<u64>) -> Option<Rc<Tab>> {

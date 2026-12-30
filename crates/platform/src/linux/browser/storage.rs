@@ -103,21 +103,56 @@ impl ProfileStorage {
     pub fn open(&self) -> io::Result<ProfileLease> {
         let _opening = begin_vault_operation();
         let lock = self.lock()?;
-        let vault = MountedVault::open(&self.folder(), lock)?;
-        let data = vault.path().join("data");
-        let cache = vault.path().join("cache");
-        let cookies = data.join("cookies.sqlite");
-        let lease = ProfileLease {
-            data,
-            cache,
-            cookies,
-            retirement: Some((vault, super::vault::begin_vault_lease())),
-        };
+        self.open_locked(lock)
+    }
+
+    /// Inspect a previously allocated profile only. A history read must not
+    /// create a new vault for a profile that has never browsed.
+    pub fn open_existing(&self) -> io::Result<Option<ProfileLease>> {
+        private_directory(&self.root, false)?;
+        match private_directory(&self.base(), false) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        match private_directory(&self.folder(), false) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let _opening = begin_vault_operation();
+        let lock = self.lock()?;
+        match private_directory(&self.folder(), false) {
+            Ok(()) => {
+                let lease =
+                    Self::lease_from_vault(MountedVault::open_existing(&self.folder(), lock)?);
+                private_directory(&lease.data, false)?;
+                Ok(Some(lease))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open_locked(&self, lock: File) -> io::Result<ProfileLease> {
+        let lease = Self::lease_from_vault(MountedVault::open(&self.folder(), lock)?);
         // Even errors during initialization must retire the mounted lease.
         private_directory(&lease.data, true)?;
         private_directory(&lease.cache, true)?;
         ensure_private_file(&lease.cookies)?;
         Ok(lease)
+    }
+
+    fn lease_from_vault(vault: MountedVault) -> ProfileLease {
+        let data = vault.path().join("data");
+        let cache = vault.path().join("cache");
+        let cookies = data.join("cookies.sqlite");
+        ProfileLease {
+            data,
+            cache,
+            cookies,
+            retirement: Some((vault, super::vault::begin_vault_lease())),
+        }
     }
 
     /// Hold the same lease as a live session while the caller commits a

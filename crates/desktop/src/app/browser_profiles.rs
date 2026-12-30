@@ -8,10 +8,22 @@ use radiance_browser::{ProfileCatalog, ProfileDraft, ProfileStore};
 use std::path::PathBuf;
 
 pub(super) type WriteResult = Result<ProfileCatalog, (Option<ProfileCatalog>, BrowserIssue)>;
+pub(super) type UploadResult = Result<Vec<radiance_browser::UploadSelection>, BrowserIssue>;
 
 enum Mutation {
     Delete(u64),
     Replace(ProfileCatalog),
+    ReadUploads(u64),
+    ClearUploads(u64),
+}
+
+impl Mutation {
+    fn upload_profile(&self) -> Option<u64> {
+        match self {
+            Self::ReadUploads(id) | Self::ClearUploads(id) => Some(*id),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct WriteJob {
@@ -23,16 +35,21 @@ pub(super) struct WriteJob {
 }
 
 impl WriteJob {
+    fn failed(&self, issue: BrowserIssue) -> Message {
+        if let Some(id) = self.mutation.upload_profile() {
+            Message::BrowserUploadHistoryRead(self.serial, id, Box::new(Err(issue)))
+        } else {
+            Message::BrowserProfileWritten(self.serial, Box::new(Err((None, issue))))
+        }
+    }
+
     pub(super) fn execute(self) -> Message {
         let store = ProfileStore::new(&self.root);
         #[cfg(all(feature = "browser", target_os = "linux"))]
         let _lease = match crate::profile::browser_recovery::lease(&self.base, &self.root) {
             Ok(lease) => lease,
             Err(error) => {
-                return Message::BrowserProfileWritten(
-                    self.serial,
-                    Box::new(Err((None, BrowserIssue::storage(&error)))),
-                );
+                return self.failed(BrowserIssue::storage(&error));
             }
         };
         #[cfg(not(all(feature = "browser", target_os = "linux")))]
@@ -41,12 +58,22 @@ impl WriteJob {
             .as_ref()
             != Some(&self.root)
         {
-            return Message::BrowserProfileWritten(
-                self.serial,
-                Box::new(Err((None, BrowserIssue::Storage))),
-            );
+            return self.failed(BrowserIssue::Storage);
         }
         let result = match self.mutation {
+            Mutation::ReadUploads(id) => {
+                let result = store
+                    .upload_selections(id)
+                    .map_err(|error| BrowserIssue::storage(&error));
+                return Message::BrowserUploadHistoryRead(self.serial, id, Box::new(result));
+            }
+            Mutation::ClearUploads(id) => {
+                let result = store
+                    .clear_upload_selections(id)
+                    .map(|()| Vec::new())
+                    .map_err(|error| BrowserIssue::storage(&error));
+                return Message::BrowserUploadHistoryRead(self.serial, id, Box::new(result));
+            }
             Mutation::Delete(id) => store.delete(&self.previous, id),
             Mutation::Replace(next) => store.replace(&self.previous, &next).map(|()| next),
         }
@@ -66,7 +93,7 @@ impl WriteJob {
     }
 
     pub(super) async fn run(self) -> Message {
-        let serial = self.serial;
+        let fallback = self.failed(BrowserIssue::Storage);
         let (send, receive) = oneshot::channel();
         // Keyring I/O and recursive profile deletion are both worker-only.
         let _ = std::thread::Builder::new()
@@ -74,9 +101,7 @@ impl WriteJob {
             .spawn(move || {
                 let _ = send.send(self.execute());
             });
-        receive.await.unwrap_or_else(|_| {
-            Message::BrowserProfileWritten(serial, Box::new(Err((None, BrowserIssue::Storage))))
-        })
+        receive.await.unwrap_or(fallback)
     }
 }
 
@@ -84,6 +109,7 @@ struct WritePending {
     serial: u64,
     finish_edit: bool,
     writing: bool,
+    upload_profile: Option<u64>,
 }
 
 #[derive(Default)]
@@ -111,11 +137,13 @@ impl Deletion {
     ) -> WriteJob {
         self.serial = self.serial.wrapping_add(1);
         let serial = self.serial;
-        let writing = matches!(&mutation, Mutation::Replace(_));
+        let upload_profile = mutation.upload_profile();
+        let writing = !matches!(&mutation, Mutation::Delete(_));
         self.pending = Some(WritePending {
             serial,
             finish_edit,
             writing,
+            upload_profile,
         });
         WriteJob {
             serial,
@@ -146,7 +174,92 @@ impl App {
             ProfileAction::Save | ProfileAction::ConfirmDelete(_)
         );
         let mut next;
+        if !matches!(
+            &action,
+            ProfileAction::ShowUploads(_)
+                | ProfileAction::CloseUploads
+                | ProfileAction::ConfirmClearUploads(_)
+                | ProfileAction::AskClearUploads(_)
+                | ProfileAction::CancelClearUploads
+        ) {
+            state.upload_history = None;
+            state.upload_clear_confirm = false;
+        }
         match action {
+            ProfileAction::CloseUploads => {
+                state.upload_request = None;
+                state.upload_history = None;
+                state.upload_clear_confirm = false;
+                return None;
+            }
+            ProfileAction::AskClearUploads(id) => {
+                if state
+                    .upload_history
+                    .as_ref()
+                    .is_some_and(|(selected, result)| {
+                        *selected == id && result.as_ref().is_ok_and(|rows| !rows.is_empty())
+                    })
+                {
+                    state.upload_clear_confirm = true;
+                }
+                return None;
+            }
+            ProfileAction::CancelClearUploads => {
+                state.upload_clear_confirm = false;
+                return None;
+            }
+            ProfileAction::ShowUploads(id) | ProfileAction::ConfirmClearUploads(id) => {
+                if previous
+                    .get(id)
+                    .is_none_or(|p| p.mode() != radiance_browser::ProfileMode::Persistent)
+                {
+                    return None;
+                }
+                let clear = matches!(&action, ProfileAction::ConfirmClearUploads(_));
+                if clear
+                    && !(state.upload_clear_confirm
+                        && state
+                            .upload_history
+                            .as_ref()
+                            .is_some_and(|(selected, result)| {
+                                *selected == id
+                                    && result.as_ref().is_ok_and(|rows| !rows.is_empty())
+                            }))
+                {
+                    return None;
+                }
+                state.upload_clear_confirm = false;
+                state.draft = None;
+                state.pending_delete = None;
+                #[cfg(all(feature = "browser", target_os = "linux"))]
+                if self.browser_panel != super::BrowserPanelMode::Hidden {
+                    state.upload_history = Some((id, Err(BrowserIssue::Storage)));
+                    return None;
+                }
+                if let Some(profile) = &self.profile {
+                    let job = self.browser_deletion.start(
+                        self.browser_access
+                            .root
+                            .clone()
+                            .unwrap_or_else(|| profile.directory().to_owned()),
+                        profile.directory().to_owned(),
+                        previous.clone(),
+                        if clear {
+                            Mutation::ClearUploads(id)
+                        } else {
+                            Mutation::ReadUploads(id)
+                        },
+                        false,
+                    );
+                    state.upload_history = None;
+                    state.upload_request = Some((job.serial, id));
+                    state.busy = true;
+                    state.writing = true;
+                    return Some(job);
+                }
+                state.upload_history = Some((id, Err(BrowserIssue::Storage)));
+                return None;
+            }
             ProfileAction::New => {
                 state.pending_delete = None;
                 state.feedback = None;
@@ -258,7 +371,7 @@ impl App {
             .browser_deletion
             .pending
             .as_ref()
-            .is_none_or(|job| job.serial != serial)
+            .is_none_or(|job| job.serial != serial || job.upload_profile.is_some())
         {
             return;
         }
@@ -268,6 +381,33 @@ impl App {
             .take()
             .expect("matching write");
         self.finish_profile_write(result, pending.finish_edit);
+        self.sync_browser_editor();
+    }
+
+    pub(super) fn finish_upload_history(&mut self, serial: u64, id: u64, result: UploadResult) {
+        if self
+            .browser_deletion
+            .pending
+            .as_ref()
+            .is_none_or(|job| job.serial != serial || job.upload_profile != Some(id))
+        {
+            return;
+        }
+        self.browser_deletion.pending.take();
+        if let Some(editor) = self
+            .settings
+            .as_mut()
+            .filter(|editor| editor.page == SettingsPage::BrowserProfiles && !editor.compact_index)
+            && editor.browser_profiles.upload_request.take() == Some((serial, id))
+            && self
+                .browser_profiles
+                .as_ref()
+                .and_then(|catalog| catalog.get(id))
+                .is_some_and(|p| p.mode() == radiance_browser::ProfileMode::Persistent)
+        {
+            editor.browser_profiles.upload_history = Some((id, result));
+            editor.browser_profiles.upload_clear_confirm = false;
+        }
         self.sync_browser_editor();
     }
 
@@ -340,5 +480,123 @@ impl App {
         }
         self.browser_profiles = Some(latest);
         self.browser_access.status = super::browser_security::Status::Ready;
+    }
+}
+
+#[cfg(all(test, feature = "browser", target_os = "linux"))]
+mod upload_intent_tests {
+    use super::*;
+    use crate::profile::formats::Category;
+    use crate::runtime::worker::{Demo, Engine};
+    use crate::ui::dialogs::settings::Editor;
+    use radiance_browser::{ProfileDraft, ProfileMode, UploadSelection};
+    use radiance_desktop::resume::Profile;
+
+    #[test]
+    fn upload_history_result_requires_the_requesting_editor_and_page() {
+        let root = std::env::temp_dir().join(format!(
+            "radiance-upload-view-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile = Profile::open(&root).unwrap();
+        let mut app = App::with_profile(Engine::Demo(Demo::Complete), Some(profile));
+        let mut catalog = ProfileCatalog::default();
+        let id = catalog
+            .upsert(
+                None,
+                ProfileDraft {
+                    name: "Synthetic".into(),
+                    mode: ProfileMode::Persistent,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut editor = Editor::new(app.preferences.clone(), app.graphics, Category::Archive);
+        editor.page = SettingsPage::BrowserProfiles;
+        app.settings = Some(editor);
+        app.install_test_browser_catalog(catalog);
+
+        let begin = |app: &mut App| {
+            let job = app
+                .update_browser_profiles(ProfileAction::ShowUploads(id))
+                .expect("history request");
+            let serial = job.serial;
+            assert_eq!(
+                app.settings
+                    .as_ref()
+                    .unwrap()
+                    .browser_profiles
+                    .upload_request,
+                Some((serial, id))
+            );
+            // Simulate a delayed worker receipt without mounting a vault or
+            // accessing Secret Service. The exclusive pending job remains live.
+            serial
+        };
+        let result = |serial| {
+            Message::BrowserUploadHistoryRead(
+                serial,
+                id,
+                Box::new(Ok(vec![UploadSelection {
+                    name: "synthetic.txt".into(),
+                    selected_at: 1,
+                }])),
+            )
+        };
+        let serial = begin(&mut app);
+        let _ = app.update(result(serial));
+        assert_eq!(
+            app.settings
+                .as_ref()
+                .unwrap()
+                .browser_profiles
+                .upload_history
+                .as_ref()
+                .unwrap()
+                .1
+                .as_ref()
+                .unwrap()[0]
+                .name,
+            "synthetic.txt"
+        );
+        assert!(!app.browser_deletion.busy());
+
+        let serial = begin(&mut app);
+        let _ = app.update(Message::SettingsPage(SettingsPage::Browser));
+        let _ = app.update(Message::SettingsPage(SettingsPage::BrowserProfiles));
+        assert!(app.browser_deletion.busy());
+        let _ = app.update(result(serial));
+        assert!(
+            app.settings
+                .as_ref()
+                .unwrap()
+                .browser_profiles
+                .upload_history
+                .is_none()
+        );
+        assert!(!app.browser_deletion.busy());
+
+        let serial = begin(&mut app);
+        let _ = app.update(Message::CloseAdd);
+        assert!(app.settings.is_none());
+        let _ = app.update(Message::PreferencesPage(SettingsPage::BrowserProfiles));
+        assert!(app.browser_deletion.busy());
+        let _ = app.update(result(serial));
+        assert!(
+            app.settings
+                .as_ref()
+                .unwrap()
+                .browser_profiles
+                .upload_history
+                .is_none()
+        );
+        assert!(!app.browser_deletion.busy());
+
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

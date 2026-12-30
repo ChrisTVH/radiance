@@ -21,6 +21,7 @@ pub use blocking::{
 };
 pub use profiles::{
     Profile, ProfileCatalog, ProfileColor, ProfileDraft, ProfileMode, ProfileStore, SessionProfile,
+    UploadSelection,
 };
 
 pub use shortcuts::{ShortcutAction, ShortcutOverrides, ShortcutSet};
@@ -37,3 +38,6 @@ pub use session::{
     apply_update, open_ephemeral, open_prepared_profile, open_profile, prepare_protection,
     prepare_protection_cached,
 };
+
+#[cfg(all(feature = "webkit", target_os = "linux"))]
+pub use profiles::UploadHistoryJob;

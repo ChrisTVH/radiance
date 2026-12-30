@@ -32,7 +32,30 @@ impl Inner {
         }
     }
 
-    pub(super) fn finish_upload(&self, id: u64, files: UploadFiles) {
+    /// A single bounded FIFO preserves chooser order without blocking GTK on
+    /// the encrypted filesystem. Never cancel an accepted job on tab closure.
+    fn enqueue_upload_history(self: &Rc<Self>, job: radiance_browser::UploadHistoryJob) -> bool {
+        use iced::futures::{StreamExt, channel::mpsc};
+        let mut writer = self.upload_writer.borrow_mut();
+        let sender = writer.get_or_insert_with(|| {
+            let (sender, mut receiver) = mpsc::channel::<radiance_browser::UploadHistoryJob>(8);
+            let owner = Rc::downgrade(self);
+            glib::spawn_future_local(async move {
+                while let Some(job) = receiver.next().await {
+                    let result = gtk::gio::spawn_blocking(move || job.persist()).await;
+                    if !matches!(result, Ok(Ok(())))
+                        && let Some(panel) = owner.upgrade()
+                    {
+                        panel.notice(|catalog| catalog.browser_upload_history_save_failed.as_ref());
+                    }
+                }
+            });
+            sender
+        });
+        sender.try_send(job).is_ok()
+    }
+
+    pub(super) fn finish_upload(self: &Rc<Self>, id: u64, files: UploadFiles) {
         if self.upload.borrow().as_ref().is_none_or(|p| p.id != id) {
             return;
         }
@@ -58,9 +81,23 @@ impl Inner {
                 std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
             })
         {
+            let browser = self
+                .tab(pending.tab)
+                .and_then(|tab| tab.browser.borrow().clone());
             pending
                 .request
                 .select_files(&files.0.iter().map(String::as_str).collect::<Vec<_>>());
+            if let Some(browser) = browser
+                && !match radiance_browser::UploadHistoryJob::prepare(&browser, &files.0) {
+                    Ok(Some(job)) => self.enqueue_upload_history(job),
+                    Ok(None) => true,
+                    Err(_) => false,
+                }
+            {
+                // History is supplemental. A storage failure cannot duplicate,
+                // revoke, or mislabel the already accepted chooser transaction.
+                self.notice(|catalog| catalog.browser_upload_history_save_failed.as_ref());
+            }
         } else {
             pending.request.cancel();
         }

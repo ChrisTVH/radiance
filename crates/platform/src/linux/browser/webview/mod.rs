@@ -104,7 +104,7 @@ pub struct SuspendedTab {
 // Storage must outlive both a visible tab and any independent native transfer.
 struct SessionResources {
     filter_store: RefCell<Rc<filters::FilterStore>>,
-    _profile_lease: Option<ProfileLease>,
+    profile_lease: Option<std::sync::Arc<ProfileLease>>,
     active_downloads: Cell<usize>,
 }
 
@@ -150,6 +150,12 @@ impl Browser {
         on_download: impl Fn(&Download, &str) + 'static,
     ) -> Result<Self, BrowserError> {
         Ok(SharedSession::new(prepared, profile_lease, on_download)?.new_tab())
+    }
+
+    /// Hold the mounted storage, not the WebView, across a background operation.
+    /// Ephemeral sessions never provide a persistent storage lease.
+    pub fn persistent_data_lease(&self) -> Option<std::sync::Arc<ProfileLease>> {
+        self.session.persistent_data_lease()
     }
 
     pub fn session(&self) -> BrowserSession {

@@ -55,6 +55,11 @@ pub enum ProfileAction {
     Delete(u64),
     ConfirmDelete(u64),
     CancelDelete,
+    ShowUploads(u64),
+    CloseUploads,
+    AskClearUploads(u64),
+    ConfirmClearUploads(u64),
+    CancelClearUploads,
 }
 
 pub(crate) const PROFILE_SECTION: &str = "radiance.browser-profile.section";
@@ -76,6 +81,13 @@ pub(crate) struct BrowserEditor {
     pub(crate) feedback: Option<ProfileFeedback>,
     pub(crate) busy: bool,
     pub(crate) writing: bool,
+    pub(crate) upload_history: Option<(
+        u64,
+        Result<Vec<radiance_browser::UploadSelection>, crate::runtime::browser_issue::BrowserIssue>,
+    )>,
+    pub(crate) upload_clear_confirm: bool,
+    /// Only the editor that initiated a pending read/clear may disclose its result.
+    pub(crate) upload_request: Option<(u64, u64)>,
     #[cfg(all(feature = "browser", target_os = "linux"))]
     pub(crate) security: BrowserSecurityState,
 }
@@ -189,18 +201,6 @@ pub(super) fn browser<'a>(
 }
 
 #[cfg(all(feature = "browser", target_os = "linux"))]
-fn memory_saver(editor: &Editor, catalog: &Catalog, colors: Colors) -> Element<'static, Message> {
-    use crate::profile::preferences::BrowserMemoryMode;
-
-    let enabled = editor.values.browser_memory_saver;
-    let mut controls = column![
-        control(
-            super::super::checkbox(
-                catalog.browser_memory_saver.clone(),
-                enabled,
-                Message::SettingsBrowserMemorySaver(!enabled),
-                colors
-#[cfg(all(feature = "browser", target_os = "linux"))]
 fn search_engine(editor: &Editor, catalog: &Catalog, colors: Colors) -> Element<'static, Message> {
     use radiance_browser::SearchEngine;
 
@@ -232,6 +232,18 @@ fn search_engine(editor: &Editor, catalog: &Catalog, colors: Colors) -> Element<
     .into()
 }
 
+#[cfg(all(feature = "browser", target_os = "linux"))]
+fn memory_saver(editor: &Editor, catalog: &Catalog, colors: Colors) -> Element<'static, Message> {
+    use crate::profile::preferences::BrowserMemoryMode;
+
+    let enabled = editor.values.browser_memory_saver;
+    let mut controls = column![
+        control(
+            super::super::checkbox(
+                catalog.browser_memory_saver.clone(),
+                enabled,
+                Message::SettingsBrowserMemorySaver(!enabled),
+                colors
             ),
             Some(Message::SettingsBrowserMemorySaver(!enabled)),
             Semantic::new(
@@ -473,6 +485,85 @@ fn browser_profiles<'a>(
                 .wrap(),
             );
         }
+        if profile.mode() == ProfileMode::Persistent && state.pending_delete != Some(id) {
+            profile_row = profile_row.push(profile_action(
+                "upload-selections",
+                catalog.browser_upload_history.clone(),
+                ProfileAction::ShowUploads(id),
+            ));
+            if let Some((selected, result)) = &state.upload_history
+                && *selected == id
+            {
+                profile_row = profile_row
+                    .push(hatched_rule(colors))
+                    .push(message(catalog.browser_upload_history_hint.clone()));
+                match result {
+                    Err(issue) => {
+                        profile_row = profile_row
+                            .push(message(issue.label(catalog).to_owned().into()))
+                            .push(message(catalog.browser_upload_history_retry.clone()));
+                    }
+                    Ok(rows) if rows.is_empty() => {
+                        profile_row =
+                            profile_row.push(message(catalog.browser_upload_history_empty.clone()));
+                    }
+                    Ok(rows) => {
+                        for entry in rows.iter().rev() {
+                            let date = i64::try_from(entry.selected_at)
+                                .ok()
+                                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                                .map(|time| time.format("%Y-%m-%d %H:%M UTC").to_string())
+                                .unwrap_or_default();
+                            // Visible history entries only; never include private
+                            // filenames in explicit accessibility control labels.
+                            profile_row = profile_row.push(
+                                row![
+                                    text(&entry.name)
+                                        .size(14)
+                                        .wrapping(text::Wrapping::WordOrGlyph)
+                                        .width(Length::Fill),
+                                    text(date).size(12).color(color(colors.muted)),
+                                ]
+                                .spacing(5)
+                                .wrap(),
+                            );
+                        }
+                        if state.upload_clear_confirm {
+                            profile_row = profile_row
+                                .push(message(catalog.browser_upload_history_clear_hint.clone()))
+                                .push(
+                                    row![
+                                        profile_action(
+                                            "cancel-upload-clear",
+                                            catalog.close.clone(),
+                                            ProfileAction::CancelClearUploads
+                                        ),
+                                        profile_action(
+                                            "confirm-upload-clear",
+                                            catalog.browser_upload_history_clear.clone(),
+                                            ProfileAction::ConfirmClearUploads(id)
+                                        ),
+                                    ]
+                                    .spacing(4)
+                                    .wrap(),
+                                );
+                        } else {
+                            profile_row = profile_row.push(profile_action(
+                                "ask-upload-clear",
+                                catalog.browser_upload_history_clear.clone(),
+                                ProfileAction::AskClearUploads(id),
+                            ));
+                        }
+                    }
+                }
+                profile_row = profile_row.push(profile_action(
+                    "close-uploads",
+                    catalog.close.clone(),
+                    ProfileAction::CloseUploads,
+                ));
+            }
+        }
+
         content = content.push(container(profile_row).padding(7).width(Length::Fill).style(
             move |_| iced::widget::container::Style {
                 border: control_border(color(colors.rule), 1.0),

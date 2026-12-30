@@ -156,6 +156,39 @@ impl ProfileStore {
         }
     }
 
+    /// Read only the requested persistent profile's chooser history. The
+    /// exclusive vault lease denies concurrent reads from another live session.
+    pub fn upload_selections(&self, id: u64) -> io::Result<Vec<super::UploadSelection>> {
+        let _lock = self.lock()?;
+        let catalog = self.load_locked()?;
+        if catalog
+            .get(id)
+            .is_none_or(|p| p.mode() != ProfileMode::Persistent)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        match ProfileStorage::new(&self.root, id).open_existing()? {
+            Some(lease) => super::uploads::read(&lease.data),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Clear the selection records (not the local files) in the exact profile.
+    pub fn clear_upload_selections(&self, id: u64) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let catalog = self.load_locked()?;
+        if catalog
+            .get(id)
+            .is_none_or(|p| p.mode() != ProfileMode::Persistent)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if let Some(lease) = ProfileStorage::new(&self.root, id).open_existing()? {
+            super::uploads::clear(&lease.data)?;
+        }
+        Ok(())
+    }
+
     fn write(&self, catalog: &ProfileCatalog, pending_delete: Option<u64>) -> io::Result<()> {
         if !catalog.valid() {
             return Err(invalid());

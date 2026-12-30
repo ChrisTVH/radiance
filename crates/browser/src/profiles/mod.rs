@@ -4,6 +4,10 @@ mod catalog;
 mod pinned;
 mod publication;
 mod store;
+mod uploads;
+#[cfg(all(feature = "webkit", target_os = "linux"))]
+pub use uploads::UploadHistoryJob;
+pub use uploads::UploadSelection;
 
 pub use catalog::{Profile, ProfileCatalog, ProfileColor, ProfileDraft, ProfileMode};
 pub use store::{ProfileStore, SessionProfile};

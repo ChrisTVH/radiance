@@ -135,6 +135,8 @@ struct Inner {
     page_dialog: Cell<bool>,
     upload: RefCell<Option<page_dialogs::PendingUpload>>,
     next_upload: Cell<u64>,
+    upload_writer:
+        RefCell<Option<iced::futures::channel::mpsc::Sender<radiance_browser::UploadHistoryJob>>>,
     on_event: Box<dyn Fn(PanelEvent)>,
 }
 impl BrowserPanel {
@@ -187,6 +189,7 @@ impl BrowserPanel {
             page_dialog: Cell::new(false),
             upload: Default::default(),
             next_upload: Cell::new(1),
+            upload_writer: Default::default(),
             on_event: Box::new(on_event),
         });
         if external {

@@ -202,6 +202,25 @@ impl App {
             } else {
                 None
             };
+            if !available
+                || editor
+                    .browser_profiles
+                    .upload_history
+                    .as_ref()
+                    .is_some_and(|(id, _)| {
+                        editor
+                            .browser_profiles
+                            .catalog
+                            .as_ref()
+                            .and_then(|catalog| catalog.get(*id))
+                            .is_none_or(|profile| {
+                                profile.mode() != radiance_browser::ProfileMode::Persistent
+                            })
+                    })
+            {
+                editor.browser_profiles.upload_history = None;
+                editor.browser_profiles.upload_clear_confirm = false;
+            }
             editor.browser_profiles.busy = busy;
             editor.browser_profiles.writing = writing;
             #[cfg(all(feature = "browser", target_os = "linux"))]
