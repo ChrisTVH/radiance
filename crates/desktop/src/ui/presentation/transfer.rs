@@ -179,6 +179,9 @@ pub(in crate::ui) fn progress_snapshot<'a>(app: &'a App, entry: &'a Entry) -> Sn
         can_cancel: app.can_delete(),
         show_redownload: app.is_missing_completed(entry),
         can_redownload: app.can_redownload_completed(entry),
+        show_location: state == State::Completed && entry.path.is_some(),
+        can_location: app.can_open_download_location(entry),
+        location_feedback: app.location_feedback(),
     }
 }
 

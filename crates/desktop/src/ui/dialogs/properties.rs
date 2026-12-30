@@ -23,7 +23,7 @@ pub fn properties(
     entry: &Entry,
     can_restart: bool,
     has_checkpoint: bool,
-    link: (Option<&str>, bool),
+    feedback: (Option<&str>, bool, Option<&str>, bool),
     language: Language,
     units: ByteUnits,
     colors: Colors,
@@ -75,7 +75,7 @@ pub fn properties(
     if let Some(hint) = hint {
         content = content.push(text(hint).size(14).color(color(colors.muted)));
     }
-    if let Some(feedback) = link.0 {
+    if let Some(feedback) = feedback.0.or(feedback.2) {
         content = content.push(
             text(feedback.to_owned())
                 .size(13)
@@ -88,9 +88,11 @@ pub fn properties(
     content = content.push(properties_actions(
         language,
         colors,
-        link.1,
+        feedback.1,
         show_restart,
         can_restart,
+        entry.transfer.state() == radiance_core::download::State::Completed && entry.path.is_some(),
+        feedback.3,
     ));
     modal(
         content.into(),
@@ -105,6 +107,8 @@ pub(super) fn properties_actions(
     can_copy: bool,
     show_restart: bool,
     can_restart: bool,
+    show_location: bool,
+    can_location: bool,
 ) -> Element<'static, Message> {
     let catalog = language.catalog();
     let mut buttons = row![
@@ -129,6 +133,18 @@ pub(super) fn properties_actions(
             colors
         ),
     ];
+    if show_location {
+        buttons = buttons.push(control(
+            dialog_button(catalog.open_download_location.clone(), colors),
+            can_location.then_some(Message::OpenDownloadLocation),
+            Semantic::new(
+                "properties.location",
+                Role::Button,
+                catalog.open_download_location.as_ref(),
+            ),
+            colors,
+        ));
+    }
     if show_restart {
         buttons = buttons.push(control(
             dialog_button(catalog.restart.clone(), colors),

@@ -57,6 +57,9 @@ pub(crate) struct Snapshot<'a> {
     pub can_cancel: bool,
     pub show_redownload: bool,
     pub can_redownload: bool,
+    pub show_location: bool,
+    pub can_location: bool,
+    pub location_feedback: Option<&'a str>,
 }
 
 pub(crate) fn view<'a>(
@@ -193,6 +196,9 @@ fn progress_dialog<'a>(
         );
     }
 
+    if let Some(feedback) = snapshot.location_feedback {
+        form = form.push(text(feedback).size(13).color(color(colors.muted)));
+    }
     form = form.push(rule::horizontal(1).style(move |theme| rule::Style {
         color: color(colors.rule),
         snap: true,
@@ -321,6 +327,25 @@ fn progress_dialog<'a>(
             progress_button(title.clone(), colors, action_width, compact),
             Some(message),
             Semantic::new("progress.transfer", Role::Button, title.as_ref()),
+            colors,
+        ));
+    }
+    if snapshot.show_location {
+        actions = actions.push(control(
+            progress_button(
+                catalog.open_download_location.clone(),
+                colors,
+                165.0,
+                compact,
+            ),
+            snapshot
+                .can_location
+                .then_some(Message::OpenDownloadLocation),
+            Semantic::new(
+                "progress.location",
+                Role::Button,
+                catalog.open_download_location.as_ref(),
+            ),
             colors,
         ));
     }
@@ -534,6 +559,9 @@ mod tests {
             can_cancel: true,
             show_redownload: false,
             can_redownload: false,
+            show_location: false,
+            can_location: false,
+            location_feedback: None,
         };
         let layout = |size: Size, show_details, connections| {
             let mut element = view(

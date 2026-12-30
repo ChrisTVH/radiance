@@ -44,7 +44,7 @@ fn compact_form_fields_give_the_entire_width_to_the_input() {
 }
 
 #[test]
-fn properties_keeps_all_four_actions_reachable_at_the_panel_width() {
+fn properties_keeps_all_actions_reachable_at_the_panel_width() {
     let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
         .now_or_never()
         .flatten()
@@ -59,6 +59,8 @@ fn properties_keeps_all_four_actions_reachable_at_the_panel_width() {
                 true,
                 true,
                 true,
+                true,
+                true,
             );
             let mut tree = Tree::new(footer.as_widget());
             let node = footer.as_widget_mut().layout(
@@ -66,7 +68,7 @@ fn properties_keeps_all_four_actions_reachable_at_the_panel_width() {
                 &renderer,
                 &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
             );
-            assert_eq!(node.children().len(), 4);
+            assert_eq!(node.children().len(), 5);
             assert!(node.size().height > ACTION_HEIGHT);
             for button in node.children() {
                 let bounds = button.bounds();

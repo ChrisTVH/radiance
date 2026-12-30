@@ -19,7 +19,9 @@ pub use linux::locale;
 #[cfg(feature = "desktop")]
 pub use linux::{
     dirs, process, proxy,
-    session::{accessibility, appearance, autostart, notifications, site_secrets, tray},
+    session::{
+        accessibility, appearance, autostart, file_manager, notifications, site_secrets, tray,
+    },
 };
 
 #[cfg(feature = "offscreen")]

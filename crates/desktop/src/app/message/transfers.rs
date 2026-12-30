@@ -7,6 +7,7 @@ impl App {
     pub(super) fn update_transfers(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::CopyOriginalLink => return self.copy_original_link(),
+            Message::OpenDownloadLocation => return self.open_download_location(),
             Message::RedownloadMissing => return self.redownload_missing(),
             Message::SourceActionResolved(serial, result) => {
                 return self.finish_source_action(serial, result);
@@ -49,7 +50,6 @@ impl App {
 
             Message::ShowDelete if self.can_delete() => {
                 if let Some(entry) = self.selected_entry() {
-                    self.delete_prompt = Some(DeletePrompt {
                     let capture = if self.engine == Engine::Real
                         && entry.transfer.state() == State::Completed
                     {
@@ -66,6 +66,7 @@ impl App {
                         Some(Err(_)) => (None, false, true),
                         None => (None, false, false),
                     };
+                    self.delete_prompt = Some(DeletePrompt {
                         id: entry.transfer.id(),
                         name: entry.name.clone(),
                         path: entry.path.clone(),
@@ -80,8 +81,8 @@ impl App {
             Message::DeleteConfirmed => {
                 if let Some(prompt) = &mut self.delete_prompt
                     && !prompt.busy
-                {
                     && !prompt.capture_failed
+                {
                     prompt.busy = true;
                     prompt.error = false;
                     if let Some(entry) = self

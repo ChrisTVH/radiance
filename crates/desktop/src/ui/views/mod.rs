@@ -150,7 +150,12 @@ pub(crate) fn compose<'a, M: 'a>(
                 entry,
                 !app.active(),
                 app.has_checkpoint(entry.transfer.id()),
-                (app.original_link_feedback(), !app.source_action_pending()),
+                (
+                    app.original_link_feedback(),
+                    app.can_copy_original_link(entry),
+                    app.location_feedback(),
+                    app.can_open_download_location(entry),
+                ),
                 app.language.clone(),
                 app.preferences.units,
                 colors,

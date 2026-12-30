@@ -134,6 +134,8 @@ jobs:
             --bin radiance profile::scheduled::tests -- --ignored
           run_case tools/bash/verification/test-browser-vault.sh cargo test --locked -p radiance-desktop \
             --bin radiance completed_missing_native_download_retires_authenticated_receipt_only_after_empty_spool_proof -- --ignored
+          run_case cargo test --locked -p radiance-platform --features desktop \
+            --lib reveal_round_trips_with_private_file_manager_and_fallback -- --ignored
           run_case tools/bash/verification/test-browser-vault.sh cargo test --locked -p radiance-desktop \
             --bin radiance explicit_keyring_reset_selects_new_generation_without_losing_transfers -- --ignored
           RADIANCE_TEST_KEYRING_PROMPT=deny-create run_case tools/bash/verification/test-browser-vault.sh \

@@ -9,11 +9,13 @@ use iced::futures::channel::oneshot;
 enum Action {
     Copy,
     Download,
+    Location,
 }
 
 #[derive(Clone)]
 pub enum Resolution {
     Copy(Option<sources::OriginalLink>),
+    Location(Option<radiance_platform::file_manager::Delivery>),
     Download {
         target: PathBuf,
         availability: Availability,
@@ -28,6 +30,7 @@ pub(super) struct State {
     serial: u64,
     pending: Option<(u64, DownloadId, Action)>,
     copied: Option<bool>,
+    location: Option<Option<radiance_platform::file_manager::Delivery>>,
 }
 
 impl App {
@@ -46,9 +49,53 @@ impl App {
         })
     }
 
+    pub(crate) fn location_feedback(&self) -> Option<&str> {
+        use radiance_platform::file_manager::Delivery;
+        let catalog = self.language.catalog();
+        self.source_actions.location.map(|result| match result {
+            Some(Delivery::SelectionRequested) => catalog.download_location_selected.as_ref(),
+            Some(Delivery::FolderRequested) => catalog.download_location_folder.as_ref(),
+            None => catalog.download_location_failed.as_ref(),
+        })
+    }
+
+    pub(crate) fn can_open_download_location(&self, entry: &Entry) -> bool {
+        self.engine == Engine::Real
+            && self.location_dialog_is_visible(entry.transfer.id())
+            && entry.transfer.state() == super::State::Completed
+            && entry.path.as_ref().is_some_and(|path| {
+                path.is_absolute() && radiance_platform::fs::output_file_name(path).is_some()
+            })
+            && !self.shutdown_requested
+            && !self.source_action_pending()
+    }
+
+    fn location_dialog_is_visible(&self, id: DownloadId) -> bool {
+        self.site_prompt.is_none()
+            && self.selected == Some(id)
+            && (self.original_link_dialog_is_visible()
+                || self.showing_progress == Some(id) && !self.other_modal())
+    }
+
+    pub(super) fn open_download_location(&mut self) -> Task<Message> {
+        let Some(entry) = self
+            .selected_entry()
+            .filter(|entry| self.can_open_download_location(entry))
+        else {
+            return Task::none();
+        };
+        let Some(path) = entry.path.clone() else {
+            return Task::none();
+        };
+        self.begin_source_action(entry.transfer.id(), Action::Location, move || {
+            Resolution::Location(radiance_platform::file_manager::reveal(&path).ok())
+        })
+    }
+
     pub(super) fn cancel_source_action(&mut self) {
         self.source_actions.pending = None;
         self.source_actions.copied = None;
+        self.source_actions.location = None;
     }
 
     pub(crate) fn is_missing_completed(&self, entry: &Entry) -> bool {
@@ -67,6 +114,8 @@ impl App {
 
     fn original_link_dialog_is_visible(&self) -> bool {
         self.showing_properties
+            && self.site_prompt.is_none()
+            && !self.showing_scheduled
             && self.showing_progress.is_none()
             && self.draft.is_none()
             && self.settings.is_none()
@@ -75,13 +124,18 @@ impl App {
             && self.replacement.is_none()
     }
 
+    pub(crate) fn can_copy_original_link(&self, entry: &Entry) -> bool {
+        !entry.single_attempt
+            && !self.shutdown_requested
+            && !self.source_action_pending()
+            && self.selected == Some(entry.transfer.id())
+            && self.original_link_dialog_is_visible()
+    }
+
     pub(super) fn copy_original_link(&mut self) -> Task<Message> {
-        if !self.original_link_dialog_is_visible() || self.source_action_pending() {
-            return Task::none();
-        }
         let Some(id) = self
             .selected_entry()
-            .filter(|entry| !entry.single_attempt)
+            .filter(|entry| self.can_copy_original_link(entry))
             .map(|entry| entry.transfer.id())
         else {
             return Task::none();
@@ -143,6 +197,7 @@ impl App {
         let serial = self.source_actions.serial;
         self.source_actions.pending = Some((serial, id, action));
         self.source_actions.copied = None;
+        self.source_actions.location = None;
         let (sender, receiver) = oneshot::channel();
         let _ = std::thread::Builder::new()
             .name("radiance-source-action".into())
@@ -167,6 +222,12 @@ impl App {
         }
         self.source_actions.pending = None;
         match result {
+            Resolution::Location(delivery)
+                if action == Action::Location && self.location_dialog_is_visible(id) =>
+            {
+                self.source_actions.location = Some(delivery);
+                Task::none()
+            }
             Resolution::Copy(source)
                 if action == Action::Copy
                     && self.original_link_dialog_is_visible()
@@ -312,6 +373,36 @@ mod tests {
         app.showing_progress = Some(ID);
         app.completed_files_checked(Some(vec![(ID, path.clone(), Availability::Missing)]));
         (app, path)
+    }
+
+    #[test]
+    fn single_use_downloads_can_be_located_but_not_copied_as_links() {
+        let (mut app, _) = missing_completed();
+        app.entries[0].single_attempt = true;
+        assert!(app.can_open_download_location(&app.entries[0]));
+        assert!(!app.can_copy_original_link(&app.entries[0]));
+        assert_eq!(app.copy_original_link().units(), 0);
+        assert!(!app.source_action_pending());
+    }
+
+    #[test]
+    fn location_feedback_is_scoped_to_the_current_completed_dialog() {
+        use radiance_platform::file_manager::Delivery;
+        let (mut app, _) = missing_completed();
+        assert!(app.can_open_download_location(&app.entries[0]));
+        app.source_actions.pending = Some((1, ID, Action::Location));
+        assert!(!app.can_open_download_location(&app.entries[0]));
+        let _ = app.finish_source_action(1, Resolution::Location(Some(Delivery::FolderRequested)));
+        assert_eq!(
+            app.location_feedback(),
+            Some(app.language.catalog().download_location_folder.as_ref())
+        );
+        app.source_actions.pending = Some((2, ID, Action::Location));
+        let _ = app.update(Message::CloseAdd);
+        let _ = app.finish_source_action(2, Resolution::Location(None));
+        assert!(app.location_feedback().is_none());
+        assert!(!app.can_open_download_location(&app.entries[0]));
+        assert_eq!(app.open_download_location().units(), 0);
     }
 
     #[test]

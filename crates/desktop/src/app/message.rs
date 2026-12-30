@@ -206,6 +206,7 @@ pub enum Message {
     RedownloadMissing,
     SourceActionResolved(u64, super::source_actions::Resolution),
     SourceCopyDelivered(std::sync::Arc<std::fs::File>),
+    OpenDownloadLocation,
 }
 
 impl fmt::Debug for Message {
@@ -385,6 +386,7 @@ impl fmt::Debug for Message {
         })
     }
 }
+            Self::OpenDownloadLocation => "OpenDownloadLocation",
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusShortcut {
@@ -564,6 +566,7 @@ impl App {
             | Message::ShowDelete
             | Message::DeleteConfirmed
             | Message::ReplacementChanged(..)
+            | Message::OpenDownloadLocation
             | Message::OfferReplacement
             | Message::SubmitReplacement
             | Message::Pause
