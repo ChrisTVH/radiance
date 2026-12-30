@@ -15,29 +15,26 @@ use iced::{
     widget::{column, responsive, text},
 };
 use radiance_desktop::{i18n::Language, theme::Colors};
-use std::path::Path;
 
 pub const REPLACEMENT_FIELD: &str = "replacement-download-url";
 
 pub fn delete<'a>(
-    name: &'a str,
-    path: Option<&'a Path>,
-    error: bool,
-    busy: bool,
+    prompt: &'a crate::app::DeletePrompt,
     language: Language,
     colors: Colors,
 ) -> Element<'a, Message> {
     let catalog = language.catalog();
+    let busy = prompt.busy;
     let mut form = column![
         text(catalog.dialog_manage_delete_download.clone())
             .font(HEADING)
             .size(28)
             .line_height(Pixels(34.0)),
         hatched_rule(colors),
-        ellipsized_label(display_text(name), 16.0, 20.0, None),
+        ellipsized_label(display_text(&prompt.name), 16.0, 20.0, None),
     ]
     .spacing(10);
-    if let Some(path) = path {
+    if let Some(path) = prompt.path.as_deref() {
         form = form.push(ellipsized_label(
             radiance_desktop::i18n::render(
                 catalog.dialog_manage_destination_label.as_ref(),
@@ -49,11 +46,15 @@ pub fn delete<'a>(
         ));
     }
     form = form.push(
-        text(catalog.dialog_manage_delete_warning.clone())
-            .size(14)
-            .line_height(Pixels(20.0)),
+        text(if prompt.missing_file {
+            catalog.dialog_manage_remove_missing_warning.clone()
+        } else {
+            catalog.dialog_manage_delete_warning.clone()
+        })
+        .size(14)
+        .line_height(Pixels(20.0)),
     );
-    if error {
+    if prompt.error {
         form = form.push(
             text(catalog.dialog_manage_delete_failed.clone())
                 .size(14)
@@ -75,7 +76,7 @@ pub fn delete<'a>(
             ),
             control(
                 dialog_button(delete_label.clone(), colors),
-                (!busy).then_some(Message::DeleteConfirmed),
+                (!busy && !prompt.capture_failed).then_some(Message::DeleteConfirmed),
                 Semantic::new("delete.confirm", Role::Button, delete_label.as_ref()),
                 colors,
             ),

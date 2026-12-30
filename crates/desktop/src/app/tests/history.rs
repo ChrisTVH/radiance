@@ -530,3 +530,111 @@ fn startup_does_not_restore_a_provisional_empty_checkpoint_as_history() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_missing_completed_file_and_directory_can_be_removed_from_history() {
+    use std::{fs, io::Write};
+    let root = MissingHistoryFixture::new();
+    let profile = Profile::open(&root.path().join("profile")).unwrap();
+    let destination_dir = root.path().join("downloads");
+    fs::create_dir(&destination_dir).unwrap();
+    let path = destination_dir.join("completed.zip");
+    let id = DownloadId(164);
+    let journal = profile.journal(id.0);
+    let mut part = radiance_storage::PartialFile::create(&path)
+        .unwrap()
+        .enroll(&journal, "https://example.test/file", r#""etag""#, 4)
+        .unwrap();
+    part.write_all(b"done").unwrap();
+    part.publish().unwrap();
+    let transfer = Download::restore_history(id, 4, Some(4), None, State::Completed).unwrap();
+    let mut app = App::with_profile(Engine::Real, Some(profile));
+    let entry = test_entry(transfer, Some(path.clone()));
+    // A live application may already have restored the journal on startup.
+    app.entries.retain(|entry| entry.transfer.id() != id);
+    persist_entry(app.profile.as_ref(), &entry);
+    app.entries.push(entry);
+    app.selected = Some(id);
+    let moved = root.path().join("moved.zip");
+    fs::rename(&path, &moved).unwrap();
+    let _ = app.update(Message::ShowDelete);
+    assert!(app.delete_prompt.as_ref().unwrap().missing_file);
+
+    fs::write(&path, b"replacement").unwrap();
+    let _ = app.update(Message::DeleteConfirmed);
+    assert!(app.delete_prompt.as_ref().unwrap().error);
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    assert!(journal.is_file());
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&destination_dir).unwrap();
+    let _ = app.update(Message::DeleteConfirmed);
+    assert!(app.delete_prompt.is_none());
+    assert!(app.entries.is_empty());
+    assert!(!journal.exists());
+    assert!(crate::profile::history::read_all(app.profile.as_ref().unwrap()).is_empty());
+    assert_eq!(fs::read(&moved).unwrap(), b"done");
+    let restored = App::with_profile(Engine::Real, app.profile.take());
+    assert!(restored.entries.is_empty());
+}
+
+#[test]
+fn a_missing_completed_confirmation_cannot_remove_partial_or_unreadable_paths() {
+    use std::{fs, io::Write};
+    let root = MissingHistoryFixture::new();
+    let target = root.path().join("completed.zip");
+    let id = DownloadId(165);
+    let mut app = App::with_profile(Engine::Real, None);
+    let transfer = Download::restore_history(id, 4, Some(4), None, State::Completed).unwrap();
+    let mut entry = test_entry(transfer, Some(target.clone()));
+    let retained = root.path().join(".radiance-fixture.part");
+    fs::File::create(&retained)
+        .unwrap()
+        .write_all(b"keep")
+        .unwrap();
+    entry.retained = Some(retained.clone());
+    app.entries.push(entry);
+    app.selected = Some(id);
+    let _ = app.update(Message::ShowDelete);
+    assert!(app.delete_prompt.as_ref().unwrap().missing_file);
+    let _ = app.update(Message::DeleteConfirmed);
+    assert!(app.delete_prompt.as_ref().unwrap().error);
+    assert_eq!(fs::read(&retained).unwrap(), b"keep");
+    assert_eq!(app.entries.len(), 1);
+
+    let _ = app.update(Message::CloseAdd);
+    // ENOTDIR differs from ENOENT even if neither path is a usable file.
+    app.entries[0].path = Some(retained.join("child.zip"));
+    let _ = app.update(Message::ShowDelete);
+    let prompt = app.delete_prompt.as_ref().unwrap();
+    assert!(prompt.capture_failed && prompt.error && !prompt.missing_file);
+    let _ = app.update(Message::DeleteConfirmed);
+    assert_eq!(app.entries.len(), 1);
+    assert_eq!(fs::read(&retained).unwrap(), b"keep");
+}
+
+struct MissingHistoryFixture(PathBuf);
+
+impl MissingHistoryFixture {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "radiance-missing-history-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for MissingHistoryFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

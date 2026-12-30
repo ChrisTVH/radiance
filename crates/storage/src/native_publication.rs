@@ -74,7 +74,7 @@ impl Record {
         Ok(bytes)
     }
 
-    fn decode(bytes: &[u8]) -> io::Result<Self> {
+    fn decode(bytes: &[u8], allow_missing_parent: bool) -> io::Result<Self> {
         if bytes.len() as u64 > MAX_RECORD || !bytes.starts_with(MAGIC) || bytes.len() < 55 {
             return Err(invalid());
         }
@@ -109,15 +109,29 @@ impl Record {
             modified: (number(33) as i64, number(41) as i64),
             total: number(9),
         };
-        record.validate_paths()?;
+        record.validate_paths_with_absence(allow_missing_parent)?;
         Ok(record)
     }
 
     fn validate_paths(&self) -> io::Result<()> {
+        self.validate_paths_with_absence(false)
+    }
+
+    fn validate_paths_with_absence(&self, allow_missing_parent: bool) -> io::Result<()> {
+        let canonical = |path: &Path| match canonical_file_path(path) {
+            Ok(actual) => Ok(actual == path),
+            Err(error) if allow_missing_parent && error.kind() == io::ErrorKind::NotFound => {
+                // The authenticated receipt stored a canonical path when the
+                // response was published. Only the absence-only retirement
+                // below can accept a now missing parent without re-resolving.
+                Ok(path.is_absolute())
+            }
+            Err(error) => Err(error),
+        };
         if self.stage == self.destination
             || self.stage.parent() != self.destination.parent()
-            || canonical_file_path(&self.stage)? != self.stage
-            || canonical_file_path(&self.destination)? != self.destination
+            || !canonical(&self.stage)?
+            || !canonical(&self.destination)?
             || !self
                 .stage
                 .file_name()
@@ -170,6 +184,13 @@ fn write_record(
 }
 
 fn read_record(path: &Path) -> io::Result<(Record, RecordCipher)> {
+    read_record_with_absence(path, false)
+}
+
+fn read_record_with_absence(
+    path: &Path,
+    allow_missing_parent: bool,
+) -> io::Result<(Record, RecordCipher)> {
     if fs::symlink_metadata(path).is_ok_and(|meta| link_count(&meta) == 2) {
         // A non-replacing publication interrupted just after link may leave
         // the reserved staging alias. Only the journal's own lock can retire
@@ -179,7 +200,7 @@ fn read_record(path: &Path) -> io::Result<(Record, RecordCipher)> {
     let data = read_private_record(path, MAX_RECORD)?
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
     let (cipher, decoded) = RecordCipher::open(purpose(path), &data)?;
-    Ok((Record::decode(&decoded)?, cipher))
+    Ok((Record::decode(&decoded, allow_missing_parent)?, cipher))
 }
 
 /// Copy only response bytes (not mode, timestamps, xattrs, URI or source inode)
@@ -358,6 +379,42 @@ pub fn discard_native_publication(
     sync_parent(&journal)
 }
 
+/// Retire a completed native publication receipt only when its exact target
+/// and stage are already absent. Never remove data through an absence-only
+/// confirmation, including when a path reappears after confirmation.
+pub fn discard_missing_native_publication(journal: &Path, destination: &Path) -> io::Result<()> {
+    let journal = record_path(journal)?;
+    let _lock = lock_private_file(&journal.with_extension("native-publication-lock"))?;
+    let (record, _) = read_record_with_absence(&journal, true)?;
+    if record.phase != Phase::Sealed
+        || record.destination != destination
+        || journal == record.stage
+        || journal == record.destination
+    {
+        return Err(invalid());
+    }
+    require_native_absence(&record)?;
+    match sync_parent(destination) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    require_native_absence(&record)?;
+    fs::remove_file(&journal)?;
+    sync_parent(&journal)
+}
+
+fn require_native_absence(record: &Record) -> io::Result<()> {
+    for path in [&record.destination, &record.stage] {
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(invalid()),
+        }
+    }
+    Ok(())
+}
+
 fn discard_stage(record: &Record, completed: bool) -> io::Result<()> {
     // A committed final inode that has not reached completed history must
     // first be reconciled. Never orphan it or delete it as a partial.
@@ -482,15 +539,32 @@ mod tests {
         let scratch = Scratch::new();
         let record = stage_fixture(&scratch.0, b"test");
         let encoded = record.encode().unwrap();
-        let decoded = Record::decode(&encoded).unwrap();
+        let decoded = Record::decode(&encoded, false).unwrap();
         assert_eq!(decoded.destination, record.destination);
         assert_eq!(decoded.stage, record.stage);
         assert_eq!(decoded.identity, record.identity);
         assert_eq!(decoded.total, 4);
-        assert!(Record::decode(&encoded[..30]).is_err());
+        assert!(Record::decode(&encoded[..30], false).is_err());
         let mut changed = encoded;
         changed[8] = 9;
-        assert!(Record::decode(&changed).is_err());
+        assert!(Record::decode(&changed, false).is_err());
+    }
+
+    #[test]
+    fn absence_only_native_receipt_rejects_existing_data_and_accepts_missing_parent() {
+        let scratch = Scratch::new();
+        let folder = scratch.0.join("downloads");
+        fs::create_dir(&folder).unwrap();
+        let record = stage_fixture(&folder, b"fixture");
+        assert!(require_native_absence(&record).is_err());
+        fs::remove_file(&record.stage).unwrap();
+        fs::write(&record.destination, b"replacement").unwrap();
+        assert!(require_native_absence(&record).is_err());
+        fs::remove_file(&record.destination).unwrap();
+        fs::remove_dir(&folder).unwrap();
+        assert!(Record::decode(&record.encode().unwrap(), false).is_err());
+        let decoded = Record::decode(&record.encode().unwrap(), true).unwrap();
+        assert!(require_native_absence(&decoded).is_ok());
     }
 
     #[test]
@@ -501,7 +575,7 @@ mod tests {
         let destination = record.destination.clone();
         let journal = scratch.0.join("1.native-publication");
         fs::hard_link(&stage, &destination).unwrap();
-        let replay = Record::decode(&record.encode().unwrap()).unwrap();
+        let replay = Record::decode(&record.encode().unwrap(), false).unwrap();
         let complete = commit(journal.clone(), record).unwrap();
         assert_eq!(complete.total(), 4);
         assert_eq!(fs::read(complete.destination()).unwrap(), b"body");
@@ -516,12 +590,12 @@ mod tests {
         let stage = record.stage.clone();
         let destination = record.destination.clone();
         let journal = scratch.0.join("3.native-publication");
-        let replay = Record::decode(&record.encode().unwrap()).unwrap();
+        let replay = Record::decode(&record.encode().unwrap(), false).unwrap();
         assert!(complete_existing(journal.clone(), replay).is_err());
         assert!(!destination.exists());
         assert_eq!(fs::read(&stage).unwrap(), b"response");
         fs::hard_link(&stage, &destination).unwrap();
-        let replay = Record::decode(&record.encode().unwrap()).unwrap();
+        let replay = Record::decode(&record.encode().unwrap(), false).unwrap();
         assert_eq!(complete_existing(journal, replay).unwrap().total(), 8);
         assert_eq!(fs::read(&destination).unwrap(), b"response");
         assert!(!stage.exists());
@@ -538,7 +612,7 @@ mod tests {
         assert!(
             commit(
                 journal.clone(),
-                Record::decode(&record.encode().unwrap()).unwrap()
+                Record::decode(&record.encode().unwrap(), false).unwrap()
             )
             .is_err()
         );

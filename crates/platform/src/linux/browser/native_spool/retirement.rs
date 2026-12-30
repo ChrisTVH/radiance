@@ -270,6 +270,92 @@ pub(super) fn discard_empty(root: &Path, id: u64) -> io::Result<bool> {
     Ok(!exists(&folder(root, id)?)? && exists(&quarantine(root, id))?)
 }
 
+/// Explicit missing-file deletion is a two-part retirement. The stable
+/// session lease covers the empty-vault preflight, receipt transaction and
+/// quarantine; the callback acquires and authenticates the exact receipt
+/// under its own publication lock. Never invoke it over unverified payload.
+pub(super) fn discard_empty_after_receipt(
+    root: &Path,
+    id: u64,
+    retire_receipt: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    let original = folder(root, id)?;
+    let parent = original.parent().ok_or_else(invalid)?;
+    let retired = quarantine(root, id);
+    let receipt = root.join(format!("{id}.native-publication"));
+    let _session = lock_private_file(&parent.join(format!(".session-{id}.lock")))?;
+    let evidence = preflight_empty(root, id, &original, &retired)?;
+
+    // Storage owns receipt authentication and its stable publication lock.
+    // Do not hold that lock across the call (the same lock is non-reentrant).
+    // The session lease prevents a legitimate native publisher from
+    // recreating or modifying the spool while the callback runs.
+    retire_receipt(&receipt)?;
+
+    // Re-acquire the publication lock using the existing session-then-receipt
+    // ordering. A receipt that remains or reappears forbids quarantine.
+    let _publication = lock_private_file(&root.join(format!("{id}.native-publication-lock")))?;
+    if exists(&receipt)? {
+        return Ok(false);
+    }
+    if preflight_empty(root, id, &original, &retired)? != evidence {
+        return Err(invalid());
+    }
+    let result = retire_empty_locked(root, id, &original, &retired, false, false, true)?;
+    // An exact empty vault may be quarantined while scoped key removal is
+    // intentionally deferred. The receipt has already been retired above.
+    Ok(result || (!exists(&original)? && exists(&retired)?))
+}
+
+/// Validate both possible directory names under the same session lease.
+/// Do not create an intent, mount the vault, remove data or query a keyring
+/// before receipt authentication.
+fn preflight_empty(
+    root: &Path,
+    id: u64,
+    original: &Path,
+    retired: &Path,
+) -> io::Result<Option<(bool, native::FileIdentity)>> {
+    let original_exists = exists(original)?;
+    let retired_exists = exists(retired)?;
+    if original_exists && retired_exists {
+        return Err(invalid());
+    }
+    let (path, partial) = match (original_exists, retired_exists) {
+        (true, false) => (original, false),
+        (false, true) => (retired, true),
+        (false, false) => return Ok(None),
+        _ => unreachable!("dual paths rejected above"),
+    };
+    let metadata = fs::symlink_metadata(path)?;
+    let identity = native::FileIdentity::from_metadata(&metadata);
+    verify_empty(path, partial)?;
+    let owner = metadata.uid();
+    if owner != fs::symlink_metadata(original.parent().ok_or_else(invalid)?)?.uid() {
+        return Err(invalid());
+    }
+    let intent = read_intent(path)?;
+    if partial && intent.is_none() && has_entries(path)? {
+        return Err(invalid());
+    }
+    if let Some(recorded) = read_private_record(&path.join(NATIVE_KEY_SCOPE), 256)?
+        && recorded.as_slice() != scope(root, id)?.as_bytes()
+    {
+        return Err(invalid());
+    }
+    // FileIdentity::matches is intentionally restricted to regular files.
+    // A spool is a private directory; compare its exact no-follow identity.
+    let current = fs::symlink_metadata(path)?;
+    if !current.is_dir()
+        || !native::is_private(&current)
+        || current.uid() != owner
+        || native::FileIdentity::from_metadata(&current) != identity
+    {
+        return Err(invalid());
+    }
+    Ok(Some((partial, identity)))
+}
+
 fn retire_empty_inner(
     root: &Path,
     id: u64,
@@ -285,40 +371,62 @@ fn retire_empty_inner(
     if exists(&root.join(format!("{id}.native-publication")))? {
         return Ok(false);
     }
-    if exists(&original)? {
-        private_dir(&original, false)?;
-        if fs::symlink_metadata(&original)?.uid() != fs::symlink_metadata(parent)?.uid() {
+    retire_empty_locked(
+        root,
+        id,
+        &original,
+        &retired,
+        allow_keyring,
+        interactive,
+        explicit,
+    )
+}
+
+/// Caller holds both stable locks and has verified absence of the receipt.
+fn retire_empty_locked(
+    root: &Path,
+    id: u64,
+    original: &Path,
+    retired: &Path,
+    allow_keyring: bool,
+    interactive: bool,
+    explicit: bool,
+) -> io::Result<bool> {
+    let parent = original.parent().ok_or_else(invalid)?;
+    if exists(original)? {
+        private_dir(original, false)?;
+        if fs::symlink_metadata(original)?.uid() != fs::symlink_metadata(parent)?.uid() {
             return Err(invalid());
         }
-        if exists(&retired)? {
+        if exists(retired)? {
             return Err(invalid());
         }
-        if read_intent(&original)?.is_none() {
+        if read_intent(original)?.is_none() {
             if !explicit && !hidden_and_unreferenced(root, id)? {
                 return Ok(false);
             }
             // A legacy exclusion is not authority to delete the body.
             // Proceed only if the unmounted vault is structurally empty.
-            verify_empty(&original, false)?;
-            mark_empty(&original)?;
+            verify_empty(original, false)?;
+            mark_empty(original)?;
         }
-        verify_empty(&original, false)?;
-        renameat_with(CWD, &original, CWD, &retired, RenameFlags::NOREPLACE)?;
+        verify_empty(original, false)?;
+        renameat_with(CWD, original, CWD, retired, RenameFlags::NOREPLACE)?;
         native::sync_directory(parent)?;
     }
-    if !exists(&retired)? {
+    if !exists(retired)? {
         return Ok(true);
     }
-    verify_empty(&retired, true)?;
-    let owner = fs::symlink_metadata(&retired)?.uid();
+    verify_empty(retired, true)?;
+    let owner = fs::symlink_metadata(retired)?.uid();
     if owner != fs::symlink_metadata(parent)?.uid() {
         return Err(invalid());
     }
-    let Some(id_bytes) = read_intent(&retired)? else {
+    let Some(id_bytes) = read_intent(retired)? else {
         // The intent is the last leaf removed; only the empty directory
         // itself can remain after an interrupted cleanup.
-        if fs::read_dir(&retired)?.next().is_none() {
-            remove_empty_dir(&retired)?;
+        if fs::read_dir(retired)?.next().is_none() {
+            remove_empty_dir(retired)?;
             native::sync_directory(parent)?;
             return Ok(true);
         }
@@ -339,7 +447,7 @@ fn retire_empty_inner(
             delete_scoped(id_bytes, expected, interactive)?;
         }
         remove_leaf(&retired.join(NATIVE_KEY_SCOPE), owner)?;
-        native::sync_directory(&retired)?;
+        native::sync_directory(retired)?;
     }
 
     let cipher = retired.join("ciphertext");
@@ -354,10 +462,10 @@ fn retire_empty_inner(
     for name in ["ready-v1", KEY_ID, INTENT_STAGE] {
         remove_leaf(&retired.join(name), owner)?;
     }
-    native::sync_directory(&retired)?;
+    native::sync_directory(retired)?;
     remove_leaf(&retired.join(INTENT), owner)?;
-    native::sync_directory(&retired)?;
-    remove_empty_dir(&retired)?;
+    native::sync_directory(retired)?;
+    remove_empty_dir(retired)?;
     native::sync_directory(parent)?;
     Ok(true)
 }
@@ -459,6 +567,111 @@ mod tests {
         assert!(root.join("native-downloads/.session-11.lock").exists());
         assert!(root.join("11.native-publication-lock").exists());
         assert!(retire_empty(root, 11, false).unwrap());
+    }
+
+    #[test]
+    fn completed_missing_receipt_retires_empty_spool_under_same_session_lease() {
+        let directory = root();
+        let root = directory.path();
+        let id = 14;
+        let path = fixture(root, id);
+        mark_empty(&path).unwrap();
+        let receipt = root.join("14.native-publication");
+        native::create_new_private(&receipt)
+            .unwrap()
+            .write_all(b"synthetic authenticated receipt")
+            .unwrap();
+        assert!(
+            !discard_empty(root, id).unwrap(),
+            "old retirement rejects a live receipt"
+        );
+
+        // Simulate receipt authentication then a crash/failure just after
+        // removal, before quarantine. Both transaction phases share the
+        // session lock; the receipt callback owns its separate lock.
+        let interrupted = discard_empty_after_receipt(root, id, |actual| {
+            assert_eq!(actual, receipt);
+            let session = root.join("native-downloads/.session-14.lock");
+            assert!(lock_private_file(&session).is_err());
+            let _receipt = lock_private_file(&root.join("14.native-publication-lock"))?;
+            assert_eq!(fs::read(actual)?, b"synthetic authenticated receipt");
+            fs::remove_file(actual)?;
+            Err(io::Error::other("synthetic interrupted retirement"))
+        });
+        assert!(interrupted.is_err());
+        assert!(!receipt.exists());
+        assert!(path.join(INTENT).exists());
+        assert!(
+            discard_empty_after_receipt(root, id, |actual| {
+                assert_eq!(actual, receipt);
+                assert!(!actual.exists());
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(!path.exists());
+        assert!(!quarantine(root, id).exists());
+        assert!(root.join("native-downloads/.session-14.lock").exists());
+        assert!(root.join("14.native-publication-lock").exists());
+    }
+
+    #[test]
+    fn receipt_transaction_does_not_run_over_nonempty_or_busy_spool() {
+        let directory = root();
+        let root = directory.path();
+        let id = 15;
+        let path = fixture(root, id);
+        mark_empty(&path).unwrap();
+        let receipt = root.join("15.native-publication");
+        native::create_new_private(&receipt)
+            .unwrap()
+            .write_all(b"receipt")
+            .unwrap();
+        let payload = path.join("ciphertext/body");
+        native::create_new_private(&payload)
+            .unwrap()
+            .write_all(b"keep")
+            .unwrap();
+        assert!(
+            discard_empty_after_receipt(root, id, |_| {
+                panic!("receipt transaction cannot precede empty-spool proof")
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&receipt).unwrap(), b"receipt");
+        assert_eq!(fs::read(&payload).unwrap(), b"keep");
+        fs::remove_file(&payload).unwrap();
+
+        let busy = lock_private_file(&root.join("native-downloads/.session-15.lock")).unwrap();
+        assert!(
+            discard_empty_after_receipt(root, id, |_| {
+                panic!("receipt transaction cannot run while a session is active")
+            })
+            .is_err()
+        );
+        drop(busy);
+        assert!(
+            discard_empty_after_receipt(root, id, |_| {
+                Err(io::Error::other("synthetic authentication failure"))
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read(&receipt).unwrap(), b"receipt");
+        assert!(path.exists());
+        // A callback's successful return is not proof that the receipt
+        // disappeared. Re-check it under the publication lock.
+        assert!(!discard_empty_after_receipt(root, id, |_| Ok(())).unwrap());
+        assert!(path.exists());
+
+        assert!(
+            discard_empty_after_receipt(root, id, |actual| {
+                let _receipt = lock_private_file(&root.join("15.native-publication-lock"))?;
+                fs::remove_file(actual)
+            })
+            .unwrap()
+        );
+        assert!(!receipt.exists());
+        assert!(!path.exists());
     }
 
     #[test]

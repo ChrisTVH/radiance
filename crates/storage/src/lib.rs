@@ -14,8 +14,8 @@ mod tests;
 pub use confirmed::ConfirmedFile;
 #[cfg(all(feature = "protected-journals", target_os = "linux"))]
 pub use native_publication::{
-    NativePublication, discard_native_publication, publish_native_response,
-    recover_native_publication, verify_completed_native_publication,
+    NativePublication, discard_missing_native_publication, discard_native_publication,
+    publish_native_response, recover_native_publication, verify_completed_native_publication,
 };
 pub use partial::PartialFile;
 pub use recovery::{

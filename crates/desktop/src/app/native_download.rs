@@ -31,11 +31,46 @@ pub(super) fn discard_native_data(
     id: DownloadId,
     destination: Option<&std::path::Path>,
     completed: bool,
+    missing_file: bool,
 ) -> std::io::Result<()> {
     use radiance_platform::browser_storage::{NATIVE_ROOT, NativeSpool};
     let root = profile.directory();
     let journal = root.join(format!("{}.native-publication", id.0));
     let folder = root.join(NATIVE_ROOT).join(id.0.to_string());
+    if missing_file {
+        // A completed history record with an absent target grants no authority
+        // to discard a retained native response body. Retire only a provably
+        // empty spool and a receipt whose stage and target are both absent.
+        if !completed {
+            return Err(std::io::Error::other(
+                "missing-file retirement requires completed history",
+            ));
+        }
+        let destination =
+            destination.ok_or_else(|| std::io::Error::other("missing native destination"))?;
+        crate::runtime::files::require_absent(destination)?;
+        let retired = radiance_platform::browser_storage::discard_empty_native_spool_after_receipt(
+            root,
+            id.0,
+            |receipt| {
+                crate::runtime::files::require_absent(destination)?;
+                match std::fs::symlink_metadata(receipt) {
+                    Ok(_) => {
+                        radiance_storage::discard_missing_native_publication(receipt, destination)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error),
+                }
+            },
+        )?;
+        return if retired {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                "native spool retirement not confirmed",
+            ))
+        };
+    }
     match std::fs::symlink_metadata(&journal) {
         Ok(_) => radiance_storage::discard_native_publication(&journal, destination, completed)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -508,5 +543,101 @@ impl App {
                 .is_ok()
             });
         (Task::batch([progress, task]), saved)
+    }
+}
+
+#[cfg(test)]
+mod missing_native_receipt_tests {
+    use super::*;
+    use std::{fs, io::Write};
+
+    #[test]
+    #[ignore = "requires isolated synthetic Secret Service (tools/bash/verification/test-browser-vault.sh)"]
+    fn completed_missing_native_download_retires_authenticated_receipt_only_after_empty_spool_proof()
+     {
+        assert!(
+            std::process::Command::new("/usr/bin/dbus-send")
+                .args([
+                    "--session",
+                    "--print-reply",
+                    "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus.NameHasOwner",
+                    "string:org.radiance.TestKeyring",
+                ])
+                .output()
+                .is_ok_and(|output| output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("boolean true")),
+            "Use tools/bash/verification/test-browser-vault.sh",
+        );
+        let directory = std::env::temp_dir().join(format!(
+            "radiance-native-completed-missing-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile = Profile::open(&directory).unwrap();
+        let root = profile.directory();
+        let id = DownloadId(84);
+        let source = root.join("synthetic-source");
+        radiance_platform::fs::create_new_private(&source)
+            .unwrap()
+            .write_all(b"data")
+            .unwrap();
+        let destination = root.join("fixture.bin");
+        let receipt = root.join("84.native-publication");
+        let publication = radiance_storage::publish_native_response(
+            fs::File::open(&source).unwrap(),
+            &destination,
+            &receipt,
+            4,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+
+        // Completed history is durable before acknowledge. If the user moves
+        // the published file during the cleanup window, acknowledgement fails
+        // but the sealed receipt remains. Model a closed, structurally checked
+        // native spool without opening a FUSE vault.
+        let spool = root.join("native-downloads/84");
+        radiance_platform::fs::create_private_directories(&spool.join("mount")).unwrap();
+        radiance_platform::fs::create_private_directories(&spool.join("ciphertext")).unwrap();
+        radiance_platform::fs::create_new_private(&spool.join("key-id"))
+            .unwrap()
+            .write_all(&[7; 16])
+            .unwrap();
+        radiance_platform::fs::create_new_private(&spool.join("ready-v1")).unwrap();
+        let moved = root.join("moved.bin");
+        fs::rename(&destination, &moved).unwrap();
+        assert!(publication.acknowledge(&receipt).is_err());
+        assert!(receipt.is_file());
+
+        let partial = spool.join("ciphertext/body");
+        radiance_platform::fs::create_new_private(&partial)
+            .unwrap()
+            .write_all(b"keep")
+            .unwrap();
+        assert!(discard_native_data(&profile, id, Some(&destination), true, true).is_err());
+        assert!(receipt.is_file());
+        assert_eq!(fs::read(&partial).unwrap(), b"keep");
+        fs::remove_file(&partial).unwrap();
+
+        // A replacement target also blocks native receipt retirement even
+        // with an empty spool. No replacement or moved data is deleted.
+        fs::write(&destination, b"replacement").unwrap();
+        assert!(discard_native_data(&profile, id, Some(&destination), true, true).is_err());
+        assert!(receipt.is_file());
+        assert!(spool.exists());
+        assert_eq!(fs::read(&destination).unwrap(), b"replacement");
+        fs::remove_file(&destination).unwrap();
+
+        discard_native_data(&profile, id, Some(&destination), true, true).unwrap();
+        assert!(!receipt.exists());
+        assert!(!spool.exists());
+        assert_eq!(fs::read(&moved).unwrap(), b"data");
+        assert_eq!(fs::read(&source).unwrap(), b"data");
+        fs::remove_dir_all(directory).unwrap();
     }
 }

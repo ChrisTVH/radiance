@@ -4,8 +4,8 @@
 pub use super::native_metadata::NativeMetadataBoundary;
 #[cfg(all(feature = "browser-storage", feature = "desktop"))]
 pub use super::native_spool::{
-    NATIVE_ROOT, NativeSpool, discard_empty_native_spool, native_spool_has_space,
-    recover_stale_native_spools, valid_native_spool_path,
+    NATIVE_ROOT, NativeSpool, discard_empty_native_spool, discard_empty_native_spool_after_receipt,
+    native_spool_has_space, recover_stale_native_spools, valid_native_spool_path,
 };
 use super::vault::MountedVault;
 #[cfg(feature = "desktop")]

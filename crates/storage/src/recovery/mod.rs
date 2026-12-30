@@ -93,8 +93,10 @@ pub fn discard_empty_checkpoint(journal: &Path, expected_destination: &Path) -> 
     discard(journal, expected_destination, PublishedRemoval::EmptyOnly)
 }
 
-/// Discard a checkpoint, requiring a matching confirmation snapshot if its
-/// published download still exists. The journal and destination parents must be trusted.
+/// Discard a completed checkpoint with a matching confirmation snapshot.
+/// With no snapshot, retire only a completed record whose destination and
+/// every recorded data path are absent; never unlink those paths.
+/// The journal and destination parents must be trusted.
 pub fn discard_confirmed_checkpoint(
     journal: &Path,
     expected_destination: &Path,
@@ -252,7 +254,10 @@ fn discard(
     policy: PublishedRemoval<'_>,
 ) -> io::Result<bool> {
     let protected_publication = matches!(policy, PublishedRemoval::ProtectedPublication(_));
-    let missing_publication = matches!(policy, PublishedRemoval::ProtectedPublication(None));
+    let missing_publication = matches!(
+        policy,
+        PublishedRemoval::Confirm(None) | PublishedRemoval::ProtectedPublication(None)
+    );
     let journal = match journal_path(journal) {
         Ok(path) => path,
         Err(error) if protected_publication => return Err(error),
@@ -329,8 +334,10 @@ fn discard(
     let published_file = has_publication()?;
     if missing_publication {
         require_missing_publication(&record)?;
-    } else if protected_publication && !published_file {
-        return Err(invalid("protected checkpoint is not published"));
+    } else if !published_file
+        && (protected_publication || matches!(policy, PublishedRemoval::Confirm(Some(_))))
+    {
+        return Err(invalid("checkpoint is not published"));
     }
     if published_file && empty_only {
         return Ok(false);
@@ -563,7 +570,7 @@ fn require_absent(path: &Path) -> io::Result<()> {
 
 fn require_missing_publication(record: &Record) -> io::Result<()> {
     if !record.publishing {
-        return Err(invalid("protected checkpoint was not completed"));
+        return Err(invalid("checkpoint was not completed"));
     }
     require_absent(&record.destination)?;
     require_absent(&record.temporary)?;

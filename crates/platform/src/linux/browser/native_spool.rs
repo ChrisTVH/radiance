@@ -227,6 +227,20 @@ pub fn discard_empty_native_spool(root: &Path, id: u64) -> io::Result<bool> {
     retirement::discard_empty(root, id)
 }
 
+/// Confirm absence-only cleanup of a completed native download. The
+/// callback receives only this download's exact receipt path, and must
+/// authenticate/retire that receipt under its own publication lock without
+/// deleting any data. It is invoked only after proving the closed spool empty
+/// under the session lease. Both phases keep that lease; failure leaves
+/// the empty spool replayable and a nonempty spool cannot retire its receipt.
+pub fn discard_empty_native_spool_after_receipt(
+    root: &Path,
+    id: u64,
+    retire_receipt: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    retirement::discard_empty_after_receipt(root, id, retire_receipt)
+}
+
 /// Recover only verified native vault mounts left by a vanished manager.
 pub fn recover_stale_native_spools(root: &Path) -> io::Result<()> {
     let base = root.join(NATIVE_ROOT);

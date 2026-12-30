@@ -264,6 +264,8 @@ pub struct DeletePrompt {
     pub path: Option<PathBuf>,
     pub error: bool,
     pub busy: bool,
+    pub missing_file: bool,
+    pub capture_failed: bool,
     final_file: Option<radiance_storage::ConfirmedFile>,
 }
 

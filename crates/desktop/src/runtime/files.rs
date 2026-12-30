@@ -1,6 +1,16 @@
 use radiance_storage::{ConfirmedFile, discard_checkpoint, discard_confirmed_checkpoint};
 use std::path::Path;
 
+/// Absence is the only filesystem observation that authorizes a metadata-only
+/// removal. In particular, unreadable paths and broken symlinks are not absent.
+pub(crate) fn require_absent(path: &Path) -> std::io::Result<()> {
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(std::io::Error::other("download data still exists")),
+    }
+}
+
 pub(crate) fn discard_data(
     journal: Option<&Path>,
     target: &Path,
@@ -8,6 +18,12 @@ pub(crate) fn discard_data(
     published: bool,
     confirmed: Option<ConfirmedFile>,
 ) -> std::io::Result<()> {
+    if published && confirmed.is_none() {
+        require_absent(target)?;
+        if let Some(path) = retained {
+            require_absent(path)?;
+        }
+    }
     if let Some(journal) = journal {
         // Explicit removal may migrate a legacy protected journal, but a
         // missing/wrong credential cannot authorize deletion of its data.
@@ -26,10 +42,9 @@ pub(crate) fn discard_data(
     if published {
         if let Some(file) = confirmed {
             file.remove()?;
-        } else if !matches!(target.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        {
+        } else {
             // Never remove a completed file that was not present when the dialog opened.
-            return Err(std::io::Error::other("file requires fresh confirmation"));
+            require_absent(target)?;
         }
     } else if let Some(path) = retained {
         if let Some(journal) = journal

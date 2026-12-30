@@ -287,7 +287,7 @@ impl App {
         let Some(prompt) = &self.delete_prompt else {
             return Task::none();
         };
-        if !prompt.busy {
+        if !prompt.busy || prompt.capture_failed {
             return Task::none();
         }
         let id = prompt.id;
@@ -340,6 +340,26 @@ impl App {
                     return Err(std::io::Error::other("download path changed"));
                 }
                 let published = entry.transfer.state() == State::Completed;
+                if published
+                    && entry.path.is_some()
+                    && prompt.final_file.is_none()
+                    && !prompt.missing_file
+                {
+                    return Err(std::io::Error::other("file requires fresh confirmation"));
+                }
+                if prompt.missing_file {
+                    let path = entry
+                        .path
+                        .as_deref()
+                        .ok_or_else(|| std::io::Error::other("missing download path changed"))?;
+                    if !published {
+                        return Err(std::io::Error::other("download is no longer completed"));
+                    }
+                    crate::runtime::files::require_absent(path)?;
+                    if let Some(retained) = entry.retained.as_deref() {
+                        crate::runtime::files::require_absent(retained)?;
+                    }
+                }
                 #[cfg(all(feature = "browser", target_os = "linux"))]
                 if entry.single_attempt
                     && let Some(profile) = &self.profile
@@ -349,6 +369,7 @@ impl App {
                         id,
                         entry.path.as_deref(),
                         published,
+                        prompt.missing_file,
                     )?;
                 }
                 if let Some(path) = &entry.path {
@@ -512,6 +533,8 @@ mod tests {
             path: Some(target.clone()),
             error: false,
             busy: true,
+            missing_file: false,
+            capture_failed: false,
             final_file: None,
         });
         let _ = app.finish_delete_if_ready();
@@ -551,6 +574,8 @@ mod tests {
             path: Some(target),
             error: false,
             busy: true,
+            missing_file: false,
+            capture_failed: false,
             final_file: None,
         });
         let _ = app.finish_delete_if_ready();

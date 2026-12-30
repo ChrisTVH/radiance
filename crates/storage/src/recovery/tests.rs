@@ -1734,3 +1734,37 @@ fn prepared_protected_mode_is_persistent_before_body_and_inspect_ignores_missing
         None
     );
 }
+
+#[test]
+fn missing_completed_checkpoint_accepts_absent_parent_but_preserves_partial_data() {
+    let scratch = Scratch::new();
+    let folder = scratch.0.join("downloads");
+    fs::create_dir(&folder).unwrap();
+    let destination = folder.join("file.bin");
+    let journal = scratch.journal();
+    let mut transfer = PartialFile::create(&destination)
+        .unwrap()
+        .enroll(&journal, URL, ETAG, 3)
+        .unwrap();
+    transfer.write_all(b"abc").unwrap();
+    transfer.publish().unwrap();
+    fs::remove_file(&destination).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    assert!(discard_confirmed_checkpoint(&journal, &destination, None).unwrap());
+    assert!(!journal.exists());
+
+    fs::create_dir(&folder).unwrap();
+    let mut transfer = PartialFile::create(&destination)
+        .unwrap()
+        .enroll(&journal, URL, ETAG, 3)
+        .unwrap();
+    transfer.write_all(b"abc").unwrap();
+    // Completed bytes in a journal do not grant deletion authority when
+    // its publication never produced a final file.
+    transfer.save(true).unwrap();
+    let temporary = transfer.record.temporary.clone();
+    drop(transfer);
+    assert!(discard_confirmed_checkpoint(&journal, &destination, None).is_err());
+    assert_eq!(fs::read(&temporary).unwrap(), b"abc");
+    assert!(journal.exists());
+}

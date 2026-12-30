@@ -50,22 +50,30 @@ impl App {
             Message::ShowDelete if self.can_delete() => {
                 if let Some(entry) = self.selected_entry() {
                     self.delete_prompt = Some(DeletePrompt {
+                    let capture = if self.engine == Engine::Real
+                        && entry.transfer.state() == State::Completed
+                    {
+                        entry
+                            .path
+                            .as_deref()
+                            .map(radiance_storage::ConfirmedFile::capture)
+                    } else {
+                        None
+                    };
+                    let (final_file, missing_file, capture_failed) = match capture {
+                        Some(Ok(Some(file))) => (Some(file), false, false),
+                        Some(Ok(None)) => (None, true, false),
+                        Some(Err(_)) => (None, false, true),
+                        None => (None, false, false),
+                    };
                         id: entry.transfer.id(),
                         name: entry.name.clone(),
                         path: entry.path.clone(),
-                        error: false,
+                        error: capture_failed,
                         busy: false,
-                        final_file: if self.engine == Engine::Real
-                            && entry.transfer.state() == State::Completed
-                        {
-                            entry.path.as_deref().and_then(|path| {
-                                radiance_storage::ConfirmedFile::capture(path)
-                                    .ok()
-                                    .flatten()
-                            })
-                        } else {
-                            None
-                        },
+                        missing_file,
+                        capture_failed,
+                        final_file,
                     });
                 }
             }
@@ -73,6 +81,7 @@ impl App {
                 if let Some(prompt) = &mut self.delete_prompt
                     && !prompt.busy
                 {
+                    && !prompt.capture_failed
                     prompt.busy = true;
                     prompt.error = false;
                     if let Some(entry) = self

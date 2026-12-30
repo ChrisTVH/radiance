@@ -84,15 +84,7 @@ pub(crate) fn compose<'a, M: 'a>(
     let mut dialogs: Vec<Element<'a, M>> = Vec::new();
     if let Some(prompt) = &app.delete_prompt {
         dialogs.push(opaque(
-            dialogs::management::delete(
-                &prompt.name,
-                prompt.path.as_deref(),
-                prompt.error,
-                prompt.busy,
-                app.language.clone(),
-                colors,
-            )
-            .map(map),
+            dialogs::management::delete(prompt, app.language.clone(), colors).map(map),
         ));
     } else if let Some(prompt) = &app.replacement {
         dialogs.push(opaque(
