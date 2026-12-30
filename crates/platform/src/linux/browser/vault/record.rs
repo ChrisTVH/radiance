@@ -92,6 +92,35 @@ impl RecordCipher {
         Ok(Self { id, key, purpose })
     }
 
+    /// Opaque key identity plus independent scope nonce. Persist and sync
+    /// this non-secret reservation before invoking the credential provider.
+    #[cfg(feature = "desktop")]
+    pub fn reserve_queue_key() -> io::Result<[u8; 32]> {
+        keys::random()
+    }
+
+    /// Only for a queue with no previously authenticated record or anchor.
+    /// Recheck provider scope and reuse any interrupted initial creation.
+    #[cfg(feature = "desktop")]
+    pub fn recover_queue_key(purpose: String, reservation: &[u8; 32]) -> io::Result<Self> {
+        const QUEUE_PURPOSE: &str = "radiance.browser-download-queue.v1";
+        if purpose != QUEUE_PURPOSE {
+            return Err(invalid());
+        }
+        let id: KeyId = reservation[..16].try_into().map_err(|_| invalid())?;
+        let nonce: String = reservation[16..]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let key = keys::recover_reserved_queue(id, format!("scheduled-queue-v1:{nonce}"))?;
+        Ok(Self { id, key, purpose })
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn matches_queue_reservation(&self, reservation: &[u8; 32]) -> bool {
+        self.id == reservation[..16]
+    }
+
     pub fn open(purpose: String, record: &[u8]) -> io::Result<(Self, Zeroizing<Vec<u8>>)> {
         let id = identity(record)?;
         let key = keys::lookup(id)?;

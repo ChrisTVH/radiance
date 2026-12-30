@@ -23,6 +23,12 @@ const V2: &str = "2\n";
 const V3: &str = "3\n";
 const V4: &str = "4\n";
 const PURPOSE: &str = "radiance.browser-download-queue.v1";
+// Retain a private authenticated reference to the queue's own key after a
+// downgrade. It contains only this fixed sentinel, not any browser metadata.
+const KEY_ANCHOR: &str = ".scheduled-protection-v1";
+const KEY_RESERVATION: &str = ".scheduled-key-reservation-v1";
+const RESERVATION_FAMILY: &str = "scheduled-key-reservation";
+const ANCHOR_SENTINEL: &[u8] = b"Radiance scheduled queue key v1";
 const MAX_ORIGIN: usize = 64 * 1024;
 const MAX_BASENAME: usize = 255;
 const MAX_PATH: usize = 4096;
@@ -179,8 +185,16 @@ pub(crate) fn save(
         native_fs::set_private_file_permissions(&file)?;
         let protected = next.iter().any(|job| job.browser.is_some());
         let encoded = codec::encode(next, protected)?;
+        // Persist the key anchor before a new key's first ciphertext or
+        // dropping the authenticated ciphertext in a downgrade. Plain-only
+        // schedules never consult the keyring, including after a downgrade.
+        let cipher = if protected || previous.is_some() {
+            Some(schedule_cipher(dir, previous)?)
+        } else {
+            None
+        };
         if protected {
-            let ciphertext = browser_storage::seal_record(PURPOSE, previous.as_deref(), &encoded)?;
+            let ciphertext = cipher.ok_or_else(invalid)?.encrypt(&encoded)?;
             file.write_all(V4.as_bytes())?;
             file.write_all(&ciphertext)?;
         } else {
@@ -203,7 +217,143 @@ fn invalid() -> io::Error {
     )
 }
 
-fn read(path: &Path) -> io::Result<(Vec<Scheduled>, Option<Vec<u8>>)> {
+/// Read the reserved identity only from its private, bounded record. Repair
+/// only the exact known stage alias after an interrupted no-replace publication.
+fn queue_reservation(directory: &Path) -> io::Result<Option<[u8; 32]>> {
+    let path = directory.join(KEY_RESERVATION);
+    if let Ok(metadata) = fs::symlink_metadata(&path)
+        && native_fs::link_count(&metadata) == 2
+    {
+        let alias = directory.join(".radiance-scheduled-key-reservation-stage-v1.tmp");
+        if !metadata.is_file()
+            || !native_fs::is_private(&metadata)
+            || !native_fs::FileIdentity::from_metadata(&metadata).matches(&alias)
+        {
+            return Err(invalid());
+        }
+        drop(native_fs::PrivateStage::begin(
+            directory,
+            RESERVATION_FAMILY,
+        )?);
+        native_fs::sync_directory(directory)?;
+    }
+    browser_storage::read_private_record(&path, 32)?
+        .map(|bytes| bytes.as_slice().try_into().map_err(|_| invalid()))
+        .transpose()
+}
+
+fn reserve_queue_key(directory: &Path) -> io::Result<[u8; 32]> {
+    if let Some(reservation) = queue_reservation(directory)? {
+        // The prior attempt may have linked the intent but not synced it.
+        native_fs::sync_directory(directory)?;
+        return Ok(reservation);
+    }
+    let mut stage = native_fs::PrivateStage::begin(directory, RESERVATION_FAMILY)?;
+    let reservation = browser_storage::RecordCipher::reserve_queue_key()?;
+    stage.write_all(&reservation)?;
+    stage.publish(&directory.join(KEY_RESERVATION), false)?;
+    native_fs::sync_directory(directory)?;
+    Ok(reservation)
+}
+
+fn finish_queue_reservation(
+    directory: &Path,
+    cipher: &browser_storage::RecordCipher,
+    reservation: Option<[u8; 32]>,
+) -> io::Result<()> {
+    if let Some(reservation) = reservation {
+        if !cipher.matches_queue_reservation(&reservation)
+            || queue_reservation(directory)? != Some(reservation)
+        {
+            return Err(invalid());
+        }
+        // Caller has already authenticated and synced the anchor. Only remove
+        // this intent file; never delete any Secret Service credential.
+        fs::remove_file(directory.join(KEY_RESERVATION))?;
+        native_fs::sync_directory(directory)?;
+    }
+    Ok(())
+}
+
+/// Called under the existing directory lock. The existing authenticated
+/// record's credential remains authoritative; an inconsistent anchor must
+/// not silently select a different key. A newly created anchor survives a
+/// failed queue-file publication, allowing subsequent attempts to reuse it.
+fn schedule_cipher(
+    directory: &Path,
+    previous: Option<browser_storage::RecordCipher>,
+) -> io::Result<browser_storage::RecordCipher> {
+    let path = directory.join(KEY_ANCHOR);
+    // A crash between the no-replace link and removal of the reserved staging
+    // name may leave exactly two links to the same private ciphertext. Recover
+    // only that known alias under the existing directory lock.
+    if let Ok(metadata) = fs::symlink_metadata(&path)
+        && native_fs::link_count(&metadata) == 2
+    {
+        let alias = directory.join(".radiance-scheduled-protection-stage-v1.tmp");
+        if !metadata.is_file()
+            || !native_fs::is_private(&metadata)
+            || !native_fs::FileIdentity::from_metadata(&metadata).matches(&alias)
+        {
+            return Err(invalid());
+        }
+        drop(native_fs::PrivateStage::begin(
+            directory,
+            "scheduled-protection",
+        )?);
+        native_fs::sync_directory(directory)?;
+    }
+    let anchor = browser_storage::read_private_record(
+        &path,
+        ANCHOR_SENTINEL.len() as u64 + browser_storage::OVERHEAD,
+    )?;
+    let mut reservation = queue_reservation(directory)?;
+    let cipher = match (previous, anchor) {
+        (Some(cipher), Some(anchor)) => {
+            if cipher.decrypt(&anchor)?.as_slice() != ANCHOR_SENTINEL {
+                return Err(invalid());
+            }
+            // A prior interrupted publication may have linked the sidecar
+            // before its directory sync completed.
+            native_fs::sync_directory(directory)?;
+            cipher
+        }
+        (None, Some(anchor)) => {
+            let (cipher, clear) = browser_storage::RecordCipher::open(PURPOSE.to_owned(), &anchor)?;
+            if clear.as_slice() != ANCHOR_SENTINEL {
+                return Err(invalid());
+            }
+            native_fs::sync_directory(directory)?;
+            cipher
+        }
+        (previous, None) => {
+            // Reserve the staging file before requesting a new credential.
+            let mut stage = native_fs::PrivateStage::begin(directory, "scheduled-protection")?;
+            let cipher = match previous {
+                Some(cipher) => cipher,
+                None => {
+                    let reserved = reserve_queue_key(directory)?;
+                    reservation = Some(reserved);
+                    browser_storage::RecordCipher::recover_queue_key(PURPOSE.to_owned(), &reserved)?
+                }
+            };
+            if reservation
+                .as_ref()
+                .is_some_and(|value| !cipher.matches_queue_reservation(value))
+            {
+                return Err(invalid());
+            }
+            stage.write_all(&cipher.encrypt(ANCHOR_SENTINEL)?)?;
+            stage.publish(&path, false)?;
+            native_fs::sync_directory(directory)?;
+            cipher
+        }
+    };
+    finish_queue_reservation(directory, &cipher, reservation)?;
+    Ok(cipher)
+}
+
+fn read(path: &Path) -> io::Result<(Vec<Scheduled>, Option<browser_storage::RecordCipher>)> {
     let limit = MAX_RECORD as u64 + V4.len() as u64 + browser_storage::OVERHEAD;
     let private = |info: &Metadata| {
         info.is_file()
@@ -229,10 +379,10 @@ fn read(path: &Path) -> io::Result<(Vec<Scheduled>, Option<Vec<u8>>)> {
     }
     if bytes.starts_with(V4.as_bytes()) {
         let ciphertext = bytes.split_off(V4.len());
-        let clear = browser_storage::open_record(PURPOSE, &ciphertext)?;
+        let (cipher, clear) = browser_storage::RecordCipher::open(PURPOSE.to_owned(), &ciphertext)?;
         let text = std::str::from_utf8(&clear).map_err(|_| invalid())?;
         let jobs = codec::decode(text, true).ok_or_else(invalid)?;
-        Ok((jobs, Some(ciphertext)))
+        Ok((jobs, Some(cipher)))
     } else {
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
         Ok((codec::decode(text, false).ok_or_else(invalid)?, None))
@@ -480,10 +630,134 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), missing);
         fs::write(&path, &sealed).unwrap();
         save(profile, &queue, std::slice::from_ref(&ordinary)).unwrap();
-        let plain = fs::read_to_string(path).unwrap();
+        let plain = fs::read_to_string(&path).unwrap();
         assert!(plain.starts_with(V3));
         assert!(!plain.contains("synthetic-token"));
-        assert!(load(profile).unwrap() == [ordinary]);
+        assert!(load(profile).unwrap() == [ordinary.clone()]);
+        let anchor_path = profile.directory().join(KEY_ANCHOR);
+        let anchor = fs::read(&anchor_path).unwrap();
+        assert_eq!(&anchor[8..24], &sealed[V4.len() + 8..V4.len() + 24]);
+        assert_eq!(anchor_path.metadata().unwrap().mode() & 0o777, 0o600);
+        let reserved_alias = profile
+            .directory()
+            .join(".radiance-scheduled-protection-stage-v1.tmp");
+        fs::hard_link(&anchor_path, &reserved_alias).unwrap();
+        for _ in 0..3 {
+            save(profile, std::slice::from_ref(&ordinary), &queue).unwrap();
+            let next = fs::read(&path).unwrap();
+            assert_eq!(
+                &next[V4.len() + 8..V4.len() + 24],
+                &sealed[V4.len() + 8..V4.len() + 24]
+            );
+            assert!(load(profile).unwrap() == queue);
+            save(profile, &queue, std::slice::from_ref(&ordinary)).unwrap();
+        }
+        assert_eq!(fs::read(&anchor_path).unwrap(), anchor);
+        assert!(!reserved_alias.exists());
+        let mut damaged = anchor;
+        damaged[8] ^= 1;
+        fs::write(&anchor_path, &damaged).unwrap();
+        // The ordinary queue can still be read and edited; a protected
+        // transition with an untrusted key reference must fail closed.
+        let mut edited = ordinary.clone();
+        edited.description = "edited ordinary job".into();
+        save(
+            profile,
+            std::slice::from_ref(&ordinary),
+            std::slice::from_ref(&edited),
+        )
+        .unwrap();
+        let plain = fs::read(&path).unwrap();
+        assert!(save(profile, std::slice::from_ref(&edited), &queue).is_err());
+        assert_eq!(fs::read(&path).unwrap(), plain);
+        assert_eq!(fs::read(&anchor_path).unwrap(), damaged);
+    }
+
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture"]
+    fn interrupted_initial_queue_key_is_reused_without_deleting_any_credentials() {
+        crate::test_keyring::assert_isolated();
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        let directory = profile.directory();
+        let reservation = reserve_queue_key(directory).unwrap();
+        let original =
+            browser_storage::RecordCipher::recover_queue_key(PURPOSE.to_owned(), &reservation)
+                .unwrap();
+        let test_record = original
+            .encrypt(b"synthetic interrupted initial creation")
+            .unwrap();
+        drop(original);
+        assert!(!directory.join(KEY_ANCHOR).exists());
+        let mut wrong_scope = reservation;
+        wrong_scope[16] ^= 1;
+        assert!(
+            browser_storage::RecordCipher::recover_queue_key(PURPOSE.to_owned(), &wrong_scope,)
+                .is_err()
+        );
+        let mut browser = sample();
+        browser.browser = Some(BrowserSource {
+            filename: "synthetic.zip".into(),
+            origin: None,
+        });
+        save(profile, &[], &[browser]).unwrap();
+        let anchor = fs::read(directory.join(KEY_ANCHOR)).unwrap();
+        let (recovered, clear) =
+            browser_storage::RecordCipher::open(PURPOSE.to_owned(), &anchor).unwrap();
+        assert_eq!(clear.as_slice(), ANCHOR_SENTINEL);
+        assert_eq!(
+            recovered.decrypt(&test_record).unwrap().as_slice(),
+            b"synthetic interrupted initial creation"
+        );
+        assert!(!directory.join(KEY_RESERVATION).exists());
+        // The old scoped credential remains available and still authenticates
+        // the exact original record; cleanup did not delete or replace it.
+        let recovered =
+            browser_storage::RecordCipher::recover_queue_key(PURPOSE.to_owned(), &reservation)
+                .unwrap();
+        assert_eq!(
+            recovered.decrypt(&test_record).unwrap().as_slice(),
+            b"synthetic interrupted initial creation"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires isolated Secret Service fixture"]
+    fn legacy_protected_queue_reuses_existing_key_when_anchor_is_created() {
+        crate::test_keyring::assert_isolated();
+        let fixture = Fixture::new();
+        let profile = &fixture.0;
+        let directory = profile.directory();
+        let path = directory.join(NAME);
+        let mut browser = sample();
+        browser.browser = Some(BrowserSource {
+            filename: "synthetic.zip".into(),
+            origin: None,
+        });
+        let queue = [browser];
+        let data = codec::encode(&queue, true).unwrap();
+        let sealed = browser_storage::seal_record(PURPOSE, None, &data).unwrap();
+        let mut file = native_fs::create_new_private(&path).unwrap();
+        file.write_all(V4.as_bytes()).unwrap();
+        file.write_all(&sealed).unwrap();
+        file.sync_all().unwrap();
+        assert!(!directory.join(KEY_ANCHOR).exists());
+        assert!(load(profile).unwrap() == queue);
+
+        let anchor_path = directory.join(KEY_ANCHOR);
+        let elsewhere = directory.join("unrelated");
+        fs::write(&elsewhere, b"unchanged").unwrap();
+        symlink(&elsewhere, &anchor_path).unwrap();
+        assert!(save(profile, &queue, &[]).is_err());
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"unchanged");
+        assert!(load(profile).unwrap() == queue);
+        fs::remove_file(anchor_path).unwrap();
+
+        save(profile, &queue, &[]).unwrap();
+        save(profile, &[], &queue).unwrap();
+        let updated = fs::read(&path).unwrap();
+        assert_eq!(&updated[V4.len() + 8..V4.len() + 24], &sealed[8..24]);
+        assert!(load(profile).unwrap() == queue);
     }
 
     #[test]

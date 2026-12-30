@@ -26,6 +26,15 @@ USAGE = (
 )
 
 
+def item_label(properties: Mapping[str, object]) -> str:
+    """Validate a fixture item's caller-provided visible label."""
+    label = properties[f"{ITEM}.Label"]
+    if not isinstance(label, str):
+        msg = "Invalid item label"
+        raise TypeError(msg)
+    return label
+
+
 def run(command: Sequence[str]) -> int:  # noqa: C901 - private service lifetime includes its nested D-Bus methods
     """Serve the synthetic keyring only while the supplied command is running."""
     # Check before importing optional system bindings or connecting to D-Bus;
@@ -116,15 +125,17 @@ def run(command: Sequence[str]) -> int:  # noqa: C901 - private service lifetime
     class Item(dbus.service.Object):
         """A nonpersistent synthetic secret record owned by this fixture."""
 
-        def __init__(self, attributes: dict[str, str], secret: SecretInput, sender: str) -> None:
+        def __init__(
+            self, attributes: dict[str, str], secret: SecretInput, sender: str, label: str
+        ) -> None:
             nonlocal next_item
             next_item += 1
             self.attributes = attributes
             if prompt_mode.startswith("scoped-delete"):
                 self.attributes.update(
                     {
-                        "Title": "Radiance browser encryption key",
-                        "Path": "/Radiance browser encryption key",
+                        "Title": label,
+                        "Path": f"/{label}",
                         "Uuid": f"{next_item:032x}",
                         "UserName": "",
                         "URL": "",
@@ -248,10 +259,12 @@ def run(command: Sequence[str]) -> int:  # noqa: C901 - private service lifetime
                     raise dbus.exceptions.DBusException(msg)
                 attributes[key] = value
 
+            label = item_label(properties)
+
             def create() -> tuple[bool, object]:
                 if prompt_mode == "deny-create":
                     return True, root
-                obj = Item(attributes, secret, sender)
+                obj = Item(attributes, secret, sender, label)
                 items.append(obj)
                 if prompt_mode == "wrong-item":
                     return False, dbus.ObjectPath(f"{PREFIX}/collection/test/unrelated")
@@ -259,7 +272,7 @@ def run(command: Sequence[str]) -> int:  # noqa: C901 - private service lifetime
 
             if prompt_mode:
                 return root, Prompt(sender, create).path
-            obj = Item(attributes, secret, sender)
+            obj = Item(attributes, secret, sender, label)
             items.append(obj)
             return obj.path, root
 

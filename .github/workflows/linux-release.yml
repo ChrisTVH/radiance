@@ -131,6 +131,8 @@ jobs:
                 --lib scoped_native_keys_are_retired_exactly_without_deleting_legacy_credentials -- --ignored
           done
           run_case tools/bash/verification/test-browser-vault.sh cargo test --locked -p radiance-desktop \
+            --bin radiance profile::scheduled::tests -- --ignored
+          run_case tools/bash/verification/test-browser-vault.sh cargo test --locked -p radiance-desktop \
             --bin radiance explicit_keyring_reset_selects_new_generation_without_losing_transfers -- --ignored
           RADIANCE_TEST_KEYRING_PROMPT=deny-create run_case tools/bash/verification/test-browser-vault.sh \
             cargo test --locked -p radiance-desktop --bin radiance \

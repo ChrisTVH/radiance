@@ -15,6 +15,7 @@ const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(240);
 const PROMPT: &str = "org.freedesktop.Secret.Prompt";
 const ITEM: &str = "org.freedesktop.Secret.Item";
+const LEGACY_LABEL: &str = "Radiance browser encryption key";
 type Secret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
 
 /// Redacted key custody failures, with no service-provided details or secrets.
@@ -95,8 +96,32 @@ pub(super) fn random<const N: usize>() -> io::Result<[u8; N]> {
         .map_err(|_| io::Error::other("System random source unavailable"))?;
     Ok(bytes)
 }
+fn id_string(id: KeyId) -> String {
+    id.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// An opaque identity distinguishes independent credentials without exposing
+/// profile names, paths, URLs or any secret in the keyring's visible label.
+fn key_label(id: KeyId, scoped: bool) -> String {
+    let kind = if scoped {
+        "Radiance native spool key"
+    } else {
+        LEGACY_LABEL
+    };
+    format!("{kind} [{}]", id_string(id))
+}
+
+/// Queue reservations are persistent record keys, not disposable spool keys.
+fn scoped_label(id: KeyId, scope: Option<&str>) -> String {
+    if scope.is_some_and(|scope| scope.starts_with("scheduled-queue-v1:")) {
+        format!("Radiance scheduled queue key [{}]", id_string(id))
+    } else {
+        key_label(id, scope.is_some())
+    }
+}
+
 fn attributes(id: KeyId) -> HashMap<&'static str, String> {
-    let id = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    let id = id_string(id);
     HashMap::from([
         ("application", "radiance".to_owned()),
         ("kind", "browser-vault-v1".to_owned()),
@@ -330,6 +355,73 @@ pub(super) fn lookup(id: KeyId) -> io::Result<Key> {
     })
 }
 
+/// Recover only a credential matching a durable, purpose-scoped reservation.
+/// No generic key enumeration, deletion, or replacement is authorized here.
+#[cfg(feature = "desktop")]
+pub(super) fn recover_reserved_queue(id: KeyId, scope: String) -> io::Result<Key> {
+    let lookup_scope = scope.clone();
+    let result = service_call(true, async move |connection| {
+        let service = service(&connection).await?;
+        let found = find_key(&service, id).await?;
+        let mut expected: HashMap<String, String> = attributes(id)
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+        expected.insert("scope".into(), lookup_scope);
+        let properties = Proxy::new(
+            &connection,
+            service.destination().clone(),
+            found.path.clone(),
+            "org.freedesktop.DBus.Properties",
+        )
+        .await
+        .map_err(service_error)?;
+        async fn verify(
+            properties: &Proxy<'_>,
+            expected: &HashMap<String, String>,
+            id: KeyId,
+        ) -> io::Result<()> {
+            let actual: OwnedVariant = properties
+                .call("Get", &(ITEM, "Attributes"))
+                .await
+                .map_err(service_error)?;
+            let actual: HashMap<String, String> = actual.try_into().map_err(service_error)?;
+            if !scoped_attributes_match(actual, expected, id) {
+                return Err(unavailable());
+            }
+            Ok(())
+        }
+        // Check scope before requesting consent and again afterwards on the
+        // same authorized connection; never trust cached pre-prompt metadata.
+        verify(&properties, &expected, id).await?;
+        let session_path = session(&service).await?;
+        let path = authorize_item(&service, found).await?;
+        verify(&properties, &expected, id).await?;
+        read_key(
+            &service,
+            FoundItem {
+                path,
+                locked: false,
+            },
+            &session_path,
+        )
+        .await
+    });
+    match result {
+        Err(error)
+            if error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<KeyringError>())
+                == Some(&KeyringError::KeyMissing) =>
+        {
+            // find_key established absence across all available collections;
+            // create_for_id rechecks authority and never replaces a match.
+            create_for_id(id, Some(scope))
+        }
+        result => result,
+    }
+}
+
 async fn default_collection<'a>(
     connection: &'a Connection,
     service: &Proxy<'a>,
@@ -373,13 +465,17 @@ pub fn check_keyring() -> io::Result<()> {
 /// A new opaque credential may only be created before publishing a new record.
 pub(super) fn create() -> io::Result<(KeyId, Key)> {
     let id = random()?;
-    Ok((id, create_for_id(id, None)?))
+    Ok((id, create_inner(id, None, false)?))
 }
 
 /// An owner may durably reserve this ID before creating its credential.
 /// Additional scope identifies disposable native spools without changing
 /// the lookup contract for existing encrypted records.
 pub(super) fn create_for_id(id: KeyId, scope: Option<String>) -> io::Result<Key> {
+    create_inner(id, scope, true)
+}
+
+fn create_inner(id: KeyId, scope: Option<String>, reserved: bool) -> io::Result<Key> {
     let key = Key::new(random()?);
     service_call(true, async move |connection| {
         let service = service(&connection).await?;
@@ -388,15 +484,32 @@ pub(super) fn create_for_id(id: KeyId, scope: Option<String>) -> io::Result<Key>
         if search(&service, id).await?.is_some() {
             return Err(unavailable());
         }
+        // Reserved IDs can be retried after an interrupted operation. An
+        // omitted search match is not evidence of absence in a locked
+        // collection. Fresh random identities cannot be retries.
+        if reserved {
+            confirm_search_authority(&service).await?;
+        }
         let session_path = session(&service).await?;
+        let label = scoped_label(id, scope.as_deref());
         let mut attrs = attributes(id);
         if let Some(scope) = scope {
             attrs.insert("scope", scope);
         }
+        #[cfg(feature = "desktop")]
+        let queue_attributes = attrs
+            .get("scope")
+            .is_some_and(|scope| scope.starts_with("scheduled-queue-v1:"))
+            .then(|| {
+                attrs
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                    .collect::<HashMap<String, String>>()
+            });
         let props = HashMap::from([
             (
                 "org.freedesktop.Secret.Item.Label",
-                Variant::from("Radiance browser encryption key"),
+                Variant::from(label.as_str()),
             ),
             (
                 "org.freedesktop.Secret.Item.Attributes",
@@ -431,6 +544,27 @@ pub(super) fn create_for_id(id: KeyId, scope: Option<String>) -> io::Result<Key>
         {
             return Err(unavailable());
         }
+        // Confirm a persistent queue reservation's scope as well as its
+        // secret value before allowing first ciphertext publication.
+        #[cfg(feature = "desktop")]
+        if let Some(expected) = queue_attributes {
+            let properties = Proxy::new(
+                &connection,
+                service.destination().clone(),
+                item,
+                "org.freedesktop.DBus.Properties",
+            )
+            .await
+            .map_err(service_error)?;
+            let actual: OwnedVariant = properties
+                .call("Get", &(ITEM, "Attributes"))
+                .await
+                .map_err(service_error)?;
+            let actual: HashMap<String, String> = actual.try_into().map_err(service_error)?;
+            if !scoped_attributes_match(actual, &expected, id) {
+                return Err(unavailable());
+            }
+        }
         Ok(key)
     })
 }
@@ -442,13 +576,19 @@ pub(super) fn create_for_id(id: KeyId, scope: Option<String>) -> io::Result<Key>
 fn scoped_attributes_match(
     mut actual: HashMap<String, String>,
     expected: &HashMap<String, String>,
+    id: KeyId,
 ) -> bool {
     if &actual == expected {
         return true;
     }
-    const LABEL: &str = "Radiance browser encryption key";
+    let label = scoped_label(id, expected.get("scope").map(String::as_str));
+    let Some(actual_label) = actual.remove("Title") else {
+        return false;
+    };
+    if actual_label != LEGACY_LABEL && actual_label != label {
+        return false;
+    }
     for (name, value) in [
-        ("Title", LABEL),
         ("UserName", ""),
         ("URL", ""),
         ("Notes", ""),
@@ -461,9 +601,10 @@ fn scoped_attributes_match(
     if !actual
         .remove("Uuid")
         .is_some_and(|uuid| uuid.len() == 32 && uuid.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        || !actual
-            .remove("Path")
-            .is_some_and(|path| path.ends_with("/Radiance browser encryption key"))
+        || !actual.remove("Path").is_some_and(|path| {
+            path.strip_suffix(&actual_label)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+        })
     {
         return false;
     }
@@ -513,6 +654,11 @@ pub(in super::super) fn delete_scoped(
     scope: String,
     interactive: bool,
 ) -> io::Result<()> {
+    // Retirement is a native-spool-only operation. Persistent queue
+    // reservations are never deletion authority, even with a matching ID.
+    if !scope.starts_with("native-spool-v1:") {
+        return Err(unavailable());
+    }
     service_call(interactive, async move |connection| {
         let service = service(&connection).await?;
         let Some(found) = search(&service, id).await? else {
@@ -538,7 +684,7 @@ pub(in super::super) fn delete_scoped(
             .get_property("Attributes")
             .await
             .map_err(service_error)?;
-        if !scoped_attributes_match(actual, &expected) {
+        if !scoped_attributes_match(actual, &expected, id) {
             return Err(unavailable());
         }
         if found.locked {
@@ -558,7 +704,7 @@ pub(in super::super) fn delete_scoped(
                 .await
                 .map_err(service_error)?;
             let actual: HashMap<String, String> = actual.try_into().map_err(service_error)?;
-            if !scoped_attributes_match(actual, &expected) {
+            if !scoped_attributes_match(actual, &expected, id) {
                 return Err(unavailable());
             }
         }
@@ -588,6 +734,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn distinct_key_labels_and_legacy_scoped_metadata() {
+        let id = [7; 16];
+        assert_ne!(key_label(id, false), key_label([8; 16], false));
+        assert_ne!(key_label(id, false), key_label(id, true));
+        let mut expected: HashMap<String, String> = attributes(id)
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect();
+        expected.insert("scope".into(), "native-spool-v1:fixture:11".into());
+        assert!(scoped_attributes_match(expected.clone(), &expected, id));
+        for label in [LEGACY_LABEL.to_owned(), key_label(id, true)] {
+            let mut actual = expected.clone();
+            for (key, value) in [
+                ("Title", label.clone()),
+                ("Path", format!("/test/{label}")),
+                ("Uuid", "a".repeat(32)),
+                ("UserName", String::new()),
+                ("URL", String::new()),
+                ("Notes", String::new()),
+                (
+                    "FDO_SECRETS_CONTENT_TYPE",
+                    "application/octet-stream".into(),
+                ),
+            ] {
+                actual.insert(key.into(), value);
+            }
+            assert!(scoped_attributes_match(actual.clone(), &expected, id));
+            actual.insert("Title".into(), key_label([8; 16], true));
+            assert!(!scoped_attributes_match(actual, &expected, id));
+        }
+    }
+
+    #[test]
     #[ignore = "requires isolated Secret Service with an auxiliary locked collection"]
     fn hidden_collection_does_not_authorize_missing_key_recovery() {
         crate::linux::browser::storage::assert_isolated_keyring();
@@ -597,7 +776,11 @@ mod tests {
         );
         check_keyring().unwrap(); // the default collection is open
         let id = random().unwrap();
-        for err in [check_present(id).unwrap_err(), lookup(id).unwrap_err()] {
+        for err in [
+            check_present(id).unwrap_err(),
+            lookup(id).unwrap_err(),
+            create_for_id(id, Some("native-spool-v1:fixture:reserved".into())).unwrap_err(),
+        ] {
             assert_eq!(
                 err.get_ref()
                     .and_then(|error| error.downcast_ref::<KeyringError>()),
