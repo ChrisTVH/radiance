@@ -118,14 +118,14 @@ needed.
   content.
 - Use memory-saving options to unload inactive tabs. Browser components load
   when needed rather than remaining active all the time.
-- Customize keyboard shortcuts, including page zoom, in **Settings → Browser**.
-  Updates keep your bindings and disabled shortcuts; new actions use free
-  default combinations.
+- Customize keyboard shortcuts and page zoom in **Settings → Browser**.
 
 Radiance's own HTTP download engine is the default. The browser's download
 mode switch can use a native WebKit transfer when a download depends on an
 existing browser response. Native transfers have progress reporting, but
 their cancellation cannot be resumed like a regular HTTP transfer.
+
+Startpage is the default search engine; choose another in **Settings → Browser**.
 
 The entire browser is optional. Disable it in **Settings → Browser** to use
 Radiance as a standalone download manager.
@@ -139,28 +139,18 @@ Radiance as a standalone download manager.
   the system keyring when you explicitly choose to save them for an HTTPS
   site.
 - Separate browser profiles keep their browsing data apart.
+- Persistent profiles keep a separate encrypted history of selected upload
+  filenames, not verified completed uploads.
 - Download history is stored locally. Downloaded files remain ordinary files
   in the destination you select; they are not automatically encrypted.
 
-The integrated browser requires an available, unlocked Secret Service-compatible
-system keyring with a default collection, even for temporary browsing. It does
-not open when its required services or runtime components are missing; ordinary
-HTTP downloads remain available. Persistent profiles and encrypted native
-download spools also require FUSE. Keep any encryption keys required by your
-existing profiles. Radiance supports authorization prompts from Secret Service
-providers such as KeePassXC. In KeePassXC, enable [Secret Service integration](https://keepassxc.org/docs/KeePassXC_UserGuide)
-and expose a dedicated group from an unlocked database. The browser extension
-alone does not provide the system keyring.
+The browser requires an unlocked Secret Service-compatible keyring.
+Persistent browser profiles and encrypted native download spools require FUSE.
+Ordinary HTTP downloads remain available if browser requirements are missing.
 
-If an original encryption key is missing, keep the existing data and restore
-the key, or explicitly reset browsing storage
-in Settings → Browser → Profiles. Resetting activates a fresh, encrypted
-generation; the previous browsing data is retained separately. Existing
-downloads, history, and scheduled transfers are not erased. Older encrypted
-transfer data may still need its original key.
-
-Content filtering and encrypted local storage do not guarantee anonymity or
-make all files downloaded from the web safe.
+For keyring setup, file selection history and recovery of encrypted data,
+see [browser storage and recovery](docs/browser-storage.md). Content
+filtering and encrypted storage do not guarantee anonymity or download safety.
 
 ## Desktop experience
 
@@ -177,14 +167,10 @@ background.
   text size and screen-reader integration on supported Linux desktops.
 - **Personalization:** light and dark themes, system theme and language
   integration, English and Spanish translations, editable themes and
-  languages, and configurable history columns and toolbar actions. Generated
-  presentation examples advertise new schema fields without overwriting
-  existing custom values.
+  languages, and configurable history columns and toolbar actions.
 - **Performance:** choose the interface renderer in **Settings → Performance**.
-  Radiance supports Vulkan, OpenGL and software rendering. If Vulkan cannot
-  initialize, it tries OpenGL before software rendering without replacing
-  the saved renderer preference. Browser GPU acceleration can be configured
-  separately.
+  Vulkan, OpenGL and software rendering are available, including automatic
+  renderer fallback. Configure browser GPU acceleration separately.
 
 System tray and notification behavior depend on the desktop environment.
 Radiance keeps its regular window available when a system tray is unavailable.
@@ -200,79 +186,26 @@ distributions, not as a guarantee that every Linux system is supported.
 
 ### System dependencies
 
-The complete Radiance distribution includes its integrated browser companion
-and the `radiance-gocryptfs` encryption helper. You do not need Rust, Go or a
-compiler to run the packaged application. The native packages declare their
-external libraries; your package manager resolves those dependencies. An
-AppImage still requires compatible system libraries, drivers and services.
+Radiance uses the system's graphical libraries and services. The optional
+browser also requires WebKitGTK, an unlocked Secret Service keyring, and
+FUSE 3 for persistent encrypted profiles. Hardware acceleration is optional.
 
-| Feature | System runtime requirements |
-| --- | --- |
-| Desktop application | A compatible GNU/Linux C runtime, standard system fonts, a graphical desktop session, Wayland client libraries or X11 client libraries, and XKB keyboard libraries and data. |
-| Integrated browser | GTK 4.10 or newer, WebKitGTK 6.0 (WebKitGTK 2.40 or newer), Pixman, XKB, GLib, Pango, Cairo, GdkPixbuf, Graphene and libsoup 3. Use the distribution's WebKitGTK runtime with its auxiliary processes, GStreamer support and sandbox tools (`bubblewrap`, `xdg-dbus-proxy` and `dbus-daemon`), and an unlocked Secret Service-compatible keyring with a default collection. |
-| Persistent browser profiles and native download spools | FUSE 3 with `/dev/fuse` and `fusermount3`, plus the integrated browser requirements. |
-| Saved site credentials | `secret-tool` and an available Secret Service-compatible keyring. |
-| Tray and desktop notifications | A user D-Bus session, a compatible desktop tray and notification service, and `notify-send` for pop-up notifications. |
-| Screen-reader integration | AT-SPI 2, including its registry service and `dbus-daemon` for integrated browser accessibility. |
-| Hardware acceleration (optional) | A compatible GPU driver; Vulkan loader for Vulkan rendering, or the appropriate EGL/OpenGL ES, DRM and GBM libraries for browser GPU acceleration. Software rendering remains available. |
-| X11 browser keyboard integration | X11 client libraries, `libxkbcommon-x11` and `xkbcomp` for the host keyboard layout. |
-| System proxy discovery (optional) | The desktop's configuration tools: `gsettings` on GNOME, or `kreadconfig6` on Plasma 6, and `timeout`. |
-| PAC proxy configuration (optional) | `pactester`, `bubblewrap`, `prlimit` and `timeout`. Requires these system tools; package availability differs by distribution. |
+See [runtime requirements](docs/runtime-requirements.md) for the component
+and distribution package lists.
 
-Common package names for the targeted distributions:
+### Common questions
 
-| Component | Debian / Ubuntu | Fedora 45 |
-| --- | --- | --- |
-| Wayland and XKB | `libwayland-client0`, `libxkbcommon0`, `xkb-data` | `libwayland-client`, `libxkbcommon`, `xkeyboard-config` |
-| GTK4, WebKitGTK and Pixman | `libgtk-4-1`, `libwebkitgtk-6.0-4`, `libpixman-1-0` | `gtk4`, `webkitgtk6.0`, `pixman` |
-| Browser sandbox and private bus | `bubblewrap`, `xdg-dbus-proxy`, `dbus-daemon` | `bubblewrap`, `xdg-dbus-proxy`, `dbus-daemon` |
-| Encrypted profiles and site credentials | `fuse3`, `libsecret-tools` | `fuse3`, `libsecret` |
-| Desktop notifications | `libnotify-bin` | `libnotify` |
-| Accessibility | `at-spi2-core` | `at-spi2-core` |
-| X11 keyboard support | `libxkbcommon-x11-0`, `x11-xkb-utils` | `libxkbcommon-x11`, `xkbcomp` |
-| Optional GPU libraries | `libvulkan1`, `libegl1`, `libgles2`, `libgbm1` | `vulkan-loader`, `libglvnd-egl`, `libglvnd-gles`, `mesa-libgbm` |
-
-These are the principal runtime packages, not a list of every transitive
-dependency. Install only the optional components needed for the features
-you use. For example, the browser can be disabled and the software renderer
-does not require a hardware GPU. A working keyring service is necessary
-for the integrated browser; the credential utility alone is not a replacement
-for that service.
-
-The AppImage and encrypted browser storage have separate FUSE requirements.
-Running an AppImage without mounting the image does not remove the need for
-FUSE 3 when using persistent browser profiles.
-
-### Can I use Radiance without its integrated browser?
-
-Yes. Disable the integrated browser in **Settings → Browser**. Direct links,
-the download manager, history, scheduling and notifications remain available.
-
-### What happens if a download link expires?
-
-Open the download's progress window, select **Change link**, and supply a new
-link to the same file. You can also capture a replacement from the integrated
-browser. Radiance verifies compatible saved progress before resuming.
-
-### Why can't every download be resumed?
-
-The server must allow recovery, and its response must match the saved data.
-One-time browser responses or a changed file may require starting again.
-If a native browser transfer is cancelled, its response cannot be resumed
-through a new request.
-
-### What if hardware acceleration does not work?
-
-Radiance can use another renderer or software rendering. Review the active
-backend and change the requested renderer in **Settings → Performance** if
-necessary.
-
-### Where can I find my files and settings?
-
-Downloads are saved to the destination you chose. Use the history to review
-their status and change default destinations in **Settings → Downloads**.
-Appearance, scale, language, connection limits, profiles and notifications
-each have their own settings section.
+- **Can I use Radiance without its browser?** Yes. Disable it in
+  **Settings → Browser**.
+- **What if a link expires?** Use **Change link** in the progress window.
+  Radiance verifies compatibility with saved progress before resuming.
+- **Why can't every download be resumed?** The server must support recovery
+  and the response must match saved data. One-time browser responses cannot
+  simply be repeated.
+- **What if hardware acceleration fails?** Choose another renderer in
+  **Settings → Performance**.
+- **Where are my files?** Downloads are saved to the destination selected
+  for each transfer. Manage default destinations in **Settings → Downloads**.
 
 ## License & support
 
