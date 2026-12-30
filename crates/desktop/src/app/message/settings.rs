@@ -85,6 +85,17 @@ impl App {
                         .edit_preferences_checked(|prefs, _| prefs.browser_memory_saver = enabled)
                     && let Some(editor) = &mut self.settings
                 {
+            Message::SettingsBrowserSearchEngine(engine) => {
+                if self.browser_settings_open(SettingsPage::Browser)
+                    && self.browser_enabled()
+                    && !self
+                        .edit_preferences_checked(|prefs, _| prefs.browser_search_engine = engine)
+                    && let Some(editor) = &mut self.settings
+                {
+                    editor.values.browser_search_engine = self.preferences.browser_search_engine;
+                }
+            }
+            #[cfg(all(feature = "browser", target_os = "linux"))]
                     editor.values.browser_memory_saver = self.preferences.browser_memory_saver;
                 }
             }

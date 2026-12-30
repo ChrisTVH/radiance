@@ -1183,3 +1183,59 @@ fn interrupted_shortcut_publication_still_loads_the_committed_bindings() {
         defaults
     );
 }
+
+#[test]
+fn browser_search_engine_round_trips_and_preserves_legacy_settings() {
+    use crate::profile::proxy::ProxySettings;
+    use radiance_browser::SearchEngine;
+
+    let root = std::env::temp_dir().join(format!("radiance-search-engine-{}", std::process::id()));
+    let profile = Profile::open(&root).unwrap();
+    let path = profile.directory().join("categories");
+    let mut bindings = ShortcutSet::default().draft();
+    bindings.swap(0, 1);
+    let mut prefs = Preferences {
+        proxy: ProxySettings::System,
+        browser_gpu: false,
+        browser_memory_saver: false,
+        storage_mode: radiance_storage::StorageMode::Parts,
+        browser_shortcuts: ShortcutSet::from_draft(&bindings).unwrap(),
+        theme: Some(ThemeId::parse("custom-theme").unwrap()),
+        language: Some(LanguageId::parse("fr-ca").unwrap()),
+        ..Preferences::default()
+    };
+
+    prefs.save_legacy_fixture(&profile).unwrap();
+    let original = fs::read_to_string(&path).unwrap();
+    assert!(original.starts_with("23\n"));
+    assert_eq!(
+        Preferences::load(&profile).unwrap().browser_search_engine,
+        SearchEngine::Startpage
+    );
+    for engine in SearchEngine::ALL {
+        prefs.browser_search_engine = engine;
+        prefs.save(&profile).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        if engine == SearchEngine::default() {
+            assert_eq!(raw, original);
+        } else {
+            assert!(raw.starts_with("24\n"));
+            let encoded: Vec<_> = raw.lines().collect();
+            assert_eq!(encoded[7], engine.id());
+            // Unknown optional choices never reset proxy, custom shortcuts, or
+            // unrelated settings.
+            let malformed =
+                raw.replacen(&format!("\n{}\n", engine.id()), "\nunknown-provider\n", 1);
+            fs::write(&path, malformed).unwrap();
+            let mut fallback = prefs.clone();
+            fallback.browser_search_engine = SearchEngine::default();
+            assert!(Preferences::load(&profile).unwrap() == fallback);
+            prefs.save(&profile).unwrap();
+        }
+        assert!(Preferences::load(&profile).unwrap() == prefs);
+    }
+    prefs.browser_search_engine = SearchEngine::default();
+    prefs.save(&profile).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    fs::remove_dir_all(root).unwrap();
+}

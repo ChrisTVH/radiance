@@ -41,6 +41,7 @@ use tabs::Tab;
 pub(crate) struct PanelConfig {
     pub language: Language,
     pub filter_region: FilterRegion,
+    pub search_engine: radiance_browser::SearchEngine,
     pub units: radiance_desktop::i18n::ByteUnits,
     /// Additional UI scale in thousandths. Never used as a website zoom.
     pub text_scale_millis: u16,

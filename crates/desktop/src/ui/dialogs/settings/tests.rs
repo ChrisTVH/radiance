@@ -1165,3 +1165,147 @@ fn settings_index_and_subpages_keep_pending_values_and_modal_authority() {
     let _ = app.update(Message::SettingsIndex);
     assert!(app.settings.as_ref().unwrap().compact_index);
 }
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[test]
+fn browser_search_engine_radios_are_keyboard_accessible_and_fit_compact_settings() {
+    use crate::ui::interaction::{Activation, Role, Semantic};
+    use iced::advanced::widget::Id;
+    use radiance_browser::SearchEngine;
+
+    #[derive(Default)]
+    struct Scan {
+        radios: Vec<(Semantic, Rectangle)>,
+        actions: Vec<(Id, Message)>,
+        options: Option<Rectangle>,
+    }
+    impl Operation for Scan {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+            if id == Some(&Id::new("settings.browser.search-engine.brave")) {
+                state.focus();
+            }
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            bounds: Rectangle,
+            _: Rectangle,
+            _: iced::Vector,
+            _: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            if id == Some(&Id::new(crate::ui::dialogs::settings::OPTIONS_SCROLL)) {
+                self.options = Some(bounds);
+            }
+        }
+        fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, payload: &mut dyn std::any::Any) {
+            if let Some(semantic) = payload.downcast_ref::<Semantic>()
+                && semantic.role == Role::RadioButton
+            {
+                self.radios.push((semantic.clone(), bounds));
+            }
+            if let (Some(id), Some(Activation(action))) =
+                (id, payload.downcast_ref::<Activation<Message>>())
+            {
+                self.actions.push((id.clone(), action.clone()));
+            }
+        }
+    }
+
+    let renderer = <Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("headless renderer");
+    let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+    let event = Event::Keyboard(keyboard::Event::KeyPressed {
+        wayland_keyboard: None,
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let mut editor = Editor::new(
+        Preferences::default(),
+        Backend::Software,
+        Category::Document,
+    );
+    editor.page = Page::Browser;
+    for language in [Language::English, Language::Spanish] {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            for size in [Size::new(1110., 720.), Size::new(330., 220.)] {
+                let mut element = view(
+                    &editor,
+                    language.catalog(),
+                    *appearance.colors(),
+                    (&[], false),
+                );
+                let mut tree = Tree::new(element.as_widget());
+                let widget = element.as_widget_mut();
+                let node =
+                    widget.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+                let layout = Layout::new(&node);
+                let mut scan = Scan::default();
+                widget.operate(&mut tree, layout, &renderer, &mut scan);
+                let viewport = scan.options.expect("scrollable browser options");
+                for engine in SearchEngine::ALL {
+                    let id = Id::from(format!("settings.browser.search-engine.{}", engine.id()));
+                    let (semantic, bounds) = scan
+                        .radios
+                        .iter()
+                        .find(|(s, _)| s.id == id)
+                        .expect("provider radio");
+                    assert_eq!(semantic.name, engine.name());
+                    assert_eq!(semantic.checked, Some(engine == SearchEngine::Startpage));
+                    assert!(!semantic.disabled);
+                    assert!(bounds.width > 0. && bounds.height > 0.);
+                    assert!(
+                        bounds.x >= viewport.x - 0.5
+                            && bounds.x + bounds.width <= viewport.x + viewport.width + 0.5
+                    );
+                    assert!(scan.actions.iter().any(|(candidate, action)|
+                        candidate == &id && matches!(action, Message::SettingsBrowserSearchEngine(value) if *value == engine)));
+                }
+                // Scroll the focused radio into the live viewport before key
+                // activation; the shared control denies off-screen activation.
+                let (_, target) = scan
+                    .radios
+                    .iter()
+                    .find(|(s, _)| s.id == Id::new("settings.browser.search-engine.brave"))
+                    .unwrap();
+                if !viewport.intersects(target) {
+                    use iced::advanced::widget::operation::scrollable::{
+                        AbsoluteOffset, scroll_to,
+                    };
+                    let mut scroll = scroll_to::<()>(
+                        Id::new(crate::ui::dialogs::settings::OPTIONS_SCROLL),
+                        AbsoluteOffset {
+                            x: None,
+                            y: Some((target.y - viewport.y - 4.0).max(0.)),
+                        },
+                    );
+                    widget.operate(&mut tree, layout, &renderer, &mut scroll);
+                }
+                let mut messages = Vec::new();
+                widget.update(
+                    &mut tree,
+                    &event,
+                    layout,
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &Rectangle::with_size(size),
+                );
+                assert!(matches!(
+                    messages.as_slice(),
+                    [Message::SettingsBrowserSearchEngine(SearchEngine::Brave)]
+                ));
+            }
+        }
+    }
+}

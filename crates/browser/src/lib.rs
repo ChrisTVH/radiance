@@ -4,7 +4,9 @@
 #[cfg(feature = "blocking")]
 mod blocking;
 mod profiles;
+mod search;
 mod shortcuts;
+pub use search::SearchEngine;
 #[cfg(feature = "blocking")]
 mod site;
 #[cfg(feature = "blocking")]

@@ -1,4 +1,5 @@
 use super::{memory::idle_eligible, navigation::address};
+use radiance_browser::SearchEngine;
 use std::time::Duration;
 #[test]
 fn memory_saver_respects_timeout_and_never_discards_active_or_interacted_tabs() {
@@ -31,7 +32,9 @@ fn web_addresses_do_not_submit_searches_or_external_protocols() {
         ("about:blank", "about:blank"),
         ("HTTP://example.org/", "HTTP://example.org/"),
     ] {
-        assert_eq!(address(input).as_deref(), Some(expected), "{input}");
+        for engine in SearchEngine::ALL {
+            assert_eq!(address(input, engine).as_deref(), Some(expected), "{input}");
+        }
     }
     for bad in [
         "",
@@ -48,7 +51,9 @@ fn web_addresses_do_not_submit_searches_or_external_protocols() {
         "/tmp/local",
         "foo\nbar",
     ] {
-        assert!(address(bad).is_none(), "{bad}");
+        for engine in SearchEngine::ALL {
+            assert!(address(bad, engine).is_none(), "{bad}");
+        }
     }
 }
 
@@ -61,8 +66,19 @@ fn plain_text_searches_use_startpage_with_one_encoded_query() {
         ("C++ & q=1#2%", "C%2B%2B%20%26%20q%3D1%232%25"),
     ] {
         assert_eq!(
-            address(input).unwrap(),
+            address(input, SearchEngine::default()).unwrap(),
             format!("https://www.startpage.com/sp/search?query={encoded}")
+        );
+    }
+}
+
+#[test]
+fn provider_selection_affects_text_searches_only() {
+    for engine in SearchEngine::ALL {
+        let expected = engine.search_url("C++ & qué?");
+        assert_eq!(
+            address("  C++ & qué?  ", engine).as_deref(),
+            Some(expected.as_str())
         );
     }
 }

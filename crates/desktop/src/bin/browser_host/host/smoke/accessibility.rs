@@ -22,6 +22,7 @@ fn concealed_pane_hides_semantics_without_unmapping() {
         external_chrome: false,
         language: Language::English,
         filter_region: bridge::FilterRegion::English,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,

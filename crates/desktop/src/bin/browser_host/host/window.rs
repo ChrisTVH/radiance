@@ -201,6 +201,7 @@ impl Host {
         self.panel.sync(PanelConfig {
             language: c.language,
             filter_region: c.filter_region,
+            search_engine: c.search_engine,
             units: c.units,
             text_scale_millis: (self.text_scale.get() * 1000.).round() as u16,
             colors: c.colors,

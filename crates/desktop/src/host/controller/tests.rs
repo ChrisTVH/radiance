@@ -2570,3 +2570,16 @@ fn missing_browser_prerequisite_never_falls_back_to_software_or_replays_navigati
         assert!(state.replacement_navigation.is_none());
     }
 }
+
+#[test]
+fn browser_search_engine_is_in_live_host_configuration() {
+    use radiance_browser::SearchEngine;
+    let mut state = open_demo();
+    assert_eq!(state.config().search_engine, SearchEngine::Startpage);
+    for engine in SearchEngine::ALL {
+        state.app.preferences.browser_search_engine = engine;
+        assert_eq!(state.config().search_engine, engine);
+    }
+    assert_eq!(state.phase, Phase::Light);
+    assert!(state.connection.is_none());
+}

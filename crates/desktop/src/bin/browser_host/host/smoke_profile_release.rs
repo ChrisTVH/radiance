@@ -286,6 +286,7 @@ fn native_persistent_upload_chooser_releases_profile() {
         external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),
@@ -522,6 +523,7 @@ fn native_reopened_viewport_diagnostic() {
     let reopened = viewport(&web);
     host.command(HostCommand::Viewport {
         size: [size[0] - 10, size[1]],
+        search_engine: Default::default(),
         scale: 1.,
         history_search: None,
     });

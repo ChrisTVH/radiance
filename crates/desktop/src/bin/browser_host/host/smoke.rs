@@ -982,6 +982,7 @@ fn exercise_filter_snapshot(navigate_immediately: bool) {
         external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(radiance_platform::process::ipc::path_bytes(&root)),
@@ -1312,6 +1313,7 @@ fn tab_underline_layout_keeps_selection_and_geometry() {
         external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -1479,6 +1481,7 @@ fn tab_context_menu_preserves_active_tab() {
         external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -1599,6 +1602,7 @@ fn new_tab_welcome_and_footer_fit_native_panes() {
         external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -1737,6 +1741,7 @@ fn new_tab_context_selects_profiles_and_manage_settings() {
         external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -1999,6 +2004,7 @@ fn address_preview_preserves_full_uri_and_native_editing() {
         external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -2237,6 +2243,7 @@ fn offscreen_panel_frames_input_and_native_sessions() {
         external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: None,
@@ -2463,7 +2470,9 @@ fn offscreen_panel_frames_input_and_native_sessions() {
                 .and_then(|d| d.navigation_action())
                 .and_then(|a| a.request())
                 .and_then(|r| r.uri())
-                && uri.starts_with("https://www.startpage.com/sp/search?")
+                // Capture before any external network access, including an
+                // incorrect provider URL produced by a regression.
+                && (uri.starts_with("https://") || uri.starts_with("http://"))
             {
                 captured.replace(Some(uri.to_string()));
                 decision.ignore();
@@ -2476,15 +2485,30 @@ fn offscreen_panel_frames_input_and_native_sessions() {
         .clone()
         .downcast::<gtk::Entry>()
         .unwrap();
-    toolbar.set_text("amatista & cristal");
-    toolbar.emit_activate();
-    wait_for("Startpage query from the real address entry", || {
-        captured.borrow().is_some()
-    });
-    assert_eq!(
-        captured.borrow().as_deref(),
-        Some("https://www.startpage.com/sp/search?query=amatista%20%26%20cristal")
-    );
+    for engine in radiance_browser::SearchEngine::ALL {
+        let filter_token = host.panel.filter_cancel_for_test();
+        cfg.search_engine = engine;
+        host.configure(cfg.clone());
+        assert_eq!(active_web(&host).as_ref(), Some(&web));
+        assert!(Arc::ptr_eq(
+            &filter_token,
+            &host.panel.filter_cancel_for_test()
+        ));
+        assert!(!filter_token.load(Ordering::Relaxed));
+        captured.take();
+        toolbar.set_text("amatista & cristal");
+        toolbar.emit_activate();
+        wait_for(
+            "selected provider query from the real address entry",
+            || captured.borrow().is_some(),
+        );
+        assert_eq!(
+            captured.borrow().as_deref(),
+            Some(engine.search_url("amatista & cristal").as_str())
+        );
+    }
+    cfg.search_engine = Default::default();
+    host.configure(cfg.clone());
     web.disconnect(handler);
     cfg.visible = false;
     host.configure(cfg.clone());
@@ -2640,6 +2664,7 @@ fn persistent_profile_reopens_after_cancelled_handoff_and_notices_keep_geometry(
         external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),
@@ -2816,6 +2841,7 @@ fn tab_icons_and_loading_keep_native_geometry() {
         external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -2980,6 +3006,7 @@ fn tab_titles_follow_radiance_palette_when_unfocused() {
         external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Light.colors(),
         profile_root: None,
@@ -3077,6 +3104,7 @@ fn native_emoji_picker_uses_radiance_palette_and_inserts_text() {
         external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -3202,6 +3230,7 @@ fn full_view_scrollbars_keep_positive_geometry() {
         external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -3298,6 +3327,7 @@ fn focus_and_frame_lifecycle_during_appearance_changes() {
         external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Light.colors(),
         profile_root: None,
@@ -3421,6 +3451,7 @@ fn saturated_host_acknowledges_retirement_while_a_native_download_is_pending() {
         external_chrome: false,
         language: radiance_desktop::i18n::Language::English,
         filter_region: bridge::FilterRegion::English,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: None,
@@ -3555,6 +3586,7 @@ fn external_download_handoff() {
             external_chrome: false,
             language: radiance_desktop::i18n::Language::Spanish,
             filter_region: bridge::FilterRegion::Spanish,
+            search_engine: Default::default(),
             units: Default::default(),
             colors: *radiance_desktop::theme::Appearance::Dark.colors(),
             profile_root: None,
@@ -3843,6 +3875,7 @@ fn native_upload_chooser_returns_only_confirmed_files() {
         external_chrome: false,
         language: radiance_desktop::i18n::Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *radiance_desktop::theme::Appearance::Dark.colors(),
         profile_root: None,

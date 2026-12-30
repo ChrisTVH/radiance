@@ -146,7 +146,10 @@ pub(super) fn browser<'a>(
         ]
         .spacing(8);
         if enabled {
-            options = options.push(memory_saver(editor, catalog, colors));
+            options = options
+                .push(search_engine(editor, catalog, colors))
+                .push(hatched_rule(colors))
+                .push(memory_saver(editor, catalog, colors));
             #[cfg(feature = "browser-gpu")]
             {
                 let action = Message::SettingsPage(super::Page::Performance);
@@ -197,6 +200,38 @@ fn memory_saver(editor: &Editor, catalog: &Catalog, colors: Colors) -> Element<'
                 enabled,
                 Message::SettingsBrowserMemorySaver(!enabled),
                 colors
+#[cfg(all(feature = "browser", target_os = "linux"))]
+fn search_engine(editor: &Editor, catalog: &Catalog, colors: Colors) -> Element<'static, Message> {
+    use radiance_browser::SearchEngine;
+
+    let mut choices = row![].spacing(5);
+    for engine in SearchEngine::ALL {
+        let selected = engine == editor.values.browser_search_engine;
+        let action = Message::SettingsBrowserSearchEngine(engine);
+        choices = choices.push(control(
+            item(engine.name(), selected, action.clone(), colors),
+            Some(action),
+            Semantic::new(
+                format!("settings.browser.search-engine.{}", engine.id()),
+                Role::RadioButton,
+                engine.name(),
+            )
+            .checked(selected),
+            colors,
+        ));
+    }
+    column![
+        heading(catalog.browser_search_engine.clone()),
+        text(catalog.browser_search_engine_hint.clone())
+            .size(13)
+            .line_height(iced::Pixels(19.0))
+            .color(color(colors.muted)),
+        choices.wrap()
+    ]
+    .spacing(8)
+    .into()
+}
+
             ),
             Some(Message::SettingsBrowserMemorySaver(!enabled)),
             Semantic::new(

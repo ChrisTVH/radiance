@@ -153,6 +153,8 @@ pub enum Message {
     SettingsBrowserMemorySaver(bool),
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserMemoryMode(crate::profile::preferences::BrowserMemoryMode),
+    SettingsBrowserSearchEngine(radiance_browser::SearchEngine),
+    #[cfg(all(feature = "browser", target_os = "linux"))]
     #[cfg(all(feature = "browser", target_os = "linux"))]
     SettingsBrowserShortcut(crate::ui::dialogs::settings::ShortcutEdit),
     SettingsClockFormat(super::schedule_time::ClockFormat),
@@ -330,6 +332,8 @@ impl fmt::Debug for Message {
             Self::SettingsBrowserMemorySaver(_) => "SettingsBrowserMemorySaver",
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserMemoryMode(_) => "SettingsBrowserMemoryMode",
+            #[cfg(all(feature = "browser", target_os = "linux"))]
+            Self::SettingsBrowserSearchEngine(_) => "SettingsBrowserSearchEngine",
             #[cfg(all(feature = "browser", target_os = "linux"))]
             Self::SettingsBrowserShortcut(_) => "SettingsBrowserShortcut",
             Self::SettingsClockFormat(_) => "SettingsClockFormat",
@@ -518,6 +522,7 @@ impl App {
             | Message::SettingsBrowserMemorySaver(_)
             | Message::SettingsBrowserMemoryMode(_)
             | Message::SettingsBrowserShortcut(_)
+            | Message::SettingsBrowserSearchEngine(_)
             | Message::SettingsBrowserSecurity(_)) => return self.update_settings(message),
             #[cfg(all(feature = "browser", feature = "browser-gpu", target_os = "linux"))]
             message @ Message::SettingsBrowserGpu(_) => return self.update_settings(message),

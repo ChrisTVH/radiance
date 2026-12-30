@@ -25,6 +25,7 @@ fn raw_octet_stream_link_offers_download_without_attachment_header() {
             external_chrome: false,
             language: radiance_desktop::i18n::Language::Spanish,
             filter_region: bridge::FilterRegion::Spanish,
+            search_engine: Default::default(),
             units: Default::default(),
             colors: *radiance_desktop::theme::Appearance::Dark.colors(),
             profile_root: None,

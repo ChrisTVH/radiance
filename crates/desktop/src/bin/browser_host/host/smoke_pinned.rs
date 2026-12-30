@@ -87,6 +87,7 @@ fn pinned_tabs_hibernate_restore_and_open_blank() {
         external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),

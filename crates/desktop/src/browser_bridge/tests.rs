@@ -168,6 +168,7 @@ fn custom_catalog_snapshot_and_filter_region_travel_independently() {
         external_chrome: true,
         language,
         filter_region: FilterRegion::Spanish,
+        search_engine: radiance_browser::SearchEngine::Brave,
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: None,
@@ -192,13 +193,19 @@ fn custom_catalog_snapshot_and_filter_region_travel_independently() {
         "Localized tab"
     );
     assert_eq!(decoded.filter_region, FilterRegion::Spanish);
+    assert_eq!(decoded.search_engine, radiance_browser::SearchEngine::Brave);
 
     let mut legacy = serde_json::to_value(&config).unwrap();
     legacy.as_object_mut().unwrap().remove("filter_region");
+    legacy.as_object_mut().unwrap().remove("search_engine");
     legacy.as_object_mut().unwrap().remove("external_chrome");
     let decoded: Config = serde_json::from_value(legacy).unwrap();
     assert!(!decoded.external_chrome);
     assert_eq!(decoded.filter_region, FilterRegion::English);
+    assert_eq!(
+        decoded.search_engine,
+        radiance_browser::SearchEngine::Startpage
+    );
     assert_eq!(decoded.language, config.language);
 
     let mut stale = config.clone();

@@ -32,6 +32,7 @@ fn direct_link_context_menu_does_not_send_request() {
         external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),

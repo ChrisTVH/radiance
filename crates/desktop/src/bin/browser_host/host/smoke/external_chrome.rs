@@ -28,6 +28,7 @@ fn setup() -> (Rc<Host>, EventSink, Config, Fixture, std::path::PathBuf) {
         external_chrome: true,
         language: Language::English,
         filter_region: bridge::FilterRegion::English,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),

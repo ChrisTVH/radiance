@@ -5,7 +5,7 @@ use crate::{
     graphics::{Backend, TextSize},
     profile::{formats::Category, proxy::ProxySettings},
 };
-use radiance_browser::ShortcutSet;
+use radiance_browser::{SearchEngine, ShortcutSet};
 use radiance_desktop::{
     ConnectionLimit,
     i18n::{ByteUnits, LanguageId},
@@ -82,6 +82,7 @@ pub struct Preferences {
     pub browser_memory_saver: bool,
     pub browser_memory_mode: BrowserMemoryMode,
     pub browser_shortcuts: ShortcutSet,
+    pub browser_search_engine: SearchEngine,
     pub last_folder: String,
     pub theme: Option<ThemeId>,
     pub language: Option<LanguageId>,
@@ -159,6 +160,7 @@ impl Default for Preferences {
             browser_memory_saver: true,
             browser_memory_mode: BrowserMemoryMode::Balanced,
             browser_shortcuts: ShortcutSet::default(),
+            browser_search_engine: SearchEngine::default(),
             last_folder: String::new(),
             theme: None,
             language: None,

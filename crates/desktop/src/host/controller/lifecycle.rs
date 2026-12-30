@@ -176,6 +176,7 @@ impl Desktop {
         Config {
             external_chrome: true,
             language: self.app.language.clone(),
+            search_engine: self.app.preferences.browser_search_engine,
             filter_region: if radiance_desktop::i18n::Language::system()
                 == radiance_desktop::i18n::Language::Spanish
             {

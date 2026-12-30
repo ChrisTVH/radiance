@@ -8,7 +8,7 @@ use crate::{
         proxy::{AdvancedProxy, ManualProxy, ProxyEndpoint, ProxySettings, valid_pac_url},
     },
 };
-use radiance_browser::ShortcutSet;
+use radiance_browser::{SearchEngine, ShortcutSet};
 use radiance_desktop::{
     ConnectionLimit,
     i18n::{ByteUnits, LanguageId},
@@ -90,16 +90,16 @@ impl Preferences {
         let record = v.next()?;
         // Browser preferences precede the version 17 fields in newer layouts.
         let browser_enabled = match record {
-            "18" | "19" | "20" | "21" | "22" | "23" => parse_flag(v.next()?)?,
+            "18" | "19" | "20" | "21" | "22" | "23" | "24" => parse_flag(v.next()?)?,
             _ => true,
         };
         let (browser_memory_saver, browser_memory_mode) =
-            if matches!(record, "19" | "20" | "21" | "22" | "23") {
+            if matches!(record, "19" | "20" | "21" | "22" | "23" | "24") {
                 (parse_flag(v.next()?)?, BrowserMemoryMode::parse(v.next()?)?)
             } else {
                 (true, BrowserMemoryMode::Balanced)
             };
-        let browser_shortcuts = if matches!(record, "21" | "22" | "23") {
+        let browser_shortcuts = if matches!(record, "21" | "22" | "23" | "24") {
             // A malformed optional binding must not reset unrelated settings
             // or change the saved routing policy.
             ShortcutSet::from_stored(v.next()?).unwrap_or_default()
@@ -109,12 +109,12 @@ impl Preferences {
         // Legacy records have no explicit choice and use the current default.
         // A malformed explicit choice falls back to software without resetting
         // unrelated preferences (including routing).
-        let browser_gpu = if matches!(record, "22" | "23") {
+        let browser_gpu = if matches!(record, "22" | "23" | "24") {
             parse_flag(v.next()?).unwrap_or(false)
         } else {
             true
         };
-        let storage_mode = if record == "23" {
+        let storage_mode = if matches!(record, "23" | "24") {
             match v.next()? {
                 "parts" => radiance_storage::StorageMode::Parts,
                 _ => radiance_storage::StorageMode::Continuous,
@@ -122,8 +122,15 @@ impl Preferences {
         } else {
             radiance_storage::StorageMode::Continuous
         };
+        // Unrecognized optional provider IDs must not invalidate routing or
+        // unrelated preferences. The default remains the original provider.
+        let browser_search_engine = if record == "24" {
+            SearchEngine::parse(v.next()?).unwrap_or_default()
+        } else {
+            SearchEngine::default()
+        };
         let version = match record {
-            "18" | "19" | "20" | "21" | "22" | "23" => "17",
+            "18" | "19" | "20" | "21" | "22" | "23" | "24" => "17",
             legacy => legacy,
         };
         let (theme, language, max_connections, units) = match version {
@@ -133,8 +140,8 @@ impl Preferences {
                 let theme = match v.next()? {
                     "dark" => Some(ThemeId::dark()),
                     "light" => Some(ThemeId::light()),
-                    "system" if matches!(record, "20" | "21" | "22" | "23") => None,
-                    id if matches!(record, "20" | "21" | "22" | "23") => {
+                    "system" if matches!(record, "20" | "21" | "22" | "23" | "24") => None,
+                    id if matches!(record, "20" | "21" | "22" | "23" | "24") => {
                         Some(ThemeId::parse(id).ok()?)
                     }
                     _ => return None,
@@ -143,7 +150,7 @@ impl Preferences {
                     "system" => None,
                     "es" => Some(LanguageId::spanish()),
                     "en" => Some(LanguageId::english()),
-                    id if matches!(record, "20" | "21" | "22" | "23") => {
+                    id if matches!(record, "20" | "21" | "22" | "23" | "24") => {
                         Some(LanguageId::parse(id).ok()?)
                     }
                     _ => return None,
@@ -372,6 +379,7 @@ impl Preferences {
             browser_memory_saver,
             browser_memory_mode,
             browser_shortcuts,
+            browser_search_engine,
             last_folder,
             theme,
             language,

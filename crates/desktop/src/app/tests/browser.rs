@@ -1051,3 +1051,36 @@ fn cancelled_keyring_reset_never_activates_unpublished_generation() {
     drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(all(feature = "browser", target_os = "linux"))]
+#[test]
+fn browser_search_engine_applies_only_from_enabled_browser_settings() {
+    use radiance_browser::SearchEngine;
+
+    let mut app = App::with_profile(Engine::Demo(crate::runtime::worker::Demo::Complete), None);
+    let _ = app.update(Message::SettingsBrowserSearchEngine(SearchEngine::Brave));
+    assert_eq!(
+        app.preferences.browser_search_engine,
+        SearchEngine::Startpage
+    );
+    let _ = app.update(Message::Preferences);
+    drive_catalog_message(&mut app, Message::SettingsPage(SettingsPage::Browser));
+    for engine in SearchEngine::ALL {
+        let _ = app.update(Message::SettingsBrowserSearchEngine(engine));
+        assert_eq!(app.preferences.browser_search_engine, engine);
+        assert_eq!(
+            app.settings.as_ref().unwrap().values.browser_search_engine,
+            engine
+        );
+    }
+    let _ = app.update(Message::SettingsBrowserEnabled(false));
+    let _ = app.update(Message::SettingsBrowserSearchEngine(SearchEngine::Brave));
+    assert_eq!(app.preferences.browser_search_engine, SearchEngine::Bing);
+    let _ = app.update(Message::SettingsBrowserEnabled(true));
+    assert_eq!(app.preferences.browser_search_engine, SearchEngine::Bing);
+    let _ = app.update(Message::SettingsPage(SettingsPage::General));
+    let _ = app.update(Message::SettingsBrowserSearchEngine(
+        SearchEngine::Startpage,
+    ));
+    assert_eq!(app.preferences.browser_search_engine, SearchEngine::Bing);
+}

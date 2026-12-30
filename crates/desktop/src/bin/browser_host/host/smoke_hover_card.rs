@@ -74,6 +74,7 @@ fn tab_hover_card_shows_domain_and_shared_memory_without_restoring_pin() {
         external_chrome: false,
         language: Language::Spanish,
         filter_region: bridge::FilterRegion::Spanish,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),

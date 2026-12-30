@@ -1,7 +1,7 @@
 //! Serialize preferences and publish the record durably in the private profile.
 
 use crate::{app::schedule_time::ClockFormat, profile::proxy::ProxySettings};
-use radiance_browser::ShortcutOverrides;
+use radiance_browser::{SearchEngine, ShortcutOverrides};
 use radiance_desktop::{i18n::ByteUnits, resume::Profile};
 use radiance_platform::fs as native_fs;
 use std::{
@@ -50,7 +50,9 @@ impl Preferences {
                 .is_some_and(|overrides| !overrides.is_empty());
 
             // Keep the older record layouts when the new setting is at its default.
-            let version = if self.storage_mode == radiance_storage::StorageMode::Parts {
+            let version = if self.browser_search_engine != SearchEngine::default() {
+                24
+            } else if self.storage_mode == radiance_storage::StorageMode::Parts {
                 23
             } else if !self.browser_gpu {
                 22
@@ -114,6 +116,9 @@ impl Preferences {
                     radiance_storage::StorageMode::Parts => "parts",
                 };
                 writeln!(temp, "{storage_mode}")?;
+            }
+            if version >= 24 {
+                writeln!(temp, "{}", self.browser_search_engine.id())?;
             }
             writeln!(
                 temp,

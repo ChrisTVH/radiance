@@ -28,6 +28,7 @@ fn configured_shortcuts_use_native_browser_actions() {
         external_chrome: false,
         language: Language::English,
         filter_region: bridge::FilterRegion::English,
+        search_engine: Default::default(),
         units: Default::default(),
         colors: *Appearance::Dark.colors(),
         profile_root: Some(ipc::path_bytes(&root)),

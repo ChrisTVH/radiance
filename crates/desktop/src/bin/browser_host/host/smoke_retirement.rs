@@ -39,6 +39,7 @@ fn native_retirement_can_exit_without_false_drained() {
                 external_chrome: false,
                 language: radiance_desktop::i18n::Language::English,
                 filter_region: bridge::FilterRegion::English,
+                search_engine: Default::default(),
                 units: Default::default(),
                 colors: *radiance_desktop::theme::Appearance::Dark.colors(),
                 profile_root: None,

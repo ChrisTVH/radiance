@@ -6,7 +6,7 @@ use crate::{
     i18n::{ByteUnits, Language},
     theme::Colors,
 };
-use radiance_browser::{ProfileCatalog, ProfileMode, ShortcutAction};
+use radiance_browser::{ProfileCatalog, ProfileMode, SearchEngine, ShortcutAction};
 use serde::{Deserialize, Serialize};
 
 /// Regional content-blocking subscriptions, independent of presentation language.
@@ -25,6 +25,8 @@ pub struct Config {
     pub language: Language,
     #[serde(default)]
     pub filter_region: FilterRegion,
+    #[serde(default)]
+    pub search_engine: SearchEngine,
     #[serde(default)]
     pub units: ByteUnits,
     pub colors: Colors,

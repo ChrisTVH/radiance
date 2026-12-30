@@ -2,8 +2,11 @@
 use super::*;
 use radiance_desktop::i18n::Catalog;
 // An explicit web address stays an address, including its original signed
-// path and query. Only unambiguous text input is sent to Startpage.
-pub(super) fn address(input: &str) -> Option<String> {
+// path and query. Only unambiguous text input is sent to the selected provider.
+pub(super) fn address(
+    input: &str,
+    search_engine: radiance_browser::SearchEngine,
+) -> Option<String> {
     use gtk::glib::{Uri, UriFlags};
 
     if input.chars().any(char::is_control) {
@@ -63,8 +66,7 @@ pub(super) fn address(input: &str) -> Option<String> {
     if scheme.is_some() || authority.starts_with('[') {
         return None;
     }
-    let query = Uri::escape_string(input, None, false);
-    Some(format!("https://www.startpage.com/sp/search?query={query}"))
+    Some(search_engine.search_url(input))
 }
 
 fn next_page_zoom(current: f64, action: WebAction) -> f64 {
@@ -630,7 +632,10 @@ impl Inner {
         if !self.enabled() {
             return;
         }
-        let Some(url) = address(raw) else {
+        let Some(search_engine) = self.config.borrow().as_ref().map(|c| c.search_engine) else {
+            return;
+        };
+        let Some(url) = address(raw, search_engine) else {
             if self.tabs.active() == Some(id) {
                 self.notice(|catalog| catalog.browser_ui_invalid_query.as_ref());
             }

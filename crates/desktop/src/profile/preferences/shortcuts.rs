@@ -80,7 +80,7 @@ pub(super) fn load(profile: &Profile) -> io::Result<Option<ShortcutOverrides>> {
 
 pub(super) fn legacy_field(raw: &str) -> Option<&str> {
     let mut lines = raw.lines();
-    if !matches!(lines.next()?, "21" | "22" | "23") {
+    if !matches!(lines.next()?, "21" | "22" | "23" | "24") {
         return None;
     }
     let field = lines.nth(3)?;
